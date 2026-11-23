@@ -31,6 +31,13 @@
 //   (bf16 の mma + チャンク 64 の和の木)。ゲートはホスト側の
 //   `DENNO_PF_GDN_C64` / `DENNO_PF_GDN_C32` (どちらも既定 off)。
 //
+// **未検証 (task 657 の lab t657c 時点)**: この版は GPU で text が壊れた
+//   (c64/c32 とも BROKEN)。t657b で 1 つ (減衰の比の商 → 0/0) を直したが、
+//   t657c も BROKEN のままで、その原因として **pass 3 が U を voff 抜きで
+//   読んでいた** (v 列の 1/4 のブロックが全部 0..31 列を読む) を直した。
+//   この修正はまだ lab で測っていない。既定 off のまま、lab で text を
+//   確認するまで on にしないこと。
+//
 // 前提 (ホスト側 `gdn_pf_c64_ok` が同じ条件を検査する):
 //   - head_k_dim == head_v_dim == C64_DK (128) / d_conv == 4 / dv == 128
 //   - conv_dim == 2*nk*dk + nv*dv / n >= 1 / C は 32 か 64
@@ -600,8 +607,9 @@ dno_gdn_c64_scan(
         for (int e = tid; e < C * C64_DV; e += C64_SCAN_THREADS) {
             const int row = e / C64_DV;
             const int c = e - row * C64_DV;
+            // U は dv = 128 列。このブロックは [voff, voff+32) の列を持つ。
             const float d =
-                __bfloat162float(uout[obase + (long long)row * C64_DK + c]) - sTmpO[e];
+                __bfloat162float(uout[obase + (long long)row * C64_DK + voff + c]) - sTmpO[e];
             sDT[c * C + row] = c64_bf(d);
             sDhat[e] = c64_bf(sRlm[row] * d);
         }

@@ -59307,6 +59307,11 @@ pub(crate) fn set_gdn_pf_c32_for_test(v: Option<bool>) {
 }
 
 /// 3 パスのスキャン (C = 64) を使うか (既定 off)。
+///
+/// **既定 off のまま**。lab t657b / t657c は scan の GPU 時間こそ
+/// 193.6 -> 126.1 ms (3,826)、709.1 -> 473.8 ms (14k) と -33% だったが、
+/// どちらも生成 text が壊れた (BROKEN)。t657c の後に pass 3 の U の voff
+/// 落ちを直したが未測定。text を lab で確認するまで on にしないこと。
 pub(crate) fn gdn_pf_c64_on() -> bool {
     #[cfg(test)]
     {
