@@ -539,7 +539,9 @@ dno_gdn_c64_scan(
             sW[e] = wout[obase + e];
             if (c < C64_DV) sU[row * C64_DV + c] = uout[obase + e];
         }
-        for (int e = tid; e < C * C; e += C64_SCAN_THREADS) sG[e] = gout[obase + e];
+        // G の置き場は [h][ci][C][C] (obase は [C][128] の stride なので別)。
+        const long long gbase = ((long long)(h * nchunks + ci) * C) * C;
+        for (int e = tid; e < C * C; e += C64_SCAN_THREADS) sG[e] = gout[gbase + e];
         if (tid < C) {
             sLam[tid] = lam_g[(long long)h * n + t0 + tid];
             sRlm[tid] = rlm_g[(long long)h * n + t0 + tid];
