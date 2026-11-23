@@ -96,14 +96,21 @@ DENNO_GPU_WEIGHT_MB=12000`。scan の時間は `[gdn-pf-kprof]` の `scan` (イ�
   丸める (精度も上がる)、 (c) pass 1 の q/k/v をチャンク優先のまま f32 で持つ
   のは帯域が増えるので不可。
 
-## テスト
+## merge
+
+- int-auto は ac4f7ecf3 -> **d0483acab** (merge: br640) に進んでいたので取り込み、
+  `Merge branch 'int-auto' into br657` を作った (衝突なし。targets_all の末尾は
+  `... sh_gu gdn_scan3 gdn_pf_c64)` のまま)。merge 後にテストを回し直した値が下。
+
+## テスト (merge 後)
 
 - `cargo test --release -p denno-engine --features cuda --lib -- --test-threads=1`:
-  1435 passed / 0 failed。
+  1438 passed / 0 failed。
 - `--test kernel_invariants`: 156 passed / 0 failed。
 - cuda 無しの `cargo build --workspace --release` と
   `cargo test --workspace --release -- --test-threads=1`: rc=0、
-  FAILED 0 件 (テストバイナリ 10 本)。
+  FAILED 0 件 (merge 前の実行)。merge 後の `cargo build --workspace --release`
+  (cuda 無し) も rc=0。
 
 ## GPU で確認してほしいこと
 
