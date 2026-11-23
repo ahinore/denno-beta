@@ -15206,8 +15206,8 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
         "#define C64_PRE_THREADS 128",
         "#define C64_WY_THREADS 256",
         "#define C64_SCAN_THREADS 256",
-        "#define C64_WY_SMEM_C64 131584",
-        "#define C64_SCAN_SMEM_C64 135680",
+        "#define C64_WY_SMEM_C64 98816",
+        "#define C64_SCAN_SMEM_C64 98816",
     ] {
         assert!(src.contains(line), "{line} が無い");
     }

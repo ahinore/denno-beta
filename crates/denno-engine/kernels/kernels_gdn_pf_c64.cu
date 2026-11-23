@@ -47,10 +47,10 @@
 #define C64_PRE_THREADS 128
 #define C64_WY_THREADS 256
 #define C64_SCAN_THREADS 256
-// パス 2 の動的共有メモリ (C = 64 のとき)。ホストの c64_wy_smem_bytes と一致。
-#define C64_WY_SMEM_C64 131584
-// パス 3 の動的共有メモリ (C = 64 のとき)。ホストの c64_scan_smem_bytes と一致。
-#define C64_SCAN_SMEM_C64 135680
+// パス 2 の動的共有メモリ。ホストの c64_wy_smem_bytes と一致。
+#define C64_WY_SMEM_C64 98816
+// パス 3 の動的共有メモリ。ホストの c64_scan_smem_bytes と一致。
+#define C64_SCAN_SMEM_C64 98816
 
 #include <mma.h>
 #include <cuda_bf16.h>
@@ -279,7 +279,7 @@ dno_gdn_c64_pre(
 //
 // grid = (nv, nchunks), block = 256 スレッド (8 ワープ)。
 // 共有メモリの並びはホストの `c64_wy_smem_bytes` と一致させること
-// (`C64_WY_SMEM_C64` = 131,584 B)。
+// (`C64_WY_SMEM_C64` = 98,816 B)。
 // ---------------------------------------------------------------------------
 extern "C" __global__ void
 dno_gdn_c64_wy(
@@ -298,18 +298,18 @@ dno_gdn_c64_wy(
     const int C = chunk;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
-    // 置き場は **C = C64_MAXC の寸法で固定** する (C = 32 でも同じ大きさを
-    // 確保する。行の stride だけが C になる)。オフセットを定数にしておくと
-    // 4 バイトキャストのアラインが静的に決まる (kernel_invariants)。
+    // 置き場は C = C64_MAXC の寸法で固定 (C = 32 でも同じ大きさを確保する。
+    // 行の stride だけが C)。合計 98,816 B = 1 ブロックの上限 101,376 B の内側。
+    //   sAd は最初 G の dot、次に A (係数込み) を持つ。sQ は G の後で sXf に
+    //   使い回す (solve は Q を使わない)。
     __nv_bfloat16* sK = (__nv_bfloat16*)smem;                  // C64_MAXC*128
     __nv_bfloat16* sQ = sK + C64_MAXC * C64_DK;                // C64_MAXC*128
     float* sAd = (float*)(sQ + C64_MAXC * C64_DK);             // C64_MAXC^2
-    float* sGd = sAd + C64_MAXC * C64_MAXC;
-    __nv_bfloat16* sAb = (__nv_bfloat16*)(sGd + C64_MAXC * C64_MAXC);
+    __nv_bfloat16* sAb = (__nv_bfloat16*)(sAd + C64_MAXC * C64_MAXC);
     __nv_bfloat16* sGb = sAb + C64_MAXC * C64_MAXC;
     __nv_bfloat16* sXb = sGb + C64_MAXC * C64_MAXC;            // C64_MAXC*256
-    float* sXf = (float*)(sXb + C64_MAXC * 256);               // 16*256
-    float* sLam = sXf + 16 * 256;                              // C64_MAXC
+    float* sXf = (float*)sQ;                                   // 16*256 (sQ を使い回す)
+    float* sLam = (float*)(sXb + C64_MAXC * 256);              // C64_MAXC
     float* sB = sLam + C64_MAXC;
 
     const int h = blockIdx.x;
@@ -331,7 +331,34 @@ dno_gdn_c64_wy(
     }
     __syncthreads();
 
-    // ---- K K^T -> sAd / Q K^T -> sGd (mma) ----
+    // ---- G = Q K^T (mma)。dot は sAd に置き、係数を掛けて sGb へ ----
+    {
+        const int mt = C / 16;
+        for (int tile = warp; tile < mt * mt; tile += C64_WY_THREADS / 32) {
+            const int mi = tile / mt;
+            const int ni = tile - mi * mt;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+            for (int kk = 0; kk < C64_DK / 16; ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
+                wmma::load_matrix_sync(af, sQ + (mi * 16) * C64_DK + kk * 16, C64_DK);
+                wmma::load_matrix_sync(bf, sK + (ni * 16) * C64_DK + kk * 16, C64_DK);
+                wmma::mma_sync(acc, af, bf, acc);
+            }
+            wmma::store_matrix_sync(sAd + (mi * 16) * C + ni * 16, acc, C, wmma::mem_row_major);
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < C * C; e += C64_WY_THREADS) {
+        const int i = e / C;
+        const int j = e - i * C;
+        const float r = sLam[i] / sLam[j];
+        sGb[e] = (j <= i) ? c64_bf(sAd[e] * r) : c64_bf(0.0f);
+    }
+    __syncthreads();
+
+    // ---- A = K K^T (mma)。dot を sAd に上書きし、係数を掛けて sAd / sAb へ ----
     {
         const int mt = C / 16;
         for (int tile = warp; tile < mt * mt; tile += C64_WY_THREADS / 32) {
@@ -350,39 +377,17 @@ dno_gdn_c64_wy(
         }
     }
     __syncthreads();
-    {
-        const int mt = C / 16;
-        for (int tile = warp; tile < mt * mt; tile += C64_WY_THREADS / 32) {
-            const int mi = tile / mt;
-            const int ni = tile - mi * mt;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-            wmma::fill_fragment(acc, 0.0f);
-            for (int kk = 0; kk < C64_DK / 16; ++kk) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
-                wmma::load_matrix_sync(af, sQ + (mi * 16) * C64_DK + kk * 16, C64_DK);
-                wmma::load_matrix_sync(bf, sK + (ni * 16) * C64_DK + kk * 16, C64_DK);
-                wmma::mma_sync(acc, af, bf, acc);
-            }
-            wmma::store_matrix_sync(sGd + (mi * 16) * C + ni * 16, acc, C, wmma::mem_row_major);
-        }
-    }
-    __syncthreads();
-
-    // ---- 係数 (A_ij = dot b_i lam_i/lam_j (j<i)、G_ij = dot lam_i/lam_j (j<=i)) ----
     for (int e = tid; e < C * C; e += C64_WY_THREADS) {
         const int i = e / C;
         const int j = e - i * C;
-        const float r = sLam[i] / sLam[j];
         if (j < i) {
-            const float a = sAd[e] * r * sB[i];
+            const float a = sAd[e] * (sLam[i] / sLam[j]) * sB[i];
             sAd[e] = a;
-            sAb[e] = c64_bf(-a);     // 前進代入で acc から引くので符号を反転
+            sAb[e] = c64_bf(-a); // 前進代入で acc から引くので符号を反転
         } else {
             sAd[e] = 0.0f;
             sAb[e] = c64_bf(0.0f);
         }
-        sGb[e] = (j <= i) ? c64_bf(sGd[e] * r) : c64_bf(0.0f);
     }
     __syncthreads();
 
@@ -402,7 +407,8 @@ dno_gdn_c64_wy(
                     if (c < C64_DK) {
                         v = sB[row] * sLam[row] * __bfloat162float(sK[row * C64_DK + c]);
                     } else {
-                        v = sB[row] * __bfloat162float(vn[vbase + (long long)row * C64_DK + (c - C64_DK)]);
+                        v = sB[row]
+                            * __bfloat162float(vn[vbase + (long long)row * C64_DK + (c - C64_DK)]);
                     }
                     sXf[i * 256 + c] = v;
                 }
@@ -411,8 +417,7 @@ dno_gdn_c64_wy(
             // 既に解けた行 (0..m0) を引く: acc = sXf - A[m0..][0..m0] X[0..m0]
             // (sAb は符号反転済みなので acc += sAb @ X)。
             if (bi > 0) {
-                const int nt = 256 / 16;
-                for (int tile = warp; tile < nt; tile += C64_WY_THREADS / 32) {
+                for (int tile = warp; tile < 256 / 16; tile += C64_WY_THREADS / 32) {
                     const int ncol = tile * 16;
                     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
                     wmma::load_matrix_sync(acc, sXf + ncol, 256, wmma::mem_row_major);
@@ -473,7 +478,7 @@ dno_gdn_c64_wy(
 // 状態 S は [128][32] の FP32 (共有メモリ)。mma の入力にだけ bf16 の
 // 転置コピー sST (=[32][128]) を使う。
 // 共有メモリの並びはホストの `c64_scan_smem_bytes` と一致させること
-// (C = 64 で `C64_SCAN_SMEM_C64` = 119,296 B)。
+// (`C64_SCAN_SMEM_C64` = 98,816 B)。
 // ---------------------------------------------------------------------------
 extern "C" __global__ void
 dno_gdn_c64_scan(
@@ -494,22 +499,20 @@ dno_gdn_c64_scan(
     const int C = chunk;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
-    // 置き場は C = C64_MAXC の寸法で固定 (行の stride だけが C)。
+    // 置き場は C = C64_MAXC の寸法で固定。合計 98,816 B (上限 101,376 B の内側)。
+    //   sQ は **lam_i を掛けた Q** を持つ (o = lam (Q S0) + G D の 2 本の mma を
+    //   1 つのアキュムレータに積むため)。sTmpO は W' S0 と o の両方に使い回す。
     __nv_bfloat16* sK = (__nv_bfloat16*)smem;                  // C64_MAXC*128
-    __nv_bfloat16* sQ = sK + C64_MAXC * C64_DK;
-    __nv_bfloat16* sW = sQ + C64_MAXC * C64_DK;
-    __nv_bfloat16* sU = sW + C64_MAXC * C64_DK;                // C64_MAXC*32
-    __nv_bfloat16* sG = sU + C64_MAXC * C64_DV;                // C64_MAXC^2
-    float* sD = (float*)(sG + C64_MAXC * C64_MAXC);            // C64_MAXC*32
-    float* sTmpO = sD + C64_MAXC * C64_DV;
-    float* sTmpQ = sTmpO + C64_MAXC * C64_DV;
-    float* sTmpS = sTmpQ + C64_MAXC * C64_DV;                  // 128*32
-    __nv_bfloat16* sST = (__nv_bfloat16*)(sTmpS + C64_DK * C64_DV); // 32*128
+    __nv_bfloat16* sQ = sK + C64_MAXC * C64_DK;                // C64_MAXC*128
+    __nv_bfloat16* sW = sQ + C64_MAXC * C64_DK;                // C64_MAXC*128
+    __nv_bfloat16* sG = sW + C64_MAXC * C64_DK;                // C64_MAXC^2
+    float* sTmpO = (float*)(sG + C64_MAXC * C64_MAXC);         // C64_MAXC*32
+    __nv_bfloat16* sST = (__nv_bfloat16*)(sTmpO + C64_MAXC * C64_DV); // 32*128
     __nv_bfloat16* sDT = sST + C64_DV * C64_DK;                // 32*C64_MAXC
     __nv_bfloat16* sDhat = sDT + C64_DV * C64_MAXC;            // C64_MAXC*32
     float* sLam = (float*)(sDhat + C64_MAXC * C64_DV);         // C64_MAXC
-    float* sRlm = sLam + C64_MAXC;
-    float* sS = sRlm + C64_MAXC;                               // 128*32 (状態)
+    float* sRlm = sLam + C64_MAXC;                             // C64_MAXC
+    float* sS = sRlm + C64_MAXC;                               // 128*32 (状態、FP32)
 
     const int h = blockIdx.x;
     const int vb = blockIdx.y;
@@ -530,23 +533,21 @@ dno_gdn_c64_scan(
         const int len = (n - t0 < C) ? (n - t0) : C;
         const long long qbase = ((long long)(kh * nchunks + ci) * C) * C64_DK;
         const long long obase = ((long long)(h * nchunks + ci) * C) * C64_DK;
-        // ---- 読み込み ----
+        const long long gbase = ((long long)(h * nchunks + ci) * C) * C;
+        const long long lbase = (long long)h * n + t0;
+        if (tid < C) {
+            sLam[tid] = lam_g[lbase + tid];
+            sRlm[tid] = rlm_g[lbase + tid];
+        }
+        __syncthreads();
+        // ---- 読み込み (Q は lam を掛けて bf16 へ) と状態の bf16 転置コピー ----
         for (int e = tid; e < C * C64_DK; e += C64_SCAN_THREADS) {
             const int row = e / C64_DK;
-            const int c = e - row * C64_DK;
             sK[e] = kn[qbase + e];
-            sQ[e] = qn[qbase + e];
+            sQ[e] = c64_bf(sLam[row] * __bfloat162float(qn[qbase + e]));
             sW[e] = wout[obase + e];
-            if (c < C64_DV) sU[row * C64_DV + c] = uout[obase + e];
         }
-        // G の置き場は [h][ci][C][C] (obase は [C][128] の stride なので別)。
-        const long long gbase = ((long long)(h * nchunks + ci) * C) * C;
         for (int e = tid; e < C * C; e += C64_SCAN_THREADS) sG[e] = gout[gbase + e];
-        if (tid < C) {
-            sLam[tid] = lam_g[(long long)h * n + t0 + tid];
-            sRlm[tid] = rlm_g[(long long)h * n + t0 + tid];
-        }
-        // 状態の bf16 転置コピー (mma の B オペランド)。
         for (int e = tid; e < C64_DK * C64_DV; e += C64_SCAN_THREADS) {
             const int r = e / C64_DV;
             const int c = e - r * C64_DV;
@@ -554,7 +555,7 @@ dno_gdn_c64_scan(
         }
         __syncthreads();
 
-        // ---- D = U - W' S0 ----
+        // ---- acc = W' S0 -> sTmpO ----
         {
             const int mt = C / 16;
             const int nt = C64_DV / 16;
@@ -575,16 +576,18 @@ dno_gdn_c64_scan(
             }
         }
         __syncthreads();
+        // ---- D = U - W' S0 (U は global から) -> sDT (転置 bf16) / sDhat ----
         for (int e = tid; e < C * C64_DV; e += C64_SCAN_THREADS) {
             const int row = e / C64_DV;
             const int c = e - row * C64_DV;
-            sD[e] = __bfloat162float(sU[e]) - sTmpO[e];
-            sDT[c * C + row] = c64_bf(sD[e]);
-            sDhat[e] = c64_bf(sRlm[row] * sD[e]);
+            const float d =
+                __bfloat162float(uout[obase + (long long)row * C64_DK + c]) - sTmpO[e];
+            sDT[c * C + row] = c64_bf(d);
+            sDhat[e] = c64_bf(sRlm[row] * d);
         }
         __syncthreads();
 
-        // ---- o = lam (Q S0) + G D ----
+        // ---- o = (lam Q) S0 + G D を 1 つのアキュムレータに積む -> sTmpO ----
         {
             const int mt = C / 16;
             const int nt = C64_DV / 16;
@@ -600,19 +603,6 @@ dno_gdn_c64_scan(
                     wmma::load_matrix_sync(bf, sST + (ni * 16) * C64_DK + kk * 16, C64_DK);
                     wmma::mma_sync(acc, af, bf, acc);
                 }
-                wmma::store_matrix_sync(sTmpQ + (mi * 16) * C64_DV + ni * 16, acc, C64_DV,
-                                        wmma::mem_row_major);
-            }
-        }
-        __syncthreads();
-        {
-            const int mt = C / 16;
-            const int nt = C64_DV / 16;
-            for (int tile = warp; tile < mt * nt; tile += C64_SCAN_THREADS / 32) {
-                const int mi = tile / nt;
-                const int ni = tile - mi * nt;
-                wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-                wmma::fill_fragment(acc, 0.0f);
                 for (int kk = 0; kk < C / 16; ++kk) {
                     wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
@@ -628,12 +618,16 @@ dno_gdn_c64_scan(
         for (int e = tid; e < len * C64_DV; e += C64_SCAN_THREADS) {
             const int row = e / C64_DV;
             const int c = e - row * C64_DV;
-            const float o = sLam[row] * sTmpQ[e] + sTmpO[e];
-            o_out[(long long)(t0 + row) * vd + h * C64_DK + voff + c] = o;
+            o_out[(long long)(t0 + row) * vd + h * C64_DK + voff + c] = sTmpO[e];
         }
         __syncthreads();
 
         // ---- S1 = lam_last S0 + K^T diag(rl) D ----
+        // S0 を先に lam_last 倍し、アキュムレータを sS から読んで書き戻す。
+        for (int e = tid; e < C64_DK * C64_DV; e += C64_SCAN_THREADS) {
+            sS[e] *= sLam[C - 1];
+        }
+        __syncthreads();
         {
             const int mt = C64_DK / 16;
             const int nt = C64_DV / 16;
@@ -641,7 +635,8 @@ dno_gdn_c64_scan(
                 const int mi = tile / nt;
                 const int ni = tile - mi * nt;
                 wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-                wmma::fill_fragment(acc, 0.0f);
+                wmma::load_matrix_sync(acc, sS + (mi * 16) * C64_DV + ni * 16, C64_DV,
+                                       wmma::mem_row_major);
                 for (int kk = 0; kk < C / 16; ++kk) {
                     wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::col_major> af;
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> bf;
@@ -649,13 +644,9 @@ dno_gdn_c64_scan(
                     wmma::load_matrix_sync(bf, sDhat + (kk * 16) * C64_DV + ni * 16, C64_DV);
                     wmma::mma_sync(acc, af, bf, acc);
                 }
-                wmma::store_matrix_sync(sTmpS + (mi * 16) * C64_DV + ni * 16, acc, C64_DV,
+                wmma::store_matrix_sync(sS + (mi * 16) * C64_DV + ni * 16, acc, C64_DV,
                                         wmma::mem_row_major);
             }
-        }
-        __syncthreads();
-        for (int e = tid; e < C64_DK * C64_DV; e += C64_SCAN_THREADS) {
-            sS[e] = sLam[C - 1] * sS[e] + sTmpS[e];
         }
         __syncthreads();
     }

@@ -59238,22 +59238,19 @@ pub(crate) fn c64_pre_smem_bytes(chunk: usize) -> usize {
 /// パス 2 の動的共有メモリ (`C64_WY_SMEM_C64` と一致することをテストで固定)。
 pub(crate) fn c64_wy_smem_bytes(chunk: usize) -> usize {
     let _ = chunk;
-    2 * 64 * GDN_C64_DK * 2
-        + 2 * 64 * 64 * 4
-        + 2 * 64 * 64 * 2
-        + 64 * 256 * 2
-        + 16 * 256 * 4
-        + 2 * 64 * 4
+    // sK + sQ + sAd + sAb + sGb + sXb(sXf は sQ を使い回す) + lam/b
+    2 * 64 * GDN_C64_DK * 2 + 64 * 64 * 4 + 2 * 64 * 64 * 2 + 64 * 256 * 2 + 2 * 64 * 4
 }
 
 /// パス 3 の動的共有メモリ (`C64_SCAN_SMEM_C64` と一致することをテストで固定)。
 pub(crate) fn c64_scan_smem_bytes(chunk: usize) -> usize {
     let _ = chunk;
+    // sK + sQ + sW (各 64*128 bf16) + sG (64*64 bf16) + sTmpO (64*32 f32)
+    // + sST (32*128 bf16) + sDT (32*64 bf16) + sDhat (64*32 bf16)
+    // + lam/rlm + sS (128*32 f32)
     3 * 64 * GDN_C64_DK * 2
-        + 64 * GDN_C64_DV * 2
         + 64 * 64 * 2
-        + 3 * 64 * GDN_C64_DV * 4
-        + GDN_C64_DK * GDN_C64_DV * 4
+        + 64 * GDN_C64_DV * 4
         + GDN_C64_DV * GDN_C64_DK * 2
         + GDN_C64_DV * 64 * 2
         + 64 * GDN_C64_DV * 2
@@ -59709,15 +59706,15 @@ mod gdn_c64_tests {
     /// 共有メモリの見積りが .cu の #define と一致する (C = 64)。
     #[test]
     fn c64_smem_matches_kernel_defines() {
-        assert_eq!(c64_wy_smem_bytes(64), 131_584);
-        assert_eq!(c64_scan_smem_bytes(64), 135_680);
+        assert_eq!(c64_wy_smem_bytes(64), 98_816);
+        assert_eq!(c64_scan_smem_bytes(64), 98_816);
         // パス 2 / 3 の置き場は C = 64 の寸法で固定 (C = 32 でも同じ)。
         assert_eq!(c64_wy_smem_bytes(32), c64_wy_smem_bytes(64));
         assert_eq!(c64_scan_smem_bytes(32), c64_scan_smem_bytes(64));
-        // 実機の上限 (227 KiB) に収まる。
-        assert!(c64_pre_smem_bytes(64) < 227 * 1024);
-        assert!(c64_wy_smem_bytes(64) < 227 * 1024);
-        assert!(c64_scan_smem_bytes(64) < 227 * 1024);
+        // 実機 (RTX 5090、sm_120) の 1 ブロック上限 99 KiB = 101,376 B に収まる。
+        assert!(c64_pre_smem_bytes(64) <= 101_376);
+        assert!(c64_wy_smem_bytes(64) <= 101_376);
+        assert!(c64_scan_smem_bytes(64) <= 101_376);
     }
 }
 
@@ -59952,18 +59949,22 @@ mod gdn_c64_mirror_tests {
                 }
             }
             let db: Vec<f32> = d.iter().map(|&x| bf(x)).collect();
+            // パス 3 の sQ は **lam_i を掛けてから bf16** に落としたもの。
+            let ql: Vec<f32> = (0..c * dk)
+                .map(|e| bf(lam[e / dk] * qb[e]))
+                .collect();
             for i in 0..c {
                 for col in 0..dv {
                     let mut aq = 0.0f32;
                     for r in 0..dk {
-                        aq += qb[i * dk + r] * sb[r * dv + col];
+                        aq += ql[i * dk + r] * sb[r * dv + col];
                     }
                     let mut ag = 0.0f32;
                     for j in 0..=i {
                         ag += gb[i * c + j] * db[j * dv + col];
                     }
                     if t0 + i < n {
-                        o[(t0 + i) * dv + col] = lam[i] * aq + ag;
+                        o[(t0 + i) * dv + col] = aq + ag;
                     }
                 }
             }
