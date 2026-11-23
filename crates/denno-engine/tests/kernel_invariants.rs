@@ -15194,8 +15194,8 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
         );
     }
     // 引数の個数 (ホストの launch と一致)。
-    assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_pre"), 22, "pre の引数");
-    assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_wy"), 13, "wy の引数");
+    assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_pre"), 23, "pre の引数");
+    assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_wy"), 14, "wy の引数");
     assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_scan"), 15, "scan の引数");
     for line in [
         "#define C64_DK 128",
@@ -15206,7 +15206,7 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
         "#define C64_PRE_THREADS 128",
         "#define C64_WY_THREADS 256",
         "#define C64_SCAN_THREADS 256",
-        "#define C64_WY_SMEM_C64 98816",
+        "#define C64_WY_SMEM_C64 99072",
         "#define C64_SCAN_SMEM_C64 98816",
     ] {
         assert!(src.contains(line), "{line} が無い");
@@ -15241,10 +15241,10 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
     ] {
         assert!(CUDA_RS.contains(s), "cuda.rs に {s} が無い");
     }
-    // 作業域は 9 本 (qn/kn/vn/lam/rlm/b/w/u/g)。
+    // 作業域は 10 本 (qn/kn/vn/lam/rlm/b/eg/w/u/g)。
     assert!(
-        CUDA_RS.contains("fn c64_ptrs(&self) -> [CUdeviceptr; 9]"),
-        "c64_ptrs が 9 本でない"
+        CUDA_RS.contains("fn c64_ptrs(&self) -> [CUdeviceptr; 10]"),
+        "c64_ptrs が 10 本でない"
     );
     // build_ptx.sh の target (bf16 mma なので compute_90)。
     assert!(

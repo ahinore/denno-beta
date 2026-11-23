@@ -48,7 +48,7 @@
 #define C64_WY_THREADS 256
 #define C64_SCAN_THREADS 256
 // パス 2 の動的共有メモリ。ホストの c64_wy_smem_bytes と一致。
-#define C64_WY_SMEM_C64 98816
+#define C64_WY_SMEM_C64 99072
 // パス 3 の動的共有メモリ。ホストの c64_scan_smem_bytes と一致。
 #define C64_SCAN_SMEM_C64 98816
 
@@ -94,6 +94,7 @@ dno_gdn_c64_pre(
     float* __restrict__ lam_g,
     float* __restrict__ rlm_g,
     float* __restrict__ b_g,
+    float* __restrict__ eg_g,
     float* __restrict__ conv_st_out,
     int n, int nk, int nv, int conv_dim, int chunk, int nchunks, float eps, float q_scale)
 {
@@ -265,6 +266,10 @@ dno_gdn_c64_pre(
             lam_g[o] = s_lam[r];
             rlm_g[o] = s_rlm[r];
             b_g[o] = s_b[r];
+            // pass2 は減衰の比 Rdec[i][j] = prod_{m=j+1..i} eg_m を **積で**作る
+            // (lam_i/lam_j の商は C = 64 で 0/0 になる。eg = 0.1 なら
+            //  lam[63] は f32 で 0 に落ちる)。そのために eg も要る。
+            eg_g[o] = s_eg[r];
         }
         if (t0 + len == n) {
             conv_st_out[chv * C64_CS + 0] = w0;
@@ -279,7 +284,7 @@ dno_gdn_c64_pre(
 //
 // grid = (nv, nchunks), block = 256 スレッド (8 ワープ)。
 // 共有メモリの並びはホストの `c64_wy_smem_bytes` と一致させること
-// (`C64_WY_SMEM_C64` = 98,816 B)。
+// (`C64_WY_SMEM_C64` = 99,072 B)。
 // ---------------------------------------------------------------------------
 extern "C" __global__ void
 dno_gdn_c64_wy(
@@ -288,6 +293,7 @@ dno_gdn_c64_wy(
     const __nv_bfloat16* __restrict__ vn,
     const float* __restrict__ lam_g,
     const float* __restrict__ b_g,
+    const float* __restrict__ eg_g,
     __nv_bfloat16* __restrict__ wout,
     __nv_bfloat16* __restrict__ uout,
     __nv_bfloat16* __restrict__ gout,
@@ -299,7 +305,7 @@ dno_gdn_c64_wy(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     // 置き場は C = C64_MAXC の寸法で固定 (C = 32 でも同じ大きさを確保する。
-    // 行の stride だけが C)。合計 98,816 B = 1 ブロックの上限 101,376 B の内側。
+    // 行の stride だけが C)。合計 99,072 B = 1 ブロックの上限 101,376 B の内側。
     //   sAd は最初 G の dot、次に A (係数込み) を持つ。sQ は G の後で sXf に
     //   使い回す (solve は Q を使わない)。
     __nv_bfloat16* sK = (__nv_bfloat16*)smem;                  // C64_MAXC*128
@@ -309,8 +315,12 @@ dno_gdn_c64_wy(
     __nv_bfloat16* sGb = sAb + C64_MAXC * C64_MAXC;
     __nv_bfloat16* sXb = sGb + C64_MAXC * C64_MAXC;            // C64_MAXC*256
     float* sXf = (float*)sQ;                                   // 16*256 (sQ を使い回す)
+    // sRdec は C64_MAXC^2 の f32 で、solve が sXb を書き始める前だけ使う
+    // (同じ領域を使い回す)。Rdec[i][j] = prod_{m=j+1..i} eg_m (j<i、対角は 1)。
+    float* sRdec = (float*)sXb;
     float* sLam = (float*)(sXb + C64_MAXC * 256);              // C64_MAXC
     float* sB = sLam + C64_MAXC;
+    float* sEg = sB + C64_MAXC;                                // C64_MAXC
 
     const int h = blockIdx.x;
     const int ci = blockIdx.y;
@@ -327,6 +337,17 @@ dno_gdn_c64_wy(
         for (int e = tid; e < C; e += C64_WY_THREADS) {
             sLam[e] = lam_g[(long long)h * n + t0 + e];
             sB[e] = b_g[(long long)h * n + t0 + e];
+            sEg[e] = eg_g[(long long)h * n + t0 + e];
+        }
+    }
+    __syncthreads();
+    // ---- 減衰の比 Rdec (1 スレッド = 1 行の積) ----
+    if (tid < C) {
+        float r = 1.0f;
+        sRdec[tid * C + tid] = 1.0f;
+        for (int j = tid - 1; j >= 0; --j) {
+            r *= sEg[j + 1];
+            sRdec[tid * C + j] = r;
         }
     }
     __syncthreads();
@@ -353,8 +374,7 @@ dno_gdn_c64_wy(
     for (int e = tid; e < C * C; e += C64_WY_THREADS) {
         const int i = e / C;
         const int j = e - i * C;
-        const float r = sLam[i] / sLam[j];
-        sGb[e] = (j <= i) ? c64_bf(sAd[e] * r) : c64_bf(0.0f);
+        sGb[e] = (j <= i) ? c64_bf(sAd[e] * sRdec[e]) : c64_bf(0.0f);
     }
     __syncthreads();
 
@@ -381,7 +401,7 @@ dno_gdn_c64_wy(
         const int i = e / C;
         const int j = e - i * C;
         if (j < i) {
-            const float a = sAd[e] * (sLam[i] / sLam[j]) * sB[i];
+            const float a = sAd[e] * sRdec[e] * sB[i];
             sAd[e] = a;
             sAb[e] = c64_bf(-a); // 前進代入で acc から引くので符号を反転
         } else {

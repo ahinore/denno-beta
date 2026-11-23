@@ -20333,6 +20333,7 @@ struct GdnScratch {
     c64_lam: Option<DevBuffer>, // [nv][n] f32
     c64_rlm: Option<DevBuffer>, // 同
     c64_b: Option<DevBuffer>,   // 同
+    c64_eg: Option<DevBuffer>,  // 同 (減衰の比を積で作るため)
     c64_w: Option<DevBuffer>,   // [nv][nchunks][chunk][dk] bf16 (W')
     c64_u: Option<DevBuffer>,   // [nv][nchunks][chunk][dv] bf16 (U)
     c64_g: Option<DevBuffer>,   // [nv][nchunks][chunk][chunk] bf16 (G)
@@ -20612,6 +20613,7 @@ impl GdnScratch {
             c64_lam: None,
             c64_rlm: None,
             c64_b: None,
+            c64_eg: None,
             c64_w: None,
             c64_u: None,
             c64_g: None,
@@ -20725,14 +20727,15 @@ impl GdnScratch {
         Self::grow(&mut self.c64_lam, fl)?;
         Self::grow(&mut self.c64_rlm, fl)?;
         Self::grow(&mut self.c64_b, fl)?;
+        Self::grow(&mut self.c64_eg, fl)?;
         Self::grow(&mut self.c64_w, vv)?;
         Self::grow(&mut self.c64_u, vv)?;
         Self::grow(&mut self.c64_g, gb)?;
         Ok(())
     }
 
-    /// task 657: 3 パス版の作業域 9 本 (qn/kn/vn/lam/rlm/b/w/u/g)。
-    fn c64_ptrs(&self) -> [CUdeviceptr; 9] {
+    /// task 657: 3 パス版の作業域 10 本 (qn/kn/vn/lam/rlm/b/eg/w/u/g)。
+    fn c64_ptrs(&self) -> [CUdeviceptr; 10] {
         let p = |b: &Option<DevBuffer>| b.as_ref().expect("GdnScratch: c64 未確保").ptr();
         [
             p(&self.c64_qn),
@@ -20741,6 +20744,7 @@ impl GdnScratch {
             p(&self.c64_lam),
             p(&self.c64_rlm),
             p(&self.c64_b),
+            p(&self.c64_eg),
             p(&self.c64_w),
             p(&self.c64_u),
             p(&self.c64_g),
@@ -59239,7 +59243,7 @@ pub(crate) fn c64_pre_smem_bytes(chunk: usize) -> usize {
 pub(crate) fn c64_wy_smem_bytes(chunk: usize) -> usize {
     let _ = chunk;
     // sK + sQ + sAd + sAb + sGb + sXb(sXf は sQ を使い回す) + lam/b
-    2 * 64 * GDN_C64_DK * 2 + 64 * 64 * 4 + 2 * 64 * 64 * 2 + 64 * 256 * 2 + 2 * 64 * 4
+    2 * 64 * GDN_C64_DK * 2 + 64 * 64 * 4 + 2 * 64 * 64 * 2 + 64 * 256 * 2 + 3 * 64 * 4
 }
 
 /// パス 3 の動的共有メモリ (`C64_SCAN_SMEM_C64` と一致することをテストで固定)。
@@ -59499,7 +59503,7 @@ fn gdn_pf_c64_launch(
     y_out: CUdeviceptr,
     conv_st_out: CUdeviceptr,
     ssm_out: CUdeviceptr,
-    p: &[CUdeviceptr; 9],
+    p: &[CUdeviceptr; 10],
     n: usize,
     nk: usize,
     nv: usize,
@@ -59515,6 +59519,7 @@ fn gdn_pf_c64_launch(
         let (mut pci, mut pwc, mut pwa, mut pwd) = (conv_st_in, wconv, wa, wdt);
         let (mut pqn, mut pkn, mut pvn) = (p[0], p[1], p[2]);
         let (mut plam, mut prlm, mut pbg) = (p[3], p[4], p[5]);
+        let mut peg = p[6];
         let (mut pco, mut ni, mut nki, mut nvi) = (conv_st_out, n as c_int, nk as c_int, nv as c_int);
         let (mut cdi, mut ci, mut nc, mut epsi, mut qsi) = (
             conv_dim as c_int,
@@ -59537,6 +59542,7 @@ fn gdn_pf_c64_launch(
             &mut plam as *mut _ as *mut c_void,
             &mut prlm as *mut _ as *mut c_void,
             &mut pbg as *mut _ as *mut c_void,
+            &mut peg as *mut _ as *mut c_void,
             &mut pco as *mut _ as *mut c_void,
             &mut ni as *mut _ as *mut c_void,
             &mut nki as *mut _ as *mut c_void,
@@ -59561,7 +59567,8 @@ fn gdn_pf_c64_launch(
     {
         let (mut pqn, mut pkn, mut pvn) = (p[0], p[1], p[2]);
         let (mut plam, mut pbg) = (p[3], p[5]);
-        let (mut pw, mut pu, mut pg) = (p[6], p[7], p[8]);
+        let mut peg = p[6];
+        let (mut pw, mut pu, mut pg) = (p[7], p[8], p[9]);
         let (mut ni, mut nki, mut nvi) = (n as c_int, nk as c_int, nv as c_int);
         let (mut ci, mut nc) = (chunk as c_int, nchunks as c_int);
         let mut args = [
@@ -59570,6 +59577,7 @@ fn gdn_pf_c64_launch(
             &mut pvn as *mut _ as *mut c_void,
             &mut plam as *mut _ as *mut c_void,
             &mut pbg as *mut _ as *mut c_void,
+            &mut peg as *mut _ as *mut c_void,
             &mut pw as *mut _ as *mut c_void,
             &mut pu as *mut _ as *mut c_void,
             &mut pg as *mut _ as *mut c_void,
@@ -59592,7 +59600,7 @@ fn gdn_pf_c64_launch(
     // ---- パス 3 ----
     {
         let (mut pqn, mut pkn) = (p[0], p[1]);
-        let (mut pw, mut pu, mut pg) = (p[6], p[7], p[8]);
+        let (mut pw, mut pu, mut pg) = (p[7], p[8], p[9]);
         let (mut plam, mut prlm) = (p[3], p[4]);
         let (mut psi, mut py, mut pso) = (ssm_in, y_out, ssm_out);
         let (mut ni, mut nki, mut nvi) = (n as c_int, nk as c_int, nv as c_int);
@@ -59706,7 +59714,7 @@ mod gdn_c64_tests {
     /// 共有メモリの見積りが .cu の #define と一致する (C = 64)。
     #[test]
     fn c64_smem_matches_kernel_defines() {
-        assert_eq!(c64_wy_smem_bytes(64), 98_816);
+        assert_eq!(c64_wy_smem_bytes(64), 99_072);
         assert_eq!(c64_scan_smem_bytes(64), 98_816);
         // パス 2 / 3 の置き場は C = 64 の寸法で固定 (C = 32 でも同じ)。
         assert_eq!(c64_wy_smem_bytes(32), c64_wy_smem_bytes(64));
@@ -59868,12 +59876,22 @@ mod gdn_c64_mirror_tests {
                 }
             }
             // ---- パス 2: A / G / (W', U) ----
+            // Rdec[i][j] = prod_{m=j+1..i} eg_m を **積で**作る (商は 0/0 になる)。
+            let mut rdec = vec![0.0f32; c * c];
+            for i in 0..c {
+                rdec[i * c + i] = 1.0;
+                let mut r = 1.0f32;
+                for j in (0..i).rev() {
+                    r *= egc[j + 1];
+                    rdec[i * c + j] = r;
+                }
+            }
             let mut af = vec![0.0f32; c * c];
             let mut ab = vec![0.0f32; c * c];
             let mut gb = vec![0.0f32; c * c];
             for i in 0..c {
                 for j in 0..c {
-                    let r = lam[i] / lam[j];
+                    let r = rdec[i * c + j];
                     if j < i {
                         let a = dot(&kb[i * dk..(i + 1) * dk], &kb[j * dk..(j + 1) * dk])
                             * r
@@ -60048,6 +60066,47 @@ mod gdn_c64_mirror_tests {
             println!(
                 "C={chunk}: o max|diff|={omax:.3e} ({orel:.2e}) / state max|diff|={smax:.3e} ({srel:.2e})"
             );
+        }
+    }
+
+    /// 減衰が小さい (eg = 0.2) と C = 64 で lam が f32 で 0 に落ちる。
+    /// 比を商 (lam_i / lam_j) で作ると 0/0 = NaN になるので、積 (Rdec) で
+    /// 作っていることをここで固定する (lab t657b の BROKEN の再発防止)。
+    #[test]
+    fn c64_mirror_survives_tiny_decay() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 192usize;
+        let mut seed = 4242u64;
+        let q: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let k: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * dv).map(|_| lcg(&mut seed)).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+        // eg = 0.1 は 64 乗で f32 が 0 に落ちる (lam[63] = 0)。0.2 は denormal。
+        for decay in [0.2f32, 0.1f32] {
+        let eg: Vec<f32> = (0..n).map(|_| decay).collect();
+        let (o_ref, s_ref) = ref_scan(dk, dv, n, &q, &k, &v, &eg, &b, &s0);
+        let (o_c, s_c) = mirror_scan(dk, dv, n, 64, &q, &k, &v, &eg, &b, &s0);
+        assert!(
+            o_c.iter().all(|x| x.is_finite()) && s_c.iter().all(|x| x.is_finite()),
+            "eg={decay} / C=64 で NaN/inf が出た (減衰の比を商で作っている)"
+        );
+        assert!(
+            o_c.iter().all(|x| x.is_finite()),
+            "eg=0.2 / C=64 で o に NaN/inf が出た (減衰の比を商で作っている)"
+        );
+        assert!(s_c.iter().all(|x| x.is_finite()), "状態に NaN/inf");
+        let omax = (0..n * dv).map(|e| (o_c[e] - o_ref[e]).abs()).fold(0.0f32, f32::max);
+        let rmax = (0..n * dv).map(|e| o_ref[e].abs()).fold(0.0f32, f32::max);
+        assert!(omax / rmax.max(1e-6) < 2e-2, "o の相対誤差が大きい: {:.3e}", omax / rmax.max(1e-6));
+        let smax = (0..dk * dv).map(|e| (s_c[e] - s_ref[e]).abs()).fold(0.0f32, f32::max);
+        let sref = (0..dk * dv).map(|e| s_ref[e].abs()).fold(0.0f32, f32::max);
+        assert!(smax / sref.max(1e-6) < 2e-2, "状態の相対誤差が大きい: {:.3e}", smax / sref.max(1e-6));
+        println!(
+            "tiny decay eg={decay}: o rel {:.2e} / state rel {:.2e}",
+            omax / rmax.max(1e-6),
+            smax / sref.max(1e-6)
+        );
         }
     }
 
