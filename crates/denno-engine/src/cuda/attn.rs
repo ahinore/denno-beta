@@ -740,9 +740,49 @@ pub(crate) mod dec_full_dev {
         }
         kp_mark!("fd_prep");
 
-        // 3) KV ミラー 1 行を D2D で追記
-        let (mkptr, mvptr) = match mirror_append(
-            a.cache_id,
+        // 3) KV ミラー 1 行を追記。
+        // task 945: Q8 の門が開いていて flashdec の門の中なら、f32 ではなく Q8 の
+        // ミラーへホストの行を積む (decode の実サーバ経路はここ)。積めなければ
+        // 従来の f32 経路へ落ちる。
+        let q8_try = if kv_q8::gate_on()
+            && attn_flashdec_enabled()
+            && a.len >= attn_flashdec_min_ctx()
+        {
+            let need = a.len.saturating_mul(kv_dim);
+            if a.k_host.len() >= need && a.v_host.len() >= need {
+                match kvq8_mirror_prepare(
+                    a.cache_id,
+                    a.n_layer,
+                    kv_dim,
+                    a.layer,
+                    a.layer_gen,
+                    a.len,
+                    a.k_host,
+                    a.v_host,
+                ) {
+                    Ok(p) => {
+                        kvq8_gate_log(kv_q8::row_bytes(kv_dim).unwrap_or(0), attn_fdec_tile());
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("[attn-kvq8] 従来経路へ: {e}");
+                        kv_q8::note_fallback();
+                        None
+                    }
+                }
+            } else {
+                kv_q8::note_fallback();
+                None
+            }
+        } else {
+            None
+        };
+        let (mkptr, mvptr, q8_used) = if let Some((k, v)) = q8_try {
+            (k, v, true)
+        } else {
+            // 従来の f32 経路 (D2D で 1 行追記。全行シードが要るときは Err)。
+            let p = match mirror_append(
+                a.cache_id,
             a.n_layer,
             kv_dim,
             a.layer,
@@ -806,13 +846,15 @@ pub(crate) mod dec_full_dev {
                 )
                 .ok_or_else(|| anyhow!("ミラーを埋めた後も 1 行追記ができない"))?
             }
+            };
+            (p.0, p.1, false)
         };
         kp_mark!("fd_mirror");
 
         // 4) attention (デバイス入力・出力)。task 460: 融合版 (combine + gate) を
         //    選んだときは a_gated = true で返る (下の出力ゲートを飛ばす)。
         let (aptr, a_gated) = attn_launch(
-            ctx, qout, mkptr, mvptr, a.len, kv_dim, a.heads, a.group, a.dh, a.scale, gout,
+            ctx, qout, mkptr, mvptr, a.len, kv_dim, a.heads, a.group, a.dh, a.scale, gout, q8_used,
         )?;
         kp_mark!("fd_attn");
 
@@ -1137,8 +1179,16 @@ pub(crate) mod dec_full_dev {
         scale: f32,
         // task 460: combine + ゲートの融合を使うときのゲート (0 = 融合しない)。
         gate: CUdeviceptr,
+        // task 945: kptr / vptr が Q8_0 のミラーを指しているか (`DENNO_CUDA_KV_Q8`)。
+        q8: bool,
     ) -> Result<(CUdeviceptr, bool)> {
         let n_kv = heads / group;
+        // task 945: Q8 のミラーを指しているときは f32 のカーネルへ絶対に渡さない。
+        // flashdec の門の外 (短い文脈) と PTX 不在は Err にして呼び出し側に
+        // 従来経路 (ホスト側の decode) へ落とさせる。
+        if q8 && !(attn_flashdec_enabled() && len >= attn_flashdec_min_ctx()) {
+            bail!("Q8 の attention は flashdec の門の外 (len={len})");
+        }
         let qd = heads * dh;
         let mut kv_dim_c = kv_dim as c_int;
         let mut t_c = len as c_int;
@@ -1170,7 +1220,17 @@ pub(crate) mod dec_full_dev {
                 } else {
                     None
                 };
-                let (f_dec, shmem) = if let Some(k2) = t2_k {
+                let (f_dec, shmem) = if q8 {
+                    // task 945: K/V が Q8_0 のミラーを指している。f32 のカーネルへ
+                    // 渡すと別の形として読むので、必ず Q8 版 1 本で回す。PTX か形が
+                    // 欠けたら Err (= 呼び出し側が従来経路へ落ちる)。
+                    let k8 = match kv_q8::kvq8_kernels() {
+                        Some(k8) if fdt_shape_ok(dh, tile) => k8,
+                        _ => bail!("Q8 の attention カーネルが使えない"),
+                    };
+                    kvq8_gate_log(kv_q8::row_bytes(kv_dim).unwrap_or(0), tile);
+                    (k8.f_dec, fdt_smem_bytes(tile, dh) as u32)
+                } else if let Some(k2) = t2_k {
                     fdt2_log(len, n_split, tile);
                     (k2.f_t2, fdt_smem_bytes(tile, dh) as u32)
                 } else if let Some(kt) = tile_k {
@@ -1180,7 +1240,7 @@ pub(crate) mod dec_full_dev {
                     fdec_log(len, n_split, chunk, kv_dim, dh, group);
                     (k.f_dec, 0u32)
                 };
-                let tile_arg = t2_k.is_some() || tile_k.is_some();
+                let tile_arg = q8 || t2_k.is_some() || tile_k.is_some();
                 let khx = t2_k.is_some() && attn_fdec_khx_on();
                 // task 460: combine と出力ゲートの融合 (既定 on)。PTX か ABI が
                 // 欠ければ None になり、下の従来 2 起動へ落ちる。
@@ -1284,7 +1344,9 @@ pub(crate) mod dec_full_dev {
                     }
                     q4attn_kprof::note_launch(tl);
                     q4attn_kprof::note_call();
-                    if t2_k.is_some() {
+                    if q8 {
+                        q4attn_kprof::note_fdt_call();
+                    } else if t2_k.is_some() {
                         q4attn_kprof::note_fdt2_call();
                         q4attn_kprof::note_fdt_call();
                     } else if tile_k.is_some() {
@@ -1294,6 +1356,9 @@ pub(crate) mod dec_full_dev {
                     }
                     Ok((aptr, gated))
                 });
+            } else if q8 {
+                // Q8 のポインタで f32 の split 経路へ落ちてはいけない。
+                bail!("Q8 の attention は flashdec の PTX が無いと回せない");
             }
         }
         // 従来の split 経路 (短い文脈はこちらが既定)。
@@ -4649,6 +4714,19 @@ fn q4_attn_mirror_entry(
     n_layer: usize,
     kv_dim: usize,
 ) -> usize {
+    mirror_entry_with_limit(ms, cache_id, n_layer, kv_dim, q4_attn_mirror_limit_bytes())
+}
+
+
+/// [`q4_attn_mirror_entry`] の予算を引数にした版 (task 945: Q8 の登録簿は
+/// `DENNO_CUDA_KV_Q8_MB` で LRU を回す)。
+fn mirror_entry_with_limit(
+    ms: &mut Vec<(u64, Q4AttnMirror, std::time::Instant)>,
+    cache_id: u64,
+    n_layer: usize,
+    kv_dim: usize,
+    limit: usize,
+) -> usize {
     let now = std::time::Instant::now();
     // 予算超過分を LRU で落とす (自分は落とさない)。
     let mut meta: Vec<MirrorMeta> = ms
@@ -4660,7 +4738,7 @@ fn q4_attn_mirror_entry(
             pending: false,
         })
         .collect();
-    let evicted = lru_evict_keys(&mut meta, q4_attn_mirror_limit_bytes(), cache_id);
+    let evicted = lru_evict_keys(&mut meta, limit, cache_id);
     if !evicted.is_empty() {
         ms.retain(|(k, _, _)| !evicted.contains(k));
     }
@@ -4986,7 +5064,7 @@ pub(crate) fn kvq8_mirror_prepare(
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
-    let idx = q4_attn_mirror_entry(&mut ms, cache_id, n_layer, kv_dim);
+    let idx = mirror_entry_with_limit(&mut ms, cache_id, n_layer, kv_dim, kvq8_mirror_limit_bytes());
     match kvq8_mirror_sync(&mut ms[idx].1, layer, len, gen, kv_dim, row_bytes, k, v) {
         Ok(p) => {
             drop(ms);

@@ -15188,8 +15188,8 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
     let la = fn_body(cuda_rs(), "fn attn_launch(");
     assert!(la.contains("fdt2_kernels()"), "attn_launch が第 3 版を選ばない");
     assert!(
-        la.contains("let tile_arg = t2_k.is_some() || tile_k.is_some();"),
-        "attn_launch の tile 引数の条件が 2 版を見ていない"
+        la.contains("let tile_arg = q8 || t2_k.is_some() || tile_k.is_some();"),
+        "attn_launch の tile 引数の条件が 2 版 (と task 945 の q8) を見ていない"
     );
     let fd = fn_body(cuda_rs(), "fn q4_attn_decode_fdec(");
     assert!(fd.contains("used_t2"), "q4_attn_decode_fdec が第 3 版を数えない");
@@ -15452,6 +15452,11 @@ fn t945_cuda_kv_q8_is_wired() {
         "kvq8_mirror_stats()",
         "kvq8_gate_log(",
         "drop_f32_mirror_layer(cache_id, layer);",
+        // decode の実サーバ経路 (デバイス連鎖) も Q8 を使う (task 945)。
+        "let q8_try = if kv_q8::gate_on()",
+        "let (mkptr, mvptr, q8_used) = if let Some((k, v)) = q8_try {",
+        "Q8 の attention は flashdec の門の外",
+        "let tile_arg = q8 || t2_k.is_some() || tile_k.is_some();",
     ] {
         assert!(cuda_rs().contains(s), "cuda.rs に {s} が無い");
     }
