@@ -24,6 +24,7 @@
 // 再生成: bash build_ptx.sh attn_kvq8 (PTX は nvcc を持つ側で作る)
 
 #include <stddef.h>
+#include <cuda_fp16.h>
 
 #ifndef DNO_KVQ8_MAXB
 // 1 lane が 4 要素ずつ担当するので、1 巡で 128 要素。dh <= DNO_KVQ8_MAXB * 128。
@@ -213,6 +214,66 @@ extern "C" __global__ void dno_attn_kvq8_decode(
             pp[2 + i + 1] = acc[b].y;
             pp[2 + i + 2] = acc[b].z;
             pp[2 + i + 3] = acc[b].w;
+        }
+    }
+}
+
+// 1 行 (kv_dim 値) を f32 から Q8_0 へ量子化する (device 側)。
+//
+// decode のデバイス連鎖は今トークンの K/V 行をデバイスにしか持たない (ホストの
+// キャッシュは len-1 行まで) ので、最後の 1 行だけはデバイスで量子化する必要が
+// ある。ホスト側の `kv_q8::pack_row` と **同じバイト列** を作る:
+//   - 32 値ごとの maxabs (fmaxf は丸め無しなので順序に依らない)
+//   - d = maxabs / 127 を f16 に丸めた値 (round-to-nearest-even) を scale に使い、
+//     量子化も同じ d で割る
+//   - q = roundf(x / d) を ±127 にクランプ (roundf は 0 から遠い側へ =
+//     Rust の f32::round と同じ)
+//   - 1 ブロック = 2 B の f16 + i8 x 32 = 34 B
+//
+// grid = ceil(nblk / warps_per_block) / block = warps_per_block * 32。
+extern "C" __global__ void dno_kvq8_pack_row(
+    const float *__restrict__ krow,    // [kv_dim] f32
+    const float *__restrict__ vrow,    // [kv_dim] f32
+    unsigned char *__restrict__ kdst,  // [kv_dim/32 * 34] Q8_0
+    unsigned char *__restrict__ vdst,  // 同上
+    int kv_dim) {
+    const int nblk = kv_dim >> 5;
+    const int warps = (int)(blockDim.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    for (int b = (int)(blockIdx.x * warps + (threadIdx.x >> 5)); b < nblk;
+         b += (int)(gridDim.x * warps)) {
+        const int e = b * DNO_KVQ8_BLK + lane;
+        const float xk = krow[e];
+        const float xv = vrow[e];
+        float mk = fabsf(xk);
+        float mv = fabsf(xv);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, off));
+            mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, off));
+        }
+        const float dk = (mk > 0.0f) ? mk / 127.0f : 0.0f;
+        const float dv = (mv > 0.0f) ? mv / 127.0f : 0.0f;
+        const __half hk = __float2half_rn(dk);
+        const __half hv = __float2half_rn(dv);
+        const float fk = __half2float(hk);
+        const float fv = __half2float(hv);
+        const float ik = (fk > 0.0f) ? 1.0f / fk : 0.0f;
+        const float iv = (fv > 0.0f) ? 1.0f / fv : 0.0f;
+        const unsigned char qk =
+            (unsigned char)(signed char)fminf(fmaxf(roundf(xk * ik), -127.0f), 127.0f);
+        const unsigned char qv =
+            (unsigned char)(signed char)fminf(fmaxf(roundf(xv * iv), -127.0f), 127.0f);
+        const size_t o = (size_t)b * (size_t)DNO_KVQ8_BLOCK_BYTES;
+        kdst[o + 2 + lane] = qk;
+        vdst[o + 2 + lane] = qv;
+        if (lane == 0) {
+            const unsigned short bk = __half_as_ushort(hk);
+            const unsigned short bv = __half_as_ushort(hv);
+            kdst[o + 0] = (unsigned char)(bk & 0xffu);
+            kdst[o + 1] = (unsigned char)(bk >> 8);
+            vdst[o + 0] = (unsigned char)(bv & 0xffu);
+            vdst[o + 1] = (unsigned char)(bv >> 8);
         }
     }
 }

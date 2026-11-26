@@ -748,31 +748,29 @@ pub(crate) mod dec_full_dev {
             && attn_flashdec_enabled()
             && a.len >= attn_flashdec_min_ctx()
         {
-            let need = a.len.saturating_mul(kv_dim);
-            if a.k_host.len() >= need && a.v_host.len() >= need {
-                match kvq8_mirror_prepare(
-                    a.cache_id,
-                    a.n_layer,
-                    kv_dim,
-                    a.layer,
-                    a.layer_gen,
-                    a.len,
-                    a.k_host,
-                    a.v_host,
-                ) {
-                    Ok(p) => {
-                        kvq8_gate_log(kv_q8::row_bytes(kv_dim).unwrap_or(0), attn_fdec_tile());
-                        Some(p)
-                    }
-                    Err(e) => {
-                        eprintln!("[attn-kvq8] 従来経路へ: {e}");
-                        kv_q8::note_fallback();
-                        None
-                    }
+            // ホストは len-1 行までしか持たない。最後の 1 行はデバイスの f32 行
+            // (`kout` / `kv`) から量子化する。
+            match kvq8_mirror_append_dev(
+                a.cache_id,
+                a.n_layer,
+                kv_dim,
+                a.layer,
+                a.layer_gen,
+                a.len,
+                a.k_host,
+                a.v_host,
+                kout,
+                kv + (kv_dim * 4) as u64,
+            ) {
+                Ok(p) => {
+                    kvq8_gate_log(kv_q8::row_bytes(kv_dim).unwrap_or(0), attn_fdec_tile());
+                    Some(p)
                 }
-            } else {
-                kv_q8::note_fallback();
-                None
+                Err(e) => {
+                    eprintln!("[attn-kvq8] 従来経路へ: {e}");
+                    kv_q8::note_fallback();
+                    None
+                }
             }
         } else {
             None
@@ -1241,7 +1239,8 @@ pub(crate) mod dec_full_dev {
                     (k.f_dec, 0u32)
                 };
                 let tile_arg = q8 || t2_k.is_some() || tile_k.is_some();
-                let khx = t2_k.is_some() && attn_fdec_khx_on();
+                // task 945: khx (grid 入れ替え) は第 3 版だけ。Q8 版は (split, kv) の順。
+                let khx = !q8 && t2_k.is_some() && attn_fdec_khx_on();
                 // task 460: combine と出力ゲートの融合 (既定 on)。PTX か ABI が
                 // 欠ければ None になり、下の従来 2 起動へ落ちる。
                 let cbg_k = if gate != 0 && attn_fdec_cbg_on() {
@@ -5023,6 +5022,126 @@ fn kvq8_mirror_sync(
         m.k[layer].as_ref().expect("確保済み").ptr(),
         m.v[layer].as_ref().expect("確保済み").ptr(),
     ))
+}
+
+
+/// decode の **デバイス連鎖** 用: Q8 ミラーへ行 `[0..len)` を積む。
+///
+/// ホストの `AttnCache` は `len-1` 行までしか持たない (今トークンの行はデバイスで
+/// 作られ、ミラーへ D2D で追記される) ので、行 `[0..len-1)` はホストから量子化して
+/// 積み、最後の 1 行は `dno_kvq8_pack_row` でデバイスの f32 行から量子化する。
+/// ホスト側の量子化とカーネル側の量子化は同じバイト列になる (同じ maxabs /
+/// f16 スケール / roundf / ±127 クランプ)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn kvq8_mirror_append_dev(
+    cache_id: u64,
+    n_layer: usize,
+    kv_dim: usize,
+    layer: usize,
+    gen: u64,
+    len: usize,
+    host_k: &[f32],
+    host_v: &[f32],
+    src_k: CUdeviceptr,
+    src_v: CUdeviceptr,
+) -> Result<(CUdeviceptr, CUdeviceptr)> {
+    if len == 0 || layer >= n_layer {
+        bail!("kvq8 append: len {len} / layer {layer} が不正");
+    }
+    let row_bytes = kv_q8::check(kv_dim)?;
+    let ctx = chain_ctx().ok_or_else(|| anyhow!("kvq8 append: chain ctx が無い"))?;
+    let f_pack = kv_q8::kvq8_kernels()
+        .ok_or_else(|| anyhow!("kvq8 append: Q8 の PTX が無い"))?
+        .f_pack;
+    // ホストが持っている行数 (今トークンの行は含まない)。
+    let host_rows = (host_k.len() / kv_dim)
+        .min(host_v.len() / kv_dim)
+        .min(len.saturating_sub(1));
+
+    let mirrors = KVQ8_ATTN_MIRRORS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut ms = match mirrors.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let idx = mirror_entry_with_limit(&mut ms, cache_id, n_layer, kv_dim, kvq8_mirror_limit_bytes());
+    let m = &mut ms[idx].1;
+    let new_cap = q4_mirror_cap(len, m.state.cap);
+    if new_cap > m.state.cap {
+        // 失敗しても台帳は残す (次回も同じ cap で再試行するだけ)。
+        kvq8_mirror_grow(m, new_cap, row_bytes)?;
+    }
+    if m.k[layer].is_none() || m.v[layer].is_none() {
+        let bytes = q4_mirror_alloc_rows(m.state.cap)
+            .checked_mul(row_bytes)
+            .ok_or_else(|| anyhow!("kvq8 append: cap x row_bytes が溢れた"))?;
+        m.k[layer] = Some(DevBuffer::alloc_tagged(
+            bytes,
+            crate::mem_audit::TAG_ATTN_MIRROR,
+        )?);
+        m.v[layer] = Some(DevBuffer::alloc_tagged(
+            bytes,
+            crate::mem_audit::TAG_ATTN_MIRROR,
+        )?);
+        m.state.len[layer] = 0;
+    }
+    if len > m.state.cap {
+        bail!(
+            "kvq8 append: len {len} が cap {} を超えた (層 {layer})",
+            m.state.cap
+        );
+    }
+    let have = q4_mirror_have(&m.state, layer, len, gen);
+    let (kb, vb) = match (m.k[layer].as_ref(), m.v[layer].as_ref()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => bail!("kvq8 append: バッファが無い (層 {layer})"),
+    };
+    if have < host_rows {
+        let n = host_rows - have;
+        let mut buf = vec![0u8; n * row_bytes];
+        kv_q8::pack_rows(&host_k[have * kv_dim..host_rows * kv_dim], kv_dim, &mut buf);
+        kb.copy_from_at(have * row_bytes, &buf)?;
+        kv_q8::pack_rows(&host_v[have * kv_dim..host_rows * kv_dim], kv_dim, &mut buf);
+        vb.copy_from_at(have * row_bytes, &buf)?;
+        kv_q8::note_call(n, n * row_bytes * 2);
+    }
+    let seeded = have.max(host_rows);
+    if seeded < len {
+        // デバイスから量子化できるのは「今トークンの 1 行」だけ。
+        if seeded + 1 != len {
+            bail!("kvq8 append: 行が足りない (have {have} / host {host_rows} / len {len})");
+        }
+        let mut p_k = src_k;
+        let mut p_v = src_v;
+        let mut p_kd = kb.ptr() + (seeded * row_bytes) as u64;
+        let mut p_vd = vb.ptr() + (seeded * row_bytes) as u64;
+        let mut kvd_c = kv_dim as c_int;
+        let mut args: Vec<*mut c_void> = vec![
+            &mut p_k as *mut _ as *mut c_void,
+            &mut p_v as *mut _ as *mut c_void,
+            &mut p_kd as *mut _ as *mut c_void,
+            &mut p_vd as *mut _ as *mut c_void,
+            &mut kvd_c as *mut _ as *mut c_void,
+        ];
+        let nblk = kv_dim.div_ceil(kv_q8::Q8_K);
+        let warps = 4usize;
+        unsafe {
+            ctx.launch_async(
+                f_pack,
+                (nblk.div_ceil(warps) as u32, 1, 1),
+                ((32 * warps) as u32, 1, 1),
+                0,
+                &mut args,
+            )?;
+        }
+        kv_q8::note_call(1, row_bytes * 2);
+    }
+    let p = (kb.ptr(), vb.ptr());
+    q4_mirror_note(&mut m.state, layer, len, gen);
+    drop(ms);
+    if !kv_q8::keep_f32_on() {
+        drop_f32_mirror_layer(cache_id, layer);
+    }
+    Ok(p)
 }
 
 

@@ -15435,7 +15435,9 @@ fn t945_cuda_kv_q8_is_wired() {
         "pub(crate) fn pack_row(src: &[f32], dst: &mut [u8]) {",
         "pub(crate) fn row_bytes(kv_dim: usize) -> Option<usize> {",
         "pub(crate) const KVQ8_NARGS: usize = 11;",
+        "pub(crate) const KVQ8_PACK_NARGS: usize = 5;",
         "dno_attn_kvq8_decode",
+        "dno_kvq8_pack_row",
         "\"DENNO_CUDA_KV_Q8_KEEP_F32\"",
     ] {
         assert!(KQ.contains(s), "kv_q8.rs に {s} が無い");
@@ -15466,6 +15468,17 @@ fn t945_cuda_kv_q8_is_wired() {
         "Q8 のミラー登録簿が無い"
     );
 
+    // 3b. 1 行の量子化カーネル (decode のデバイス連鎖用)。ホストの pack と
+    //     同じ丸め (f16 は round-to-nearest、量子化は roundf) であること。
+    for s in [
+        "extern \"C\" __global__ void dno_kvq8_pack_row(",
+        "__float2half_rn(dk)",
+        "roundf(xk * ik)",
+        "fminf(fmaxf(roundf(xk * ik), -127.0f), 127.0f)",
+    ] {
+        assert!(CU.contains(s), "kernels_attn_kvq8.cu に {s} が無い");
+    }
+
     // 4. build_ptx.sh: spec と targets_all (末尾)。-fmad=false は attention と揃える。
     let sh = include_str!("../kernels/build_ptx.sh");
     assert!(
@@ -15493,5 +15506,12 @@ fn t945_cuda_kv_q8_is_wired() {
             .filter(|l| l.trim_start().starts_with(".param"))
             .count();
         assert_eq!(n, 11, "PTX の dno_attn_kvq8_decode が 11 引数でない");
+        let np = text
+            .lines()
+            .skip_while(|l| !l.contains(".visible .entry dno_kvq8_pack_row("))
+            .take_while(|l| !l.contains(')'))
+            .filter(|l| l.trim_start().starts_with(".param"))
+            .count();
+        assert_eq!(np, 5, "PTX の dno_kvq8_pack_row が 5 引数でない");
     }
 }

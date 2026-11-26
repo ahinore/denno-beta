@@ -112,7 +112,10 @@ pub(crate) fn pack_row(src: &[f32], dst: &mut [u8]) {
     }
 }
 
-/// Q8_0 の 1 行を f32 へ戻す (`x = (f32)q * (f32)d`)。
+/// Q8_0 の 1 行を f32 へ戻す (`x = (f32)q * (f32)d`)。テストの参照実装
+/// (`.cu` の逆量子化と同じ式であることを [`tests::kernel_load_index_mirror_covers_exactly_once`]
+/// が固定する)。
+#[cfg(test)]
 pub(crate) fn dequant_row(src: &[u8], dst: &mut [f32]) {
     debug_assert_eq!(src.len() % Q8_BLOCK_BYTES, 0);
     debug_assert_eq!(dst.len(), src.len() / Q8_BLOCK_BYTES * Q8_K);
@@ -204,6 +207,8 @@ pub(crate) fn keep_f32_on() -> bool {
 /// カーネルの引数の個数 (`.cu` の `dno_attn_kvq8_decode` と一致)。
 /// 足りない引数を渡すと不定値で起動するので、載せる前に数える。
 pub(crate) const KVQ8_NARGS: usize = 11;
+/// 1 行の量子化カーネル (`dno_kvq8_pack_row`) の引数の個数。
+pub(crate) const KVQ8_PACK_NARGS: usize = 5;
 
 /// 実行時の統計 (lab のログで発火とフォールバックを数える)。
 static KVQ8_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -247,6 +252,9 @@ pub(crate) struct Kvq8Kernels {
     /// プロセス終了まで保持する (unload しない)。
     _module: CUmodule,
     pub(crate) f_dec: CUfunction,
+    /// 1 行を f32 -> Q8_0 へ量子化する (decode のデバイス連鎖は今トークンの行を
+    /// デバイスにしか持たないため)。
+    pub(crate) f_pack: CUfunction,
 }
 
 unsafe impl Send for Kvq8Kernels {}
@@ -276,6 +284,13 @@ pub(crate) fn kvq8_kernels() -> Option<&'static Kvq8Kernels> {
             );
             return None;
         }
+        if ptx_entry_params(&text, "dno_kvq8_pack_row") != Some(KVQ8_PACK_NARGS) {
+            eprintln!(
+                "[attn-kvq8] PTX の dno_kvq8_pack_row が {KVQ8_PACK_NARGS} 引数でない \
+                 (再生成が必要) → f32 の attention へ"
+            );
+            return None;
+        }
         image.push(0);
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
@@ -286,21 +301,31 @@ pub(crate) fn kvq8_kernels() -> Option<&'static Kvq8Kernels> {
             }
         }
         let mut f_dec: CUfunction = std::ptr::null_mut();
+        let mut f_pack: CUfunction = std::ptr::null_mut();
         unsafe {
             if (lib.module_get_function)(
                 &mut f_dec,
                 module,
                 b"dno_attn_kvq8_decode\0".as_ptr() as *const c_char,
             ) != CUDA_SUCCESS
+                || (lib.module_get_function)(
+                    &mut f_pack,
+                    module,
+                    b"dno_kvq8_pack_row\0".as_ptr() as *const c_char,
+                ) != CUDA_SUCCESS
             {
-                eprintln!("[attn-kvq8] PTX に dno_attn_kvq8_decode が無い → f32 の attention へ");
+                eprintln!("[attn-kvq8] PTX にカーネルが無い (再生成が必要) → f32 の attention へ");
                 return None;
             }
         }
-        eprintln!("[attn-kvq8] PTX ok: dno_attn_kvq8_decode nargs={KVQ8_NARGS}");
+        eprintln!(
+            "[attn-kvq8] PTX ok: dno_attn_kvq8_decode nargs={KVQ8_NARGS}, \
+             dno_kvq8_pack_row nargs={KVQ8_PACK_NARGS}"
+        );
         Some(Kvq8Kernels {
             _module: module,
             f_dec,
+            f_pack,
         })
     })
     .as_ref()
@@ -574,6 +599,65 @@ mod tests {
         let mut kq2 = vec![0u8; len * rb];
         pack_rows(&k8, kv_dim, &mut kq2);
         assert_eq!(kq, kq2, "再量子化が不動点でない");
+    }
+
+    /// `.cu` の `dno_kvq8_pack_row` の演算列をそのまま写した量子化。
+    ///
+    /// - maxabs は warp の xor 縮約 (16,8,4,2,1) で取る (fmaxf は丸め無しなので
+    ///   順序に依らないが、.cu と同じ順で書く)。
+    /// - スケールは f16 に丸めた値をそのまま量子化にも使う (`__float2half_rn`)。
+    /// - 量子化は `roundf` (= Rust の f32::round、0 から遠い側) して ±127 にクランプ。
+    fn pack_row_kernel_mirror(src: &[f32], dst: &mut [u8]) {
+        for (bi, blk) in src.chunks_exact(Q8_K).enumerate() {
+            let mut m = [0.0f32; 32];
+            for lane in 0..32 {
+                m[lane] = blk[lane].abs();
+            }
+            for off in [16usize, 8, 4, 2, 1] {
+                let prev = m;
+                for lane in 0..32 {
+                    m[lane] = m[lane].max(prev[lane ^ off]);
+                }
+            }
+            let amax = m[0];
+            let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+            let dh = half::f16::from_f32(d); // __float2half_rn と同じ丸め
+            let df = dh.to_f32(); // __half2float
+            let inv = if df > 0.0 { 1.0 / df } else { 0.0 };
+            let o = bi * Q8_BLOCK_BYTES;
+            dst[o..o + 2].copy_from_slice(&dh.to_le_bytes());
+            for lane in 0..32 {
+                let q = (blk[lane] * inv).round().clamp(-127.0, 127.0) as i8;
+                dst[o + 2 + lane] = q as u8;
+            }
+        }
+    }
+
+    /// ホストの量子化と **デバイスの量子化カーネルの写し** が同じバイト列を
+    /// 作ること (1 トークン 1 行をデバイスで量子化しても、ホストで量子化した行と
+    /// 同じ値になる = ミラーの行が経路によって変わらない)。
+    #[test]
+    fn kernel_pack_mirror_matches_host_pack() {
+        let mut st = 0x2468_ace0_1357_9bdfu64;
+        for kv_dim in [32usize, 512, 2048] {
+            let rb = row_bytes(kv_dim).unwrap();
+            // 0 のブロック・大きな値・小さな値 (f16 非正規化スケール) を混ぜる。
+            let mut x: Vec<f32> = (0..kv_dim).map(|_| rnd(&mut st) * 3.0).collect();
+            // ブロックごとに 0 / 極小 (f16 非正規化スケール) / 極大 を混ぜる。
+            for i in 0..kv_dim {
+                x[i] *= match (i / Q8_K) % 4 {
+                    0 => 0.0,
+                    1 => 1e-7,
+                    2 => 1e4,
+                    _ => 1.0,
+                };
+            }
+            let mut a = vec![0u8; rb];
+            let mut b = vec![0u8; rb];
+            pack_row(&x, &mut a);
+            pack_row_kernel_mirror(&x, &mut b);
+            assert_eq!(a, b, "kv_dim={kv_dim}: ホストとカーネル写しのバイト列が違う");
+        }
     }
 
     /// `.cu` の協調ロードの索引算術をそのまま写して、1 要素の取りこぼし・
