@@ -4814,6 +4814,207 @@ pub(crate) fn q4_attn_mirror_ready(
 }
 
 
+// ---- task 945: Q8_0 の KV ミラー (decode full attention・opt-in) ------------
+//
+// f32 のミラー (`Q4_ATTN_MIRRORS`) とは **別の登録簿** に持つ。prefill の
+// attention カーネル (`dno_attention_prefill*`) は f32 の K/V を要求するので、
+// Q8 を混ぜると prefill が壊れる。decode だけが Q8 を使い、f32 のミラーは
+// 「Q8 に載せた層から順に解放する」(`DENNO_CUDA_KV_Q8_KEEP_F32` が off のとき)。
+// ホストの `AttnCache` が正なので、次の prefill はホストから行を積み直せる。
+//
+// 予算は `DENNO_CUDA_KV_Q8_MB` (既定は f32 ミラーと同じ 3584 MB)。
+// 実使用量は `[q4attn]` の 1 行に `kvq8=...` として出る。
+pub(crate) static KVQ8_ATTN_MIRRORS: OnceLock<std::sync::Mutex<Vec<(u64, Q4AttnMirror, Instant)>>> =
+    OnceLock::new();
+
+
+/// Q8 ミラーの予算 (バイト)。`DENNO_CUDA_KV_Q8_MB`、未設定・不正は既定。
+fn kvq8_mirror_limit_bytes() -> usize {
+    let mb = std::env::var("DENNO_CUDA_KV_Q8_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(Q4_GPU_ATTN_MIRROR_MB_DEFAULT);
+    mb.saturating_mul(1024 * 1024)
+}
+
+
+/// Q8 ミラーの実使用量 `(エントリ数, 合計バイト数, 上限バイト数)` (診断用)。
+pub(crate) fn kvq8_mirror_stats() -> Option<(usize, usize, usize)> {
+    let mirrors = KVQ8_ATTN_MIRRORS.get()?;
+    let ms = match mirrors.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let used: usize = ms.iter().map(|(_, m, _)| m.bytes()).sum();
+    Some((ms.len(), used, kvq8_mirror_limit_bytes()))
+}
+
+
+/// cap を広げる。行の内容は **引き継がない** (台帳を 0 にして次の sync で
+/// ホストの行を積み直す)。D2D のコピー API が f32 要素単位なので、バイト単位の
+/// Q8 行を移す口が無いため。cap は 1024 行刻みなので再シードは 1,024 トークンに
+/// 1 回だけで、14k 文脈でも 1 層あたり数 ms (推定)。
+fn kvq8_mirror_grow(m: &mut Q4AttnMirror, new_cap: usize, row_bytes: usize) -> Result<()> {
+    let bytes = q4_mirror_alloc_rows(new_cap)
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow!("kvq8 mirror: cap {new_cap} が大きすぎる"))?;
+    for l in 0..m.state.len.len() {
+        if m.k[l].is_none() && m.v[l].is_none() {
+            continue; // まだ使っていない層 (full attention でない層)
+        }
+        for slot in [&mut m.k[l], &mut m.v[l]] {
+            *slot = Some(DevBuffer::alloc_tagged(bytes, crate::mem_audit::TAG_ATTN_MIRROR)?);
+        }
+        m.state.len[l] = 0;
+    }
+    m.state.cap = new_cap;
+    Ok(())
+}
+
+
+/// 層 `layer` の行 `[0..len)` を Q8 ミラーへ同期し、K/V のデバイスポインタを返す。
+/// ホストの行 `[have..len)` を Q8_0 へ量子化してから H2D する (f32 の 26.6 % の
+/// バイト数しか送らない)。
+#[allow(clippy::too_many_arguments)]
+fn kvq8_mirror_sync(
+    m: &mut Q4AttnMirror,
+    layer: usize,
+    len: usize,
+    gen: u64,
+    kv_dim: usize,
+    row_bytes: usize,
+    k: &[f32],
+    v: &[f32],
+) -> Result<(CUdeviceptr, CUdeviceptr)> {
+    let new_cap = q4_mirror_cap(len, m.state.cap);
+    if new_cap > m.state.cap {
+        kvq8_mirror_grow(m, new_cap, row_bytes)?;
+    }
+    let bytes = q4_mirror_alloc_rows(m.state.cap)
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow!("kvq8 mirror: cap x row_bytes が溢れた"))?;
+    if m.k[layer].is_none() || m.v[layer].is_none() {
+        m.k[layer] = Some(DevBuffer::alloc_tagged(
+            bytes,
+            crate::mem_audit::TAG_ATTN_MIRROR,
+        )?);
+        m.v[layer] = Some(DevBuffer::alloc_tagged(
+            bytes,
+            crate::mem_audit::TAG_ATTN_MIRROR,
+        )?);
+        m.state.len[layer] = 0;
+    }
+    if len > m.state.cap {
+        bail!(
+            "kvq8 mirror: len {len} が cap {} を超えた (層 {layer}, kv_dim {kv_dim})",
+            m.state.cap
+        );
+    }
+    let need = len
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow!("kvq8 mirror: len x row_bytes が溢れた"))?;
+    for (name, slot) in [("k", &m.k[layer]), ("v", &m.v[layer])] {
+        match slot.as_ref() {
+            Some(b) if b.bytes() >= need => {}
+            Some(b) => bail!(
+                "kvq8 mirror: {name} のバッファ {} B < 必要 {need} B (層 {layer})",
+                b.bytes()
+            ),
+            None => bail!("kvq8 mirror: {name} のバッファが無い (層 {layer})"),
+        }
+    }
+    let have = q4_mirror_have(&m.state, layer, len, gen);
+    if have < len {
+        let n = len - have;
+        let nb = n
+            .checked_mul(row_bytes)
+            .ok_or_else(|| anyhow!("kvq8 mirror: 送るバイト数が溢れた"))?;
+        let mut buf = vec![0u8; nb];
+        let src_k = &k[have * kv_dim..len * kv_dim];
+        let src_v = &v[have * kv_dim..len * kv_dim];
+        let kb = m.k[layer].as_ref().expect("直前に確保した");
+        let vb = m.v[layer].as_ref().expect("直前に確保した");
+        kv_q8::pack_rows(src_k, kv_dim, &mut buf);
+        kb.copy_from_at(have * row_bytes, &buf)?;
+        kv_q8::pack_rows(src_v, kv_dim, &mut buf);
+        vb.copy_from_at(have * row_bytes, &buf)?;
+        kv_q8::note_call(n, nb);
+    }
+    q4_mirror_note(&mut m.state, layer, len, gen);
+    Ok((
+        m.k[layer].as_ref().expect("確保済み").ptr(),
+        m.v[layer].as_ref().expect("確保済み").ptr(),
+    ))
+}
+
+
+/// f32 ミラーの 1 層ぶんのバッファを解放する (`DENNO_CUDA_KV_Q8_KEEP_F32` off)。
+fn drop_f32_mirror_layer(cache_id: u64, layer: usize) {
+    let Some(mirrors) = Q4_ATTN_MIRRORS.get() else {
+        return;
+    };
+    let mut ms = match mirrors.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if let Some((_, m, _)) = ms.iter_mut().find(|(k, _, _)| *k == cache_id) {
+        if layer < m.k.len() {
+            // DevBuffer の Drop が cuMemFree する (VRAM が返る)。
+            m.k[layer] = None;
+            m.v[layer] = None;
+            m.state.len[layer] = 0;
+        }
+    }
+}
+
+
+/// ミラーのエントリを引き、層の行 `[0..len)` を Q8 で同期してポインタを返す。
+/// 失敗したらエントリごと捨てる (中途半端なミラーを持たない)。
+pub(crate) fn kvq8_mirror_prepare(
+    cache_id: u64,
+    n_layer: usize,
+    kv_dim: usize,
+    layer: usize,
+    gen: u64,
+    len: usize,
+    k: &[f32],
+    v: &[f32],
+) -> Result<(CUdeviceptr, CUdeviceptr)> {
+    let row_bytes = kv_q8::check(kv_dim)?;
+    let mirrors = KVQ8_ATTN_MIRRORS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut ms = match mirrors.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let idx = q4_attn_mirror_entry(&mut ms, cache_id, n_layer, kv_dim);
+    match kvq8_mirror_sync(&mut ms[idx].1, layer, len, gen, kv_dim, row_bytes, k, v) {
+        Ok(p) => {
+            drop(ms);
+            if !kv_q8::keep_f32_on() {
+                // f32 の行はもう使わない (decode は Q8 から読む)。
+                drop_f32_mirror_layer(cache_id, layer);
+            }
+            Ok(p)
+        }
+        Err(e) => {
+            ms.retain(|(k, _, _)| *k != cache_id);
+            Err(e)
+        }
+    }
+}
+
+
+/// Q8 の門と形を 1 回だけログる (lab の COND で env と PTX が届いたかの証拠)。
+fn kvq8_gate_log(row_bytes: usize, tile: usize) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "[attn-kvq8] on: row_bytes={row_bytes} tile={tile} (DENNO_CUDA_KV_Q8)"
+        );
+    });
+}
+
+
 pub(crate) struct Q4AttnScratch {
     q: Option<DevBuffer>,
     sc: Option<DevBuffer>,
@@ -4873,6 +5074,132 @@ pub struct Q4AttnCall<'a> {
 /// (`decode` = 既存 `dno_attention` / `pf` = `dno_attention_prefill` を n=1 で /
 /// `split` = t 分割の `dno_attention_decode`)。既定は
 /// [`Q4_GPU_ATTN_KERNEL_DEFAULT`]。
+///
+/// task 945: Q8_0 の KV ミラー + `dno_attn_kvq8_decode` で decode 1 トークンを
+/// 回す原型 (`DENNO_CUDA_KV_Q8`、既定 off)。
+///
+/// 分割・縮約順・部分和の形式は flash decoding のタイル版 (`FdecImpl::Tile`) と
+/// 同じで、**K/V の置き場所と読み方だけ**が違う:
+///   - ミラーは Q8_0 (1 行 = kv_dim/32 ブロック x 34 B)。f32 の 26.6 %。
+///   - カーネルは shared のタイルへ逆量子化しながら詰める。
+/// 量子化の誤差のぶんだけ f32 経路と出力が変わる (attention は元々「ビット一致
+/// しない」緩和枠の層なので契約は変わらない)。
+///
+/// 戻り `None` = 使わない (呼び出し側が f32 経路へ)。
+fn q4_attn_decode_kvq8(a: &Q4AttnCall<'_>) -> Option<Vec<f32>> {
+    if a.heads == 0 || a.group == 0 || a.heads % a.group != 0 || a.group > 32 {
+        return None;
+    }
+    if a.dh < 4 || a.dh % 4 != 0 || a.dh > ATTN_FDEC_MAXB * 128 {
+        return None;
+    }
+    if a.len == 0 || a.len > 65535 || a.layer >= a.n_layer {
+        return None;
+    }
+    let n_kv = a.heads / a.group;
+    if a.kv_dim != n_kv * a.dh || a.q.len() != a.heads * a.dh {
+        return None;
+    }
+    // Q8_0 は 32 値ブロック。行長が 32 の倍数でない形では使わない。
+    let row_bytes = kv_q8::row_bytes(a.kv_dim)?;
+    let rows = a.len.checked_mul(a.kv_dim)?;
+    if a.k.len() < rows || a.v.len() < rows {
+        return None;
+    }
+    let tile = attn_fdec_tile();
+    if !fdt_shape_ok(a.dh, tile) {
+        return None;
+    }
+    let ctx = chain_ctx()?;
+    let f_dec = kv_q8::kvq8_kernels()?.f_dec;
+    // combine は flash decoding v1 のものを使う (部分和の形式が同じ)。
+    let f_cb = fdec_kernels()?.f_cb;
+    let (n_split, _chunk) = q4_fdec_split(a.len, attn_flashdec_chunk_for(a.len));
+    kvq8_gate_log(row_bytes, tile);
+
+    let (kptr, vptr) = q4ok(kvq8_mirror_prepare(
+        a.cache_id,
+        a.n_layer,
+        a.kv_dim,
+        a.layer,
+        a.layer_gen,
+        a.len,
+        a.k,
+        a.v,
+    ))?;
+
+    let qd = a.heads * a.dh;
+    let mut kv_dim_c = a.kv_dim as c_int;
+    let mut t_c = a.len as c_int;
+    let mut group_c = a.group as c_int;
+    let mut dh_c = a.dh as c_int;
+    let mut scale_c = a.scale;
+    let mut nsplit_c = n_split as c_int;
+    let mut tile_c = tile as c_int;
+    let nkv_c = n_kv as c_int;
+    let out = Q4ATTN_SCRATCH.with(|cell| -> Option<Vec<f32>> {
+        let mut s = cell.borrow_mut();
+        let qbytes = qd.checked_mul(4)?;
+        let part_bytes = a
+            .heads
+            .checked_mul(n_split)?
+            .checked_mul(a.dh.checked_add(ATTN_FDEC_PART_EXTRA)?)?
+            .checked_mul(4)?;
+        q4ok(Scratch::ensure(&mut s.q, qbytes))?;
+        q4ok(Scratch::ensure(&mut s.out, qbytes))?;
+        q4ok(Scratch::ensure(&mut s.part, part_bytes))?;
+        q4ok(s.q.as_ref().expect("ensure 済み").copy_from(a.q))?;
+        let mut qptr = s.q.as_ref().expect("ensure 済み").ptr();
+        let mut aptr = s.out.as_ref().expect("ensure 済み").ptr();
+        let mut partptr = s.part.as_ref().expect("ensure 済み").ptr();
+        let mut kptr_c = kptr;
+        let mut vptr_c = vptr;
+        let mut args: Vec<*mut c_void> = vec![
+            &mut qptr as *mut _ as *mut c_void,
+            &mut kptr_c as *mut _ as *mut c_void,
+            &mut vptr_c as *mut _ as *mut c_void,
+            &mut partptr as *mut _ as *mut c_void,
+            &mut kv_dim_c as *mut _ as *mut c_void,
+            &mut t_c as *mut _ as *mut c_void,
+            &mut group_c as *mut _ as *mut c_void,
+            &mut dh_c as *mut _ as *mut c_void,
+            &mut scale_c as *mut _ as *mut c_void,
+            &mut nsplit_c as *mut _ as *mut c_void,
+            &mut tile_c as *mut _ as *mut c_void,
+        ];
+        q4ok(unsafe {
+            ctx.launch_async(
+                f_dec,
+                (n_split as u32, n_kv as u32, 1),
+                // 1 warp = 1 q head
+                ((32 * a.group) as u32, 1, 1),
+                fdt_smem_bytes(tile, a.dh) as u32,
+                &mut args,
+            )
+        })?;
+        let mut args2: Vec<*mut c_void> = vec![
+            &mut partptr as *mut _ as *mut c_void,
+            &mut aptr as *mut _ as *mut c_void,
+            &mut group_c as *mut _ as *mut c_void,
+            &mut dh_c as *mut _ as *mut c_void,
+            &mut nsplit_c as *mut _ as *mut c_void,
+        ];
+        q4ok(unsafe {
+            ctx.launch_async(
+                f_cb,
+                (a.group as u32, nkv_c as u32, 1),
+                (a.dh as u32, 1, 1),
+                0,
+                &mut args2,
+            )
+        })?;
+        q4ok(ctx.sync_decode())?;
+        q4ok(s.out.as_ref().expect("ensure 済み").to_vec::<f32>(qd))
+    })?;
+    Some(out)
+}
+
+
 pub fn q4_attn_decode(a: &Q4AttnCall<'_>) -> Option<Vec<f32>> {
     if !cuda_enabled() || !gpu_attention_enabled() || !q4_gpu_attn_enabled() {
         return None;
@@ -4880,6 +5207,16 @@ pub fn q4_attn_decode(a: &Q4AttnCall<'_>) -> Option<Vec<f32>> {
     if a.len < q4_gpu_attn_min() {
         return None;
     }
+    // task 945: Q8_0 の KV ミラーで decode する原型 (`DENNO_CUDA_KV_Q8`、既定 off)。
+    // 門・形・PTX のどれかが欠けたら f32 の経路へ静かに落ちる (出力は
+    // Q8 に量子化した K/V で計算するので、f32 経路とは数値が変わる)。
+    if kv_q8::gate_on() {
+        if let Some(v) = q4_attn_decode_kvq8(a) {
+            return Some(v);
+        }
+        kv_q8::note_fallback();
+    }
+
     // task 160: flash decoding (split-K・GQA まとめ読み)。既定は
     // `ATTN_FLASHDEC_DEFAULT` (lab の結果で決める)。短い文脈は従来カーネルの方が
     // 速いので `DENNO_ATTN_FLASHDEC_MIN_CTX` で切る。PTX 不在・形状不一致は
@@ -5859,6 +6196,10 @@ pub mod q4attn_kprof {
         let ms = |ns: u64| ns as f64 / 1e6;
         let us = |ns: u64| ns as f64 / 1e3 / calls.max(1) as f64;
         let (entries, used, limit) = super::q4_attn_mirror_stats().unwrap_or((0, 0, 0));
+        // task 945: Q8 ミラー (decode の opt-in 経路) の発火と実使用量。
+        let (kvq8_layers, kvq8_fallbacks, kvq8_rows, kvq8_h2d) = super::kv_q8::counters();
+        let (kvq8_entries, kvq8_used, kvq8_limit) =
+            super::kvq8_mirror_stats().unwrap_or((0, 0, 0));
         Some(format!(
             "[q4attn] calls={calls} h2d seed={:.1}MB row={:.1}MB q={:.1}MB | out={:.1}MB | \
              h2d={:.1}ms q={:.1}ms launch={:.1}ms wait={:.1}ms d2h={:.1}ms | \
@@ -5867,7 +6208,8 @@ pub mod q4attn_kprof {
              pf calls={pf_calls} h2d={:.1}MB q={:.1}MB out={:.1}MB | \
              pf h2d={:.1}ms launch={:.1}ms wait={:.1}ms d2h={:.1}ms | \
              split calls={} fallback={} | fdec calls={} fallback={} | \
-             fdt calls={} fallback={} tile={} | cbg calls={} | t2 calls={}",
+             fdt calls={} fallback={} tile={} | cbg calls={} | t2 calls={} | \
+             kvq8 layers={} fallback={} rows={} h2d={:.1}MB mirror={} entries {:.0}MB / {}MB",
             mb(SEED_BYTES.load(Ordering::Relaxed)),
             mb(ROW_BYTES.load(Ordering::Relaxed)),
             mb(Q_BYTES.load(Ordering::Relaxed)),
@@ -5899,6 +6241,13 @@ pub mod q4attn_kprof {
             super::attn_fdec_tile(),
             CBG_CALLS.load(Ordering::Relaxed),
             FDT2_CALLS.load(Ordering::Relaxed),
+            kvq8_layers,
+            kvq8_fallbacks,
+            kvq8_rows,
+            mb(kvq8_h2d),
+            kvq8_entries,
+            mb(kvq8_used as u64),
+            kvq8_limit / (1024 * 1024),
         ))
     }
 

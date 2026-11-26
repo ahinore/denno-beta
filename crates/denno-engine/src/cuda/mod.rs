@@ -54,6 +54,7 @@ mod ctx;
 mod gdn;
 mod gemm;
 pub(crate) mod h2d;
+pub(crate) mod kv_q8;
 mod mix;
 mod moe_dec;
 pub(crate) mod moe_pf;
