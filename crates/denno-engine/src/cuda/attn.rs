@@ -4416,6 +4416,31 @@ impl Q4AttnMirror {
 }
 
 
+/// task 965: ミラー使用量のピーク (バイト)。
+///
+/// [`q4_attn_mirror_stats`] を呼ぶたびにその時点の合計で `fetch_max` する
+/// (呼び出し元は `[q4attn]` 行の生成 = リクエスト境界だけなのでホットパスに
+/// 乗らない)。リークの判定は「ピークが上限内」「リクエスト後に used が戻る」
+/// の 2 点で見る (task 965 の監査)。標本なので、リクエスト内で山が 2 回
+/// あって間にエビクトが挟まった場合は小さい方を記録しうる。
+static Q4_ATTN_MIRROR_HWM: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+
+/// task 965: ミラー使用量のピーク (バイト、プロセス通算の標本値)。
+pub fn q4_attn_mirror_high_water() -> usize {
+    Q4_ATTN_MIRROR_HWM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+/// テスト用: ピークを差し替える (戻り値は設定前の値)。
+#[cfg(test)]
+#[doc(hidden)]
+pub fn set_q4_attn_mirror_high_water_for_test(v: usize) -> usize {
+    Q4_ATTN_MIRROR_HWM.swap(v, std::sync::atomic::Ordering::Relaxed)
+}
+
+
 /// ミラーの実使用量 `(エントリ数, 合計バイト数, 上限バイト数)` (診断用)。
 pub fn q4_attn_mirror_stats() -> Option<(usize, usize, usize)> {
     let mirrors = Q4_ATTN_MIRRORS.get()?;
@@ -4424,6 +4449,8 @@ pub fn q4_attn_mirror_stats() -> Option<(usize, usize, usize)> {
         Err(e) => e.into_inner(),
     };
     let used = ms.iter().map(|(_, m, _)| m.bytes()).sum();
+    // task 965: ピーク (高水位) をここで採る。上限判定・リーク判定の観測点。
+    Q4_ATTN_MIRROR_HWM.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
     Some((ms.len(), used, q4_attn_mirror_limit_bytes()))
 }
 
@@ -4475,7 +4502,9 @@ pub fn set_attn_mirror_forget_for_test(on: bool) -> bool {
 /// 存在しない ID でも何もしない (呼び出し側は `Drop` から呼ぶ)。
 pub fn q4_attn_mirror_forget(cache_id: u64) {
     // 発火テスト用のカウントは「呼ばれたか」なので、ミラーが 1 本も無い
-    // (= static 未初期化) でも積む。
+    // (= static 未初期化) でも積む。task 965: 以前は下の lock 取得後にもう 1 回
+    // 積んでいたため 1 呼び出しで +2 していた (診断カウンタの二重計上)。1 回に
+    // 統一する — 実ミラーの解放有無で件数が変わらない方が監査しやすい。
     Q4_ATTN_MIRROR_FORGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(mirrors) = Q4_ATTN_MIRRORS.get() else {
         return;
@@ -4484,7 +4513,6 @@ pub fn q4_attn_mirror_forget(cache_id: u64) {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
-    Q4_ATTN_MIRROR_FORGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ms.retain(|(k, _, _)| *k != cache_id);
 }
 
@@ -8609,6 +8637,343 @@ mod q4_attn_tests {
         let all = q4_mirror_bytes(cap, kv_dim, n_layer);
         assert_eq!(all, 4 * used);
         assert!(all > q4_attn_mirror_limit_from(None));
+    }
+
+    // ---- task 965: スロットプール (1..=8) の alloc / free / reset 監査 ---------
+
+    /// 台帳だけのミラー 1 本 (実バッファを持たない)。
+    ///
+    /// 実物の `Q4AttnMirror` は層ごとに K/V の `DevBuffer` を持つ。GPU 無しでも
+    /// 回せるように、ここでは「その層を確保したか」だけを持ち、バイト数は本番と
+    /// 同じ [`q4_mirror_bytes`] で出す。cap は本番どおり grow-only、reset
+    /// (`AttnCache::clear_all` 相当) は世代だけを進める。
+    struct SlotMirror {
+        state: Q4MirrorState,
+        alloc: Vec<bool>,
+    }
+
+    impl SlotMirror {
+        fn new(n_layer: usize) -> Self {
+            Self {
+                state: Q4MirrorState {
+                    cap: 0,
+                    len: vec![0; n_layer],
+                    gen: vec![0; n_layer],
+                },
+                alloc: vec![false; n_layer],
+            }
+        }
+
+        /// 本番の `q4_attn_grow` (既に確保した層だけ作り直す) と同じ cap の伸び方。
+        /// 戻り値は伸びたか。
+        fn grow(&mut self, need: usize) -> bool {
+            let new_cap = q4_mirror_cap(need, self.state.cap);
+            if new_cap > self.state.cap {
+                self.state.cap = new_cap;
+                true
+            } else {
+                false
+            }
+        }
+
+        /// 層の実バッファを確保する (本番の遅延確保。台帳の len は 0 に戻る)。
+        fn alloc_layer(&mut self, l: usize) {
+            self.alloc[l] = true;
+            self.state.len[l] = 0;
+        }
+
+        fn used_layers(&self) -> usize {
+            self.alloc.iter().filter(|a| **a).count()
+        }
+
+        fn bytes(&self, kv_dim: usize) -> usize {
+            q4_mirror_bytes(self.state.cap, kv_dim, self.used_layers())
+        }
+
+        /// `AttnCache::clear_all` 相当。確保 (cap) は捨てず、世代だけ進める。
+        fn reset(&mut self) {
+            for g in self.state.gen.iter_mut() {
+                *g = g.wrapping_add(1);
+            }
+        }
+    }
+
+    fn q965_pool_bytes(pool: &[SlotMirror], kv_dim: usize) -> usize {
+        pool.iter().map(|m| m.bytes(kv_dim)).sum()
+    }
+
+    /// task 965: 1..=8 スロットで alloc / 追記 / reset / free を決定的に回す。
+    ///
+    /// 見る不変条件:
+    /// - cap は grow-only で、必ず必要行数以上 (倍々 + 1,024 行の下限)
+    /// - 台帳 `len[l] <= cap`、積んだ直後の `have == len`
+    /// - reset (世代 +1) で `have` が 0 に戻る (= 古い行を信じない)
+    /// - alloc 数 = free 数 + 残数 (幽霊スロットが無い)
+    /// - 全部 free したら台帳のバイト数は 0 (リーク無し)
+    #[test]
+    fn q4_mirror_slot_pool_alloc_free_reset_1_to_8_slots_is_leak_free() {
+        let (n_layer, kv_dim) = (4usize, 16usize);
+        for slots in 1..=8usize {
+            let mut pool: Vec<SlotMirror> = Vec::new();
+            let mut allocs = 0usize;
+            let mut frees = 0usize;
+            let mut resets = 0usize;
+            let mut peak = 0usize;
+            let mut x: u32 = 0x9E37_79B9 ^ (slots as u32).wrapping_mul(2_654_435_761);
+            for step in 0..160usize {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // alloc: 空きがあれば 1 本足す
+                if pool.len() < slots {
+                    pool.push(SlotMirror::new(n_layer));
+                    allocs += 1;
+                }
+                // 全スロットを決定的な長さまで伸ばし、層を確保して行を積む
+                for (i, m) in pool.iter_mut().enumerate() {
+                    let need = 1 + (((x >> 8) as usize).wrapping_add(i * 977 + step)) % 4096;
+                    let cap_before = m.state.cap;
+                    m.grow(need);
+                    assert!(m.state.cap >= cap_before, "cap が縮んだ");
+                    assert!(m.state.cap >= need, "cap {} < 必要 {need}", m.state.cap);
+                    assert_eq!(
+                        m.state.cap,
+                        q4_mirror_cap(need, cap_before),
+                        "cap の伸び方が本番と違う"
+                    );
+                    for l in 0..n_layer {
+                        if (l + i + step) % 3 == 0 {
+                            m.alloc_layer(l);
+                        }
+                    }
+                    for l in 0..n_layer {
+                        if m.alloc[l] {
+                            let gen = m.state.gen[l];
+                            q4_mirror_note(&mut m.state, l, need, gen);
+                            assert_eq!(
+                                q4_mirror_have(&m.state, l, need, gen),
+                                need,
+                                "スロット {i} 層 {l}: 積んだ行数が台帳に載っていない"
+                            );
+                        } else {
+                            assert_eq!(
+                                q4_mirror_have(&m.state, l, need, m.state.gen[l]),
+                                0,
+                                "未確保の層 ({i},{l}) が持っていることになっている"
+                            );
+                        }
+                        assert!(
+                            m.state.len[l] <= m.state.cap,
+                            "台帳の len {} が cap {} を超えた",
+                            m.state.len[l],
+                            m.state.cap
+                        );
+                    }
+                }
+                // reset: 世代を進めたら「持っていない」= 全行 H2D 側へ戻る
+                if !pool.is_empty() && (x >> 3) % 7 == 0 {
+                    let i = ((x >> 11) as usize) % pool.len();
+                    let cap = pool[i].state.cap;
+                    let rows: Vec<usize> = pool[i].state.len.clone();
+                    let gens: Vec<u64> = pool[i].state.gen.clone();
+                    pool[i].reset();
+                    resets += 1;
+                    for l in 0..n_layer {
+                        assert_eq!(pool[i].state.cap, cap, "reset で確保を捨てた");
+                        assert_eq!(pool[i].state.len[l], rows[l], "reset で台帳の行数を書き換えた");
+                        assert_eq!(
+                            q4_mirror_have(&pool[i].state, l, usize::MAX, gens[l]),
+                            0,
+                            "reset 後も前の世代の行を信じている"
+                        );
+                    }
+                }
+                // free: ミラー 1 本を捨てる (実物はエビクト / forget 相当)
+                if !pool.is_empty() && (x >> 5) % 11 == 0 {
+                    let i = ((x >> 17) as usize) % pool.len();
+                    pool.remove(i);
+                    frees += 1;
+                }
+                // 台帳の保存と上限
+                let total = q965_pool_bytes(&pool, kv_dim);
+                peak = peak.max(total);
+                assert_eq!(pool.len(), allocs - frees, "alloc と free の数が合わない");
+                let worst = slots * q4_mirror_bytes(q4_mirror_cap(4096, 0), kv_dim, n_layer);
+                assert!(total <= worst, "スロット {slots}: 台帳 {total} が上限 {worst} を超えた");
+            }
+            assert!(allocs > frees, "スロット {slots}: free が起きていない");
+            assert!(resets > 0, "スロット {slots}: reset が起きていない");
+            assert!(peak > 0, "スロット {slots}: 台帳が動いていない");
+            // 全部 free → 台帳 0 (リーク無し)
+            pool.clear();
+            assert_eq!(
+                q965_pool_bytes(&pool, kv_dim),
+                0,
+                "スロット {slots}: 解放後に台帳が残った"
+            );
+        }
+    }
+
+    /// task 965: LRU の上限判定を 1..=8 スロットで回す。守る契約は
+    /// (1) 使用中 (`keep`) と pending は落とさない、(2) 落とした分だけ台帳が減る
+    /// (バイト保存 = 二重計上も取りこぼしも無い)、(3) 落とせる相手が居る限り
+    /// 上限以下に収まる、(4) 2 回目は何も落ちない、(5) 古い順に落ちる。
+    #[test]
+    fn q4_mirror_lru_1_to_8_slots_conserves_bytes_and_keeps_reserved() {
+        const ROW: usize = 49_152; // 12 full 層 x kv_dim 512 x 2 x 4 B (1 行)
+        for slots in 1..=8usize {
+            let base = std::time::Instant::now();
+            let mut entries: Vec<MirrorMeta> = (0..slots)
+                .map(|i| MirrorMeta {
+                    key: i as u64 + 1,
+                    bytes: ROW,
+                    last: base + std::time::Duration::from_millis(i as u64),
+                    pending: slots >= 2 && i == slots - 1,
+                })
+                .collect();
+            let keep = slots.min(2) as u64; // 2 本目を使用中 (最古ではない)
+            let limit = ROW * (slots / 2).max(1);
+            let evictable = |k: u64| k != keep && !(slots >= 2 && k == slots as u64);
+            let before: usize = entries.iter().map(|e| e.bytes).sum();
+            let evicted = lru_evict_keys(&mut entries, limit, keep);
+            let after: usize = entries.iter().map(|e| e.bytes).sum();
+            assert_eq!(
+                before - after,
+                evicted.len() * ROW,
+                "スロット {slots}: エビクトで消えた台帳が合わない"
+            );
+            assert!(
+                entries.iter().any(|e| e.key == keep),
+                "スロット {slots}: 使用中 (keep={keep}) を落とした"
+            );
+            if slots >= 2 {
+                assert!(
+                    entries.iter().any(|e| e.pending),
+                    "スロット {slots}: pending を落とした"
+                );
+            }
+            assert!(
+                after <= limit || entries.iter().all(|e| e.key == keep || e.pending),
+                "スロット {slots}: 落とせる相手が居るのに上限超過 ({after} > {limit})"
+            );
+            // 期待するエビクト列 (古い順 = key 昇順、keep/pending を除く)
+            let mut total = before;
+            let mut want: Vec<u64> = Vec::new();
+            for k in 1..=slots as u64 {
+                if total <= limit || !evictable(k) {
+                    continue;
+                }
+                want.push(k);
+                total -= ROW;
+            }
+            assert_eq!(evicted, want, "スロット {slots}: 古い順に落ちていない");
+            // 2 回目は何も落ちない (冪等)
+            assert!(
+                lru_evict_keys(&mut entries, limit, keep).is_empty(),
+                "スロット {slots}: 同じ上限で 2 回目も落とした"
+            );
+        }
+    }
+
+    /// task 965: 本番の [`q4_attn_mirror_entry`] を 1..=8 スロットで直接回す
+    /// (この関数はミラーを新規作成するだけでデバイスに触らない)。
+    ///
+    /// 見るもの: 新しい ID は末尾に積まれる / 既存 ID では増えず LRU 時刻だけ
+    /// 更新される / 同じ形なら台帳 (cap・len・gen) を捨てない / 形
+    /// (n_layer・kv_dim) が違えば作り直す。
+    #[test]
+    fn q4_attn_mirror_entry_1_to_8_slots_keeps_lru_and_resets_shape_only() {
+        let (n_layer, kv_dim) = (3usize, 8usize);
+        for slots in 1..=8usize {
+            let mut ms: Vec<(u64, Q4AttnMirror, std::time::Instant)> = Vec::new();
+            // 1. slots 本を確保
+            for i in 0..slots {
+                let idx = q4_attn_mirror_entry(&mut ms, i as u64 + 1, n_layer, kv_dim);
+                assert_eq!(idx, i, "スロット {slots}: 新しい ID が末尾に積まれない");
+                assert_eq!(ms[idx].1.bytes(), 0);
+                assert_eq!(ms[idx].1.kv_dim, kv_dim);
+                assert_eq!(ms[idx].1.state.len.len(), n_layer);
+            }
+            assert_eq!(ms.len(), slots, "スロット {slots}: エントリ数が slots でない");
+            // 2. 既存 ID: 増えず、その時刻が最新になる (LRU の touch)
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let idx = q4_attn_mirror_entry(&mut ms, 1, n_layer, kv_dim);
+            assert_eq!(ms.len(), slots, "スロット {slots}: 既存 ID でエントリが増えた");
+            for (i, (_, _, last)) in ms.iter().enumerate() {
+                if i == idx {
+                    continue;
+                }
+                assert!(*last <= ms[idx].2, "スロット {slots}: touch した ID が最古のまま");
+            }
+            // 3. 同じ形で引き直しても台帳は捨てない (確保をやり直さない)
+            ms[idx].1.state.cap = 4096;
+            for l in 0..n_layer {
+                q4_mirror_note(&mut ms[idx].1.state, l, 100, 7);
+            }
+            let idx2 = q4_attn_mirror_entry(&mut ms, 1, n_layer, kv_dim);
+            assert_eq!(idx2, idx);
+            assert_eq!(ms[idx2].1.state.cap, 4096, "同じ形なのに cap を捨てた");
+            for l in 0..n_layer {
+                assert_eq!(q4_mirror_have(&ms[idx2].1.state, l, 100, 7), 100);
+            }
+            // 4. 層数が違えば作り直す (古い台帳を引き継がない)
+            let idx3 = q4_attn_mirror_entry(&mut ms, 1, n_layer + 1, kv_dim);
+            assert_eq!(ms.len(), slots, "作り直しでエントリが増えた");
+            assert_eq!(ms[idx3].1.state.cap, 0, "層数が違うのに cap を引き継いだ");
+            assert_eq!(ms[idx3].1.state.len.len(), n_layer + 1);
+            assert!(ms[idx3].1.state.len.iter().all(|&v| v == 0));
+            // 5. kv_dim が違っても作り直す
+            let idx4 = q4_attn_mirror_entry(&mut ms, 1, n_layer + 1, kv_dim + 4);
+            assert_eq!(ms[idx4].1.kv_dim, kv_dim + 4);
+            assert_eq!(ms[idx4].1.state.cap, 0);
+            // 6. 全部捨てる (AttnCache::Drop / LRU と同じ retain) → 0 本
+            ms.retain(|(k, _, _)| *k != 1);
+            assert_eq!(ms.len(), slots - 1, "スロット {slots}: 1 本だけ落ちていない");
+        }
+    }
+
+    /// (以前は lock の前後で 2 回積んでいた = 診断の二重計上)。
+    ///
+    /// カウンタはプロセス共通なので、他のテストの forget (`AttnCache` の Drop) が
+    /// 混ざりうる。100 回呼んで「200 ではなく ~100」を見る形にして混入には幅を
+    /// 持たせる (関門は --test-threads=1 なので実際はちょうど 100)。
+    #[test]
+    fn q4_mirror_forget_counts_once_per_call() {
+        let before = q4_attn_mirror_forgets();
+        for i in 0..100u64 {
+            q4_attn_mirror_forget(0x0965_0000 + i);
+        }
+        let delta = q4_attn_mirror_forgets() - before;
+        assert!(delta >= 100, "100 回呼んで {delta} 回しか数えていない");
+        assert!(delta < 150, "100 回呼んで {delta} 回 = 二重計上 (以前は 200)");
+    }
+
+    /// task 965: 高水位 (ピーク) は単調で、`q4_attn_mirror_stats` が現在値で
+    /// 標本を採る (リーク判定の観測点)。
+    #[test]
+    fn q4_mirror_high_water_is_monotone_and_sampled_by_stats() {
+        let prev = set_q4_attn_mirror_high_water_for_test(0);
+        assert_eq!(q4_attn_mirror_high_water(), 0, "差し替えが効いていない");
+        assert_eq!(set_q4_attn_mirror_high_water_for_test(1024), 0);
+        assert!(
+            q4_attn_mirror_high_water() >= 1024,
+            "設定したピークより小さい: {}",
+            q4_attn_mirror_high_water()
+        );
+        // 小さい値では下がらない (fetch_max)
+        Q4_ATTN_MIRROR_HWM.fetch_max(512, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            q4_attn_mirror_high_water() >= 1024,
+            "ピークが下がった: {}",
+            q4_attn_mirror_high_water()
+        );
+        // stats が取れるときは現在の used 以上になる
+        if let Some((_, used, _)) = q4_attn_mirror_stats() {
+            assert!(
+                q4_attn_mirror_high_water() >= used,
+                "ピーク {} < 現在値 {used}",
+                q4_attn_mirror_high_water()
+            );
+        }
+        set_q4_attn_mirror_high_water_for_test(prev);
     }
 
     /// GPU が要る実機テスト。`cargo test --release --features cuda -p denno-engine
