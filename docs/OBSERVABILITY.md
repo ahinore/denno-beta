@@ -71,6 +71,9 @@ denno の観測面を 1 か所にまとめる。対象は次の 4 つ。
   ラベル値が並ぶ。3 値とも常に出力される。
 - `denno_ttft_seconds` は `usage.input_tokens`、`denno_tpot_seconds` は
   1 トークン以下の生成では観測されない (件数に載らない)。
+- `denno_ratelimit_rejections_total` は POST の推論リクエストだけを数える。
+  `GET` / `HEAD` / `PUT` / `DELETE` / `OPTIONS` はトークンを消費せず 429 にも
+  ならないため、この系列は増えない。
 - `denno_http_requests_total` の `endpoint` は既知ルート名に正規化される。
   未知のパスは `other` に丸める (ラベル基数を増やさない)。
 - `/metrics` のスクレイプ自身も `endpoint="/metrics"` として数えられるが、
@@ -195,6 +198,10 @@ POST /v1/messages rid=req-000000000001
 サーバが生成した値。ログ行とクライアント側の記録を突き合わせる鍵になる。
 すべての応答 (SSE / NDJSON を含む) に `x-request-id` が付く。
 
+ボディ (プロンプト・API キー) と資格情報ヘッダはログに書かない。ボディの JSON
+型違いに対する 400 の応答本文も、受け取った値を `<redacted>` に置き換える
+(値の非漏洩は `docs/SECURITY.md` §5.5)。
+
 ### 2.3 非同期ロギングの性質
 
 - ログ行は容量 4096 の有界キューに入り、専用スレッド 1 本が stdout へ書く。
@@ -269,10 +276,13 @@ $ denno doctor --json --dir /path/to/model-dir
   - `expected_shards`: 分割命名でない単一 GGUF なら `null` (欠け判定をしない)
   - `ok`: 1 本以上あり、欠けも 0 バイトも無い
 - 推奨: 検出結果に応じた `denno serve-flash` のフラグと環境変数。
+- 環境変数: プロセスに効いている `DENNO_*` を key 昇順で列挙する。秘密名の値は
+  `<redacted>` にし、`redacted_keys` に名前を載せる (§3.6)。
 
 ### 3.4 JSON の形
 
-トップレベルは `cpu` / `memory` / `gpu` / `model` / `recommendations`。
+トップレベルは `cpu` / `memory` / `gpu` / `model` / `disk` / `fd_limits` /
+`env` / `recommendations`。
 
 ```json
 {
@@ -284,6 +294,12 @@ $ denno doctor --json --dir /path/to/model-dir
   "model": {"dir": "/path/to/model-dir", "shards": [], "expected_shards": 3,
             "missing_shards": ["00002"], "zero_byte_shards": [],
             "total_bytes": 0, "ok": false},
+  "disk": {"path": ".", "total_bytes": 0, "available_bytes": 0},
+  "fd_limits": {"soft": 1024, "hard": 1048576,
+                "soft_unlimited": false, "hard_unlimited": false},
+  "env": {"entries": [{"key": "DENNO_API_KEY", "value": "<redacted>",
+                       "redacted": true}],
+          "redacted_keys": ["DENNO_API_KEY"]},
   "recommendations": ["..."]
 }
 ```
@@ -306,6 +322,24 @@ $ denno doctor --json --dir /path/to/model-dir > doctor.json || {
 # ノードの能力を記録する (GPU は実行しない)
 $ denno doctor --json | jq '{cpu: .cpu, memory: .memory, gpu: .gpu}'
 ```
+
+### 3.6 秘密の伏せ字
+
+`denno doctor` は効いている `DENNO_*` を列挙するが、秘密名の値は出さない
+(`crates/denno-cli/src/doctor.rs`)。判定は `config::diag::is_secret_name` に
+委譲し、名前だけで決める (値は見ない)。
+
+- `API_KEY` / `SECRET` / `TOKEN` / `PASSWORD` / `AUTH` を含む名前、または
+  `_KEY` / `_KEYS` で終わる名前は伏せる。`-` 区切り (`x-api-key`) も同じ。
+- 例外は `NON_SECRET_VALUE_NAMES` の完全一致だけ (`DENNO_FLASH_MAX_TOKENS`,
+  `DENNO_MAX_TOKENS` は公開してよい数値)。1 文字でも違えば伏せる fail-closed。
+- 伏せた値は `<redacted>` になり、テキストでは `(値は非表示)`、JSON では
+  `redacted: true` と `redacted_keys` に現れる。生値はどちらの形式にも出ない。
+- 設定ファイル (`key = value`) の解析エラーでも、秘密名キーの値は `<redacted>`
+  に置き換える (キー名と行番号は残す)。
+
+回帰テスト: `crates/denno-cli/tests/secret_redaction_1496.rs`,
+`crates/denno-cli/tests/config_doctor_audit_1851.rs`。
 
 ---
 
@@ -449,6 +483,9 @@ $ grep -n 'log_format\|dir: Option<PathBuf>\|json: bool' crates/denno-cli/src/ma
 # doctor の終了コード
 $ denno doctor; echo "exit=$?"
 $ denno doctor --dir /path/to/model-dir; echo "exit=$?"
+
+# doctor の秘密伏せ字 (伏せた key だけを列挙する。値は出さない)
+$ denno doctor --json | jq -r '.env.redacted_keys[]'
 ```
 
 `MISSING` が 1 件も出ないこと。系列名は `metrics.rs` の `metric(` /

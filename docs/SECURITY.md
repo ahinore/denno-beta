@@ -173,9 +173,11 @@ CSP ヘッダは現状**出していない** — view はローカル専用前�
 413 は `{"type":"error","error":{"type":"invalid_request_error", ...}}` で、上限
 バイト数だけを含み、リクエスト内容は含めない (`payload_too_large_response`)。
 
-`denno serve-flash` にはボディ上限が無い。`Content-Length` の値だけを見て
-`vec![0u8; content_length]` を確保する (`serve_flash.rs`)。信頼できない
-ネットワークへ直接公開しないこと。
+`denno serve-flash` のボディ上限は `DENNO_FLASH_MAX_BODY` (既定 64 MiB、
+`crates/denno-cli/src/serve_flash_http.rs`) だけで、CLI フラグは無い。
+`Content-Length` を読み終えた時点で上限超過を 413 にし、`vec![0u8; content_length]`
+の確保は上限内に限る。上限は env でしか変えられないので、信頼できない
+ネットワークへ直接公開しないこと (§8.1)。
 
 ### 4.2 レート制限 (`denno serve`, トークンバケット)
 
@@ -187,12 +189,17 @@ CSP ヘッダは現状**出していない** — view はローカル専用前�
 実装は `crates/denno-server/src/ratelimit.rs`。`RateLimitConfig::from_env` を起動
 時に 1 回だけ読む。
 
-- 対象は推論エンドポイントのみ (`RATE_LIMIT_INFERENCE_PATHS`)。`/health`,
-  `/ready`, `/metrics` は素通し (`RATE_LIMIT_BYPASS_PATHS`)。末尾スラッシュ 1 個
-  の差は同一視する。
-- プリフライト (`OPTIONS`) はトークンを消費しない。
-- 拒否は `429` + `Retry-After` (秒、最小 1) + OpenAI 形式の封筒
-  (`too_many_requests_response`)。拒否数は `/metrics` のカウンタに載る。
+- 消費するのは **POST だけ** (`rate_limit_middleware` がメソッドを先に見る)。
+  推論ルートはすべて POST なので、`GET` / `HEAD` / `PUT` / `DELETE` / `OPTIONS`
+  は 405 等で終わるだけでトークンを消費せず、429 にもならない。プリフライト
+  (`OPTIONS`) も同様。
+- 対象は POST の推論エンドポイントのみ (`RATE_LIMIT_INFERENCE_PATHS`)。
+  `/health`, `/ready`, `/metrics` は素通し (`RATE_LIMIT_BYPASS_PATHS`)。末尾
+  スラッシュ 1 個の差は同一視する。
+- 拒否は `429` + `Retry-After` (秒、最小 1)。封筒はパスに応じたプロトコル別
+  (`protocol_error_response`: Anthropic は `type: error` の外枠、OpenAI は
+  `error` オブジェクト、Ollama は `{"error": "..."}`)。拒否数は `/metrics` の
+  カウンタに載る。
 
 ### 4.3 キュー深度・リクエスト期限・drain
 
@@ -250,8 +257,11 @@ CSP ヘッダは現状**出していない** — view はローカル専用前�
 `denno doctor` はプロセスに効いている `DENNO_*` 環境変数を列挙するが、秘密名の
 値は出さない (`crates/denno-cli/src/doctor.rs`)。
 
-- `is_secret_key` は名前だけで判定する (値は見ない)。`API_KEY` / `SECRET` /
-  `TOKEN` / `PASSWORD` / `AUTH` を含むか、`_KEY` / `_KEYS` で終わる名前を伏せる。
+- `is_secret_key` は名前だけで判定する (値は見ない)。判定は
+  `config::diag::is_secret_name` に委譲し、doctor 側に重複実装を持たない。
+  `-` 区切りの名前 (`x-api-key` 等) は `_` に正規化して同じ規約で伏せる。
+  `API_KEY` / `SECRET` / `TOKEN` / `PASSWORD` / `AUTH` を含むか、`_KEY` /
+  `_KEYS` で終わる名前を伏せる。
 - 例外は `config::diag::NON_SECRET_VALUE_NAMES` の完全一致のみ
   (`DENNO_FLASH_MAX_TOKENS`, `DENNO_MAX_TOKENS` は公開してよい数値)。綴りが 1 文字
   でも違えば伏せる fail-closed。
@@ -259,21 +269,37 @@ CSP ヘッダは現状**出していない** — view はローカル専用前�
   のどちらでも生値は出ない。回帰テスト:
   `crates/denno-cli/tests/secret_redaction_1496.rs`。
 
-### 5.4 `config::diag`
+### 5.4 `config::diag` と設定ファイルのエラー
 
 `crates/denno-cli/src/config.rs` の `diag` モジュールも同じ規約
 (`is_secret_name` / `show_value`)。診断メッセージに載せる値は秘密名なら常に
 `<redacted>`。`NON_SECRET_VALUE_NAMES` の完全一致だけが例外。回帰テスト:
 `crates/denno-cli/tests/config_diag_allowlist_1679.rs`。
 
-### 5.5 エラー応答
+設定ファイル (`key = value`) の解析エラーも同じ規約で、秘密名キーの値は
+`<redacted>` に置き換える (`show_config_value`)。未対応の値・整数として読めない
+値・値の後ろの余分な文字のいずれでも、キー名と行番号は残し、生値は出さない。
+回帰テスト: `crates/denno-cli/tests/config_doctor_audit_1851.rs`。
+
+### 5.5 ボディ JSON のパースエラー
+
+ボディの JSON 型違いは 400 で返すが、`serde_json` のメッセージは受け取った値を
+引用する (`invalid type: string "sk-...", expected i64`)。`json_body_error_message`
+が引用された値だけを `<redacted>` に置き換え、`invalid request body: ...` の形に
+そろえる (`crates/denno-server/src/lib.rs` の `redact_quoted_values`)。エラーの
+種類・行・列は残すが、値は応答本文にも応答ヘッダにも出さない。対象は
+`/v1/messages`, `/v1/messages/count_tokens`, `/v1/chat/completions`,
+`/v1/completions`, `/api/chat`, `/api/generate`, `/api/show`。
+回帰テスト: `crates/denno-server/tests/error_json_redact_2354.rs`。
+
+### 5.6 エラー応答
 
 - 認証失敗は固定文言 `invalid x-api-key` で、送信値もキー本数も出さない。
 - `resolve_api_keys` / `parse_api_keys` は値をログに出さない。起動ログは本数のみ。
 - 回帰テスト: `crates/denno-server/tests/auth_951.rs`
   (`responses_never_leak_a_configured_key`)。
 
-### 5.6 注意
+### 5.7 注意
 
 - キーを環境変数で渡すと `ps` / `/proc/<pid>/environ` / シェル履歴に残り得る。
   `--api-key` もプロセス引数に残る。共有ホストでは設定ファイル + 環境変数注入
@@ -372,18 +398,40 @@ CSP ヘッダは現状出していない。zero-CDN は「外部参照が無い�
 
 ## 8. `denno serve-flash` の差分
 
-serve-flash は `denno-server` のミドルウェアを使わない別実装で、`serve_flash.rs`
-には `check_auth` / CORS 許可一覧 / レート制限 / ボディ上限の実装が無い。
+serve-flash は `denno-server` のミドルウェアを使わない別実装 (`serve_flash.rs` と
+`serve_flash_http.rs`)。`check_auth` / CORS 許可一覧 / レート制限は無い。ボディ
+上限は独自の env だけで、既定値も `denno serve` と違う。
 
 | 機能 | `denno serve` | `denno serve-flash` |
 |---|---|---|
 | API キー認証 | あり (定数時間) | なし |
 | CORS 許可一覧 | あり (既定ループバック) | なし (`Access-Control-Allow-Origin: *` 固定) |
-| ボディ上限 | あり (既定 16 MiB) | なし (`Content-Length` 分を確保) |
+| ボディ上限 | あり (既定 16 MiB、CLI + env) | あり (既定 64 MiB、`DENNO_FLASH_MAX_BODY` のみ) |
 | レート制限 | あり (任意) | なし |
 | 既定待受 | `127.0.0.1:8080` | `127.0.0.1:8098` |
 
 公開するならリバースプロキシ側で認証・ボディ上限・レート制限を必ず掛ける。
+
+### 8.1 HTTP/1.x の framing
+
+要求行・ヘッダ・本文の読み取りは `crates/denno-cli/src/serve_flash_http.rs` が
+担当し、曖昧な framing は fail-closed で 4xx にする (front proxy との解釈差を
+smuggling に使わせない)。
+
+- 版は `HTTP/1.0` と `HTTP/1.1` だけ。それ以外 (HTTP/2 preface を含む) は 400。
+  `HTTP/1.1` は空でない `Host` が必須。
+- 行末は CRLF のみ。bare LF と行内の CR は 400。
+- `Content-Length` は ASCII 数字のみ (`+3` / `-1` / `3, 3` / `0x10` は 400)。
+  重複は同じ値だけ許し、食い違えば 400。
+- `Transfer-Encoding` と `Content-Length` の併用は 400。`identity` 以外の
+  transfer coding (chunked を含む) は未対応で 400。
+- 上限は `DENNO_FLASH_MAX_LINE` (既定 8 KiB) / `DENNO_FLASH_MAX_HEADERS`
+  (既定 100) / `DENNO_FLASH_MAX_BODY` (既定 64 MiB)。行長・本数超過は 431、
+  本文長超過は割り当て前に 413。
+- 0 バイト接続は正常終了、改行前・本文不足の部分 EOF は 400、読み取り待ちの
+  失敗は 408。どの壊れ方でも panic せず、応答に内部パスを出さない。
+
+回帰テスト: `crates/denno-cli/tests/serve_flash_http_audit_2101.rs`。
 
 ---
 
@@ -404,7 +452,7 @@ serve-flash は `denno-server` のミドルウェアを使わない別実装で�
    絞る (§7)。
 5. `DENNO_TELEMETRY` は必要なときだけ有効にする (`/v1/telemetry/ws` は認証なし)。
 6. API キーは環境変数 / 設定ファイル経由で渡し、シェル履歴やドキュメントに
-   残さない (§5.6)。
+   残さない (§5.7)。
 7. `/metrics` の公開範囲を確認する (モデル名・トラフィック量が見える)。
 8. `DENNO_KV_SNAPSHOT_DIR` に信頼できないファイルを置かない (§6.2)。
 
@@ -422,7 +470,12 @@ grep -n "fn header_hygiene\|fn sanitize_request_id_bytes\|fn body_limit_middlewa
 grep -n "SENSITIVE_QUERY_NAMES\|fn redact_path_and_query\|fn access_log_line" \
   crates/denno-server/src/logging.rs
 grep -n "fn is_secret_key\|pub const REDACTED" crates/denno-cli/src/doctor.rs
-grep -n "fn is_secret_name\|NON_SECRET_VALUE_NAMES" crates/denno-cli/src/config.rs
+grep -n "fn is_secret_name\|NON_SECRET_VALUE_NAMES\|fn show_config_value" \
+  crates/denno-cli/src/config.rs
+grep -n "fn json_body_error_message\|fn redact_quoted_values" \
+  crates/denno-server/src/lib.rs
+grep -n "fn parse_request_line\|fn read_line_limited\|DEFAULT_MAX_BODY" \
+  crates/denno-cli/src/serve_flash_http.rs
 grep -n "fn parse_fields\|fn tensor_abs_range\|fn validate_layout" \
   crates/denno-engine/src/gguf.rs
 grep -n "pub const MAGIC\|fn decode\|fn load\b" crates/denno-engine/src/kv_snapshot.rs
@@ -454,8 +507,11 @@ CARGO_TARGET_DIR=/work/target-dev5 cargo test --release -p denno-server \
 - 認証: `auth_951`, `auth_edge_1159`, `anthropic_headers_1709`
 - CORS: `cors_916`, `cors_edge_1094`
 - ボディ上限: `body_limit_946`, `body_limit_edge_1154`
-- レート制限: `ratelimit_931`, `ratelimit_edge_1139`
+- レート制限: `ratelimit_931`, `ratelimit_edge_1139`,
+  `ratelimit_burst_audit_1826`
 - ヘッダ衛生: `header_hygiene_1036`, `compat_501_edge_1389`
 - 秘密非漏洩: `startup_summary_971`, `secret_redaction_1496`,
-  `config_diag_allowlist_1679`
+  `config_diag_allowlist_1679`, `config_doctor_audit_1851`,
+  `error_json_redact_2354`
+- serve-flash framing: `serve_flash_http_audit_2101`
 - view アセット: `assets_audit_1309`, `csp_routes_edge_1724`
