@@ -1829,6 +1829,15 @@ pub fn scan_chunked_core(
     debug_assert_eq!(st.conv.len(), cd * cs);
     debug_assert_eq!(st.ssm.len(), nv * dk * dv);
     debug_assert!(n_chunks >= 1 && chunk_len >= 1);
+    // 入力被覆の要求: n_chunks * chunk_len >= n。不足すると末尾トークンが
+    // 未処理のまま零で返り、黙って誤った出力になる ([`chunk_plan`] は常に
+    // 満たす)。過大な chunk 数は末尾の空 chunk を読み飛ばして安全に無視する。
+    assert!(
+        n_chunks
+            .checked_mul(chunk_len)
+            .map_or(false, |cov| cov >= n),
+        "scan_chunked_core: n_chunks*chunk_len < n (n={n}, n_chunks={n_chunks}, chunk_len={chunk_len})"
+    );
 
     // ---- フロントエンド先出し (pass 1 / pass 3 で共有) ----------------------
     let conv_in = st.conv.clone();
@@ -1843,6 +1852,10 @@ pub fn scan_chunked_core(
     for ci in 0..n_chunks {
         let t0 = ci * chunk_len;
         let t1 = n.min(t0 + chunk_len);
+        // 被覆より後ろの空 chunk (過大な n_chunks) は読まない。
+        if t0 >= t1 {
+            continue;
+        }
         for h in 0..nv {
             // タイル repeat 規約 (forward_token_core と同一・llama.cpp ggml_repeat 相当)
             let kh = h % p.n_k_heads;
@@ -1886,6 +1899,10 @@ pub fn scan_chunked_core(
     let mut sinit = vec![0.0f32; n_chunks * nv * dk * dv];
     let mut running = st.ssm.clone(); // S_in
     for ci in 0..n_chunks {
+        // 被覆より後ろの空 chunk (過大な n_chunks) は状態を進めない。
+        if ci * chunk_len >= n {
+            break;
+        }
         sinit[ci * nv * dk * dv..(ci + 1) * nv * dk * dv].copy_from_slice(&running);
         // running ← M[ci]·running + W[ci]  (j 昇順の内積 — カーネルと同一順序)
         let mut next = vec![0.0f32; nv * dk * dv];
@@ -1910,6 +1927,10 @@ pub fn scan_chunked_core(
     for ci in 0..n_chunks {
         let t0 = ci * chunk_len;
         let t1 = n.min(t0 + chunk_len);
+        // 被覆より後ろの空 chunk (過大な n_chunks) は conv/SSM を触らない。
+        if t0 >= t1 {
+            break;
+        }
         // conv ウィンドウを chunk 開始時点まで巻き戻す (以後は通常どおりロール)。
         // 値は連続 AR のロール結果と一致するため演算は bit 一致する。
         for ch in 0..cd {
