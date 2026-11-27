@@ -12,7 +12,7 @@
 //! P13 の位置づけ: パイプライン全体 (denno 捕捉 → WS → 中継 → ブラウザ) の
 //! 疎通確認が目的。WASM ビューアは P14。
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Html;
 use axum::routing::get;
 use axum::Router;
@@ -132,9 +132,12 @@ static REPLAY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static CAPTURE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 async fn replay_bin() -> axum::response::Response {
+    // 404 も text/plain + no-store で返す (ブラウザ側は本文をそのまま案内に使う)。
     let not_conf = || {
         axum::response::Response::builder()
             .status(404)
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("cache-control", "no-store")
             .body(axum::body::Body::from(
                 "replay record not configured (set VIEW_REPLAY)",
             ))
@@ -150,6 +153,8 @@ async fn replay_bin() -> axum::response::Response {
             .unwrap(),
         Err(e) => axum::response::Response::builder()
             .status(404)
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("cache-control", "no-store")
             .body(axum::body::Body::from(format!("replay record read failed: {e}")))
             .unwrap(),
     }
@@ -198,6 +203,8 @@ async fn tokenizer_json() -> axum::response::Response {
             .unwrap(),
         None => axum::response::Response::builder()
             .status(404)
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("cache-control", "no-store")
             .body(axum::body::Body::from(
                 "tokenizer not configured (set VIEW_TOKENIZER)",
             ))
@@ -350,6 +357,41 @@ fn api_url(base: &str, path: &str, query: Option<&str>) -> String {
     }
 }
 
+/// `%xx` の並びが壊れていないか。ブラウザ (や素の HTTP クライアント) は
+/// `?x=%zz` のような不正なパーセント列をそのまま送ってくる。上流 URL に
+/// 載せると reqwest が組み立てに失敗し、502「upstream unreachable」という
+/// 誤った原因で内部 URL まで本文に漏れるので、手前で 400 にする。
+fn valid_percent_encoding(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len()
+                || !b[i + 1].is_ascii_hexdigit()
+                || !b[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// 400 の JSON (上流 URL などの内部情報を含めない)。
+fn bad_request(message: &str) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(400)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(format!(
+            "{{\"error\":{{\"message\":\"{message}\",\"type\":\"invalid_request_error\"}}}}"
+        )))
+        .unwrap()
+}
+
 /// ANY /api/* — 上流 (8098) の REST API をそのまま中継する。
 /// `/api/v1/model/shape` → `{api}/v1/model/shape`。GET / POST / DELETE の
 /// ステータスと本文を素通しする (ビューワは 404 を見てモックに落ちる)。
@@ -361,6 +403,10 @@ async fn api_proxy(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     let path = uri.path().strip_prefix("/api").unwrap_or(uri.path());
+    // 壊れたパーセント列は上流へ流す前に 400 (内部 URL を本文に漏らさない)。
+    if !valid_percent_encoding(path) || !valid_percent_encoding(uri.query().unwrap_or("")) {
+        return bad_request("invalid request target");
+    }
     let url = api_url(&app.api, path, uri.query());
     let rmethod = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
@@ -762,8 +808,23 @@ async fn view_socket(mut socket: WebSocket, app: AppState) {
             }
             m = socket.recv() => {
                 match m {
-                    Some(Ok(_)) => {} // クライアント→サーバーのコマンドは P18 (L2 focus) で使用
-                    _ => break,
+                    // クライアント→サーバーのコマンドは P18 (L2 focus) で使用。
+                    // 不正なテキスト / バイナリもここでは捨てる (接続は保つ)。
+                    Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                    // プロトコル違反 (不正な UTF-8、未知の opcode、マスク無し等)。
+                    // tungstenite は接続を失敗状態にするので、閉じる前に Close
+                    // フレーム (1002) を送る。送れなければ黙って切る (ブラウザは
+                    // 1006 になるが、他クライアントとサーバーには影響しない)。
+                    Some(Err(_)) => {
+                        let close = Message::Close(Some(CloseFrame {
+                            code: 1002,
+                            reason: "protocol error".into(),
+                        }));
+                        let _ = socket.send(close).await;
+                        break;
+                    }
+                    None => break,
                 }
             }
         }
@@ -836,6 +897,26 @@ mod tests {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body))
             .unwrap()
+    }
+
+    /// task 1711: 壊れたパーセント列だけを弾く (正しい %xx と素の文字は通す)。
+    /// この関数が false を返すことが /api/* の 400 分岐の発火条件。
+    #[test]
+    fn valid_percent_encoding_rejects_broken_escapes_only() {
+        use super::valid_percent_encoding;
+        for ok in [
+            "",
+            "a=1&b=2",
+            "q=%E0%A4%AA",
+            "%00%ff",
+            "path/with/日本語",
+            "x=100%25",
+        ] {
+            assert!(valid_percent_encoding(ok), "{ok:?} は通すべき");
+        }
+        for bad in ["x=%zz", "x=%", "x=%2", "%g0", "a=%41&b=%4", "q=%E0%A4%A"] {
+            assert!(!valid_percent_encoding(bad), "{bad:?} は弾くべき");
+        }
     }
 
     #[test]
