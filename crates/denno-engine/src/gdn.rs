@@ -1207,13 +1207,24 @@ fn conv_silu_all(
     if nt == 0 || cd == 0 {
         return;
     }
+    // d_conv = 1 は履歴無し (tap は現トークンだけ)。リングの modulo を避ける。
+    if cs == 0 {
+        for t in 0..nt {
+            for c in 0..cd {
+                cv[t * cd + c] = silu(w[c * dc] * qkv[t * cd + c]);
+            }
+        }
+        return;
+    }
     let one_block = |t0: usize, out: &mut [f32]| {
         let ntb = out.len() / cd;
-        // ブロック先頭の直前 3 行 (負の時刻は conv 初期状態) を 1 本に詰める
-        let mut pre = vec![0.0f32; cs * cd];
+        // ブロック先頭の直前 cs 行 (負の時刻は conv 初期状態) を 1 本に詰める。
+        // 履歴はリングとして持ち、tap j (j = 0..cs-1) の行は
+        // `(tt + j) % cs` — tt トークン目では t0+tt-cs+j の入力が入る。
+        let mut hist = vec![0.0f32; cs * cd];
         for i in 0..cs {
             let tau = t0 as isize - cs as isize + i as isize;
-            let dst = &mut pre[i * cd..(i + 1) * cd];
+            let dst = &mut hist[i * cd..(i + 1) * cd];
             if tau >= 0 {
                 dst.copy_from_slice(&qkv[tau as usize * cd..(tau as usize + 1) * cd]);
             } else {
@@ -1223,25 +1234,26 @@ fn conv_silu_all(
                 }
             }
         }
-        let mut r0 = &pre[0..cd];
-        let mut r1 = &pre[cd..2 * cd];
-        let mut r2 = &pre[2 * cd..3 * cd];
+        let mut offs = vec![0usize; cs];
         for tt in 0..ntb {
             let t = t0 + tt;
-            let r3 = &qkv[t * cd..(t + 1) * cd];
+            let cur = &qkv[t * cd..(t + 1) * cd];
+            for (j, off) in offs.iter_mut().enumerate() {
+                *off = ((tt + j) % cs) * cd;
+            }
             let o = &mut out[tt * cd..(tt + 1) * cd];
             for c in 0..cd {
                 let wr = &w[c * dc..c * dc + dc];
                 let mut acc = 0.0f32;
-                acc += wr[0] * r0[c];
-                acc += wr[1] * r1[c];
-                acc += wr[2] * r2[c];
-                acc += wr[3] * r3[c];
+                for (j, off) in offs.iter().enumerate() {
+                    acc += wr[j] * hist[off + c];
+                }
+                acc += wr[cs] * cur[c];
                 o[c] = silu(acc);
             }
-            r0 = r1;
-            r1 = r2;
-            r2 = r3;
+            // 最も古い行 (tt 番目) を今トークンで置き換える
+            let slot = (tt % cs) * cd;
+            hist[slot..slot + cd].copy_from_slice(cur);
         }
     };
     #[cfg(feature = "par")]
@@ -1646,6 +1658,10 @@ fn gdump(stage: &str, v: &[f32]) {
 /// n <= min_tokens なら 1 chunk (逐次相当)。そうでなければ
 /// n_chunks = min(max_chunks, ceil(n / chunk_tokens))・
 /// chunk_len = ceil(n / n_chunks) (最終 chunk に端数が集中・全 chunk 非空)。
+/// 丸め上げで末尾が空になる場合は n_chunks を ceil(n / chunk_len) まで詰める
+/// (例: n=100, chunk_tokens=3, max_chunks=16 → ceil(100/16)=7 で 16*7=112 の
+///  末尾 1 chunk が空になるため 15 chunk に落とす)。空 chunk を渡すと
+/// [`scan_chunked_core`] が入力範囲外を読むため、ここで作らない。
 pub fn chunk_plan(
     n: usize,
     min_tokens: usize,
@@ -1661,6 +1677,7 @@ pub fn chunk_plan(
     }
     let nc = ((n + chunk_tokens - 1) / chunk_tokens).min(max_chunks).max(1);
     let c = (n + nc - 1) / nc;
+    let nc = (n + c - 1) / c;
     (nc, c)
 }
 
