@@ -246,13 +246,16 @@ pub fn table_lines(
     out
 }
 
-/// 表を 1 回出す (`DENNO_Q4_PROFILE` が無ければ何もしない)。
-pub fn print_table(reason: &str, dev: Option<(usize, usize)>) {
-    if !audit_on() {
-        return;
-    }
-    let rows = ledger_rows();
-    for line in table_lines(reason, dev, &rows) {
+/// 1 表ぶんの行を出す (`DENNO_Q4_PROFILE` が無ければ何もしない)。
+///
+/// task 2222: リクエスト終端の表 (現在値) と prefill のピーク表 (控えた内訳) が
+/// 同じ整形を通るように切り出した。呼び出し側は**出す行**を選ぶ。
+fn print_rows(
+    reason: &str,
+    dev: Option<(usize, usize)>,
+    rows: &[(&'static str, usize, usize)],
+) {
+    for line in table_lines(reason, dev, rows) {
         tracing::info!("{line}");
     }
     let (n, bytes) = module_stats();
@@ -260,6 +263,15 @@ pub fn print_table(reason: &str, dev: Option<(usize, usize)>) {
         "[mem-audit]   modules {n} 本 (PTX {} MiB。JIT 後のコード量は未計測)",
         mib(bytes)
     );
+}
+
+/// 表を 1 回出す (`DENNO_Q4_PROFILE` が無ければ何もしない)。
+pub fn print_table(reason: &str, dev: Option<(usize, usize)>) {
+    if !audit_on() {
+        return;
+    }
+    let rows = ledger_rows();
+    print_rows(reason, dev, &rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -387,12 +399,33 @@ fn peak_test_live() -> Option<usize> {
     PEAK.lock().ok()?.as_ref().map(|p| p.live)
 }
 
+/// task 2222: ピークの 1 枚に控えたタグ別内訳 (テスト用)。
+#[cfg(test)]
+fn peak_test_rows() -> Option<Vec<(&'static str, usize, usize)>> {
+    PEAK.lock().ok()?.as_ref().map(|p| p.rows.clone())
+}
+
 impl Drop for PeakWindow {
     fn drop(&mut self) {
         if self.open {
             peak_end();
         }
     }
+}
+
+/// ピークの 1 枚を表にする (task 2222: 控えた**内訳**を出す)。
+///
+/// 以前は `print_table` を呼んでいたため、表のタグ別内訳が「窓を閉じた瞬間の
+/// 現在値」になっていた (控えた `rows` は未使用)。ピークの意味を保つため、
+/// ここでは `p.rows` を整形する。
+fn peak_lines(p: &PeakSnap) -> Vec<String> {
+    let dev = if p.total_mb > 0 {
+        Some((p.free_mb, p.total_mb))
+    } else {
+        None
+    };
+    let reason = format!("{} のピーク (台帳 {} MiB)", p.label, mib(p.live));
+    table_lines(&reason, dev, &p.rows)
 }
 
 /// 窓を閉じて、ピークの 1 枚を出す (`peak_window` の guard が呼ぶ)。
@@ -408,17 +441,14 @@ pub fn peak_end() {
     if p.live == 0 {
         return;
     }
-    let dev = if p.total_mb > 0 {
-        Some((p.free_mb, p.total_mb))
-    } else {
-        None
-    };
-    let reason = format!(
-        "{} のピーク (台帳 {} MiB)",
-        p.label,
-        mib(p.live)
+    for line in peak_lines(&p) {
+        tracing::info!("{line}");
+    }
+    let (n, bytes) = module_stats();
+    tracing::info!(
+        "[mem-audit]   modules {n} 本 (PTX {} MiB。JIT 後のコード量は未計測)",
+        mib(bytes)
     );
-    print_table(&reason, dev);
     // task 248: ピーク時の作業域の内訳。arena は「確保」と「実際の使用」の差が
     // 大きいほど expert に回せる VRAM がある (このモデルでは arena は未使用)。
     // ステージングは台帳の `pf staging` 行に出る。
@@ -910,5 +940,49 @@ mod tests {
         assert_eq!(mib(1), 1);
         assert_eq!(mib(1 << 20), 1);
         assert_eq!(mib((1 << 20) + 1), 2);
+    }
+
+    /// task 2222: ピークの 1 枚は**その瞬間のタグ別内訳**を保つ。
+    ///
+    /// 窓を閉じたときの現在値 (`ledger_rows`) とは別物であること、内訳の合計が
+    /// 控えた合計 (`live`) に一致することを縛る。表の整形 (`peak_lines`) が
+    /// `p.rows` を使うので、閉じた瞬間に解放済みのタグも表に残る。
+    #[test]
+    fn peak_snapshot_keeps_the_breakdown_of_the_peak() {
+        let _g = fresh();
+        set_force(Some(true));
+        let w = peak_window("t");
+        note_alloc(TAG_WEIGHTS, 100 << 20);
+        note_alloc(TAG_ARENA, 200 << 20);
+        // ピークを取った後に解放する (現在値は 100 MiB になる)。
+        note_free(TAG_ARENA, 200 << 20);
+        assert_eq!(live_bytes(), 100 << 20, "現在値は 100 MiB");
+
+        let rows = peak_test_rows().expect("ピークが無い");
+        let sum: usize = rows.iter().map(|(_, _, b)| *b).sum();
+        assert_eq!(sum, 300 << 20, "控えた内訳の合計がピークの合計と違う");
+        assert_eq!(peak_test_live(), Some(300 << 20));
+        assert!(
+            rows.iter()
+                .any(|(t, _, b)| *t == TAG_ARENA && *b == 200 << 20),
+            "解放済みのタグがピークの内訳から消えた: {rows:?}"
+        );
+
+        // 表の整形は控えた内訳を使う (現在値 100 ではなく 300 が出る)。
+        let snap = PEAK.lock().ok().and_then(|g| g.clone());
+        let snap = snap.expect("ピークが無い");
+        let lines = peak_lines(&snap);
+        assert!(lines[0].contains("300 MiB"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains(TAG_ARENA)),
+            "arena 行が表に無い: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains(TAG_WEIGHTS)),
+            "weights 行が表に無い: {lines:?}"
+        );
+        drop(w);
+        assert_eq!(peak_test_live(), None, "窓を閉じたら控えは消える");
+        set_force(None);
     }
 }
