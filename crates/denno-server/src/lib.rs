@@ -2990,6 +2990,38 @@ pub(crate) fn to_event(v: &serde_json::Value) -> Event {
 /// broadcast で配信する (クライアントが追いつかない場合は Lagged → Gap フレーム)。
 static TEL_BCAST: OnceLock<tokio::sync::broadcast::Sender<Frame>> = OnceLock::new();
 
+/// task 1761: WS 購読者数。`denno_telemetry::clients()` は task 155 の規約で
+/// 「serve 側が接続/切断のたびに更新する」と決まっているが、この crate の
+/// `/v1/telemetry/ws` は一度も更新していなかった (購読者が 0 人でも
+/// `has_clients()` が lazy 判定に効かない)。接続で +1、切断で -1 する。
+static TEL_SUBSCRIBERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 購読者の増減を RAII で閉じる (WS タスクは break / return / panic で
+/// 複数の出口を持つため Drop で 1 回だけ戻す)。
+struct TelemetrySubscriberGuard;
+
+impl TelemetrySubscriberGuard {
+    fn enter() -> Self {
+        let n = TEL_SUBSCRIBERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        telem::set_clients(n);
+        Self
+    }
+}
+
+impl Drop for TelemetrySubscriberGuard {
+    fn drop(&mut self) {
+        let prev = TEL_SUBSCRIBERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        telem::set_clients(prev.saturating_sub(1));
+    }
+}
+
+/// テスト専用: relay スレッドを起動する (本番は `run()` が telemetry 有効時だけ
+/// 呼ぶ)。WS ブリッジの購読者会計を、ハブ消費者を立てた状態で検査するため。
+#[doc(hidden)]
+pub fn start_telemetry_relay_for_tests() {
+    start_telemetry_relay();
+}
+
 /// ハブの単一消費者スレッドを起動する (telemetry 有効時のみ run() から呼ぶ)。
 fn start_telemetry_relay() {
     let (tx, _) = tokio::sync::broadcast::channel::<Frame>(256);
@@ -3036,6 +3068,8 @@ async fn telemetry_ws(
 }
 
 async fn telemetry_socket(mut socket: WebSocket, state: Arc<AppState>) {
+    // task 1761: 購読者数を接続中だけ +1 する (関数のどの出口でも Drop で戻る)。
+    let _sub = TelemetrySubscriberGuard::enter();
     // 最初に ServerInfo (モデル/モデルID/量子化/スロット数/コンテキスト長/層数)
     // P57: エンジンロックを取らない (生成中でもハンドシェイクが通る)。値は
     // 起動時のキャッシュ (`EngineInfo`) — モデルは実行中に変わらない。
