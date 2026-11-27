@@ -67,7 +67,11 @@ impl ToolMask {
         if names.is_empty() {
             return None;
         }
-        Some(Self { names, state: MaskState::Watch { k: 0 }, cache: None })
+        Some(Self {
+            names,
+            state: MaskState::Watch { k: 0 },
+            cache: None,
+        })
     }
 
     /// 拘束が充足済み (block 完了) か。
@@ -91,10 +95,16 @@ impl ToolMask {
             self.cache = Some((self.state.clone(), allowed));
         }
         let (_, allowed) = self.cache.as_ref().unwrap();
-        if allowed.is_empty() {
-            // 許容トークンが 1 つも無い (語彙が足りない等)。マスクすると
-            // 全確率 0 で壊れるため緩めて続行する (拘束は実質解除・警告のみ)。
-            tracing::warn!("tool mask: no allowed token for state {:?}, relaxing", self.state);
+        // 許容集合が空のとき、または許容 id が全て logits 長の外にあるときは
+        // マスクすると全確率 0 (-inf のみ) で壊れる。logits 長は通常
+        // vocab_size と一致するため後者は異常系だが、状態機械と logits の
+        // 不整合で NaN を出さないよう同じく緩めて続行する。
+        // `allowed` は昇順なので先頭だけ見れば「全て範囲外」を判定できる。
+        if allowed.is_empty() || allowed[0] as usize >= logits.len() {
+            tracing::warn!(
+                "tool mask: no allowed token for state {:?}, relaxing",
+                self.state
+            );
             return;
         }
         // 許容集合 (昇順) 以外を -inf へ。O(V + A)・アロケーション無し。
@@ -119,9 +129,14 @@ impl ToolMask {
             if !self.satisfied() && eos_ids.contains(&id) {
                 continue;
             }
-            let Some(piece) = tok.piece_bytes(id) else { continue };
+            let Some(piece) = tok.piece_bytes(id) else {
+                continue;
+            };
             let mut probe = self.state.clone();
-            if piece.iter().all(|&b| feed_byte(&mut probe, &self.names, b).is_ok()) {
+            if piece
+                .iter()
+                .all(|&b| feed_byte(&mut probe, &self.names, b).is_ok())
+            {
                 out.push(id);
             }
         }
@@ -311,7 +326,12 @@ mod tests {
         assert!(a.contains(&"run_tool".to_string()));
         assert!(!a.contains(&">".to_string()), "空名前での > は不可");
         feed_id(&mut m, &tok, "get_weather");
-        assert_eq!(m.state, MaskState::Name { chosen: b"get_weather".to_vec() });
+        assert_eq!(
+            m.state,
+            MaskState::Name {
+                chosen: b"get_weather".to_vec()
+            }
+        );
         // 名前確定後は > のみ
         let a = allowed(&mut m, &tok);
         assert_eq!(a, vec![">".to_string()]);
@@ -328,7 +348,10 @@ mod tests {
         }
         let a = allowed(&mut m, &tok);
         assert!(a.contains(&"get_weather".to_string()));
-        assert!(!a.contains(&"run_tool".to_string()), "Named は指定外ツール名を禁止");
+        assert!(
+            !a.contains(&"run_tool".to_string()),
+            "Named は指定外ツール名を禁止"
+        );
     }
 
     #[test]
@@ -421,16 +444,52 @@ mod tests {
         for &b in "天".as_bytes() {
             feed_byte(&mut state, &names, b).unwrap();
         }
-        assert_eq!(state, MaskState::Name { chosen: "天".as_bytes().to_vec() });
+        assert_eq!(
+            state,
+            MaskState::Name {
+                chosen: "天".as_bytes().to_vec()
+            }
+        );
         for &b in "気".as_bytes() {
             feed_byte(&mut state, &names, b).unwrap();
         }
-        assert_eq!(state, MaskState::Name { chosen: "天気".as_bytes().to_vec() });
+        assert_eq!(
+            state,
+            MaskState::Name {
+                chosen: "天気".as_bytes().to_vec()
+            }
+        );
         feed_byte(&mut state, &names, b'>').unwrap();
         assert_eq!(state, MaskState::Body { k: 0 });
         // 異なる文字で始まるバイトは弾かれる
         let mut state = MaskState::Name { chosen: Vec::new() };
         assert!(feed_byte(&mut state, &names, b'a').is_err());
+    }
+
+    #[test]
+    fn all_allowed_ids_beyond_logits_len_relaxes_without_inf() {
+        // logits 長が語彙より短く、許容 id が全て範囲外のときは全 -inf に
+        // せず緩める (NaN 防止)。状態機械側の許容集合は非空のまま。
+        let tok = tok_with(&vocab());
+        let mut m = mask(&["get_weather", "run_tool"]);
+        for s in ["<tool_call>", "Ċ", "<function="] {
+            feed_id(&mut m, &tok, s);
+        }
+        assert_eq!(m.state, MaskState::Name { chosen: Vec::new() });
+        // 許容は get_weather(24) / run_tool(25) のみ = 全て 19 の外。
+        let mut short = vec![0.0f32; 19];
+        m.apply(&mut short, &tok, &[12]);
+        assert!(
+            short.iter().all(|l| l.is_finite()),
+            "全 -inf になった: {short:?}"
+        );
+        // logits 長が語彙以上なら通常どおり許容外を -inf にする。
+        let mut full = vec![0.0f32; 33];
+        m.apply(&mut full, &tok, &[12]);
+        for (id, l) in full.iter().enumerate() {
+            let want = id == 24 || id == 25;
+            assert_eq!(l.is_finite(), want, "id {id}: {l}");
+        }
     }
 
     #[test]
