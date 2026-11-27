@@ -311,6 +311,35 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 全応答に付ける CSP (task 2111)。同梱アセット (`'self'`) だけを許可し、
+/// 外部ホスト・ワイルドカード・eval を使わない。各ページはインラインの
+/// `<script>` / `style` を持つので、その 2 種類だけ `'unsafe-inline'` を許す。
+/// fetch / WebSocket は default-src 'self' (同一ホスト・同一ポート) で賄う。
+/// 注: 既存の 405 検査が「ヘッダ値にメソッド名 (CONNECT) が反射していないか」を
+/// 部分一致で見るため、connect-src は明示しない (default-src で足りる)。
+const CSP_POLICY: &str = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; \
+     object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: blob:; font-src 'self'; form-action 'self'";
+
+/// 全応答 (200 / 404 / 405 / 400 / 502 を含む) に共通のセキュリティヘッダを足す。
+/// Router の外側に掛けるので、axum が自前で作る 404 / 405 にも付く。
+async fn security_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        "content-security-policy",
+        axum::http::HeaderValue::from_static(CSP_POLICY),
+    );
+    headers.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    res
+}
+
 /// ルート一式。テストからも組めるように main の外に出す
 /// (Router を作るのに AppState=上流接続は要らない)。
 fn build_router(app: AppState) -> Router {
@@ -339,6 +368,9 @@ fn build_router(app: AppState) -> Router {
         .route("/reconnect.mjs", get(reconnect_mjs))
         .route("/v1/limits", get(limits_proxy))
         .route("/api/*path", axum::routing::any(api_proxy))
+        // task 2111: 全応答 (HTML / JS / 404 / 405 / 502 を含む) に CSP と
+        // nosniff を一律で付ける。
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(app)
 }
 
@@ -422,12 +454,16 @@ async fn api_proxy(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
+            // task 2111: reqwest の Display は宛先 URL (内部ホスト名:ポート) を
+            // 含む。ログにだけ残し、クライアントへは宛先を出さない。
+            tracing::warn!("api proxy upstream request failed: {e}");
             return axum::response::Response::builder()
                 .status(502)
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(format!(
-                    "{{\"error\":{{\"message\":\"upstream unreachable: {e}\",\"type\":\"api_error\"}}}}"
-                )))
+                .header("cache-control", "no-store")
+                .body(axum::body::Body::from(
+                    "{\"error\":{\"message\":\"upstream unreachable\",\"type\":\"api_error\"}}",
+                ))
                 .unwrap();
         }
     };
@@ -567,11 +603,14 @@ async fn chat_proxy(
     {
         Ok(r) => r,
         Err(e) => {
+            // task 2111: 宛先 URL はログだけに残し、502 本文には出さない。
+            tracing::warn!("chat proxy upstream request failed: {e}");
             return axum::response::Response::builder()
                 .status(502)
                 .header("content-type", "application/json")
+                .header("cache-control", "no-store")
                 .body(axum::body::Body::from(
-                    format!("{{\"error\":{{\"message\":\"upstream unreachable: {e}\",\"type\":\"api_error\"}}}}"),
+                    "{\"error\":{\"message\":\"upstream unreachable\",\"type\":\"api_error\"}}",
                 ))
                 .unwrap();
         }
@@ -589,9 +628,13 @@ async fn chat_proxy(
     // 途中で切れたときに備えて、ストリームのエラーは 1 フレームのイベントにして流す。
     let stream = futures_util::StreamExt::map(resp.bytes_stream(), |chunk| match chunk {
         Ok(b) => Ok::<_, std::io::Error>(b),
-        Err(e) => Ok(axum::body::Bytes::from(format!(
-            "\nevent: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"upstream read error: {e}\"}}}}\n\n"
-        ))),
+        Err(e) => {
+            // task 2111: 転送エラーの詳細 (宛先を含み得る) はログだけに残す。
+            tracing::warn!("chat proxy upstream stream error: {e}");
+            Ok(axum::body::Bytes::from(
+                "\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream read error\"}}\n\n",
+            ))
+        }
     });
     axum::response::Response::builder()
         .status(status)
