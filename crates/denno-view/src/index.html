@@ -192,6 +192,9 @@
   #zoomsrc .name { color: #e6edf3; }
   .node.focus { border-color: var(--acc); transform: scale(1.03); z-index: 3; }
   .node { transition: box-shadow .2s, border-color .2s, background .2s, transform .15s; }
+  #err { display:none; position:fixed; left:14px; bottom:12px; right:14px; max-height:38%;
+         overflow:auto; white-space:pre-wrap; color:#ff5c7a; background:rgba(20,0,8,.86);
+         border:1px solid #ff2b55; border-radius:4px; padding:8px 10px; font-size:11px; z-index:60; }
 </style>
 </head>
 <body>
@@ -1531,6 +1534,22 @@ for (const [id, kind] of [["export-json", "json"], ["export-csv", "csv"]]) {
   const b = el(id);
   if (b) b.addEventListener("click", () => exportMetrics(kind));
 }
+</script>
+<!-- task 2251: エラー境界。スクリプト読み込み失敗・実行時例外・未処理の
+     Promise 拒否を画面下部に出す (index3d.html と同じ振る舞い)。 -->
+<div id="err"></div>
+<script>
+(function () {
+  var box = document.getElementById('err'), shown = 0;
+  function show(m) { shown++; box.style.display = 'block';
+    box.textContent += (shown === 1 ? '' : '\n') + String(m).slice(0, 600); }
+  window.addEventListener('error', function (e) {
+    if (e.target && e.target.tagName === 'SCRIPT') show('script load failed: ' + (e.target.src || ''));
+    else show((e.message || 'error') + (e.filename ? ' @ ' + e.filename.split('/').pop() + ':' + e.lineno : ''));
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    show('promise rejected: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)); });
+})();
 </script>
 </body>
 </html>
