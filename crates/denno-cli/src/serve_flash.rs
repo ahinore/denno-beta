@@ -2020,7 +2020,9 @@ impl Flash {
                 spec_steps += 1;
                 spec_confirmed += outcome.confirmed.len();
                 spec_accepted += outcome.n_accepted;
-                spec_offered += draft.len();
+                // task 1637: 分母は spec_verify が実際に照合した本数
+                // (`max_ctx` で切り詰めた後)。draft.len() を使うと accept が過小。
+                spec_offered += outcome.n_offered;
                 let pos0 = dec.tokens().len() - outcome.confirmed.len();
                 // max_tokens に収まるぶんだけ出す (はみ出した確定トークンはモデルの
                 // 状態には残るが本文には出さない = max_tokens を厳守する)。
