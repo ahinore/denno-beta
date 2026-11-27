@@ -268,6 +268,13 @@ impl Rule {
         if st == 0 || !self.covers(layer) || data.len() < st {
             return;
         }
+        // task 2202: alpha 0 は 1 ビットも変えない。`x - 0.0 * v[d]` でも
+        // `v[d] < 0` かつ `x == -0.0` のとき +0.0 に変わり、`v[d]` が非有限なら
+        // NaN が伝染する。規則を掛けない (APPLY_CALLS も増やさない) ことで
+        // 「無効時と同一」を厳密にする。
+        if self.alpha == 0.0 {
+            return;
+        }
         #[cfg(test)]
         APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
         let base = layer * st;
@@ -355,10 +362,10 @@ impl Apply {
         if st == 0 || !self.covers(layer) || data.len() < st {
             return;
         }
-        #[cfg(test)]
-        APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
         // task 849: 重ね掛けは規則の順に 1 個ずつ掛ける (範囲も alpha も別)。
         if !self.rules.is_empty() {
+            #[cfg(test)]
+            APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
             let e = self.shape.n_embd;
             let hc = self.shape.n_hc;
             for r in &self.rules {
@@ -366,6 +373,13 @@ impl Apply {
             }
             return;
         }
+        // task 2202: 単一規則の alpha 0 は無効時と 1 ビットも変えない
+        // (`-0.0` の符号反転と非有限 `v` の伝染を避ける)。規則を掛けない。
+        if self.alpha == 0.0 {
+            return;
+        }
+        #[cfg(test)]
+        APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
         let base = layer * st;
         match self.mode {
             Mode::Subtract => {
@@ -634,7 +648,16 @@ fn build_apply(
             let m = &s.mean[base..base + st];
             let dst = &mut v[base..base + st];
             for d in 0..st {
-                dst[d] += c * m[d];
+                // task 2202: 非有限の平均 (壊れたファイル・記録) はモデルの
+                // 残差に NaN/Inf を伝染させるので、適用を組む前に閉じる。
+                let y = c * m[d];
+                if !y.is_finite() {
+                    return Err(format!(
+                        "スナップショット {:?} の平均が非有限 (層 {il} 要素 {d})",
+                        t.snapshot
+                    ));
+                }
+                dst[d] += y;
             }
         }
     }
@@ -837,7 +860,15 @@ fn build_rules_apply_opt(
                 let m = &s.mean[base..base + st];
                 let dst = &mut v[base..base + st];
                 for d in 0..st {
-                    dst[d] += c * m[d];
+                    // task 2202: 非有限の平均は残差に伝染するので適用を組む前に閉じる。
+                    let y = c * m[d];
+                    if !y.is_finite() {
+                        return Err(format!(
+                            "rules[{i}].terms のスナップショット {:?} の平均が非有限 (層 {il} 要素 {d})",
+                            t.snapshot
+                        ));
+                    }
+                    dst[d] += y;
                 }
             }
         }
