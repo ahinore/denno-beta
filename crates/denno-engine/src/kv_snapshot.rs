@@ -246,14 +246,62 @@ fn put_u64(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_f32s(buf: &mut Vec<u8>, v: &[f32]) {
-    buf.reserve(v.len() * 4);
+/// f32 列を wire format (LE の 4 バイト) として追記し、書いたバイト列で
+/// checksum を進める。payload をもう一度走査しないための融合版 (task 1627)。
+///
+/// LE 環境では memcpy 1 回 + 直後に書いた領域の FNV。`to_le_bytes` は
+/// 恒等変換なので、バイト列は旧実装 (`extend_from_slice(&x.to_le_bytes())`
+/// を要素ごと) と完全に一致する。
+#[cfg(target_endian = "little")]
+fn push_f32s(out: &mut Vec<u8>, v: &[f32], h: &mut u64) {
+    let start = out.len();
+    let n = v.len() * 4;
+    out.reserve(n);
+    // SAFETY: reserve(n) で n バイトの余白を確保済み。f32 のビット列は LE の
+    // wire format と同一。set_len の前に n バイトすべてを書き切る。
+    unsafe {
+        std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, out.as_mut_ptr().add(start), n);
+        out.set_len(start + n);
+    }
+    *h = fnv_bytes(*h, &out[start..]);
+}
+
+#[cfg(not(target_endian = "little"))]
+fn push_f32s(out: &mut Vec<u8>, v: &[f32], h: &mut u64) {
+    out.reserve(v.len() * 4);
     for x in v {
-        buf.extend_from_slice(&x.to_le_bytes());
+        let b = x.to_le_bytes();
+        out.extend_from_slice(&b);
+        *h = fnv_bytes(*h, &b);
     }
 }
 
+/// タグなどの小さな LE 値を追記しつつ checksum を進める。
+fn put_u32_hashed(out: &mut Vec<u8>, v: u32, h: &mut u64) {
+    let b = v.to_le_bytes();
+    out.extend_from_slice(&b);
+    *h = fnv_bytes(*h, &b);
+}
+
+fn put_u64_hashed(out: &mut Vec<u8>, v: u64, h: &mut u64) {
+    let b = v.to_le_bytes();
+    out.extend_from_slice(&b);
+    *h = fnv_bytes(*h, &b);
+}
+
+/// 層が KV を持つか (旧 `snapshot()[layer].is_empty()` と同じ判定)。
+#[inline]
+fn layer_has_kv(cache: &KvCache, layer: usize, kv_elems: usize) -> bool {
+    !cache.has_gdn_slot(layer) && kv_elems > 0
+}
+
 /// ヘッダ + ペイロードを組み立てる (純関数。ディスクに触らない)。
+///
+/// task 1627: 出力バッファ 1 本にヘッダの場所を空けて直接 payload を書き、
+/// checksum は書きながら進める。旧実装は (1) `cache.snapshot()` の全層
+/// クローン → (2) payload Vec → (3) ヘッダ+payload の out Vec と、KV 全体を
+/// 3 回コピーしていた。wire format は不変 (バイト一致は
+/// `encode_matches_reference_encoder_byte_for_byte` が番人)。
 pub fn encode(
     cache: &KvCache,
     n_tokens: usize,
@@ -275,43 +323,65 @@ pub fn encode(
             cache.len()
         )));
     }
-    let (k, v) = cache.snapshot(n_tokens);
+    let n_layers = cache.n_layers();
+    let kv_dim = cache.kv_dim();
+    let kv_elems = n_tokens * kv_dim;
     let gdn = cache.gdn_snapshot();
-    let mut payload = Vec::with_capacity(n_tokens * cache.kv_dim() * 8);
+
+    // 1 パス目: payload 長と GDN 層数だけ数える (コピーしない)。
     let mut gdn_layers = 0u32;
-    for layer in 0..cache.n_layers() {
-        let has_kv = !k[layer].is_empty();
-        let has_gdn = gdn[layer].is_some();
+    let mut payload_len = 0usize;
+    for layer in 0..n_layers {
+        let has_gdn = cache.has_gdn_slot(layer);
         if has_gdn {
             gdn_layers += 1;
         }
-        put_u32(&mut payload, (has_kv as u32) | ((has_gdn as u32) << 1));
-        if has_kv {
-            put_f32s(&mut payload, &k[layer]);
-            put_f32s(&mut payload, &v[layer]);
+        payload_len += 4;
+        if layer_has_kv(cache, layer, kv_elems) {
+            payload_len += 8 * kv_elems;
         }
-        if let Some((conv, ssm)) = &gdn[layer] {
-            put_u64(&mut payload, conv.len() as u64);
-            put_f32s(&mut payload, conv);
-            put_u64(&mut payload, ssm.len() as u64);
-            put_f32s(&mut payload, ssm);
+        if let Some((cl, sl)) = cache.gdn_slot_len(layer) {
+            payload_len += 16 + 4 * (cl + sl);
         }
     }
 
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
-    out.extend_from_slice(&MAGIC);
-    put_u32(&mut out, VERSION);
-    put_u32(&mut out, HEADER_LEN as u32);
-    put_u64(&mut out, model_fingerprint);
-    put_u64(&mut out, prompt_hash(prompt));
-    put_u64(&mut out, n_tokens as u64);
-    put_u32(&mut out, cache.n_layers() as u32);
-    put_u32(&mut out, cache.kv_dim() as u32);
-    put_u32(&mut out, gdn_layers);
-    put_u32(&mut out, 0);
-    put_u64(&mut out, payload.len() as u64);
-    put_u64(&mut out, checksum(&payload));
-    out.extend_from_slice(&payload);
+    let mut out = Vec::with_capacity(HEADER_LEN + payload_len);
+    out.resize(HEADER_LEN, 0);
+    let mut h = FNV_OFFSET;
+    for layer in 0..n_layers {
+        let has_gdn = cache.has_gdn_slot(layer);
+        let has_kv = layer_has_kv(cache, layer, kv_elems);
+        put_u32_hashed(&mut out, (has_kv as u32) | ((has_gdn as u32) << 1), &mut h);
+        if has_kv {
+            let (k, v) = cache.kv_bufs_ref(layer);
+            push_f32s(&mut out, &k[..kv_elems], &mut h);
+            push_f32s(&mut out, &v[..kv_elems], &mut h);
+        }
+        if let Some((conv, ssm)) = &gdn[layer] {
+            put_u64_hashed(&mut out, conv.len() as u64, &mut h);
+            push_f32s(&mut out, conv, &mut h);
+            put_u64_hashed(&mut out, ssm.len() as u64, &mut h);
+            push_f32s(&mut out, ssm, &mut h);
+        }
+    }
+    debug_assert_eq!(out.len(), HEADER_LEN + payload_len, "payload 長の見積りがずれた");
+
+    // ヘッダは payload を書き終えてから埋める (payload_len / checksum が確定する)。
+    let mut hdr = Vec::with_capacity(HEADER_LEN);
+    hdr.extend_from_slice(&MAGIC);
+    put_u32(&mut hdr, VERSION);
+    put_u32(&mut hdr, HEADER_LEN as u32);
+    put_u64(&mut hdr, model_fingerprint);
+    put_u64(&mut hdr, prompt_hash(prompt));
+    put_u64(&mut hdr, n_tokens as u64);
+    put_u32(&mut hdr, n_layers as u32);
+    put_u32(&mut hdr, kv_dim as u32);
+    put_u32(&mut hdr, gdn_layers);
+    put_u32(&mut hdr, 0);
+    put_u64(&mut hdr, payload_len as u64);
+    put_u64(&mut hdr, h);
+    debug_assert_eq!(hdr.len(), HEADER_LEN);
+    out[..HEADER_LEN].copy_from_slice(&hdr);
     Ok(out)
 }
 
@@ -367,12 +437,33 @@ impl<'a> Reader<'a> {
     }
 
     fn f32s(&mut self, n: usize) -> Result<Vec<f32>, SnapshotError> {
-        let s = self.take(n * 4)?;
-        let mut out = Vec::with_capacity(n);
-        for c in s.chunks_exact(4) {
-            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        // 長さは先に検証する (壊れた入力の n * 4 で溢れさせない)。
+        let bytes = n.checked_mul(4).ok_or(SnapshotError::Truncated {
+            expected: usize::MAX,
+            actual: self.b.len(),
+        })?;
+        let s = self.take(bytes)?;
+        // task 1627: 要素ごとの from_le_bytes + push をやめ、LE 環境では
+        // memcpy 1 回で Vec<f32> にする (f32 はどのビット列も有効)。
+        #[cfg(target_endian = "little")]
+        {
+            let mut out: Vec<f32> = Vec::with_capacity(n);
+            // SAFETY: s は 4*n バイト (take が保証)。f32 の任意ビット列は有効値。
+            // set_len の前に n 要素すべてを書き切る。
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.as_ptr(), out.as_mut_ptr() as *mut u8, bytes);
+                out.set_len(n);
+            }
+            Ok(out)
         }
-        Ok(out)
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut out = Vec::with_capacity(n);
+            for c in s.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -681,7 +772,10 @@ pub fn load(
 
 fn read_file(path: &Path) -> Result<Vec<u8>, SnapshotError> {
     let mut f = File::open(path)?;
-    let mut buf = Vec::new();
+    // task 1627: 実サイズで 1 回だけ確保する (read_to_end の倍々伸長を避ける)。
+    // メタデータが嘘でも read_to_end が伸ばすので安全側。
+    let hint = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut buf = Vec::with_capacity(hint + 1);
     f.read_to_end(&mut buf)?;
     Ok(buf)
 }
@@ -1030,6 +1124,127 @@ mod tests {
         assert!(matches!(e, SnapshotError::ShapeMismatch(_)));
         let e = encode(&c, 0, 7, &[]).unwrap_err();
         assert!(matches!(e, SnapshotError::ShapeMismatch(_)));
+    }
+
+    /// 旧実装 (snapshot の全層クローン → payload Vec → out Vec の 3 コピー) を
+    /// そのまま残した参照実装。task 1627 の最適化が wire format を 1 バイトも
+    /// 変えていないことの番人。
+    fn encode_reference(
+        cache: &KvCache,
+        n_tokens: usize,
+        model_fingerprint: u64,
+        prompt: &[u32],
+    ) -> Vec<u8> {
+        fn put_f32s_ref(buf: &mut Vec<u8>, v: &[f32]) {
+            buf.reserve(v.len() * 4);
+            for x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let (k, v) = cache.snapshot(n_tokens);
+        let gdn = cache.gdn_snapshot();
+        let mut payload = Vec::new();
+        let mut gdn_layers = 0u32;
+        for layer in 0..cache.n_layers() {
+            let has_kv = !k[layer].is_empty();
+            let has_gdn = gdn[layer].is_some();
+            if has_gdn {
+                gdn_layers += 1;
+            }
+            put_u32(&mut payload, (has_kv as u32) | ((has_gdn as u32) << 1));
+            if has_kv {
+                put_f32s_ref(&mut payload, &k[layer]);
+                put_f32s_ref(&mut payload, &v[layer]);
+            }
+            if let Some((conv, ssm)) = &gdn[layer] {
+                put_u64(&mut payload, conv.len() as u64);
+                put_f32s_ref(&mut payload, conv);
+                put_u64(&mut payload, ssm.len() as u64);
+                put_f32s_ref(&mut payload, ssm);
+            }
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC);
+        put_u32(&mut out, VERSION);
+        put_u32(&mut out, HEADER_LEN as u32);
+        put_u64(&mut out, model_fingerprint);
+        put_u64(&mut out, prompt_hash(prompt));
+        put_u64(&mut out, n_tokens as u64);
+        put_u32(&mut out, cache.n_layers() as u32);
+        put_u32(&mut out, cache.kv_dim() as u32);
+        put_u32(&mut out, gdn_layers);
+        put_u32(&mut out, 0);
+        put_u64(&mut out, payload.len() as u64);
+        put_u64(&mut out, checksum(&payload));
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// GDN 無しの素朴なキャッシュ (大きな payload 用)。
+    fn plain_cache(n_tokens: usize, n_layers: usize, kv_dim: usize) -> KvCache {
+        let mut c = KvCache::new(n_layers, kv_dim, n_tokens.max(1) * 2);
+        for layer in 0..n_layers {
+            let (k, v) = c.kv_bufs(layer, n_tokens);
+            for i in 0..n_tokens * kv_dim {
+                k[i] = f32::from_bits(
+                    0x3f80_0000u32
+                        .wrapping_add((layer as u32) << 16)
+                        .wrapping_add(i as u32 * 0x1f),
+                );
+                v[i] = f32::from_bits(0xbf00_0000u32.wrapping_add(i as u32 * 0x03));
+            }
+        }
+        c.advance(n_tokens);
+        c
+    }
+
+    /// 番人: 旧実装と 1 バイトも違わない (KV のみ / GDN 混在 / 大きな payload)。
+    #[test]
+    fn encode_matches_reference_encoder_byte_for_byte() {
+        let cases: Vec<(&str, KvCache, Vec<u32>)> = vec![
+            (
+                "gdn_mixed",
+                filled_cache(5),
+                vec![11, 22, 33, 44, 55],
+            ),
+            ("plain_small", plain_cache(3, 3, 2), vec![1, 2, 3]),
+            // 1 層あたり 512 * 37 * 4 = 75 KiB、12 層で payload ~1.8 MiB
+            // (1 ページを大きく超える memcpy 経路を通す)。
+            ("plain_large", plain_cache(512, 12, 37), (0..512u32).collect()),
+        ];
+        for (name, c, prompt) in cases {
+            let want = encode_reference(&c, prompt.len(), 0xabcd_1234_5678_9f01, &prompt);
+            let got = encode(&c, prompt.len(), 0xabcd_1234_5678_9f01, &prompt).unwrap();
+            assert_eq!(got.len(), want.len(), "{name}: 長さが違う");
+            assert!(got == want, "{name}: バイト列が旧実装と違う");
+            // ヘッダの checksum は payload の FNV (旧経路と同じ値)
+            assert_eq!(
+                u64::from_le_bytes(got[64..72].try_into().unwrap()),
+                checksum(&got[HEADER_LEN..]),
+                "{name}: checksum が payload と一致しない"
+            );
+            assert_eq!(
+                u64::from_le_bytes(got[56..64].try_into().unwrap()) as usize,
+                got.len() - HEADER_LEN,
+                "{name}: payload_len が実体と一致しない"
+            );
+        }
+    }
+
+    /// 大きなスナップショット (memcpy 経路) でも往復がビット一致する。
+    #[test]
+    fn large_snapshot_roundtrip_is_bit_identical() {
+        let dir = tmpdir("large");
+        let n = 512usize;
+        let prompt: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(2654435761)).collect();
+        let src = plain_cache(n, 12, 37);
+        let fp = 0x5a5a_1234_0000_0001u64;
+        let path = save(&src, n, &dir, fp, &prompt, 0).unwrap();
+        let mut dst = KvCache::new(12, 37, n * 2);
+        load(&mut dst, &path, fp, &prompt).unwrap();
+        assert_eq!(dst.len(), n);
+        assert_eq!(kv_bits(&src, n), kv_bits(&dst, n));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
