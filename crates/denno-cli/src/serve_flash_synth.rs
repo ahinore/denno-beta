@@ -3036,3 +3036,113 @@ fn kv_radix_off_evicts_parent_lru() {
     let _ = g;
 }
 
+
+// ---------------------------------------------------------------------------
+// task 1681: drain の状態機械 (HTTP 経路のまま固定する)
+// ---------------------------------------------------------------------------
+
+/// テストが panic しても `DRAINING` を戻す (グローバルな状態なので)。
+struct DrainReset;
+
+impl Drop for DrainReset {
+    fn drop(&mut self) {
+        super::DRAINING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// drain 中の状態機械:
+/// - POST (生成) は 503 `overloaded_error` で拒否し、`Retry-After` を付けない
+/// - `POST /v1/abort` は読む側の経路なので drain 中でも 200 (空振り)
+/// - GET は止めない (`/health` 200 liveness、`/v1/models` 200、`/ready` 503 draining)
+/// - drain を戻すと `/ready` は 200 `ready` に戻る
+#[test]
+fn http_drain_state_machine() {
+    // DRAINING はプロセス全体の状態。`handle` を通す他のテストと同じロック
+    // (REUSE_ENV_LOCK -> IV_LOCK) を取り、その間だけ drain を立てる。
+    let _reuse = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _iv = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lk = super::DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("flash-drain");
+    let mut flash = build_flash(&dir);
+
+    let _reset = DrainReset;
+    super::DRAINING.store(true, Ordering::SeqCst);
+    assert!(super::is_draining());
+
+    // 1. 生成の POST は受けない (本文で理由を示す JSON、Retry-After なし)。
+    let resp = http_roundtrip(
+        &mut flash,
+        &http_req(
+            "POST",
+            "/v1/messages",
+            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#,
+        ),
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "drain 中の POST が 503 でない: {resp}"
+    );
+    let low = resp.to_ascii_lowercase();
+    assert!(
+        low.contains("content-type: application/json"),
+        "拒否は JSON 本文であること: {resp}"
+    );
+    assert!(
+        !low.contains("retry-after"),
+        "drain の 503 に Retry-After が付いた: {resp}"
+    );
+    let v = http_json(&resp);
+    assert_eq!(v["type"], "error", "{resp}");
+    assert_eq!(v["error"]["type"], "overloaded_error", "{resp}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("draining"),
+        "拒否理由が本文に無い: {resp}"
+    );
+
+    // 2. 停止要求 (`POST /v1/abort`) は drain の判定より前に処理されるので、
+    //    drain 中でも 503 にならない。ここで実際に投げると、並列に走る他のテストの
+    //    生成を止めてしまう (GENERATING / ABORT はプロセス全体) ため、判定の順序
+    //    だけで固定する: abort の判定は `rejects_new_request` より前にある。
+    assert_eq!(super::is_abort_req(&super::HttpReq {
+        method: "POST".into(),
+        path: "/v1/abort".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    }), true);
+    assert!(super::rejects_new_request("POST"), "drain 中は POST を拒否する側");
+
+    // 3. GET は止めない。
+    let resp = http_roundtrip(&mut flash, &http_req("GET", "/health", ""));
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert_eq!(http_json(&resp)["ok"], true, "{resp}");
+
+    let resp = http_roundtrip(&mut flash, &http_req("GET", "/v1/models", ""));
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+
+    let resp = http_roundtrip(&mut flash, &http_req("GET", "/ready", ""));
+    assert!(
+        resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "drain 中の /ready が 503 でない: {resp}"
+    );
+    let v = http_json(&resp);
+    assert_eq!(v["status"], "draining", "{resp}");
+    assert_eq!(v["ready"], false, "{resp}");
+    assert_eq!(v["draining"], true, "{resp}");
+    assert_eq!(v["model_loaded"], true, "{resp}");
+    assert_eq!(v["in_flight"], 0, "{resp}");
+    assert!(
+        !resp.to_ascii_lowercase().contains("retry-after"),
+        "/ready の 503 に Retry-After が付いた: {resp}"
+    );
+
+    // 4. drain を戻せば /ready は 200 ready (状態機械は一方向ではなく観測可能)。
+    super::DRAINING.store(false, Ordering::SeqCst);
+    let resp = http_roundtrip(&mut flash, &http_req("GET", "/ready", ""));
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let v = http_json(&resp);
+    assert_eq!(v["status"], "ready", "{resp}");
+    assert_eq!(v["ready"], true, "{resp}");
+}

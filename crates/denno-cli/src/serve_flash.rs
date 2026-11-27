@@ -2530,6 +2530,35 @@ fn ready_response(name: &str, max_ctx: usize) -> (&'static str, Value) {
     if draining { ("503 Service Unavailable", body) } else { ("200 OK", body) }
 }
 
+/// task 1681: drain 中の新規要求を拒否する本文。denno-server の
+/// `reject_if_draining` と同じ 503 + `overloaded_error` の封筒で、文面も揃える。
+///
+/// `Retry-After` は付けない。denno-server の drain 契約 (drain_edge_1274) が
+/// 「503 は本文で理由を示し、ヘッダでは再試行を促さない」としており、drain 中の
+/// 個体へ即再試行させるのは意味がない (プロセスはもう終わる)。
+fn drain_rejection() -> (&'static str, Value) {
+    (
+        "503 Service Unavailable",
+        json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "message": DRAIN_REJECT_MESSAGE,
+            }
+        }),
+    )
+}
+
+/// task 1681: drain 中に拒否する要求か。GET (プローブ / メトリクス / 状態の
+/// 読み出し) は通す — 止めるとオーケストレータが `/ready` を読めなくなる。
+fn rejects_new_request(method: &str) -> bool {
+    is_draining() && method != "GET"
+}
+
+/// task 1681: 拒否の理由 (denno-server と同じ文面)。
+const DRAIN_REJECT_MESSAGE: &str =
+    "server is draining (shutdown signal received); the request was not accepted";
+
 /// `GET /v1/telemetry/ws` の Upgrade 要求から `Sec-WebSocket-Key` を取り出す。
 /// Upgrade でない / 鍵が無い / 別経路なら None (呼び出し側が 400 を返す)。
 fn ws_upgrade_key<'a>(req: &'a HttpReq, path: &str) -> Option<&'a str> {
@@ -3357,6 +3386,11 @@ impl Drop for GenGuard {
 #[cfg(test)]
 static ABORT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// task 1681: テスト: `DRAINING` もプロセス全体の状態なので、触るテストはこれで
+/// 直列にする (drain の 503 / `/ready` の 503 を同時に立てると互いに壊す)。
+#[cfg(test)]
+static DRAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 停止要求を出す。生成中でなければ何もしない。戻り値は「生成中に要求した」か。
 fn request_abort() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
@@ -3408,15 +3442,27 @@ static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// P817: いま生成中の要求数 (主ループは 1 本ずつ処理するので 0 / 1)。
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// P817: 停止時に進行中の生成を待つ上限 (ms)。`DENNO_DRAIN_TIMEOUT_MS`
+/// P817 / task 1681: 停止時に進行中の生成を待つ上限。`DENNO_DRAIN_TIMEOUT_MS`
 /// (既定 10 s、0〜600000 にクランプ) で上書きできる。0 は「待たない」。
+///
+/// task 1681: 解決規則は denno-server と共有する。denno-server は task 1006 で
+/// `DENNO_DRAIN_TIMEOUT_SECS` (秒、最優先) と `DENNO_DRAIN_TIMEOUT_MS` の 2 本を
+/// 読み、600 s でクランプし、0 を「待たない」として保持する。同じ運用で 2 つの
+/// サーバの待ち時間が食い違わないよう、判定は denno-server の純関数に任せる
+/// (既定はどちらも 10 s、MS だけの指定も従来どおり効くので後方互換)。
 fn drain_timeout() -> std::time::Duration {
-    let ms = std::env::var("DENNO_DRAIN_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(10_000)
-        .min(600_000);
-    std::time::Duration::from_millis(ms)
+    let secs = std::env::var(denno_server::DRAIN_TIMEOUT_SECS_ENV).ok();
+    let ms = std::env::var(ENV_DRAIN_TIMEOUT_MS).ok();
+    drain_timeout_from(secs.as_deref(), ms.as_deref())
+}
+
+/// task 1681: ms 指定の env 名 (denno-server と同じ綴り)。
+const ENV_DRAIN_TIMEOUT_MS: &str = "DENNO_DRAIN_TIMEOUT_MS";
+
+/// task 1681: env の生値から実効の drain 上限を決める純関数。テストが env を
+/// 触らずに優先順・クランプ・0 の扱いを固定できるよう、読み出しと分けてある。
+fn drain_timeout_from(secs: Option<&str>, ms: Option<&str>) -> std::time::Duration {
+    denno_server::resolve_drain_timeout(secs, ms)
 }
 
 fn is_draining() -> bool {
@@ -3744,15 +3790,9 @@ fn handle_req(
     }
     // P817: drain 中は新規の要求 (POST) を受けない。GET (プローブ / メトリクス /
     // 状態の読み出し) は止めない — オーケストレータが /ready を読めなくなる。
-    if is_draining() && req.method != "GET" {
-        return send_json(
-            &mut stream,
-            "503 Service Unavailable",
-            &json!({"type": "error", "error": {
-                "type": "overloaded_error",
-                "message": "server is draining (shutdown signal received); the request was not accepted"
-            }}),
-        );
+    if rejects_new_request(&req.method) {
+        let (status, body) = drain_rejection();
+        return send_json(&mut stream, status, &body);
     }
     // P817: readiness。モデルのロードは listen 前に終わっているので、
     // ここでの判定は「drain していない」。
@@ -4198,22 +4238,24 @@ fn spawn_sigterm_saver() {
                     _ = int.recv() => "SIGINT",
                 };
                 DRAINING.store(true, std::sync::atomic::Ordering::SeqCst);
+                metrics::set_drain_state(true, IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst));
                 let timeout = drain_timeout();
                 eprintln!(
                     "[flash] {sig}: drain 開始 (新規 POST は 503、進行中を最大 {:.1}s 待つ)",
                     timeout.as_secs_f64()
                 );
-                let start = Instant::now();
-                loop {
+                // task 1681: 待ちの判定とループは denno-server と同じもの
+                // (`drain_step` / `wait_for_idle`) を使う。上限 0 はアイドルなら
+                // 成功、そうでなければ待たずに打ち切り — 両サーバで同じ境界。
+                let idle = denno_server::wait_for_idle(
+                    || IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0,
+                    timeout,
+                    std::time::Duration::from_millis(denno_server::DRAIN_POLL_MS),
+                )
+                .await;
+                if !idle {
                     let n = IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst);
-                    if n == 0 {
-                        break;
-                    }
-                    if start.elapsed() >= timeout {
-                        eprintln!("[flash] drain 上限超過: 進行中 {n} 本のまま終了する");
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    eprintln!("[flash] drain 上限超過: 進行中 {n} 本のまま終了する");
                 }
                 save_stats_on_stop(sig);
                 std::process::exit(0);
@@ -4788,8 +4830,10 @@ pub fn run(cfg: FlashConfig) -> Result<()> {
                 // 逐次処理 (モデルは 1 つ、同時リクエストは受けない)
                 // P817: drain は「この 1 本が終わるまで」待つので、処理中を数える。
                 IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                metrics::set_drain_state(is_draining(), IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst));
                 let handled = handle_req(&mut flash, stream, r, req);
                 IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                metrics::set_drain_state(is_draining(), IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst));
                 if let Err(e) = handled {
                     eprintln!("[flash] リクエスト失敗: {e:#}");
                 }
@@ -4880,6 +4924,20 @@ mod flash_tests {
         let mut buf = Vec::new();
         let _ = s.read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// task 1681: drain のグローバル状態 (DRAINING) を触るテストの前に取る。
+    /// HTTP 経路を通すテストと同じロック (REUSE_ENV_LOCK) を押さえるので、
+    /// drain を立てている間に他のテストの POST が 503 にならない。
+    fn lock_drain_state() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let a = super::flash_synth::REUSE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let b = DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        (a, b)
     }
 
     /// task 926: `/v1/cache/stats` の本文 (キーと率) を固定する。
@@ -4998,6 +5056,7 @@ mod flash_tests {
     #[test]
     fn ready_reflects_draining() {
         // このテストはグローバルな DRAINING を触るので、前後で戻す。
+        let _locks = lock_drain_state();
         DRAINING.store(false, std::sync::atomic::Ordering::SeqCst);
         let (status, body) = ready_response("m", 4096);
         assert_eq!(status, "200 OK");
@@ -5012,6 +5071,84 @@ mod flash_tests {
         assert_eq!(body["draining"], true);
         assert_eq!(body["status"], "draining");
         DRAINING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// task 1681: drain 上限の解決は denno-server と同一 (純関数で固定)。
+    /// `DENNO_DRAIN_TIMEOUT_SECS` が最優先、次に MS、どちらも無ければ 10 s、
+    /// 上限 600 s、0 は「待たない」。
+    #[test]
+    fn drain_timeout_follows_shared_server_rules() {
+        use std::time::Duration;
+        // secs が ms より優先 (denno-server task 1006 と同じ)。
+        assert_eq!(drain_timeout_from(Some("3"), Some("9000")), Duration::from_secs(3));
+        assert_eq!(drain_timeout_from(Some(" 7 "), None), Duration::from_secs(7));
+        // secs が無効なら ms (従来の serve-flash の env)。
+        assert_eq!(drain_timeout_from(None, Some("1500")), Duration::from_millis(1500));
+        assert_eq!(drain_timeout_from(Some("abc"), Some("250")), Duration::from_millis(250));
+        // どちらも無効なら既定 10 s (両サーバ同値)。
+        assert_eq!(drain_timeout_from(None, None), Duration::from_secs(10));
+        assert_eq!(drain_timeout_from(Some(""), Some("  ")), Duration::from_secs(10));
+        // クランプと 0 の保持。
+        assert_eq!(drain_timeout_from(Some("999999"), None), Duration::from_secs(600));
+        assert_eq!(drain_timeout_from(None, Some("999999999")), Duration::from_secs(600));
+        assert_eq!(drain_timeout_from(Some("0"), None), Duration::ZERO);
+        assert_eq!(drain_timeout_from(None, Some("0")), Duration::ZERO);
+        // 解決は denno-server の関数そのものを通る (綴り違いの取りこぼし防止)。
+        assert_eq!(
+            drain_timeout_from(Some("12"), Some("1")),
+            denno_server::resolve_drain_timeout(Some("12"), Some("1"))
+        );
+    }
+
+    /// task 1681: drain 中に拒否するのは GET 以外。GET (プローブ / メトリクス /
+    /// 状態) は通す。drain していないときは全部通す。
+    #[test]
+    fn drain_rejects_only_non_get() {
+        let _locks = lock_drain_state();
+        DRAINING.store(false, std::sync::atomic::Ordering::SeqCst);
+        for m in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"] {
+            assert!(!rejects_new_request(m), "drain していないのに {m} を拒否した");
+        }
+        DRAINING.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!rejects_new_request("GET"), "GET を拒否すると /ready を読めない");
+        let mut rejected = 0;
+        for m in ["POST", "PUT", "DELETE", "PATCH", "HEAD"] {
+            assert!(rejects_new_request(m), "drain 中なのに {m} を通した");
+            rejected += 1;
+        }
+        assert_eq!(rejected, 5, "拒否の分岐が踏まれた本数");
+        DRAINING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// task 1681: drain の 503 は denno-server と同じ封筒 (JSON + overloaded_error)
+    /// で、`Retry-After` を付けない。終わりかけの個体へ即再試行させない契約。
+    #[test]
+    fn drain_rejection_envelope_has_no_retry_after() {
+        let (status, body) = drain_rejection();
+        assert_eq!(status, "503 Service Unavailable");
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "overloaded_error");
+        let msg = body["error"]["message"].as_str().expect("message が文字列でない");
+        assert!(
+            msg.contains("draining"),
+            "拒否理由が本文に無い: {msg}"
+        );
+        // 実際のバイト列でも確かめる (ヘッダに Retry-After が混ざらない)。
+        let (mut srv, mut cli) = loopback();
+        send_json(&mut srv, status, &body).unwrap();
+        drop(srv);
+        let raw = read_all(&mut cli);
+        assert!(raw.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{raw}");
+        assert!(
+            raw.to_ascii_lowercase().contains("content-type: application/json"),
+            "{raw}"
+        );
+        assert!(
+            !raw.to_ascii_lowercase().contains("retry-after"),
+            "drain の 503 に Retry-After が付いた: {raw}"
+        );
+        // 封筒は denno-server の reject_if_draining と同じ文面。
+        assert_eq!(msg, super::DRAIN_REJECT_MESSAGE);
     }
 
     /// task 263: `/v1/experts/stats` の形。env 未設定のテストでは off で、
