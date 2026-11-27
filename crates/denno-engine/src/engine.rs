@@ -1967,7 +1967,7 @@ mod tests {
     use super::*;
     use crate::testutil::{
         dummy_engine, dummy_tokenizer, recurrent_engine, recurrent_qwen_style_engine,
-        thinking_sim_engine, DUMMY_CONTEXT, DUMMY_VOCAB,
+        thinking_sim_engine, RecurStateModel, DUMMY_CONTEXT, DUMMY_VOCAB,
     };
 
     fn params(max_tokens: usize) -> GenParams {
@@ -3827,6 +3827,377 @@ mod tests {
         }
         assert_eq!(out_a.input_tokens, prompt_len);
         assert_eq!(out_b.input_tokens, prompt_len);
+    }
+
+    // ===== P1597: 16K prefix cache のマルチターン + GDN 補助リクエスト監査 =====
+    //
+    // P917 の LRU touch 修正の上で、長い会話 A と短い補助リクエスト B/C を
+    // 交互に流したときに、セッション間で KV / GDN 状態が混ざらず、各リクエストの
+    // 出力と prefill 直後の logits が「新規エンジンで full prefill した参照」と
+    // ビット一致することを固定する。予算は本番既定に近い 16K トークン
+    // (`DENNO_PREFIX_CACHE_MAX_TOKENS` 相当) を明示する。
+
+    /// 16K prefix 予算の監査用コンテキスト長 (4K プロンプト 3 ターン + 補助が
+    /// 収まり、8K プロンプト 2 本は収まる長さ)。
+    const MT_CONTEXT: usize = 20480;
+    /// 監査対象の prefix cache 予算 (トークン)
+    const MT_PREFIX_BUDGET: usize = 16384;
+
+    /// 長文脈の再帰モデル。`RecurStateModel` の forward をそのまま使い
+    /// (KV 行 + GDN 状態 + 両方に依存する logits)、コンテキスト長だけ広げる。
+    /// 既定ゲートの他テストは DUMMY_CONTEXT = 64 のまま。
+    struct LongRecurModel {
+        inner: RecurStateModel,
+        ctx: usize,
+    }
+
+    impl Model for LongRecurModel {
+        fn context(&self) -> usize {
+            self.ctx
+        }
+
+        fn eos_ids(&self) -> &[u32] {
+            self.inner.eos_ids()
+        }
+
+        fn is_recurrent(&self) -> bool {
+            true
+        }
+
+        fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
+            self.inner.forward(tokens, cache)
+        }
+
+        fn new_cache(&self) -> KvCache {
+            // RecurStateModel と同一形状 (層 0 = KV 層・層 1 = GDN 層)
+            let mut c = KvCache::new(2, 4, self.ctx);
+            c.attach_gdn_slot(1, 2, 1);
+            c
+        }
+    }
+
+    fn long_recurrent_engine(name: &str) -> Engine {
+        Engine::from_parts(
+            Box::new(LongRecurModel { inner: RecurStateModel, ctx: MT_CONTEXT }),
+            dummy_tokenizer().unwrap(),
+            name,
+            None,
+        )
+    }
+
+    /// 1 リクエストを最後まで流し、(出力, prefill 直後の logits) を返す。
+    fn run_to_end(e: &mut Engine, m: &[ChatMessage], max_tokens: usize) -> (ChatOutput, Vec<f32>) {
+        let mut s = e.begin_chat(None, m, &params(max_tokens)).unwrap();
+        e.install_session(&mut s).unwrap();
+        assert!(!e.step_chat(&mut s, &mut |_| {}).unwrap(), "prefill で完了してはならない");
+        let prefill_logits = s.logits.clone();
+        while !e.step_chat(&mut s, &mut |_| {}).unwrap() {}
+        e.release_session(&mut s);
+        (s.into_output(), prefill_logits)
+    }
+
+    /// logits を f32 のビット列で比較する (epsilon 比較ではない)。
+    fn assert_logits_bit_eq(got: &[f32], want: &[f32], ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}: logits 長が違う");
+        for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{ctx}: logits[{i}] {a} vs {b} (ビット不一致)");
+        }
+    }
+
+    /// P1597 (a): 長い会話 A (3 ターン) と短い補助リクエスト B / C を
+    /// A → B → A(turn2) → C → A(turn3) の順で交互に流す。
+    /// - turn2 / turn3 は GDN 状態付きエントリから復元する (Entry)
+    /// - 補助リクエストは A の KV を 1 行も再利用しない (None = full prefill)
+    /// - どのリクエストも prefill 直後の logits と出力が参照とビット一致
+    /// - 4K 級 3 エントリ + 補助 2 本は 16K 予算に収まり、退避は起きない
+    #[test]
+    fn prefix_cache_multiturn_16k_interleaved_aux_sessions_bit_exact() {
+        // s163 (K4): prof のカウンタ窓と排他
+        let _g = crate::prof::counters_guard();
+        let mut e = long_recurrent_engine("mt16k");
+        e.set_prefix_cache_max_tokens(MT_PREFIX_BUDGET);
+        assert_eq!(e.prefix_cache_max_tokens(), MT_PREFIX_BUDGET);
+
+        // 会話 A の 1 ターン分のプロンプト (4,000 token)
+        let words = long_prompt_words(4000);
+        let q1 = long_content(words, "t1");
+        let m1 = msgs(&q1);
+
+        // turn1: cold (full prefill)。エントリは turn1 の prompt 境界で退避される
+        let (out1, logits1) = run_to_end(&mut e, &m1, 3);
+        assert_eq!(e.last_prefix_hit(), PrefixHit::None);
+        assert_eq!(out1.input_tokens, long_prompt_len(words));
+        assert_eq!(e.prefix_cache_entries(), 1);
+        {
+            let mut ref1 = long_recurrent_engine("mt16k-ref1");
+            let (want, want_logits) = run_to_end(&mut ref1, &m1, 3);
+            assert_eq!(out1, want, "turn1 が参照と不一致");
+            assert_logits_bit_eq(&logits1, &want_logits, "A turn1");
+        }
+
+        // 補助リクエスト B: A とトークン接頭辞が 2 token ([UNK][UNK]) しか
+        // 共通しない。再帰モデルでは live truncate 不可・完全一致エントリ無し
+        // なので full prefill になり、A の KV/GDN 状態を 1 行も読まない。
+        let mb = msgs("t15");
+        let (out_b, logits_b) = run_to_end(&mut e, &mb, 3);
+        assert_eq!(
+            e.last_prefix_hit(),
+            PrefixHit::None,
+            "補助リクエスト B が会話 A のキャッシュを再利用した"
+        );
+        {
+            let mut refb = long_recurrent_engine("mt16k-ref-b");
+            let (want, want_logits) = run_to_end(&mut refb, &mb, 3);
+            assert_eq!(out_b, want, "補助リクエスト B が参照と不一致");
+            assert_logits_bit_eq(&logits_b, &want_logits, "B");
+        }
+
+        // turn2: turn1 の prompt を完全に含む → KV + GDN 状態のペア復元
+        let m2 = msgs_multi(&[
+            ("user", q1.as_str()),
+            ("assistant", out1.text.as_str()),
+            ("user", "t15"),
+        ]);
+        let (out2, logits2) = run_to_end(&mut e, &m2, 3);
+        assert_eq!(
+            e.last_prefix_hit(),
+            PrefixHit::Entry,
+            "turn2 が GDN 状態付きエントリから復元していない"
+        );
+        {
+            let mut ref2 = long_recurrent_engine("mt16k-ref2");
+            let (want, want_logits) = run_to_end(&mut ref2, &m2, 3);
+            assert_eq!(out2, want, "turn2 の出力が full prefill と不一致");
+            assert_logits_bit_eq(&logits2, &want_logits, "A turn2");
+        }
+
+        // 補助リクエスト C: B と同様に A の状態を再利用しない
+        let mc = msgs("t13");
+        let (out_c, logits_c) = run_to_end(&mut e, &mc, 3);
+        assert_eq!(
+            e.last_prefix_hit(),
+            PrefixHit::None,
+            "補助リクエスト C が会話 A のキャッシュを再利用した"
+        );
+        {
+            let mut refc = long_recurrent_engine("mt16k-ref-c");
+            let (want, want_logits) = run_to_end(&mut refc, &mc, 3);
+            assert_eq!(out_c, want, "補助リクエスト C が参照と不一致");
+            assert_logits_bit_eq(&logits_c, &want_logits, "C");
+        }
+
+        // turn3: 完全一致候補 (turn1 / turn2 の prompt) のうち最長 (turn2) を復元
+        let m3 = msgs_multi(&[
+            ("user", q1.as_str()),
+            ("assistant", out1.text.as_str()),
+            ("user", "t15"),
+            ("assistant", out2.text.as_str()),
+            ("user", "t13"),
+        ]);
+        let (out3, logits3) = run_to_end(&mut e, &m3, 3);
+        assert_eq!(e.last_prefix_hit(), PrefixHit::Entry, "turn3 が復元していない");
+        {
+            let mut ref3 = long_recurrent_engine("mt16k-ref3");
+            let (want, want_logits) = run_to_end(&mut ref3, &m3, 3);
+            assert_eq!(out3, want, "turn3 の出力が full prefill と不一致");
+            assert_logits_bit_eq(&logits3, &want_logits, "A turn3");
+        }
+
+        // 3 ターン分の A + 補助 2 本が予算内に残っている (どの会話も潰されない)
+        assert_eq!(e.prefix_cache_entries(), 5);
+        assert!(
+            e.prefix_cache.total_weight() <= MT_PREFIX_BUDGET,
+            "合計重み {} が予算 {} を超えた",
+            e.prefix_cache.total_weight(),
+            MT_PREFIX_BUDGET
+        );
+        // 会話 A の各ターンのプロンプトはエントリとして残っている
+        for m in [&m1, &m2, &m3] {
+            let ids = e
+                .tok
+                .encode(&e.tok.apply_chat_template(None, m, None, None).unwrap())
+                .unwrap();
+            assert!(
+                e.prefix_cache.contains_prompt(&ids),
+                "会話 A のエントリが消えた (予算 {} に収まっているはず)",
+                MT_PREFIX_BUDGET
+            );
+        }
+    }
+
+    /// P1597 (b): 16K 予算に 8K プロンプトを 3 本入れると LRU 退避が起きる。
+    /// 退避された会話の再実行は clean miss (Entry 復元なし) で full prefill と
+    /// ビット一致し、残った会話の次ターンは Entry 復元でビット一致する
+    /// (退避が KV と GDN 状態のペアを単位に起きている)。
+    #[test]
+    fn prefix_cache_16k_eviction_under_pressure_is_bit_exact() {
+        // s163 (K4): prof のカウンタ窓と排他
+        let _g = crate::prof::counters_guard();
+        let mut e = long_recurrent_engine("mt16k-evict");
+        e.set_prefix_cache_max_tokens(MT_PREFIX_BUDGET);
+
+        let words = long_prompt_words(8000);
+        let prompt_len = long_prompt_len(words); // 8,000
+        // 2 本 (16,000 + GDN 換算) は収まり、3 本目で必ず退避する
+        assert!(
+            2 * (prompt_len + 1) <= MT_PREFIX_BUDGET,
+            "前提: 8K エントリ 2 本が予算に収まる"
+        );
+        assert!(
+            3 * (prompt_len + 1) > MT_PREFIX_BUDGET,
+            "前提: 8K エントリ 3 本は予算を超える"
+        );
+
+        let qa = long_content(words, "t1");
+        let qb = long_content(words, "t2");
+        let qc = long_content(words, "t3");
+        let ma = msgs(&qa);
+        let mb = msgs(&qb);
+        let mc = msgs(&qc);
+        let p3 = 3;
+
+        let (out_a, logits_a) = run_to_end(&mut e, &ma, p3);
+        let (out_b, _) = run_to_end(&mut e, &mb, p3);
+        assert_eq!(e.prefix_cache_entries(), 2, "8K 2 本は収まる");
+        assert!(e.prefix_cache.total_weight() <= MT_PREFIX_BUDGET);
+
+        // 3 本目: 合計 > 16K → 最も古い A が退避される
+        let (out_c, _) = run_to_end(&mut e, &mc, p3);
+        assert_eq!(e.prefix_cache_entries(), 2, "3 本目で LRU 退避が起きていない");
+        assert!(
+            e.prefix_cache.total_weight() <= MT_PREFIX_BUDGET,
+            "退避後も予算を超えている"
+        );
+        let ids_a = e
+            .tok
+            .encode(&e.tok.apply_chat_template(None, &ma, None, None).unwrap())
+            .unwrap();
+        assert!(!e.prefix_cache.contains_prompt(&ids_a), "最も古い A が残っている");
+
+        // 残った B の次ターンは Entry 復元で full prefill とビット一致
+        let mb2 = msgs_multi(&[
+            ("user", qb.as_str()),
+            ("assistant", out_b.text.as_str()),
+            ("user", "t15"),
+        ]);
+        let (out_b2, logits_b2) = run_to_end(&mut e, &mb2, p3);
+        assert_eq!(e.last_prefix_hit(), PrefixHit::Entry, "残った B から復元していない");
+        {
+            let mut refb2 = long_recurrent_engine("mt16k-evict-ref-b2");
+            let (want, want_logits) = run_to_end(&mut refb2, &mb2, p3);
+            assert_eq!(out_b2, want, "B turn2 が参照と不一致");
+            assert_logits_bit_eq(&logits_b2, &want_logits, "B turn2");
+        }
+
+        // 退避された A の再実行: Entry 復元は起きず、logits は full prefill と一致
+        let (out_a2, logits_a2) = run_to_end(&mut e, &ma, p3);
+        assert_ne!(
+            e.last_prefix_hit(),
+            PrefixHit::Entry,
+            "退避済みエントリからの復元はあり得ない"
+        );
+        assert_eq!(out_a2, out_a, "退避後の A の出力が初回と違う");
+        {
+            let mut refa = long_recurrent_engine("mt16k-evict-ref-a");
+            let (want, want_logits) = run_to_end(&mut refa, &ma, p3);
+            assert_eq!(out_a2, want, "退避後の A が full prefill と不一致");
+            assert_logits_bit_eq(&logits_a2, &want_logits, "A (退避後)");
+        }
+        // 退避後の A も初回と同じ logits (状態が混ざっていない)
+        assert_logits_bit_eq(&logits_a2, &logits_a, "A 初回 vs 退避後");
+        assert_eq!(out_c.input_tokens, prompt_len);
+    }
+
+    /// P1597 (c): 生成を途中で打ち切った (クライアント切断相当) セッションの
+    /// 後始末。decode で進んだ KV 行と GDN 状態がスロットに残っていても、
+    /// 次のリクエストは reset して full prefill し、出力・logits は参照と
+    /// ビット一致する。prefill 境界のエントリ (KV + 状態のペア) は打ち切りの
+    /// 影響を受けず、次ターンの Entry 復元もビット一致する。
+    #[test]
+    fn prefix_cache_aborted_generation_leaves_no_state_leak() {
+        // s163 (K4): prof のカウンタ窓と排他
+        let _g = crate::prof::counters_guard();
+        let mut e = long_recurrent_engine("mt16k-abort");
+        e.set_prefix_cache_max_tokens(MT_PREFIX_BUDGET);
+
+        let words = long_prompt_words(4000);
+        let q1 = long_content(words, "t1");
+        let m1 = msgs(&q1);
+        let prompt_len = long_prompt_len(words);
+
+        // turn1 を prefill して 2 token だけ decode し、完了せずに解放する
+        let mut s = e.begin_chat(None, &m1, &params(6)).unwrap();
+        e.install_session(&mut s).unwrap();
+        assert!(!e.step_chat(&mut s, &mut |_| {}).unwrap());
+        let slot = s.slot.expect("install 済み");
+        assert_eq!(e.caches[slot].len(), prompt_len);
+        assert!(!e.step_chat(&mut s, &mut |_| {}).unwrap());
+        assert!(!e.step_chat(&mut s, &mut |_| {}).unwrap());
+        let leftover = e.caches[slot].len();
+        assert!(leftover > prompt_len, "decode 分の KV 行が残っていない (前提)");
+        {
+            let (_, ssm) = e.caches[slot].gdn_state_mut(1).expect("GDN スロット");
+            assert!(ssm[0] != 0.0, "abort 前に GDN 状態が進んでいない (前提)");
+        }
+        // 打ち切り (release は KV を残す設計 = 次セッションの live 再利用用)
+        e.release_session(&mut s);
+        assert_eq!(e.slot_busy_count(), 0, "打ち切ったセッションのスロットが busy のまま");
+        assert_eq!(e.slot_reserved_total(), 0);
+        assert_eq!(e.caches[slot].len(), leftover, "解放で KV 行が消えた (前提が崩れた)");
+
+        // 同一 prompt の再実行: 再帰モデルは live truncate 不可なので reset +
+        // full prefill。abort の decode 行が残っていれば logits が変わる。
+        let mut s2 = e.begin_chat(None, &m1, &params(3)).unwrap();
+        e.install_session(&mut s2).unwrap();
+        assert_eq!(e.last_prefix_hit(), PrefixHit::None, "abort 残骸を再利用した");
+        assert!(!e.step_chat(&mut s2, &mut |_| {}).unwrap());
+        let slot2 = s2.slot.expect("install 済み");
+        assert_eq!(
+            e.caches[slot2].len(),
+            prompt_len,
+            "abort の decode 行が reset で消えていない"
+        );
+        let logits2 = s2.logits.clone();
+        while !e.step_chat(&mut s2, &mut |_| {}).unwrap() {}
+        e.release_session(&mut s2);
+        let out2 = s2.into_output();
+        {
+            let mut refe = long_recurrent_engine("mt16k-abort-ref");
+            let (want, want_logits) = run_to_end(&mut refe, &m1, 3);
+            assert_eq!(out2, want, "abort 後の再実行が参照と不一致");
+            assert_logits_bit_eq(&logits2, &want_logits, "abort 後の同一 prompt");
+        }
+
+        // 次ターン: prefill 境界で退避されたエントリ (打ち切りの影響を受けない)
+        // から Entry 復元し、参照とビット一致する
+        let m2 = msgs_multi(&[
+            ("user", q1.as_str()),
+            ("assistant", out2.text.as_str()),
+            ("user", "t15"),
+        ]);
+        let (out3, logits3) = run_to_end(&mut e, &m2, 3);
+        assert_eq!(
+            e.last_prefix_hit(),
+            PrefixHit::Entry,
+            "abort 後の次ターンがエントリ復元していない"
+        );
+        {
+            let mut ref2 = long_recurrent_engine("mt16k-abort-ref2");
+            let (want, want_logits) = run_to_end(&mut ref2, &m2, 3);
+            assert_eq!(out3, want, "abort 後の次ターンが参照と不一致");
+            assert_logits_bit_eq(&logits3, &want_logits, "abort 後の turn2");
+        }
+
+        // 補助リクエストも abort 残骸と無関係に full prefill でビット一致
+        let mb = msgs("t15");
+        let (out_b, logits_b) = run_to_end(&mut e, &mb, 3);
+        assert_eq!(e.last_prefix_hit(), PrefixHit::None, "補助が abort 残骸を再利用した");
+        {
+            let mut refb = long_recurrent_engine("mt16k-abort-ref-b");
+            let (want, want_logits) = run_to_end(&mut refb, &mb, 3);
+            assert_eq!(out_b, want);
+            assert_logits_bit_eq(&logits_b, &want_logits, "abort 後の補助");
+        }
     }
 
     // ---------- P58-4: 失敗したリクエストの後始末 (予約の解放 + KV 破棄) ----------
