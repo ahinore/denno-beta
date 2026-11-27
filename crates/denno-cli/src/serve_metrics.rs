@@ -109,6 +109,26 @@ static EXPERT_VRAM_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 static EXPERT_RAM_TIER_BYTES: AtomicU64 = AtomicU64::new(0);
 static EXPERT_RAM_TIER_EXPERTS: AtomicU64 = AtomicU64::new(0);
 
+/// task 1681: drain / in-flight のゲージ。系列名は denno-server と同じ
+/// (`denno_server_draining` / `denno_requests_in_flight`)。値は serve_flash が
+/// 要求の境界と drain の開始で書き、`/metrics` は読み取りスレッドで読むだけ
+/// (ロックも確保もしない)。モデルは listen 前にロード済みなので、ready は
+/// `!draining` で決まる (`/ready` の 200 条件と同じ)。
+static DRAINING: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// task 1681: 停止の状態を写す。要求の始まり / 終わりと drain の開始で呼ぶ。
+pub fn set_drain_state(draining: bool, in_flight: usize) {
+    DRAINING.store(draining, Ordering::Relaxed);
+    IN_FLIGHT.store(in_flight as u64, Ordering::Relaxed);
+}
+
+/// テスト用: ゲージを既定 (未 drain / 0 本) に戻す。
+#[cfg(test)]
+pub fn reset_drain_state() {
+    set_drain_state(false, 0);
+}
+
 fn put_f64(a: &AtomicU64, v: f64) {
     a.store(v.to_bits(), Ordering::Relaxed);
 }
@@ -365,6 +385,14 @@ fn gauge(out: &mut String, name: &str, help: &str, labels: &str, v: u64) {
     let _ = writeln!(out, "{name}{{{labels}}} {v}");
 }
 
+/// ラベル無しのゲージ。Prometheus の text format では `name 1` (波括弧を
+/// 付けない)。空の `{}` は不正なので、こちらを使う。
+fn gauge_plain(out: &mut String, name: &str, help: &str, v: u64) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    let _ = writeln!(out, "{name} {v}");
+}
+
 fn gauge_f(out: &mut String, name: &str, help: &str, labels: &str, v: f64) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} gauge");
@@ -379,6 +407,27 @@ pub fn render() -> String {
     let model = esc(model_name());
     let ml = format!("model_name=\"{model}\"");
     let mut o = String::with_capacity(4096);
+
+    // task 1681: drain の状態 (denno-server と同じ系列名)。
+    let draining = DRAINING.load(Ordering::Relaxed);
+    gauge_plain(
+        &mut o,
+        "denno_server_ready",
+        "1 when the server accepts request traffic (loaded, worker alive, not draining).",
+        u64::from(!draining),
+    );
+    gauge_plain(
+        &mut o,
+        "denno_server_draining",
+        "1 once shutdown has begun and new generation requests are rejected.",
+        u64::from(draining),
+    );
+    gauge_plain(
+        &mut o,
+        "denno_requests_in_flight",
+        "Number of generation requests currently in flight.",
+        IN_FLIGHT.load(Ordering::Relaxed),
+    );
 
     counter(
         &mut o,
@@ -793,5 +842,25 @@ mod tests {
         assert!(!enabled_from_value(Some("0")));
         assert!(!enabled_from_value(Some("false")));
         assert!(!enabled_from_value(Some("no")));
+    }
+
+    /// task 1681: drain のゲージは denno-server と同じ系列名で、状態をそのまま
+    /// 写す (ready は !draining)。行はラベル無しの `name 1` 形式 (空の `{}` は
+    /// Prometheus の text format で不正)。
+    #[test]
+    fn drain_gauges_report_state() {
+        reset_drain_state();
+        let a = render();
+        assert!(a.contains("\ndenno_server_ready 1\n"), "{a}");
+        assert!(a.contains("\ndenno_server_draining 0\n"), "{a}");
+        assert!(a.contains("\ndenno_requests_in_flight 0\n"), "{a}");
+        assert!(!a.contains("denno_server_ready{"), "空ラベルは不正: {a}");
+
+        set_drain_state(true, 1);
+        let b = render();
+        assert!(b.contains("\ndenno_server_ready 0\n"), "{b}");
+        assert!(b.contains("\ndenno_server_draining 1\n"), "{b}");
+        assert!(b.contains("\ndenno_requests_in_flight 1\n"), "{b}");
+        reset_drain_state();
     }
 }
