@@ -390,7 +390,9 @@ impl PleTable {
     /// - `out.len() == rows.len() * n_dim` でなければエラー
     /// - 範囲外 index はエラー (黙って 0 にしない)
     /// - 出力順は `rows` の順 (重複 index はそのまま重複して書く)
-    /// - 連続する index は 1 回の pread にまとめ、1 回の読みは `max_read` 以下
+    /// - 連続する index は 1 回の pread にまとめ、1 回の読みは `max_read` 以下。
+    ///   ただし 1 行が `max_read` より長い (`set_max_read` に `row_bytes` 未満を
+    ///   渡した) 場合は、行の途中で切らないため 1 行だけは `row_bytes` を読む。
     ///
     /// 読み出しは `pread` (`read_exact_at`) なので fd の位置を共有しない。
     /// 表の常駐バッファは持たない (作業バッファは呼び出しごとに最大 `max_read`)。
@@ -484,7 +486,23 @@ impl PleTable {
     /// エラーの**発生順**は並列度に依存する (どの行で落ちたかは同じ)。
     ///
     /// `parts <= 1` または行が 1 本以下なら [`PleTable::gather_rows`] に落ちる。
+    ///
+    /// `out.len()` は `rows.len() * n_dim` でなければエラー (task 2037)。
+    /// ここを検査しないと `par_chunks_mut` と `rows.par_chunks` の zip が短い側で
+    /// 黙って打ち切られ、長すぎる `out` を渡したときに残りを書かずに `Ok` を返す。
     pub fn gather_rows_par(&self, rows: &[u32], out: &mut [f32], parts: usize) -> Result<()> {
+        let want = rows
+            .len()
+            .checked_mul(self.n_dim)
+            .ok_or_else(|| PleError("rows.len() * n_dim がオーバーフロー".into()))?;
+        if out.len() != want {
+            return err(format!(
+                "out の長さ {} が rows.len()({}) * n_dim({}) = {want} と一致しない",
+                out.len(),
+                rows.len(),
+                self.n_dim
+            ));
+        }
         let parts = parts.min(rows.len());
         if parts <= 1 {
             return self.gather_rows(rows, out);
