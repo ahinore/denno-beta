@@ -875,6 +875,14 @@ impl InMessage {
         match &self.content {
             serde_json::Value::String(s) => Ok(s.clone()),
             serde_json::Value::Array(blocks) => {
+                // task 1706: Anthropic は空の content 配列を受理しない
+                // (`messages[].content: at least 1 item`)。黙って空文字の
+                // user メッセージとして生成へ流さず 400 にする。
+                if blocks.is_empty() {
+                    return Err(ApiError::invalid_request(
+                        "messages[].content: at least one content block is required",
+                    ));
+                }
                 let mut out = String::new();
                 for b in blocks {
                     match b.get("type").and_then(|v| v.as_str()) {
@@ -916,7 +924,10 @@ impl InMessage {
                                     )
                                 })?;
                             let input = match b.get("input") {
-                                None | Some(serde_json::Value::Null) => json!({}),
+                                // task 1706: `input` 省略は引数なしツールとして
+                                // `{}` を許容 (従来挙動)。明示 `null` は object
+                                // でないので 400 (Anthropic も同じ)。
+                                None => json!({}),
                                 Some(v) if v.is_object() => v.clone(),
                                 Some(_) => {
                                     return Err(ApiError::invalid_request(
