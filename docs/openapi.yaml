@@ -286,6 +286,8 @@ paths:
           $ref: '#/components/responses/OpenAIRateLimited'
         '500':
           $ref: '#/components/responses/OpenAIServerError'
+        '503':
+          $ref: '#/components/responses/OpenAIOverloaded'
   /v1/completions:
     post:
       tags: [openai]
@@ -318,6 +320,8 @@ paths:
           $ref: '#/components/responses/OpenAIRateLimited'
         '500':
           $ref: '#/components/responses/OpenAIServerError'
+        '503':
+          $ref: '#/components/responses/OpenAIOverloaded'
   /v1/cache/stats:
     get:
       tags: [ops]
@@ -1815,7 +1819,9 @@ components:
           schema:
             $ref: '#/components/schemas/AnthropicError'
     AnthropicOverloaded:
-      description: Queue full or draining; carries `Retry-After` 1
+      description: |-
+        Queue full or draining. Queue-full responses carry `Retry-After: 1`;
+        drain responses (server is shutting down) do not.
       content:
         application/json:
           schema:
@@ -1850,6 +1856,15 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/OpenAIError'
+    OpenAIOverloaded:
+      description: |-
+        Draining (server is shutting down). Queue full is reported as `429`
+        `rate_limit_exceeded` with `Retry-After`; the drain `503` carries no
+        `Retry-After`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIError'
     OllamaBadRequest:
       description: Invalid request body or parameters
       content:
@@ -1869,7 +1884,9 @@ components:
           schema:
             $ref: '#/components/schemas/OllamaError'
     OllamaOverloaded:
-      description: Queue full or draining, with `Retry-After`
+      description: |-
+        Queue full or draining. Queue-full responses carry `Retry-After: 1`;
+        drain responses (server is shutting down) do not.
       content:
         application/json:
           schema:
