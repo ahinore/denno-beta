@@ -954,7 +954,7 @@ fn count_to_usize(v: Option<i64>) -> Option<usize> {
 /// 型違いだけはフィールド名が分かるので `param` を持たせる (OpenAI 互換
 /// クライアントは `error.param` を見て直す実装がある)。他は従来どおり param 無し。
 fn oa_body_error(e: serde_json::Error) -> OaError {
-    let msg = format!("invalid request body: {e}");
+    let msg = crate::json_body_error_message(&e);
     let err = OaError::invalid(msg.clone());
     let rest = msg.strip_prefix("invalid request body: ").unwrap_or_default();
     if rest.starts_with("stream_options.include_usage ") {

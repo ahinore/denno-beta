@@ -294,6 +294,57 @@ pub fn debug_api_error(e: ApiError) -> (u16, &'static str, String) {
     (e.status.as_u16(), e.kind, e.message)
 }
 
+/// task 1816: ボディ JSON のパースエラーを、クライアント入力の値を反射しない
+/// 文言にする。
+///
+/// `serde_json` は型違いのとき受け取った値をそのまま引用する
+/// (`invalid type: string "sk-...", expected i64`)。ボディには資格情報が
+/// 紛れ込み得るので、引用された値だけを `<redacted>` に置き換える。
+/// エラーの種類・行・列は残す (呼び側の `param` 判定もこの文字列を読む)。
+pub fn json_body_error_message(e: &serde_json::Error) -> String {
+    format!("invalid request body: {}", redact_quoted_values(&e.to_string()))
+}
+
+/// 文字列中の `"..."` (バックスラッシュエスケープ込み) の中身を伏せる。
+///
+/// `serde_json` のメッセージで二重引用符が付くのはクライアント入力の値だけ
+/// (フィールド名はバッククォート、期待する型は素の語)。閉じない引用符は
+/// 起きないが、その場合は残りをそのまま写す。
+fn redact_quoted_values(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut chars = msg.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        let mut inner = String::new();
+        let mut closed = false;
+        while let Some(d) = chars.next() {
+            match d {
+                '\\' => {
+                    inner.push(d);
+                    if let Some(escaped) = chars.next() {
+                        inner.push(escaped);
+                    }
+                }
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                _ => inner.push(d),
+            }
+        }
+        if closed {
+            out.push_str("\"<redacted>\"");
+        } else {
+            out.push('"');
+            out.push_str(&inner);
+        }
+    }
+    out
+}
+
 // ---------- task 1076: 共通ミドルウェアのエラー封筒 (プロトコル別) ----------
 //
 // レート制限 (429) とリクエスト期限 (408 / 504) はハンドラより外側の層で
@@ -2739,9 +2790,8 @@ async fn messages_inner(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let req: MessagesRequest = serde_json::from_slice(&body).map_err(|e| {
-        ApiError::invalid_request(format!("invalid request body: {}", e))
-    })?;
+    let req: MessagesRequest = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid_request(json_body_error_message(&e)))?;
     let PreparedChat {
         system,
         messages: chat_messages,
@@ -2840,7 +2890,7 @@ async fn count_tokens(
     // COUNT_TOKENS_LOCK_TIMEOUT まで待つ経路にも入らない。
     reject_if_draining(&state)?;
     let req: MessagesRequest = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::invalid_request(format!("invalid request body: {}", e)))?;
+        .map_err(|e| ApiError::invalid_request(json_body_error_message(&e)))?;
     let prepared = prepare_chat(&state, &req)?;
     let engine = state.engine.clone();
     let n = tokio::task::spawn_blocking(move || -> Result<usize, ApiError> {

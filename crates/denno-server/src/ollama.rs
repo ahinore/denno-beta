@@ -770,7 +770,7 @@ pub async fn show(
         ShowRequest::default()
     } else {
         serde_json::from_slice(&body)
-            .map_err(|e| OllamaError::invalid(format!("invalid request body: {e}")))?
+            .map_err(|e| OllamaError::invalid(crate::json_body_error_message(&e)))?
     };
     let Some(model) = req.requested_model() else {
         return Err(OllamaError::invalid("model: required"));
@@ -915,7 +915,7 @@ pub async fn chat(
     crate::reject_if_draining(&state).map_err(OllamaError::from)?;
     let started = Instant::now();
     let req: ChatRequest = serde_json::from_slice(&body)
-        .map_err(|e| OllamaError::invalid(format!("invalid request body: {e}")))?;
+        .map_err(|e| OllamaError::invalid(crate::json_body_error_message(&e)))?;
 
     check_model(&state, &req.model)?;
     if req.messages.is_empty() {
@@ -1010,7 +1010,7 @@ pub async fn generate(
     crate::reject_if_draining(&state).map_err(OllamaError::from)?;
     let started = Instant::now();
     let req: GenerateRequest = serde_json::from_slice(&body)
-        .map_err(|e| OllamaError::invalid(format!("invalid request body: {e}")))?;
+        .map_err(|e| OllamaError::invalid(crate::json_body_error_message(&e)))?;
 
     check_model(&state, &req.model)?;
     let prompt = req.prompt.unwrap_or_default();
