@@ -1314,6 +1314,29 @@ pub fn render_json(report: &BenchReport) -> Result<String> {
     Ok(serde_json::to_string_pretty(report)?)
 }
 
+/// レポートの書き出し (task 2246)。
+///
+/// `std::fs::write` は既存ファイルを切り詰めてから書くため、途中で落ちると
+/// 半端な JSON が残る。同じディレクトリの一時ファイルへ書いてから rename する
+/// (rename は同一ファイルシステム内で原子的)。失敗時は一時ファイルを消す。
+pub fn write_report_atomic(path: &std::path::Path, text: &str) -> Result<()> {
+    let name = match path.file_name() {
+        Some(name) => name,
+        None => bail!("invalid output path {}", path.display()),
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::Error::new(e))
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
 pub fn render_markdown(report: &BenchReport) -> String {
     let mut s = String::new();
     s.push_str(&format!(
@@ -2711,6 +2734,78 @@ mod tests {
         // delta は -20% (有限)。
         let d = v["rows"][0]["delta_pct"].as_f64().unwrap();
         assert!((d + 20.0).abs() < 1e-9);
+    }
+
+    // ---- task 2246: 出力ファイルの原子的な置換 ----
+
+    /// ディレクトリ内の `.tmp-` 付きエントリ (書きかけの残骸) を数える。
+    fn tmp_leftovers(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.contains(".tmp-") {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn write_report_atomic_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "denno2246_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        std::fs::write(&path, "{\"old\": true}").unwrap();
+
+        write_report_atomic(&path, "{\"new\": 1}").expect("atomic write");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\": 1}");
+        assert!(
+            tmp_leftovers(&dir).is_empty(),
+            "temp file left behind: {:?}",
+            tmp_leftovers(&dir)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_report_atomic_errors_without_leftover() {
+        let dir = std::env::temp_dir().join(format!(
+            "denno2246_unit_err_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 出力先がディレクトリ: rename が失敗し、一時ファイルは消える。
+        let target = dir.join("as_dir");
+        std::fs::create_dir(&target).unwrap();
+        let err = write_report_atomic(&target, "{}").expect_err("rename onto dir must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rename"), "unexpected error: {msg}");
+        assert!(
+            tmp_leftovers(&dir).is_empty(),
+            "temp file left behind: {:?}",
+            tmp_leftovers(&dir)
+        );
+
+        // file_name を持たないパス (ルート) は明示的に拒否する。
+        let root = std::path::Path::new("/");
+        let err = write_report_atomic(root, "{}").expect_err("root must be rejected");
+        assert!(format!("{err:#}").contains("invalid output path"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
