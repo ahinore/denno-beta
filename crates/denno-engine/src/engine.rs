@@ -327,6 +327,14 @@ pub struct ChatSession {
     logprobs: Vec<TokenLogprob>,
     /// テレメトリ用のセッション ID (採番順。数値経路には無関係)
     pub id: u32,
+    /// task 1761: `SessionAdmit` を実際に送出したか。
+    ///
+    /// `release_session` は「Admit を出したセッション」にだけ `SessionDone` を
+    /// 出す必要がある (出すと RequestEnd without RequestStart でビューワの
+    /// active 数が負に振れる)。スロットの有無では厳密に判定できないため
+    /// (テレメトリ OFF で admit したセッションもある)、送出した事実を
+    /// セッションに持たせる。数値経路には無関係 (bool 1 個)。
+    telem_admitted: bool,
 }
 
 impl ChatSession {
@@ -705,6 +713,9 @@ impl Engine {
                 slot: slot as u32,
                 prompt_tokens: sess.prompt_ids.len() as u32,
             });
+            // task 1761: Done の対を取るための印。ここで立てたセッションだけが
+            // release_session で SessionDone を出す。
+            sess.telem_admitted = true;
         }
 
         // --- prefix cache 経路選択 (旧 chat() と同一) ---
@@ -791,7 +802,13 @@ impl Engine {
     /// install_session の live 再利用経路 (truncate のみ、コピー無し) で
     /// 使える — 旧単一キャッシュ構成の live 再利用を再現する。
     pub fn release_session(&mut self, sess: &mut ChatSession) {
-        if telem::enabled() {
+        // task 1761: SessionDone は SessionAdmit を出したセッションにだけ出す。
+        // 旧コードは無条件に送出していたため、admit が失敗したセッション
+        // (begin_chat のエラー / スロット未取得 / KV 予算超過) でも Done だけが
+        // 流れ、ビューワの active セッション数が負に振れた
+        // (RequestEnd without RequestStart)。二重 release でも 2 度目は出ない
+        // (印を take するため)。
+        if std::mem::take(&mut sess.telem_admitted) && telem::enabled() {
             let reason = match sess.stop_reason {
                 StopReason::EndTurn => telem::done_reason::END_TURN,
                 StopReason::MaxTokens => telem::done_reason::MAX_TOKENS,
@@ -1053,6 +1070,7 @@ impl Engine {
             logprob_top: None,
             logprobs: Vec::new(),
             id: telem::next_session_id(),
+            telem_admitted: false,
         })
     }
 
