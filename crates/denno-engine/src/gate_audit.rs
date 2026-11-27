@@ -73,7 +73,7 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         env: "DENNO_MIX_DEC_FOLD",
         ptx: "kernels_mix_dev2.ptx",
         entries: &["dno_mix_norm_inj"],
-        path_env: "DENNO_MIX_DEV2_PTX",
+        path_env: "DENNO_MIX_FOLD_PTX",
         on: crate::cuda::mix_dec_fold_on,
     },
     GatePtx {
@@ -301,7 +301,11 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
     GatePtx {
         env: "DENNO_PF_TC_GEMM2",
         ptx: "kernels_gemm_tc2.ptx",
-        entries: &["dno_gemm_tc2_q8_0_w", "dno_gemm_tc2_q4k_w", "dno_gemm_tc2_q5k_w"],
+        entries: &[
+            "dno_gemm_tc2_q8_0_w",
+            "dno_gemm_tc2_q4k_w",
+            "dno_gemm_tc2_q5k_w",
+        ],
         path_env: "DENNO_PF_TC2_PTX",
         on: crate::cuda::pf_tc2_gemm_on,
     },
@@ -377,8 +381,20 @@ fn ptx_path(g: &GatePtx) -> std::path::PathBuf {
 }
 
 /// PTX のテキストにエントリが居るか。PTX は `.visible .entry <name>(` の形。
+///
+/// task 2052: 素の部分一致だと `dno_mix_norm` が `dno_mix_norm_inj` に一致して
+/// しまう (接頭辞)。名前の直後が識別子文字 (`[A-Za-z0-9_$]`) なら別のエントリ
+/// なので不一致にする。空の名前は常に不一致 (`.entry ` が任意の行に当たるため)。
 pub fn ptx_has_entry(text: &str, name: &str) -> bool {
-    text.contains(&format!(".entry {name}"))
+    if name.is_empty() {
+        return false;
+    }
+    let pat = format!(".entry {name}");
+    text.match_indices(&pat)
+        .any(|(at, _)| match text[at + pat.len()..].chars().next() {
+            None => true,
+            Some(c) => !(c.is_ascii_alphanumeric() || c == '_' || c == '$'),
+        })
 }
 
 /// 1 本のゲートを検査する。`Some(1 行の WARN)` = 問題あり、`None` = ok。
@@ -388,11 +404,12 @@ fn check_gate(g: &GatePtx) -> Option<String> {
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) => {
-            return Some(format!(
+            let msg = format!(
                 "[gates] WARN {} は既定 on だが {} が読めない ({e}) → その機能は静かに従来経路へ落ちる",
                 g.env,
                 path.display()
-            ))
+            );
+            return Some(msg);
         }
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -448,7 +465,11 @@ mod tests {
     /// 台帳が空でないこと (空にしたら監査が無意味になる)。
     #[test]
     fn table_is_not_empty() {
-        assert!(DEFAULT_ON_GATES.len() >= 20, "台帳が {}", DEFAULT_ON_GATES.len());
+        assert!(
+            DEFAULT_ON_GATES.len() >= 20,
+            "台帳が {}",
+            DEFAULT_ON_GATES.len()
+        );
     }
 
     /// すべてのゲート関数が「未設定 = 既定 on」を返すこと。
@@ -526,7 +547,10 @@ mod tests {
             on: || true,
         };
         let line = check_gate(&g).expect("WARN にならない (静かに落ちる)");
-        assert!(line.starts_with("[gates] WARN DENNO_TEST_MISSING_PTX"), "{line}");
+        assert!(
+            line.starts_with("[gates] WARN DENNO_TEST_MISSING_PTX"),
+            "{line}"
+        );
         assert!(line.contains("no_such_kernels_file.ptx"), "{line}");
         assert!(line.contains("従来経路へ落ちる"), "{line}");
     }
