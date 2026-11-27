@@ -1036,6 +1036,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     if let Some(line) = denno_engine::gpu_report::gdn_x_mix_line() {
         eprintln!("{line}");
     }
+    // task 860: Q/K 正規化 + RoPE + KV 行追記の融合
+    // (`DENNO_CUDA_FUSED_QKV_POST=1` のときだけ 1 行)。
+    if let Some(line) = denno_engine::gpu_report::fused_qkv_post_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::fused_qkv_post_reset();
     // task 464: mix の鎖の D2H と待ちを省いた (ssm 層) 数。控えを使った層数
     // (`[gdn-x-mix]` と同じ数) も並べるので、`gdn_x_mix_reset` より**先**に出す。
     // ゲート on で 1 層も通らなければ行は出ない (= 分岐が発火した証拠)。

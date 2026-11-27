@@ -78,6 +78,21 @@ pub fn gdn_x_mix_reset() {
     crate::cuda::gdn_x_mix_reset();
 }
 
+/// task 860: Q/K 正規化 + RoPE + KV 行追記を 1 起動に畳んだ層数
+/// (`DENNO_CUDA_FUSED_QKV_POST=1` のときだけ 1 行 = 分岐が発火した証拠)。
+pub fn fused_qkv_post_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::fused_qkv_post_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// task 860: [`fused_qkv_post_line`] の積算を 0 に戻す。
+pub fn fused_qkv_post_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::fused_qkv_post_reset();
+}
+
 /// task 464: mix の鎖の待ちを後ろ倒しにした層数の行
 /// (`DENNO_MIX_NOWAIT=1` のときだけ 1 行 = 分岐が発火した証拠)。
 pub fn mix_nowait_line() -> Option<String> {

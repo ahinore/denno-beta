@@ -62,6 +62,8 @@ pub(crate) mod moe_pf;
 mod pf_chain;
 // task 1377: PDL (`cuLaunchKernelEx` + PROGRAMMATIC_STREAM_SERIALIZATION)。
 pub(crate) mod pdl;
+// task 860: Q/K 正規化 + RoPE + KV 行追記の融合 (`DENNO_CUDA_FUSED_QKV_POST`)。
+mod qkv_post;
 #[cfg(test)] mod tests;
 
 pub use self::attn::*;
@@ -71,6 +73,9 @@ pub use self::mix::*;
 pub use self::moe_dec::*;
 pub use self::moe_pf::*;
 pub use self::pf_chain::*;
+// task 860: 融合 qkv_post の行と積算のリセットだけを名前付きで出す
+// (ゲートと起動は attn 側が `qkv_post::` で直接引く)。
+pub(crate) use self::qkv_post::{fused_qkv_post_line, fused_qkv_post_reset};
 #[cfg(test)] pub use self::tests::*;
 
 
@@ -9537,6 +9542,18 @@ pub(crate) struct Fdt2Kernels {
     /// モジュールはプロセス終了まで保持する (unload しない)。
     _module: CUmodule,
     f_t2: CUfunction,
+}
+
+
+/// task 1602: bf16 K/V 版の第 3 版と f32 -> bf16 の変換 (2 本)。
+/// 読み込み失敗は `None` を焼き付ける (f32 の第 3 版へ落ちる)。
+pub(crate) struct Dec6Kernels {
+    /// モジュールはプロセス終了まで保持する (unload しない)。
+    _module: CUmodule,
+    /// `dno_attn_flashdec_t2b` (K/V だけ bf16。引数 12 本は第 3 版と同一)。
+    pub(crate) f_t2b: CUfunction,
+    /// `dno_kv_f32_to_bf16_d` (引数 7 本)。
+    pub(crate) f_conv: CUfunction,
 }
 
 

@@ -10087,6 +10087,34 @@ mod task448_tests {
         set_attn_fdec_cbg_for_test(None);
     }
 
+    /// task 1602: bf16 の KV ミラーは**既定 off**、真値のときだけ on。
+    #[test]
+    fn task1602_kv_bf16_gate_truth_table() {
+        for v in ["1", "on", "true", "yes", " ON ", "True"] {
+            assert!(parse_kv_bf16(Some(v)), "{v:?} が on でない");
+        }
+        for v in ["0", "off", "false", "no", "", "auto", "x", "  "] {
+            assert!(!parse_kv_bf16(Some(v)), "{v:?} が on になっている");
+        }
+        assert!(!parse_kv_bf16(None), "未設定が on になっている (既定 off)");
+        set_kv_bf16_for_test(Some(true));
+        assert!(kv_bf16_on());
+        set_kv_bf16_for_test(Some(false));
+        assert!(!kv_bf16_on());
+        set_kv_bf16_for_test(None);
+    }
+
+    /// task 1602: bf16 版の形の門 (16 B 整列 = dh / kv_dim が 8 の倍数)。
+    #[test]
+    fn task1602_dec6_shape_gate() {
+        // dh と kv_dim が 8 の倍数で、タイルの smem が収まる形だけ通す。
+        assert!(dec6_shape_ok(128, 256, 16));
+        assert!(!dec6_shape_ok(128, 252, 16), "kv_dim が 8 の倍数でない");
+        assert!(!dec6_shape_ok(124, 256, 16), "dh が 8 の倍数でない");
+        // タイル版の門 (fdt_shape_ok) も同時に見ている。
+        assert!(!dec6_shape_ok(128, 256, 0), "tile=0 が通った");
+    }
+
     /// task 520 (2): grid 入れ替えは**既定 off**、真値のときだけ on。
     #[test]
     fn task520_khx_gate_truth_table() {

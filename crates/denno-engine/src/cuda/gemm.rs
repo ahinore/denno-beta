@@ -6636,6 +6636,137 @@ pub(crate) fn fdt2_gate_log() {
 }
 
 
+// ---- task 1602: decode の KV ミラーを bf16 で持つ (`DENNO_CUDA_KV_BF16`) ----
+//
+// 動機: decode の flash decoding 第 3 版は 1 トークンごとに履歴全体の K/V を
+// f32 で読む。14,018 行 x 512 次元 x 4 B x 2 本 x 12 層 = 689 MB / トークン。
+// ミラーを bf16 にすると読みがちょうど半分 (345 MB) になり、VRAM も半分になる。
+//
+// 設計: decode の間だけ f32 のミラーを bf16 へ落として **f32 を手放す**
+// (prefill は f32 が要るので、次に prefill が来たらホストの KV から
+//  f32 を全行 H2D し直す = 673 MB、14k で約 13 ms)。
+// ゲート off / PTX 無し / 形が合わない / カーネルが選べない回は f32 のまま
+// (fail closed)。
+
+/// bf16 版の引数の個数 (`.cu` と一致。第 3 版と同じ 12 本)。
+pub(crate) const DEC6_NARGS: usize = 12;
+
+/// 変換カーネル `dno_kv_f32_to_bf16_d` の引数の個数。
+pub(crate) const DEC6_CONV_NARGS: usize = 7;
+
+/// 変換カーネルの PTX 側の名前 (テストが .cu と突き合わせる)。
+pub(crate) const DEC6_CONV_NAME: &str = "dno_kv_f32_to_bf16_d";
+
+/// bf16 版の PTX (`kernels_attn_dec6.ptx`)。`DENNO_KV_BF16_PTX` で差し替え可。
+fn dec6_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_KV_BF16_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_attn_dec6.ptx"),
+    }
+}
+
+
+/// bf16 版の 2 本 (attention 本体 + 変換)。ゲート off / PTX 無し / ABI 違いは
+/// `None` (呼び出し側は f32 の第 3 版へ落ちる)。
+pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
+    static K: OnceLock<Option<Dec6Kernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        if !kv_bf16_on() {
+            return None;
+        }
+        let path = dec6_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "[attn-dec6] PTX が読めない ({}) : {e} → f32 の第 3 版へ",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        let text = String::from_utf8_lossy(&image).into_owned();
+        if ptx_entry_params(&text, "dno_attn_flashdec_t2b") != Some(DEC6_NARGS) {
+            eprintln!(
+                "[attn-dec6] PTX の dno_attn_flashdec_t2b が {DEC6_NARGS} 引数でない \
+                 (再生成が必要) → f32 の第 3 版へ"
+            );
+            return None;
+        }
+        if ptx_entry_params(&text, DEC6_CONV_NAME) != Some(DEC6_CONV_NARGS) {
+            eprintln!(
+                "[attn-dec6] PTX の {DEC6_CONV_NAME} が {DEC6_CONV_NARGS} 引数でない \
+                 (再生成が必要) → f32 の第 3 版へ"
+            );
+            return None;
+        }
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[attn-dec6] cuModuleLoadData 失敗 → f32 の第 3 版へ");
+                return None;
+            }
+        }
+        let mut f_t2b: CUfunction = std::ptr::null_mut();
+        let mut f_conv: CUfunction = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_get_function)(
+                &mut f_t2b,
+                module,
+                b"dno_attn_flashdec_t2b\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[attn-dec6] PTX に dno_attn_flashdec_t2b が無い → f32 の第 3 版へ");
+                return None;
+            }
+            if (lib.module_get_function)(
+                &mut f_conv,
+                module,
+                b"dno_kv_f32_to_bf16_d\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[attn-dec6] PTX に dno_kv_f32_to_bf16_d が無い → f32 の第 3 版へ");
+                return None;
+            }
+        }
+        eprintln!(
+            "[attn-dec6] PTX ok: dno_attn_flashdec_t2b nargs={DEC6_NARGS} \
+             + {DEC6_CONV_NAME} nargs={DEC6_CONV_NARGS}"
+        );
+        Some(Dec6Kernels {
+            _module: module,
+            f_t2b,
+            f_conv,
+        })
+    })
+    .as_ref()
+}
+
+
+/// bf16 版を使ってよい形か (純関数)。16 B 整列のロードと smem の門。
+pub(crate) fn dec6_shape_ok(dh: usize, kv_dim: usize, tile: usize) -> bool {
+    dh % 8 == 0 && kv_dim % 8 == 0 && fdt_shape_ok(dh, tile)
+}
+
+
+/// bf16 版の分割・tile を 1 回だけログる (発火の証拠)。
+pub(crate) fn dec6_log(len: usize, n_split: usize, tile: usize) {
+    static LAST: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let key = n_split.wrapping_mul(1024).wrapping_add(tile);
+    if LAST.load(std::sync::atomic::Ordering::Relaxed) == key {
+        return;
+    }
+    if LAST.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
+        eprintln!("[attn-dec6] len={len} n_split={n_split} tile={tile} (K/V は bf16)");
+    }
+}
+
+
 /// 融合版の PTX (`kernels_attn_dec4.ptx`)。`DENNO_ATTN_FLASHDEC4_PTX` で差し替え可。
 fn fcbg_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_ATTN_FLASHDEC4_PTX") {

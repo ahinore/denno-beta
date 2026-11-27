@@ -3219,6 +3219,11 @@ unsafe impl Send for Fdt2Kernels {}
 unsafe impl Sync for Fdt2Kernels {}
 
 
+unsafe impl Send for Dec6Kernels {}
+
+unsafe impl Sync for Dec6Kernels {}
+
+
 unsafe impl Send for FcbgKernels {}
 
 unsafe impl Sync for FcbgKernels {}
