@@ -4495,4 +4495,337 @@ mod tests {
         assert_eq!(c.pinned_bytes(), 0);
         assert_eq!(c.cap_bytes(), cap, "返却で上限が動いた");
     }
+
+    // -----------------------------------------------------------------
+    // task 1592: 追い出しの会計不変条件 (GPU 無しで回る範囲)
+    // -----------------------------------------------------------------
+
+    /// どの追い出し経路を通っても会計が崩れないことを、操作のたびに確かめる。
+    ///
+    /// 不変条件:
+    /// - `used_bytes` = entries の bytes 合計 (会計と実体の一致)
+    /// - `len` = entries.len()
+    /// - `used + pinned <= cap`
+    /// - `stats.evictions` = 実際に entries から消えた本数 (拒否は数えない)
+    /// - `stats.misses` = insert 回数、`stats.hits` = get_mut が当たった回数
+    #[test]
+    fn task1592_eviction_accounting_is_exact_across_all_paths() {
+        let cap = 4 * 1024usize;
+        let per = 256usize;
+        let mut c: VramLru<u16, usize> = VramLru::with_policy(cap, CachePolicy::TinyLfu);
+        let mut inserted = 0u64;
+        let mut evicted = 0u64;
+        let mut hits = 0u64;
+
+        fn check(
+            c: &VramLru<u16, usize>,
+            evicted: u64,
+            inserted: u64,
+            hits: u64,
+            ctx: &str,
+        ) {
+            let real: usize = c.entries.values().map(|s| s.bytes).sum();
+            assert_eq!(c.used_bytes(), real, "{ctx}: used_bytes が実体と違う");
+            assert_eq!(c.len(), c.entries.len(), "{ctx}: len が実体と違う");
+            assert!(
+                c.total_bytes() <= c.cap_bytes(),
+                "{ctx}: 予算超過 {} > {}",
+                c.total_bytes(),
+                c.cap_bytes()
+            );
+            assert_eq!(
+                c.stats().evictions,
+                evicted,
+                "{ctx}: evictions が実削除と違う"
+            );
+            assert_eq!(
+                c.stats().misses,
+                inserted,
+                "{ctx}: misses が insert 回数と違う"
+            );
+            assert_eq!(c.stats().hits, hits, "{ctx}: hits が当たり回数と違う");
+        }
+
+        // 16 本で満杯 (4096 B)。
+        for i in 0..16u16 {
+            let ev = c.make_room_for(&i, per).expect("満杯まで載る");
+            assert!(ev.is_empty(), "満杯前なのに追い出した");
+            drop(ev);
+            c.insert(i, per, i as usize);
+            inserted += 1;
+        }
+        check(&c, evicted, inserted, hits, "fill");
+
+        // ヒットは最終使用だけ動かす。
+        assert!(c.get_mut(&3).is_some());
+        hits += 1;
+        check(&c, evicted, inserted, hits, "hit");
+
+        // make_room_for: 1 本追い出して載せる。
+        let ev = c.make_room_for(&100, per).expect("1 本追い出して載る");
+        assert_eq!(ev.len(), 1, "満杯で 1 本だけ追い出す");
+        evicted += ev.len() as u64;
+        drop(ev);
+        c.insert(100, per, 100);
+        inserted += 1;
+        check(&c, evicted, inserted, hits, "make_room_for+insert");
+
+        // remove は追い出しではない (evictions を増やさない)。
+        assert!(c.remove(&5).is_some());
+        check(&c, evicted, inserted, hits, "remove");
+
+        // 外部予約は予算に収まるまで追い出す。
+        let ev = c.reserve_pinned(512).expect("予約できる");
+        evicted += ev.len() as u64;
+        drop(ev);
+        assert_eq!(c.pinned_bytes(), 512);
+        check(&c, evicted, inserted, hits, "reserve_pinned");
+        c.release_pinned(512);
+        assert_eq!(c.pinned_bytes(), 0);
+        check(&c, evicted, inserted, hits, "release_pinned");
+
+        // 上限を下げて trim (冷たい順)。
+        c.set_cap(2 * 1024);
+        let ev = c.trim_to_cap();
+        evicted += ev.len() as u64;
+        drop(ev);
+        check(&c, evicted, inserted, hits, "trim_to_cap");
+        c.set_cap(cap);
+        check(&c, evicted, inserted, hits, "set_cap back");
+
+        // 実メモリ都合の全追い出しは必要量で止まる。
+        let ev = c.evict_until_free(700);
+        evicted += ev.len() as u64;
+        drop(ev);
+        check(&c, evicted, inserted, hits, "evict_until_free");
+
+        // 頻度ゲートは断るか載せるかのどちらでも、会計は上の不変条件のまま。
+        match c.make_room_for(&200, per) {
+            Ok(ev) => {
+                evicted += ev.len() as u64;
+                drop(ev);
+                c.insert(200, per, 200);
+                inserted += 1;
+            }
+            Err(LruError::Rejected { .. }) => {
+                assert_eq!(c.stats().admission_rejects, 1);
+            }
+            Err(e) => panic!("予算内の候補が TooBig になった: {e}"),
+        }
+        check(&c, evicted, inserted, hits, "admission decision");
+    }
+
+    /// 頻度ゲートが断った回は 1 バイトも動かない (載せ替え = thrash を起こさない)。
+    ///
+    /// 温かい 3 本に、初出の冷たい鍵を繰り返しぶつけても、entries・used・
+    /// evictions は不変で、`admission_rejects` だけが増える。
+    #[test]
+    fn task1592_rejected_admission_never_evicts_or_moves_bytes() {
+        let mut c: VramLru<u16, usize> = VramLru::with_policy(300, CachePolicy::TinyLfu);
+        for i in 0..3u16 {
+            let ev = c.make_room_for(&i, 100).expect("載る");
+            assert!(ev.is_empty());
+            drop(ev);
+            c.insert(i, 100, i as usize);
+        }
+        for _ in 0..8 {
+            assert!(c.get_mut(&0).is_some());
+        }
+        for _ in 0..5 {
+            assert!(c.get_mut(&1).is_some());
+        }
+        for _ in 0..6 {
+            assert!(c.get_mut(&2).is_some());
+        }
+        let before = (
+            c.used_bytes(),
+            c.len(),
+            c.stats().evictions,
+            c.lru_keys(),
+            c.stats().admission_rejects,
+        );
+        let additions = c.freq_sketch().additions();
+
+        for round in 0..50u16 {
+            let err = c
+                .make_room_for(&(100 + round), 100)
+                .expect_err("冷たい候補は断られる");
+            assert!(
+                matches!(err, LruError::Rejected { key_freq, victim_freq } if key_freq < victim_freq),
+                "round {round}: {err:?}"
+            );
+            assert_eq!(c.used_bytes(), before.0, "round {round}: used が動いた");
+            assert_eq!(c.len(), before.1, "round {round}: 本数が動いた");
+            assert_eq!(
+                c.stats().evictions,
+                before.2,
+                "round {round}: 断ったのに追い出した"
+            );
+            assert_eq!(c.lru_keys(), before.3, "round {round}: 中身が入れ替わった");
+        }
+        assert_eq!(c.stats().admission_rejects, before.4 + 50);
+        assert!(
+            c.freq_sketch().additions() > additions,
+            "候補の頻度を加算していない (ゲートが発火していない)"
+        );
+        for k in 0..3u16 {
+            assert!(c.get_mut(&k).is_some(), "温かい {k} が消えた");
+        }
+    }
+
+    /// 22 GiB 予算・1 本 3 MiB で、decode の温かい集合を埋めたあとに
+    /// 「prefill / 長文で 1 回だけ引かれる冷たい expert」を全層ぶん流す。
+    ///
+    /// 既定の TinyLfu は cold 走査のほぼ全部を拒否する (実測 89/4,779 = 1.86%)。
+    /// 切り戻しの LRU は同じトレースで温かい集合を総入れ替えする。両方を同じ
+    /// テストで回して、「頻度ゲートが thrash を防いでいる」ことを evictions の差で示す。
+    #[test]
+    fn task1592_tinylfu_prevents_22gib_cold_scan_thrash() {
+        const LAYERS: u16 = 48;
+        const ALL: u16 = 256;
+        // 22 GiB / 1 本 3 MiB = 7,509 本。48 層へ 157/156 本ずつ配ると
+        // 21 x 157 + 27 x 156 = 7,509 本 = 22,527 MiB (空き 1 MiB < 1 本)。
+        const HOT_LOW: u16 = 156;
+        const HOT_HIGH_LAYERS: u16 = 21;
+        let hot_of = |l: u16| {
+            if l < HOT_HIGH_LAYERS {
+                HOT_LOW + 1
+            } else {
+                HOT_LOW
+            }
+        };
+        let cap = 22usize << 30;
+        let per = 3 * 1024 * 1024;
+        let total_hot: u16 = (0..LAYERS).map(hot_of).sum();
+        let total_cold: u16 = (0..LAYERS).map(|l| ALL - hot_of(l)).sum();
+        assert_eq!(total_hot, 7_509, "22 GiB / 3 MiB の本数");
+        let hot_keys = |l: u16, e: u16| ExpertKey { layer: l, expert: e };
+
+        // --- 既定 (TinyLfu) ---
+        let mut c: VramLru<ExpertKey, ()> = VramLru::with_policy(cap, CachePolicy::TinyLfu);
+        for l in 0..LAYERS {
+            for e in 0..hot_of(l) {
+                let k = hot_keys(l, e);
+                let ev = c.make_room_for(&k, per).expect("温かい集合は載る");
+                assert!(ev.is_empty(), "温かい集合の充填で追い出した");
+                drop(ev);
+                c.insert(k, per, ());
+            }
+        }
+        assert_eq!(c.len() as u16, total_hot);
+        assert!(c.total_bytes() <= cap);
+        assert!(
+            c.cap_bytes() - c.used_bytes() < per,
+            "空きが 1 本ぶん以上あるとゲートが掛からない"
+        );
+        assert_eq!(c.stats().evictions, 0, "充填で追い出した");
+        // 温める (8K の decode で何度も使われ、4 bit カウンタが飽和する想定)。
+        for _ in 0..14 {
+            for l in 0..LAYERS {
+                for e in 0..hot_of(l) {
+                    assert!(c.get_mut(&hot_keys(l, e)).is_some());
+                }
+            }
+        }
+        let used_before = c.used_bytes();
+
+        // 冷たい 1 回読み (prefill の走査) を全層ぶん。
+        //
+        // 頻度 sketch は count-min なので、衝突で冷たい候補の推定値が温かい
+        // 犠牲者と同点まで上がる回が少数出る (同点は「載せてよい」)。その回だけ
+        // 1 本入れ替わる。thrash と言えるのは「走査のたびに温かい集合が総入れ替え」
+        // の状態なので、ここでは入った本数が走査の 5% 以下 (実測 1.86%) である
+        // ことを固定する。
+        let mut rejected = 0u64;
+        let mut admitted = 0u64;
+        let mut evicted_hot = std::collections::HashSet::new();
+        for l in 0..LAYERS {
+            for e in hot_of(l)..ALL {
+                let k = hot_keys(l, e);
+                assert!(c.get_mut(&k).is_none(), "冷たい鍵が常駐していた");
+                match c.make_room_for(&k, per) {
+                    Err(LruError::Rejected { .. }) => rejected += 1,
+                    Ok(ev) => {
+                        assert_eq!(ev.len(), 1, "1 本ずつしか追い出さない");
+                        evicted_hot.extend(ev.iter().map(|(k, _)| *k));
+                        admitted += 1;
+                        drop(ev);
+                        c.insert(k, per, ());
+                    }
+                    Err(e) => panic!("予算内の候補が TooBig になった: {e}"),
+                }
+            }
+        }
+        assert_eq!(
+            rejected + admitted,
+            total_cold as u64,
+            "冷たい走査の候補数が合わない"
+        );
+        assert_eq!(c.stats().evictions, admitted, "追い出し = 入った本数");
+        assert_eq!(c.used_bytes(), used_before, "冷たい走査で used が動いた");
+        assert_eq!(c.len() as u16, total_hot, "常駐数が予算の本数と違う");
+        assert!(
+            admitted * 20 <= total_cold as u64,
+            "22 GiB で冷たい走査 {} 本のうち {admitted} 本が温かい expert を押し出した",
+            total_cold
+        );
+        // 押し出されなかった温かい expert は全部ヒットする。
+        let mut sampled = 0u64;
+        for l in (0..LAYERS).step_by(7) {
+            for e in (0..hot_of(l)).step_by(11) {
+                let k = hot_keys(l, e);
+                if evicted_hot.contains(&k) {
+                    continue;
+                }
+                assert!(c.get_mut(&k).is_some(), "温かい ({l},{e}) が押し出された");
+                sampled += 1;
+            }
+        }
+        assert!(sampled > 0, "温かい集合のサンプルが 0 本");
+
+        // --- 切り戻し (LRU): 同じトレースで追い出しが起きる ---
+        let mut lru: VramLru<ExpertKey, ()> = VramLru::with_policy(cap, CachePolicy::Lru);
+        for l in 0..LAYERS {
+            for e in 0..hot_of(l) {
+                let k = hot_keys(l, e);
+                let ev = lru.make_room(per).expect("載る");
+                assert!(ev.is_empty());
+                drop(ev);
+                lru.insert(k, per, ());
+            }
+        }
+        for _ in 0..14 {
+            for l in 0..LAYERS {
+                for e in 0..hot_of(l) {
+                    assert!(lru.get_mut(&hot_keys(l, e)).is_some());
+                }
+            }
+        }
+        let mut cold = 0u64;
+        for l in 0..LAYERS {
+            for e in hot_of(l)..ALL {
+                let k = hot_keys(l, e);
+                let ev = lru.make_room(per).expect("LRU は追い出して載せる");
+                assert_eq!(ev.len(), 1, "1 本ずつしか追い出さない");
+                drop(ev);
+                lru.insert(k, per, ());
+                cold += 1;
+            }
+        }
+        assert_eq!(cold, total_cold as u64);
+        assert_eq!(lru.stats().evictions, cold, "LRU の追い出し回数");
+        assert!(
+            admitted * 10 < cold,
+            "TinyLfu の追い出し {admitted} が LRU {cold} に対して多すぎる"
+        );
+        assert!(
+            lru.peek(&hot_keys(0, 0)).is_none(),
+            "LRU が最初の温かい expert を押し出していない"
+        );
+        assert_eq!(
+            lru.len() as u16,
+            total_hot,
+            "LRU の常駐数が予算の本数と違う"
+        );
+    }
 }
