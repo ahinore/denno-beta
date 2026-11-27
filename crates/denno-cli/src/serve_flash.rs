@@ -2363,6 +2363,7 @@ struct GenOut {
     stop_reason: String,
 }
 
+#[derive(Debug)]
 struct HttpReq {
     method: String,
     path: String,
@@ -2380,37 +2381,269 @@ impl HttpReq {
     }
 }
 
-fn read_req(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpReq>> {
-    let mut line = String::new();
-    if stream.read_line(&mut line)? == 0 {
+/// task 1751: 手書き HTTP パーサの上限。壊れた/巨大な要求で
+/// `vec![0u8; content_length]` が OOM したり、改行の無い無限の行を
+/// 読み続けたりしないように、行長・ヘッダ本数・本文長を区切る。
+struct ReqLimits {
+    /// 1 行 (要求行・ヘッダ行) の最大バイト数。
+    max_line: usize,
+    /// ヘッダ行の最大本数。
+    max_headers: usize,
+    /// 本文 (Content-Length) の最大バイト数。
+    max_body: usize,
+}
+
+const DEFAULT_MAX_LINE: usize = 8 * 1024;
+const DEFAULT_MAX_HEADERS: usize = 100;
+const DEFAULT_MAX_BODY: usize = 64 * 1024 * 1024;
+const ENV_MAX_LINE: &str = "DENNO_FLASH_MAX_LINE";
+const ENV_MAX_HEADERS: &str = "DENNO_FLASH_MAX_HEADERS";
+const ENV_MAX_BODY: &str = "DENNO_FLASH_MAX_BODY";
+
+/// env の正の整数 (未設定・不正・0 は既定)。
+fn env_usize(k: &str, dflt: usize) -> usize {
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(dflt)
+}
+
+impl ReqLimits {
+    fn from_env() -> Self {
+        Self {
+            max_line: env_usize(ENV_MAX_LINE, DEFAULT_MAX_LINE),
+            max_headers: env_usize(ENV_MAX_HEADERS, DEFAULT_MAX_HEADERS),
+            max_body: env_usize(ENV_MAX_BODY, DEFAULT_MAX_BODY),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixed(max_line: usize, max_headers: usize, max_body: usize) -> Self {
+        Self {
+            max_line,
+            max_headers,
+            max_body,
+        }
+    }
+}
+
+/// task 1751: 要求の不備。status はそのまま HTTP の応答行に使う
+/// (`400 Bad Request` など)。パースは成功しても要求として受け付けない
+/// ものを、接続断ではなく 4xx で返すために型で持つ。
+#[derive(Debug)]
+struct ReqErr {
+    status: &'static str,
+    msg: String,
+}
+
+impl ReqErr {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self {
+            status: "400 Bad Request",
+            msg: msg.into(),
+        }
+    }
+    fn too_large(msg: impl Into<String>) -> Self {
+        Self {
+            status: "413 Payload Too Large",
+            msg: msg.into(),
+        }
+    }
+    fn head_too_large(msg: impl Into<String>) -> Self {
+        Self {
+            status: "431 Request Header Fields Too Large",
+            msg: msg.into(),
+        }
+    }
+    fn timeout(msg: impl Into<String>) -> Self {
+        Self {
+            status: "408 Request Timeout",
+            msg: msg.into(),
+        }
+    }
+    fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: "500 Internal Server Error",
+            msg: msg.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReqErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.status, self.msg)
+    }
+}
+
+impl std::error::Error for ReqErr {}
+
+/// task 1751: 読み取りの失敗を HTTP の status へ寄せる。途中で切れた
+/// 要求は接続断で黙って捨てずに 400、待ちの失敗は 408。
+fn io_req_err(e: std::io::Error) -> ReqErr {
+    match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => ReqErr::bad("要求が途中で切れた"),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            ReqErr::timeout("読み取りがタイムアウトした")
+        }
+        _ => ReqErr::internal(format!("読み取りに失敗: {e}")),
+    }
+}
+
+/// RFC 7230 の tchar (トークンに使える文字)。
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// task 1751: 要求行を method / target / version に割る。
+/// 空白が詰まった行・語数が 3 でない行・HTTP/1.x でない版は 400。
+fn parse_request_line(line: &str) -> Result<(String, String, String), ReqErr> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return Err(ReqErr::bad("空の要求行"));
+    }
+    let parts: Vec<&str> = line.split(' ').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return Err(ReqErr::bad(format!("要求行の形が壊れている: {line}")));
+    }
+    let (method, target, version) = (parts[0], parts[1], parts[2]);
+    if !method.bytes().all(is_tchar) {
+        return Err(ReqErr::bad(format!("メソッドに使えない文字: {method}")));
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(ReqErr::bad(format!("未対応の HTTP 版: {version}")));
+    }
+    if target.is_empty() {
+        return Err(ReqErr::bad("target が空"));
+    }
+    Ok((method.to_string(), target.to_string(), version.to_string()))
+}
+
+/// task 1751: ヘッダ行。名前は tchar のみ (空白を含む折り返し行は捨てずに 400 側へ)。
+fn parse_header_line(line: &str) -> Option<(String, String)> {
+    let (k, v) = line.split_once(':')?;
+    let key = k.trim_end();
+    if key.is_empty() || !key.bytes().all(is_tchar) {
+        return None;
+    }
+    Some((key.to_ascii_lowercase(), v.trim().to_string()))
+}
+
+/// 1 行を上限付きで読む。EOF は `None`、改行前に上限へ達したら 431。
+fn read_line_limited(
+    r: &mut BufReader<TcpStream>,
+    max: usize,
+) -> Result<Option<Vec<u8>>, ReqErr> {
+    let mut buf = Vec::new();
+    let n = r
+        .by_ref()
+        .take(max as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(io_req_err)?;
+    if n == 0 {
         return Ok(None);
     }
-    let mut it = line.split_whitespace();
-    let method = it.next().unwrap_or("").to_string();
-    let path = it.next().unwrap_or("/").to_string();
+    if buf.last() != Some(&b'\n') {
+        return Err(ReqErr::head_too_large(format!(
+            "行が長すぎる (上限 {max} バイト)"
+        )));
+    }
+    Ok(Some(buf))
+}
+
+fn read_req(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpReq>, ReqErr> {
+    read_req_limited(stream, &ReqLimits::from_env())
+}
+
+fn read_req_limited(
+    stream: &mut BufReader<TcpStream>,
+    lim: &ReqLimits,
+) -> Result<Option<HttpReq>, ReqErr> {
+    let Some(raw) = read_line_limited(stream, lim.max_line)? else {
+        return Ok(None);
+    };
+    let line = std::str::from_utf8(&raw)
+        .map_err(|_| ReqErr::bad("要求行が UTF-8 でない"))?;
+    let (method, path, version) = parse_request_line(line)?;
     let mut content_length = 0usize;
+    let mut content_length_set = false;
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
-        let mut h = String::new();
-        if stream.read_line(&mut h)? == 0 {
-            break;
-        }
+        let Some(raw) = read_line_limited(stream, lim.max_line)? else {
+            // ヘッダの途中で切れた (空行が来ないまま EOF)。
+            return Err(ReqErr::bad("ヘッダの途中で切れた"));
+        };
+        let h = std::str::from_utf8(&raw)
+            .map_err(|_| ReqErr::bad("ヘッダ行が UTF-8 でない"))?;
         let h = h.trim_end();
         if h.is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" {
-                content_length = val.parse().unwrap_or(0);
-            }
-            headers.push((key, val));
+        if headers.len() >= lim.max_headers {
+            return Err(ReqErr::head_too_large(format!(
+                "ヘッダが多すぎる (上限 {} 本)",
+                lim.max_headers
+            )));
         }
+        let Some((key, val)) = parse_header_line(h) else {
+            return Err(ReqErr::bad(format!("ヘッダ行の形が壊れている: {h}")));
+        };
+        if key == "content-length" {
+            let n: usize = val
+                .parse()
+                .map_err(|_| ReqErr::bad(format!("Content-Length が数でない: {val}")))?;
+            if content_length_set && n != content_length {
+                return Err(ReqErr::bad("Content-Length が食い違っている"));
+            }
+            content_length = n;
+            content_length_set = true;
+        }
+        if key == "transfer-encoding" && !val.eq_ignore_ascii_case("identity") {
+            // chunked は実装していない。黙って空本文として扱うと壊れるので 400。
+            return Err(ReqErr::bad(format!("未対応の Transfer-Encoding: {val}")));
+        }
+        headers.push((key, val));
+    }
+    // RFC 7230 5.4: HTTP/1.1 は Host 必須 (空値も不可)。
+    let has_host = headers.iter().any(|(k, v)| k == "host" && !v.is_empty());
+    if version == "HTTP/1.1" && !has_host {
+        return Err(ReqErr::bad("HTTP/1.1 なのに Host が無い"));
+    }
+    if content_length > lim.max_body {
+        // 割り当てる前に弾く (ここで vec! すると OOM になる)。
+        return Err(ReqErr::too_large(format!(
+            "本文が大きすぎる: {content_length} バイト (上限 {} バイト)",
+            lim.max_body
+        )));
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
-        stream.read_exact(&mut body)?;
+        stream.read_exact(&mut body).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                ReqErr::bad(format!(
+                    "本文が途中で切れた ({content_length} バイトの宣言)"
+                ))
+            } else {
+                io_req_err(e)
+            }
+        })?;
     }
     Ok(Some(HttpReq {
         method,
@@ -2418,6 +2651,20 @@ fn read_req(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpReq>> {
         headers,
         body,
     }))
+}
+
+/// task 1751: パースの失敗を 4xx/5xx の JSON で返す (接続断にしない)。
+fn send_req_err(stream: &mut TcpStream, e: &ReqErr) -> Result<()> {
+    let ty = if e.status.starts_with('4') {
+        "invalid_request_error"
+    } else {
+        "api_error"
+    };
+    send_json(
+        stream,
+        e.status,
+        &json!({"type": "error", "error": {"type": ty, "message": e.msg}}),
+    )
 }
 
 fn head(stream: &mut TcpStream, status: &str, ctype: &str, extra: &str) -> Result<()> {
@@ -3765,8 +4012,11 @@ fn experts_stats_json() -> Value {
 fn handle(flash: &mut Flash, stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true).ok();
     let mut r = BufReader::new(stream.try_clone()?);
-    let Some(req) = read_req(&mut r)? else {
-        return Ok(());
+    let mut stream = stream;
+    let req = match read_req(&mut r) {
+        Ok(Some(req)) => req,
+        Ok(None) => return Ok(()),
+        Err(e) => return send_req_err(&mut stream, &e),
     };
     handle_req(flash, stream, r, req)
 }
@@ -4288,7 +4538,11 @@ fn spawn_acceptor(listener: TcpListener) -> std::sync::mpsc::Receiver<std::io::R
                     Ok(Some(req)) => req,
                     Ok(None) => return,
                     Err(e) => {
-                        eprintln!("[flash] 要求を読めない: {e:#}");
+                        // task 1751: 壊れた要求は接続断にせず 4xx/5xx で返す。
+                        let mut stream = stream;
+                        if let Err(e2) = send_req_err(&mut stream, &e) {
+                            eprintln!("[flash] 要求の不備を返せない: {e2:#}");
+                        }
                         return;
                     }
                 };
@@ -5258,12 +5512,217 @@ mod flash_tests {
     #[test]
     fn read_req_still_reads_body() {
         let (srv, mut cli) = loopback();
-        cli.write_all(b"POST /v1/messages HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
-            .unwrap();
+        cli.write_all(
+            b"POST /v1/messages HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
         let mut r = BufReader::new(srv);
         let req = read_req(&mut r).unwrap().unwrap();
         assert_eq!(req.method, "POST");
         assert_eq!(req.body, b"hello");
+    }
+
+    // ---- task 1751: 壊れた/巨大な HTTP 要求 -------------------------------
+
+    /// 上限を明示して読む (env を触らないので並列テストでも決定的)。
+    fn read_limited(raw: &[u8], lim: &ReqLimits) -> Result<Option<HttpReq>, ReqErr> {
+        let (srv, mut cli) = loopback();
+        cli.write_all(raw).unwrap();
+        let mut r = BufReader::new(srv);
+        read_req_limited(&mut r, lim)
+    }
+
+    fn lim() -> ReqLimits {
+        ReqLimits::fixed(DEFAULT_MAX_LINE, DEFAULT_MAX_HEADERS, 1024)
+    }
+
+    /// 要求行が空・語数不足・空白の詰まり・版が違う、はすべて 400。
+    #[test]
+    fn read_req_rejects_malformed_request_lines() {
+        let lim = lim();
+        for raw in [
+            &b"\r\n\r\n"[..],
+            b"GET\r\n\r\n",
+            b"GET /only\r\n\r\n",
+            b"GET  /health HTTP/1.1\r\nHost: h\r\n\r\n",
+            b"GET /health HTTP/9.9\r\nHost: h\r\n\r\n",
+            b"GET /health\r\n\r\n",
+            b"GE\x01T /health HTTP/1.1\r\nHost: h\r\n\r\n",
+        ] {
+            let e = read_limited(raw, &lim).expect_err("400 になるはず");
+            assert_eq!(e.status, "400 Bad Request", "{raw:?} -> {e}");
+        }
+    }
+
+    /// 非 UTF-8 の要求行 / ヘッダ行は 400 (バイト列を lossy にしない)。
+    #[test]
+    fn read_req_rejects_non_utf8_head() {
+        let lim = lim();
+        let e = read_limited(b"GET /\xff HTTP/1.1\r\nHost: h\r\n\r\n", &lim).unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+        let e = read_limited(b"GET / HTTP/1.1\r\nHost: \xff\r\n\r\n", &lim).unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+    }
+
+    /// HTTP/1.1 の Host は必須 (空値も不可)。HTTP/1.0 では要らない。
+    #[test]
+    fn read_req_requires_host_only_for_http11() {
+        let lim = lim();
+        let e = read_limited(b"GET /health HTTP/1.1\r\n\r\n", &lim).unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+        assert!(e.msg.contains("Host"), "{e}");
+        let e = read_limited(b"GET /health HTTP/1.1\r\nHost:\r\n\r\n", &lim).unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+        let ok = read_limited(b"GET /health HTTP/1.0\r\n\r\n", &lim)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.path, "/health");
+        let ok = read_limited(b"GET /health HTTP/1.1\r\nHost: h\r\n\r\n", &lim)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.header("host"), Some("h"));
+    }
+
+    /// コロンの無い行・名前に空白を含む行は 400 (黙って捨てない)。
+    #[test]
+    fn read_req_rejects_broken_header_lines() {
+        let lim = lim();
+        let e = read_limited(b"GET / HTTP/1.1\r\nHost: h\r\nno-colon-here\r\n\r\n", &lim)
+            .unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+        let e = read_limited(b"GET / HTTP/1.1\r\nHost: h\r\nBad Name: v\r\n\r\n", &lim)
+            .unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+        let e = read_limited(b"GET / HTTP/1.1\r\nHost: h\r\n: v\r\n\r\n", &lim).unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+    }
+
+    /// Content-Length が数でない / 食い違う / 負号付きは 400。同じ値の重複は通す。
+    #[test]
+    fn read_req_validates_content_length() {
+        let lim = lim();
+        for raw in [
+            &b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: abc\r\n\r\n"[..],
+            b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: -1\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+        ] {
+            let e = read_limited(raw, &lim).unwrap_err();
+            assert_eq!(e.status, "400 Bad Request", "{raw:?} -> {e}");
+        }
+        let ok = read_limited(
+            b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc",
+            &lim,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.body, b"abc");
+    }
+
+    /// 上限を超える Content-Length は割り当てる前に 413 で弾く。
+    #[test]
+    fn read_req_rejects_oversized_content_length_without_allocating() {
+        let lim = ReqLimits::fixed(DEFAULT_MAX_LINE, DEFAULT_MAX_HEADERS, 64);
+        // 4 GiB を宣言しても、ここで vec! しないので即座に返る。
+        let e = read_limited(
+            b"POST /v1/messages HTTP/1.1\r\nHost: h\r\nContent-Length: 4294967296\r\n\r\n",
+            &lim,
+        )
+        .unwrap_err();
+        assert_eq!(e.status, "413 Payload Too Large");
+        assert!(e.msg.contains("4294967296"), "{e}");
+        // 上限ちょうどは通す。
+        let raw = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 64\r\n\r\n".to_vec();
+        let (srv, mut cli) = loopback();
+        cli.write_all(&raw).unwrap();
+        cli.write_all(&vec![b'x'; 64]).unwrap();
+        let mut r = BufReader::new(srv);
+        let ok = read_req_limited(&mut r, &lim).unwrap().unwrap();
+        assert_eq!(ok.body.len(), 64);
+    }
+
+    /// ヘッダ行が長すぎる / 本数が多すぎるは 431。
+    #[test]
+    fn read_req_rejects_oversized_head() {
+        let long_line = ReqLimits::fixed(32, DEFAULT_MAX_HEADERS, 1024);
+        let mut raw = b"GET / HTTP/1.1\r\nHost: h\r\nX: ".to_vec();
+        raw.extend(std::iter::repeat(b'a').take(64));
+        raw.extend_from_slice(b"\r\n\r\n");
+        let e = read_limited(&raw, &long_line).unwrap_err();
+        assert_eq!(e.status, "431 Request Header Fields Too Large");
+
+        let few = ReqLimits::fixed(DEFAULT_MAX_LINE, 2, 1024);
+        let e = read_limited(
+            b"GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\n\r\n",
+            &few,
+        )
+        .unwrap_err();
+        assert_eq!(e.status, "431 Request Header Fields Too Large");
+    }
+
+    /// ヘッダの途中 / 本文の途中で切れたら 400 (黙って捨てない)。
+    #[test]
+    fn read_req_rejects_truncated_requests() {
+        let lim = lim();
+        // 空行の前に EOF。
+        let (srv, mut cli) = loopback();
+        cli.write_all(b"GET / HTTP/1.1\r\nHost: h\r\n").unwrap();
+        cli.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut r = BufReader::new(srv);
+        let e = read_req_limited(&mut r, &lim).unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+
+        // Content-Length より短い本文で EOF。
+        let (srv, mut cli) = loopback();
+        cli.write_all(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nabcd")
+            .unwrap();
+        cli.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut r = BufReader::new(srv);
+        let e = read_req_limited(&mut r, &lim).unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+        assert!(e.msg.contains("本文"), "{e}");
+    }
+
+    /// 未対応の Transfer-Encoding (chunked) は黙って空本文にせず 400。
+    #[test]
+    fn read_req_rejects_unsupported_transfer_encoding() {
+        let lim = lim();
+        let e = read_limited(
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            &lim,
+        )
+        .unwrap_err();
+        assert_eq!(e.status, "400 Bad Request");
+        assert!(e.msg.contains("Transfer-Encoding"), "{e}");
+    }
+
+    /// 未知のパスはパースで落とさず、そのまま 404 経路へ渡す。
+    #[test]
+    fn read_req_keeps_unknown_path_for_404() {
+        let lim = lim();
+        let req = read_limited(b"GET /nope/../x?y=1 HTTP/1.1\r\nHost: h\r\n\r\n", &lim)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.path, "/nope/../x?y=1");
+        assert_eq!(get_static("/nope", "m", 8), None);
+        assert_eq!(get_static("/nope/../x", "m", 8), None);
+    }
+
+    /// パースの失敗は接続断ではなく 4xx の HTTP 応答として返る。
+    #[test]
+    fn req_err_is_sent_as_http_response() {
+        let (srv, mut cli) = loopback();
+        cli.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let mut stream = srv;
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let e = read_req_limited(&mut r, &lim()).unwrap_err();
+        send_req_err(&mut stream, &e).unwrap();
+        drop(stream);
+        let resp = read_all(&mut cli);
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp}");
+        assert!(resp.contains("Content-Length:"), "{resp}");
+        assert!(resp.contains("\"type\":\"error\""), "{resp}");
+        assert!(resp.contains("invalid_request_error"), "{resp}");
+        assert!(resp.contains("Connection: close"), "{resp}");
     }
 
     fn req(method: &str, path: &str, headers: &[(&str, &str)]) -> HttpReq {
