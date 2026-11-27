@@ -139,7 +139,9 @@ impl Session {
     /// 認証ヘッダを付ける。`--api-key` 未指定なら何もしない。
     fn authed(&self, req: ureq::Request) -> ureq::Request {
         match &self.opts.api_key {
-            Some(k) => req.set("x-api-key", k).set("authorization", &format!("Bearer {k}")),
+            Some(k) => req
+                .set("x-api-key", k)
+                .set("authorization", &format!("Bearer {k}")),
             None => req,
         }
     }
@@ -259,7 +261,16 @@ impl Session {
                 let line = String::from_utf8_lossy(&raw).to_string();
                 if let Some(ev) = parser.push_line(&line) {
                     let now = start.elapsed();
-                    if handle_event(self.api, &ev, now, &mut stats, &mut text, &mut first_delta, &mut last_delta, out)? {
+                    if handle_event(
+                        self.api,
+                        &ev,
+                        now,
+                        &mut stats,
+                        &mut text,
+                        &mut first_delta,
+                        &mut last_delta,
+                        out,
+                    )? {
                         done = true;
                         break;
                     }
@@ -387,15 +398,15 @@ impl Session {
         std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
         if let Err(e) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(anyhow::Error::new(e)).with_context(|| {
-                format!("rename {} -> {}", tmp.display(), path.display())
-            });
+            return Err(anyhow::Error::new(e))
+                .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
         }
         Ok(())
     }
 
     pub fn load(&mut self, path: &Path) -> Result<usize> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let file: ConversationFile = serde_json::from_str(&text)
             .with_context(|| format!("parse {} (expected /save format)", path.display()))?;
         for m in &file.messages {
@@ -427,7 +438,10 @@ impl Session {
                 writeln!(ui, "  /stats            直前ターンの TTFT/TPOT/トークン数")?;
                 writeln!(ui, "  /save <file.json> 履歴を JSON へ保存")?;
                 writeln!(ui, "  /load <file.json> 履歴を JSON から読む")?;
-                writeln!(ui, "  /steer            GET /v1/steer (適用中のステアリング)")?;
+                writeln!(
+                    ui,
+                    "  /steer            GET /v1/steer (適用中のステアリング)"
+                )?;
                 writeln!(ui, "  /exit             終了 (Ctrl-D でも終了)")?;
             }
             "/reset" => {
@@ -595,17 +609,29 @@ pub fn run(opts: ChatOptions) -> Result<()> {
     let mut stdin = stdin.lock();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    // 非 TTY (パイプ) の stdin は UTF-8 とは限らない。1 行に 1 バイトでも
+    // 不正なバイトが混じると `read_line` は Err を返し、REPL 全体が終了して
+    // しまう。行単位でバイトを読み、デコードできない行だけ捨てて続行する。
+    let mut buf: Vec<u8> = Vec::new();
     loop {
         {
             let mut err = std::io::stderr();
             write!(err, "you> ")?;
             err.flush()?;
         }
-        let mut line = String::new();
-        let n = stdin.read_line(&mut line).context("read stdin")?;
+        buf.clear();
+        let n = stdin.read_until(b'\n', &mut buf).context("read stdin")?;
         if n == 0 {
             break;
         }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(_) => {
+                let mut err = std::io::stderr();
+                writeln!(err, "error: skipped input line: invalid UTF-8")?;
+                continue;
+            }
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -707,7 +733,9 @@ mod tests {
         assert!(s.history.is_empty());
         ui.clear();
         assert!(s.handle_slash("/bogus", &mut ui).unwrap());
-        assert!(String::from_utf8(ui.clone()).unwrap().contains("unknown command"));
+        assert!(String::from_utf8(ui.clone())
+            .unwrap()
+            .contains("unknown command"));
         ui.clear();
         assert!(!s.handle_slash("/exit", &mut ui).unwrap());
     }
