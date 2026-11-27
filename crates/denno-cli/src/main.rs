@@ -183,6 +183,11 @@ enum Commands {
     },
     /// P801: 起動中のサーバーに対する再現可能ベンチ (llama-bench 風 pp/tg)。
     /// プロンプトはサーバーの usage.input_tokens で目標トークン数へ較正する。
+    ///
+    /// task 2246: `--fail-on-regress-pct -5` のような負値を値として受ける
+    /// (負値は絶対値として扱う)。これが無いと clap が `-5` をフラグと誤認して
+    /// 終了コード 2 で落ちる。
+    #[command(allow_negative_numbers = true)]
     Bench {
         /// ベンチ対象のベース URL
         #[arg(long, default_value = "http://127.0.0.1:8098")]
@@ -1158,7 +1163,7 @@ fn main() -> Result<()> {
                     if path.as_os_str() == "-" {
                         println!("{text}");
                     } else {
-                        std::fs::write(path, text)
+                        bench::write_report_atomic(path, &text)
                             .with_context(|| format!("write {}", path.display()))?;
                         eprintln!("wrote {}", path.display());
                     }
@@ -1200,7 +1205,7 @@ fn main() -> Result<()> {
                 println!("{}", bench::render_markdown(&report));
             }
             if let Some(path) = &json {
-                std::fs::write(path, bench::render_json(&report)?)
+                bench::write_report_atomic(path, &bench::render_json(&report)?)
                     .with_context(|| format!("write {}", path.display()))?;
                 eprintln!("wrote {}", path.display());
             }
