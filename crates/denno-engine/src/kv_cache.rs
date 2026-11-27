@@ -354,7 +354,17 @@ impl KvCache {
             "GDN state restore: layer count mismatch"
         );
         for (i, st) in states.iter().enumerate() {
-            let Some((conv, ssm)) = st else { continue };
+            // P2207: スロットがある層に状態が無い組み合わせを黙って据え置くと、
+            // 前の会話の再帰状態がそのまま残る。`kv_snapshot::load` が同じ
+            // 組み合わせを ShapeMismatch で拒否するのと揃えて、ここでも落とす
+            // (同一モデルのキャッシュ間の復元なので不一致はバグのみ)。
+            let Some((conv, ssm)) = st else {
+                assert!(
+                    self.gdn[i].is_none(),
+                    "GDN state restore: layer {i} のスロットに状態が無い"
+                );
+                continue;
+            };
             let slot = self.gdn[i]
                 .as_mut()
                 .unwrap_or_else(|| panic!("GDN state restore: layer {i} にスロットが無い"));

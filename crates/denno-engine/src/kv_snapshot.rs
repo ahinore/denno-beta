@@ -323,6 +323,17 @@ pub fn encode(
             cache.len()
         )));
     }
+    // P2207: GDN (再帰) 状態は「取得時点の系列長」に強く紐づく
+    // (`KvCache::gdn_snapshot` の契約)。n_tokens がキャッシュ末尾より手前だと、
+    // KV は [0..n_tokens] なのに GDN 状態は cache.len() 時点のものが書かれ、
+    // 復元後の継続が静かに別計算になる。GDN スロットを持つキャッシュでは
+    // 末尾一致のときだけ保存を許す。
+    if n_tokens != cache.len() && (0..cache.n_layers()).any(|l| cache.has_gdn_slot(l)) {
+        return Err(SnapshotError::ShapeMismatch(format!(
+            "GDN 状態は系列長 {} に紐づくため n_tokens {n_tokens} では保存できない",
+            cache.len()
+        )));
+    }
     let n_layers = cache.n_layers();
     let kv_dim = cache.kv_dim();
     let kv_elems = n_tokens * kv_dim;
