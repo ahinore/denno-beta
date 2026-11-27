@@ -45,7 +45,29 @@ fn layout_validation_enabled() -> bool {
     }
 }
 
-// GGUF メタデータ値型 (gguf.h enum gguf_type と同一)
+/// P1622: cold-start の読み出しヒント (madvise) を有効にする env ゲート。
+///
+/// 既定は off (未設定・空・`off`・`0`)。`willneed` / `sequential` のときだけ
+/// [`GgufFile::advise_read_hint`] / [`GgufFile::advise_tensor_read_hint`] が
+/// `madvise` を出す。未知の値はエラーにする (設定の typo を黙って無視しない)。
+fn madvise_hint_mode() -> Result<Option<memmap2::Advice>, GgufError> {
+    let raw = match std::env::var_os("DENNO_GGUF_MADV_HINT") {
+        None => return Ok(None),
+        Some(v) => match v.into_string() {
+            Ok(s) => s,
+            Err(_) => return err("DENNO_GGUF_MADV_HINT が UTF-8 でない"),
+        },
+    };
+    match raw.trim() {
+        "" | "off" | "0" => Ok(None),
+        "willneed" => Ok(Some(memmap2::Advice::WillNeed)),
+        "sequential" => Ok(Some(memmap2::Advice::Sequential)),
+        other => err(format!(
+            "DENNO_GGUF_MADV_HINT の値が不明: {other:?} (off|willneed|sequential)"
+        )),
+    }
+}
+
 const GT_U8: u32 = 0;
 const GT_I8: u32 = 1;
 const GT_U16: u32 = 2;
@@ -60,6 +82,7 @@ const GT_U64: u32 = 10;
 const GT_I64: u32 = 11;
 const GT_F64: u32 = 12;
 
+// GGUF メタデータ値型 (gguf.h enum gguf_type と同一)
 #[derive(Debug, Clone)]
 pub enum GgufValue {
     U8(u8),
@@ -461,6 +484,50 @@ impl GgufFile {
             }
         }
         Ok(())
+    }
+
+    /// P1622: cold-start のページフォルト暖機 (`madvise`、既定 off)。
+    ///
+    /// `file` 番目のパートの mmap 全体に `DENNO_GGUF_MADV_HINT` の助言を出す
+    /// (`willneed` = `MADV_WILLNEED` / `sequential` = `MADV_SEQUENTIAL`)。
+    /// ゲートが off のときは syscall を出さず `Ok(())` を返す。
+    ///
+    /// 読み取り専用の共有写像への助言なので内容は変わらない。`WILLNEED` は
+    /// 先読みを促すだけで、常駐を保証せず RSS 上限も変えない (溢れた分は
+    /// カーネルが捨てる)。パート番号が範囲外ならゲートに関係なく `Err`。
+    pub fn advise_read_hint(&self, file: usize) -> Result<(), GgufError> {
+        let part = self
+            .parts
+            .get(file)
+            .ok_or_else(|| GgufError(format!("advise_read_hint: パート {file} が範囲外")))?;
+        let Some(advice) = madvise_hint_mode()? else {
+            return Ok(());
+        };
+        part.mmap
+            .advise(advice)
+            .map_err(|e| GgufError(format!("madvise(パート {file}): {e}")))
+    }
+
+    /// P1622: テンソル 1 本のデータ範囲だけに `madvise` を出す (既定 off)。
+    ///
+    /// `tensor_bytes` と同じ範囲検査 ([`Self::tensor_abs_range`]) を通すので、
+    /// 壊れた `offset` / `nbytes` や欠番のパートはゲートに関係なく `Err`。
+    /// 長さ 0 のテンソルは何もしない (madvise は長さ 0 を `EINVAL` にする)。
+    pub fn advise_tensor_read_hint(&self, name: &str) -> Result<(), GgufError> {
+        let (file, start, end) = self.tensor_abs_range(name)?;
+        let Some(advice) = madvise_hint_mode()? else {
+            return Ok(());
+        };
+        if start == end {
+            return Ok(());
+        }
+        let part = self
+            .parts
+            .get(file)
+            .ok_or_else(|| GgufError(format!("{name}: パート {file} が範囲外")))?;
+        part.mmap
+            .advise_range(advice, start as usize, (end - start) as usize)
+            .map_err(|e| GgufError(format!("madvise({name}): {e}")))
     }
 
     pub fn get(&self, key: &str) -> Option<&GgufValue> {
@@ -3671,6 +3738,9 @@ mod tests {
     /// `open` と `tensor_bytes` の両方がパニックせず `Err` を返す。
     #[test]
     fn t912_tensor_offset_overflow_is_error() {
+        // `DENNO_GGUF_VALIDATE_LAYOUT` を立てるテストと同時に走ると、ゲート off の
+        // 前提 (`open` が通る) が崩れる。env はプロセス全体なので直列化する。
+        let _lock = t912_env_lock();
         let dir = T912Dir::new("off");
         let dims = [64u64, 1];
         let nb = t912_q4_bytes(64, 1) as usize;
@@ -3915,5 +3985,214 @@ mod tests {
             .err()
             .expect("offset 超過のパートが validate_layout を通過した");
         assert!(e.0.contains("ファイル終端"), "予期しないエラー: {}", e.0);
+    }
+
+    // ---- P1622: 3-4 分割のシャード境界ルックアップと madvise ゲート ----
+
+    /// P1622: 4 分割で、各パートの先頭 (offset 0) と末尾 (ファイル終端ちょうど) の
+    /// テンソルが、正しいパート・パート内絶対範囲・バイト列に解決される。
+    /// パートごとにヘッダ長 (= `data_start`) が違うので、offset の基準が
+    /// パート 0 の `data_start` に固定されていないことも同時に見る。
+    #[test]
+    fn t1622_split_four_shards_boundary_lookups() {
+        let dir = T912Dir::new("p1622_boundary");
+        let dims = [64u64, 1];
+        let nb = t912_q4_bytes(64, 1) as usize;
+        assert_eq!(nb, 36, "Q4_0 2 ブロック × 18 B の前提が崩れた");
+        let names = ["s0", "s1", "s2", "s3"];
+        let offsets = [0u64, nb as u64];
+        // パートごとに違うメタデータを足して data_start をずらす。
+        // パート 1 はパート 0 と同じキーに別の値を持つ (パート 0 が優先されること)。
+        let extra: [&[(&str, T912Val<'static>)]; 4] = [
+            &[("general.architecture", T912Val::Str("qwen4exp"))],
+            &[
+                ("general.architecture", T912Val::Str("other")),
+                ("shard.only.one", T912Val::Str("x")),
+            ],
+            &[("only.in.shard2", T912Val::U32(7))],
+            &[],
+        ];
+        let mut blobs: Vec<Vec<u8>> = Vec::new();
+        let mut data_starts: Vec<usize> = Vec::new();
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let ta = format!("{name}.a");
+            let tb = format!("{name}.b");
+            let mut bytes = t912_shard(
+                i as u64,
+                4,
+                Some(8),
+                extra[i],
+                &[
+                    T912Tensor { name: &ta, dims: &dims, ty: 2, offset: offsets[0] },
+                    T912Tensor { name: &tb, dims: &dims, ty: 2, offset: offsets[1] },
+                ],
+                2 * nb,
+            );
+            let ds = parse_fields(&bytes).expect("shard ヘッダ").data_start as usize;
+            data_starts.push(ds);
+            // パート識別用の埋め草 (0x10 + パート番号)
+            for b in &mut bytes[ds..] {
+                *b = 0x10 + i as u8;
+            }
+            paths.push(dir.write(&format!("m-{:05}-of-{:05}.gguf", i + 1, 4), &bytes));
+            blobs.push(bytes);
+        }
+        // ヘッダ長が全部同じだと「パートごとの data_start」を見る意味が無い
+        let mut sorted = data_starts.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 4, "data_start がパート間で同じ: {data_starts:?}");
+
+        // 渡す順は split.no と無関係 (2, 0, 3, 1)
+        let order = [2usize, 0, 3, 1];
+        let passed: Vec<std::path::PathBuf> = order.iter().map(|&i| paths[i].clone()).collect();
+        let f = GgufFile::open_split(&passed).expect("4 分割が開けない");
+        assert_eq!(f.part_count(), 4);
+        let expect: Vec<String> = names
+            .iter()
+            .flat_map(|n| [format!("{n}.a"), format!("{n}.b")])
+            .collect();
+        assert_eq!(f.tensor_order, expect, "tensor_order が split.no 昇順の連結でない");
+
+        for (i, name) in names.iter().enumerate() {
+            for (suffix, oi) in [("a", 0usize), ("b", 1usize)] {
+                let t = format!("{name}.{suffix}");
+                let info = f.tensor(&t).expect("テンソルが無い");
+                assert_eq!(info.file, i, "{t}: パート番号が違う");
+                assert_eq!(info.offset, offsets[oi], "{t}: offset が違う");
+                assert_eq!(info.nbytes, nb as u64, "{t}: nbytes が違う");
+                let (file, start, len) = f.tensor_mapping_parts(&t).expect("mapping_parts");
+                assert_eq!(file, i, "{t}: mapping_parts のパートが違う");
+                assert_eq!(
+                    start,
+                    data_starts[i] + offsets[oi] as usize,
+                    "{t}: パート {i} の data_start 基準でない"
+                );
+                assert_eq!(len, nb);
+                let bytes = f.tensor_bytes(&t).expect("tensor_bytes");
+                assert_eq!(bytes.len(), nb);
+                assert!(
+                    bytes.iter().all(|&b| b == 0x10 + i as u8),
+                    "{t}: パート {i} 以外のバイト列が返った"
+                );
+                if i == 0 {
+                    assert_eq!(f.tensor_mapping(&t), Some((start, nb)));
+                } else {
+                    assert!(
+                        f.tensor_mapping(&t).is_none(),
+                        "{t}: パート {i} に単一ファイル用 tensor_mapping が返った"
+                    );
+                }
+            }
+            // 末尾テンソルはパートのファイル終端ちょうどで終わる
+            assert_eq!(
+                data_starts[i] + 2 * nb,
+                blobs[i].len(),
+                "パート {i} の末尾がファイル終端と一致しない (fixture の前提)"
+            );
+        }
+
+        // メタデータはパート 0 が正、他パートにしか無いキーだけ補う
+        assert_eq!(
+            f.get("general.architecture").and_then(|v| v.as_str()),
+            Some("qwen4exp"),
+            "パート 0 のメタデータが優先されていない"
+        );
+        assert_eq!(f.get("only.in.shard2").and_then(|v| v.as_u64()), Some(7));
+        assert_eq!(f.get("shard.only.one").and_then(|v| v.as_str()), Some("x"));
+
+        // パート単位のアクセサ
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(f.path_at(i), Some(path.as_path()), "パート {i} のパスが違う");
+            let m = f.mmap_handle_at(i).expect("mmap_handle_at");
+            assert_eq!(m.len(), blobs[i].len(), "パート {i} の mmap 長が違う");
+        }
+        assert!(f.path_at(4).is_none());
+        assert!(f.mmap_handle_at(4).is_none());
+        f.validate_layout().expect("4 分割のレイアウトが不正と判定された");
+    }
+
+    /// P1622: `madvise` ヒントは既定 off で完全に不活性、ゲート on でも
+    /// 内容を変えない。未知の値と範囲外はゲートに関係なく `Err`。
+    #[test]
+    fn t1622_madvise_hint_gate_default_off_and_opt_in() {
+        let _lock = t912_env_lock();
+        let dir = T912Dir::new("p1622_madv");
+        let dims = [64u64, 2];
+        let nb = t912_q4_bytes(64, 2) as usize;
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        for i in 0..3u64 {
+            let t = format!("p{i}.weight");
+            let mut bytes = t912_shard(
+                i,
+                3,
+                Some(3),
+                &[],
+                &[T912Tensor { name: &t, dims: &dims, ty: 2, offset: 0 }],
+                nb,
+            );
+            let ds = parse_fields(&bytes).expect("shard ヘッダ").data_start as usize;
+            for b in &mut bytes[ds..] {
+                *b = 0x40 + i as u8;
+            }
+            paths.push(dir.write(&format!("h-{:05}-of-{:05}.gguf", i + 1, 3), &bytes));
+        }
+        let f = GgufFile::open_split(&paths).expect("3 分割が開けない");
+        let prev = std::env::var_os("DENNO_GGUF_MADV_HINT");
+
+        // 既定 (未設定): syscall を出さず Ok、内容も不変
+        std::env::remove_var("DENNO_GGUF_MADV_HINT");
+        for i in 0..3 {
+            f.advise_read_hint(i).expect("既定 off の advise_read_hint が失敗");
+        }
+        for name in &f.tensor_order {
+            f.advise_tensor_read_hint(name).expect("既定 off の tensor hint が失敗");
+        }
+        assert_eq!(f.tensor_bytes("p1.weight").expect("bytes")[0], 0x41);
+        // 範囲外のパート / 未知のテンソルは既定でも Err
+        assert!(f.advise_read_hint(3).is_err(), "範囲外パートが通った");
+        assert!(
+            f.advise_tensor_read_hint("no.such.weight").is_err(),
+            "未知のテンソルが通った"
+        );
+
+        for mode in ["willneed", "sequential"] {
+            let _g = EnvVar::set("DENNO_GGUF_MADV_HINT", mode);
+            for i in 0..3 {
+                f.advise_read_hint(i)
+                    .unwrap_or_else(|e| panic!("{mode} のパート {i} hint: {}", e.0));
+            }
+            for name in &f.tensor_order {
+                f.advise_tensor_read_hint(name)
+                    .unwrap_or_else(|e| panic!("{mode} の {name} hint: {}", e.0));
+            }
+            // 助言は読み取り専用写像への助言なので内容は変わらない
+            for (i, name) in ["p0.weight", "p1.weight", "p2.weight"].iter().enumerate() {
+                let b = f.tensor_bytes(name).expect("bytes");
+                assert!(
+                    b.iter().all(|&x| x == 0x40 + i as u8),
+                    "{mode} の助言後に {name} の内容が変わった"
+                );
+            }
+        }
+
+        // 未知の値は黙って無視せず Err
+        {
+            let _g = EnvVar::set("DENNO_GGUF_MADV_HINT", "bogus");
+            let e = f.advise_read_hint(0).err().expect("未知のモードが通った");
+            assert!(e.0.contains("DENNO_GGUF_MADV_HINT"), "予期しないエラー: {}", e.0);
+            let e = f
+                .advise_tensor_read_hint("p0.weight")
+                .err()
+                .expect("未知のモードが通った");
+            assert!(e.0.contains("DENNO_GGUF_MADV_HINT"), "予期しないエラー: {}", e.0);
+        }
+
+        // 元の env へ戻す (EnvVar の drop でも戻るが、明示的に揃える)
+        match prev {
+            Some(v) => std::env::set_var("DENNO_GGUF_MADV_HINT", v),
+            None => std::env::remove_var("DENNO_GGUF_MADV_HINT"),
+        }
     }
 }
