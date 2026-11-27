@@ -375,6 +375,17 @@ pub fn redact_credential_tokens(input: &str) -> String {
     out
 }
 
+/// JSON 値が文字列なら [`redact_credential_tokens`] を適用した複製を返す。
+///
+/// エラー応答が content block の `type` などクライアント入力を `{:?}` で
+/// 反射する箇所の資格情報漏れを防ぐ (文字列以外はそのまま)。
+fn redact_json_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(redact_credential_tokens(s)),
+        other => other.clone(),
+    }
+}
+
 /// 文字列中の `"..."` (バックスラッシュエスケープ込み) の中身を伏せる。
 ///
 /// `serde_json` のメッセージで二重引用符が付くのはクライアント入力の値だけ
@@ -1032,7 +1043,7 @@ impl InMessage {
                             if !tool_use_ids.insert(id.to_string()) {
                                 return Err(ApiError::invalid_request(format!(
                                     "tool_use.id: duplicate id {:?}",
-                                    id
+                                    redact_credential_tokens(id)
                                 )));
                             }
                             let name = b
@@ -1079,7 +1090,7 @@ impl InMessage {
                             if !tool_use_ids.contains(tuid) {
                                 return Err(ApiError::invalid_request(format!(
                                     "tool_result.tool_use_id {:?} does not match any tool_use block in a previous assistant message",
-                                    tuid
+                                    redact_credential_tokens(tuid)
                                 )));
                             }
                             // task 1061: Anthropic 仕様で `is_error` は省略可能な
@@ -1120,7 +1131,7 @@ impl InMessage {
                                         } else {
                                             return Err(ApiError::invalid_request(format!(
                                                 "unsupported tool_result content block type: {:?} (text blocks only)",
-                                                it.get("type")
+                                                it.get("type").map(redact_json_value)
                                             )));
                                         }
                                     }
@@ -1143,7 +1154,7 @@ impl InMessage {
                         other => {
                             return Err(ApiError::invalid_request(format!(
                                 "unsupported content block type: {:?} (text/tool_use/tool_result blocks only)",
-                                other
+                                other.map(redact_credential_tokens)
                             )))
                         }
                     }
