@@ -135,7 +135,11 @@ pub fn gguf_paths(dir: &Path) -> std::result::Result<Vec<PathBuf>, TokenizeError
     for entry in rd {
         let entry = entry.map_err(|e| TokenizeError::load(format!("{}: {e}", dir.display())))?;
         let p = entry.path();
-        if p.extension().map(|x| x == "gguf").unwrap_or(false) {
+        // P1856: 名前が `.gguf` で終わるだけのディレクトリ / FIFO / 壊れた
+        // シンボリックリンクをモデルとして拾わない。拾うと、正当なモデルの隣に
+        // そういう項目があるだけでディレクトリ全体が開けなくなる。
+        // `is_file` はシンボリックリンクを辿るので、実体がファイルなら従来どおり。
+        if p.extension().map(|x| x == "gguf").unwrap_or(false) && p.is_file() {
             paths.push(p);
         }
     }
