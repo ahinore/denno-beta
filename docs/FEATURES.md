@@ -42,7 +42,7 @@ key is set. `serve-flash` has no authentication. Overload responses carry
 
 ## 2. CLI subcommands
 
-`denno` has twelve subcommands. Only `chat`, `bench`, and `abliterate` need a
+`denno` has thirteen subcommands. Only `chat`, `bench`, and `abliterate` need a
 running server; the rest work directly on local files.
 
 | Subcommand | Purpose | Needs a server | Machine-readable output |
@@ -59,12 +59,13 @@ running server; the rest work directly on local files.
 | `denno inspect <path>` | Read only the GGUF header: architecture, quant histogram, VRAM estimate | no | `--json` |
 | `denno tokenize --dir <dir>` | Tokenize text using only tokenizer metadata | no | `--json` |
 | `denno doctor` | Preflight: CPU SIMD, RAM, CUDA/Level Zero presence, missing GGUF shards | no | `--json` |
+| `denno version` | Print crate version, enabled cargo features, and build target | no | `--json` |
 
 Notable flags per subcommand:
 
 | Subcommand | Flags that change behaviour |
 |---|---|
-| `serve` | `--host`, `--port`, `--name`, `--api-key`, `--api-keys`, `--max-tokens`, `--quant`, `--prefix-cache-tokens`, `--max-queue-depth`, `--request-timeout-secs`, `--log-format`, `--cors-origin`, `--max-body-mb` |
+| `serve` | `--host`, `--port`, `--name`, `--api-key`, `--api-keys`, `--quant`, `--prefix-cache-tokens`, `--max-queue-depth`, `--request-timeout-secs`, `--repetition-penalty`, `--temperature-cap`, `--log-format`, `--cors-origin`, `--max-body-mb` (`--max-tokens` is accepted but not passed to the server; its effective default is 1024) |
 | `serve-flash` | `--dir`, `--host`, `--port`, `--max-ctx`, `--name`, `--max-tokens`, `--kv-slots`, `--mtp-path`, `--steer-recipe`, `--vram-budget`, `--config`, `--print-config` |
 | `chat` | `--url`, `--api` (`anthropic` or `openai`), `--system`, `--max-tokens`, `--temperature`, `--model`, `--api-key`, `--timeout` |
 | `bench` | `--url`, `--api`, `--pp`, `--tg`, `--depths`, `--rounds`, `--json`, `--no-flush`, `--compare`, `--fail-on-regress-pct`, `--compare-json` |
@@ -101,13 +102,13 @@ serves them at `/replay`, and the `/2d` trace box can record and re-load up to
 |---|---|---|---|
 | Prometheus metrics (`serve`) | `GET /metrics` | `DENNO_SERVER_METRICS` (default on; `0` freezes recording) | No auth; text format `version=0.0.4`; no `prometheus` crate |
 | Prometheus metrics (`serve-flash`) | `GET /metrics` | `DENNO_METRICS` (default on) | Separate implementation in `serve_metrics.rs` |
-| JSON access log | stdout, one line per request | `serve --log-format json` | Fields `ts_ms`, `method`, `path`, `status`, `duration_ms` |
+| JSON access log | stdout, one line per request | `serve --log-format json` | Fields `ts_ms`, `method`, `path`, `status`, `duration_ms`, `request_id` |
 | Text access log | stdout | `serve --log-format text` (default) | Two lines per request |
 | Telemetry stream | `GET /v1/telemetry/ws` | `DENNO_TELEMETRY` (on for `serve-flash`, opt-in for `serve`) | Binary `DNTL` v1 frames, 17 kinds; drop-safe bounded channel |
 | NDJSON traces | `denno-telemetry` encode/decode API | n/a | Same frames as JSON lines for offline trace files |
 | Preflight | `denno doctor` | n/a | CPU SIMD, RAM, CUDA driver presence, Level Zero presence, split-GGUF gaps; does not run the GPU |
 | Health / readiness | `GET /health`, `GET /ready` | n/a | No auth; `/ready` returns `503` while draining |
-| Graceful drain | SIGTERM / SIGINT | `DENNO_DRAIN_TIMEOUT_MS` (default 10 s) | Waits for in-flight generation before exit |
+| Graceful drain | SIGTERM / SIGINT | `DENNO_DRAIN_TIMEOUT_SECS` (default 10; `DENNO_DRAIN_TIMEOUT_MS` also honoured) | Waits for in-flight generation before exit |
 
 `serve` metrics series: `denno_model_info`, `denno_requests_in_flight`,
 `denno_requests_queued`, `denno_requests_completed_total`,

@@ -650,7 +650,7 @@ tools + stream の場合、生成中の `<tool_call>` block は block 単位で�
 
 ## GET /metrics (Prometheus)
 
-serve_flash (`denno flash-serve`、本番 8098) の Prometheus text format 0.0.4。
+serve_flash (`denno serve-flash`、本番 8098) の Prometheus text format 0.0.4。
 `Content-Type: text/plain; version=0.0.4; charset=utf-8`。
 ゲートは `DENNO_METRICS` (既定 on)。`0` / `false` / `no` で経路ごと消える (404)。
 

@@ -86,6 +86,7 @@ pulling a runtime into the format crate.
 - `bench` — reproducible pp/tg benchmark against a running server.
 - `abliterate` — residual-stream capture, steering recipe export, OFF/ON eval.
 - `inspect`, `tokenize`, `doctor` — offline introspection and preflight checks.
+- `version` — crate version, enabled cargo features, and build target.
 
 The `serve-flash` flag resolution order is **CLI argument > `DENNO_*`
 environment variable > TOML config file > built-in default**
@@ -516,6 +517,8 @@ flowchart LR
 | `GET /2d` | architecture map with intervention, steering, presets, abliteration |
 | `GET /3d` | topology view: layers, experts, KV band, prediction head, chat |
 | `GET /chat` | minimal chat page; pure logic in `chat.mjs` |
+| `GET /status` | JSON relay status: upstream state, frame count, last frame time |
+| `GET /healthz` | minimal liveness probe for the viewer process |
 | `GET /ws` | telemetry relay WebSocket to the browser |
 | `GET /replay`, `GET /capture.bin` | replay and capture frame streams |
 | `GET /tokenizer.json` | token text decoding, when `VIEW_TOKENIZER` is set |
@@ -523,7 +526,7 @@ flowchart LR
 | `GET /api/*` | any-method REST proxy to the upstream server |
 | `GET /v1/limits` | proxy of upstream generation limits |
 | `POST /chat` | proxy to upstream `POST /v1/messages` |
-| `GET /*.mjs`, `GET /vendor/*` | UI modules and vendored assets |
+| `GET /*.mjs`, `GET /vendor/*` | UI modules (`frames`, `dash`, `view2d`, `arch2d`, `nodes2d`, `hud2d`, `keys3d`, `chat`, `reconnect`) and vendored assets |
 
 ### 7.2 Viewer environment variables
 
@@ -568,7 +571,7 @@ simulated demo when no frames arrive.
 | `DENNO_MAX_BODY_MB` | 16 | request body cap in MiB |
 | `DENNO_MAX_QUEUE_DEPTH` | 32 | queued requests beyond the running set |
 | `DENNO_REQUEST_TIMEOUT_SECS` | 0 | per-request wall clock; 0 disables |
-| `DENNO_DRAIN_TIMEOUT_SECS` | see `lifecycle.rs` | graceful shutdown drain |
+| `DENNO_DRAIN_TIMEOUT_SECS` | 10 | graceful shutdown drain (wins over `DENNO_DRAIN_TIMEOUT_MS`) |
 | `DENNO_SERVER_METRICS` | on | `0`/`false`/`no` freezes `/metrics` counters |
 | `DENNO_TELEMETRY` | off | enable the telemetry hub and WebSocket |
 
