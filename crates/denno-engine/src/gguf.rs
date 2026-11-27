@@ -1113,6 +1113,12 @@ fn rd_value(b: &[u8], p: &mut usize) -> Result<GgufValue, GgufError> {
         GT_STRING => GgufValue::Str(rd_string(b, p)?),
         GT_ARRAY => {
             let elem_ty = rd_u32(b, p)?;
+            // 2026-11-28 (task 2437): 要素型の検査は要素数に関係なく先に行う。
+            // 以前は要素数 0 だとループが 1 度も走らず、`array<array>` や未知の
+            // 要素型が黙って通っていた (同じヘッダでも count>=1 なら拒否される)。
+            if !is_scalar_value_ty(elem_ty) {
+                return err(format!("未知の配列要素型 {elem_ty}"));
+            }
             let count = rd_u64(b, p)? as usize;
             // 2026-11-26 (task 912): 宣言数は信頼しない。要素は最低 1 B を消費する
             // ので、バッファ長でも上限を切る (4 B の入力から数十 MB を確保しない)。
@@ -1128,6 +1134,28 @@ fn rd_value(b: &[u8], p: &mut usize) -> Result<GgufValue, GgufError> {
         GT_F64 => GgufValue::F64(f64::from_bits(rd_u64(b, p)?)),
         other => return err(format!("未知のメタデータ型 {other}")),
     })
+}
+
+/// 配列要素として使える型か (GT_ARRAY は GGUF 仕様でもネスト不可)。
+///
+/// 2026-11-28 (task 2437): `rd_value_of` は要素を読むときに型を検査するが、
+/// 要素数 0 では 1 度も呼ばれない。宣言された要素型そのものを先に検査する。
+fn is_scalar_value_ty(ty: u32) -> bool {
+    matches!(
+        ty,
+        GT_U8
+            | GT_I8
+            | GT_U16
+            | GT_I16
+            | GT_U32
+            | GT_I32
+            | GT_F32
+            | GT_BOOL
+            | GT_STRING
+            | GT_U64
+            | GT_I64
+            | GT_F64
+    )
 }
 
 /// 配列要素用 (型を外から与える)
