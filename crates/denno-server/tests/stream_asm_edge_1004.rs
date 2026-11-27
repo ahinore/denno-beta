@@ -144,7 +144,11 @@ impl Model for BigContextScript {
 
 fn app(script: Vec<u32>, vocab: &[(String, u32)]) -> Router {
     let mut inner = ScriptModel::new(script, 0);
-    inner.vocab = vocab.iter().map(|(_, id)| *id as usize + 1).max().unwrap_or(16);
+    inner.vocab = vocab
+        .iter()
+        .map(|(_, id)| *id as usize + 1)
+        .max()
+        .unwrap_or(16);
     let model = BigContextScript(inner);
     let tok = tokenizer(vocab);
     let engine = Engine::from_parts(Box::new(model), tok, "denno-test", None);
@@ -189,12 +193,23 @@ async fn post_stream(app: &Router, body: Value) -> String {
 }
 
 fn request_body(max_tokens: usize, stop: Vec<String>) -> Value {
+    // task 2071: 非ストリーミングの `tools_active` (tools 宣言時のみ
+    // extract_tool_calls を通す) と同じ契約に合わせ、tool block を
+    // tool_use 化するには tools を宣言する必要がある (task 1741)。
     let mut body = json!({
         "model": "denno-test",
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": true,
         "messages": [{"role": "user", "content": "hello"}],
+        "tools": [
+            {"name": "get_weather", "description": "Get current weather",
+             "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+            {"name": "run_tool", "description": "Run a tool",
+             "input_schema": {"type": "object", "properties": {}}},
+            {"name": "f_tool", "description": "Fuzz tool",
+             "input_schema": {"type": "object", "properties": {}}}
+        ],
     });
     if !stop.is_empty() {
         body["stop_sequences"] = json!(stop);
@@ -213,7 +228,11 @@ fn text_deltas(events: &[Value]) -> String {
     let mut out = String::new();
     for ev in events {
         if ev["type"] == "content_block_delta" && ev["delta"]["type"] == "text_delta" {
-            out.push_str(ev["delta"]["text"].as_str().expect("text_delta に text が無い"));
+            out.push_str(
+                ev["delta"]["text"]
+                    .as_str()
+                    .expect("text_delta に text が無い"),
+            );
         }
     }
     out
@@ -236,7 +255,10 @@ fn tool_uses(events: &[Value]) -> Vec<(String, Value)> {
                 let parsed: Value =
                     serde_json::from_str(ev["delta"]["partial_json"].as_str().unwrap())
                         .expect("partial_json が JSON でない");
-                out.push((current.clone().expect("tool_use 外の input_json_delta"), parsed));
+                out.push((
+                    current.clone().expect("tool_use 外の input_json_delta"),
+                    parsed,
+                ));
             }
             "content_block_stop" => current = None,
             _ => {}
@@ -299,10 +321,10 @@ fn assert_invariants(events: &[Value], body: &str) {
                 let idx = ev["index"].as_u64().unwrap();
                 assert!(open.contains(&idx), "closed block {idx} への delta: {ev}");
                 if ev["delta"]["type"] == "input_json_delta" {
-                    assert!(
-                        serde_json::from_str::<Value>(ev["delta"]["partial_json"].as_str().unwrap())
-                            .is_ok()
-                    );
+                    assert!(serde_json::from_str::<Value>(
+                        ev["delta"]["partial_json"].as_str().unwrap()
+                    )
+                    .is_ok());
                 }
             }
             "content_block_stop" => {
@@ -347,7 +369,10 @@ fn stream_of(pieces: &[Vec<u8>]) -> (Router, String) {
     script.push(EOS_ID);
     let app = app(script, &vocab);
     let raw: Vec<u8> = pieces.iter().flatten().copied().collect();
-    (app, String::from_utf8(raw).expect("テスト script が不正な UTF-8"))
+    (
+        app,
+        String::from_utf8(raw).expect("テスト script が不正な UTF-8"),
+    )
 }
 
 /// 文字列を 1 文字 1 トークンに分ける。
@@ -463,8 +488,17 @@ async fn single_char_chunks_never_leak_marker_bytes() {
     assert_invariants(&events, &body);
     let text = text_deltas(&events);
     assert_eq!(text, "ab");
-    for leaked in ["<tool_call>", "</tool_call>", "<function=", "</function>", "parameter="] {
-        assert!(!text.contains(leaked), "マーカー {leaked:?} が text に漏れた: {text:?}");
+    for leaked in [
+        "<tool_call>",
+        "</tool_call>",
+        "<function=",
+        "</function>",
+        "parameter=",
+    ] {
+        assert!(
+            !text.contains(leaked),
+            "マーカー {leaked:?} が text に漏れた: {text:?}"
+        );
     }
     assert_eq!(tool_uses(&events).len(), 1);
 }
@@ -507,8 +541,14 @@ async fn open_marker_straddles_every_boundary_without_leaking() {
         let events = sse_events(&body);
         assert_invariants(&events, &body);
         let text = text_deltas(&events);
-        assert!(!text.contains("tool_call"), "split = {split}, text = {text:?}");
-        assert!(!text.contains("<function="), "split = {split}, text = {text:?}");
+        assert!(
+            !text.contains("tool_call"),
+            "split = {split}, text = {text:?}"
+        );
+        assert!(
+            !text.contains("<function="),
+            "split = {split}, text = {text:?}"
+        );
         assert_eq!(text, "abcd", "split = {split}");
         assert_eq!(tool_uses(&events).len(), 1, "split = {split}");
     }
@@ -622,7 +662,9 @@ async fn fuzz_like_chunkings_never_panic_and_match_extract() {
     // 決定的 LCG (外部 crate に依存しない)
     let mut state: u64 = 0x2545_f491_4f6c_dd1d;
     let mut next = move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (state >> 33) as usize
     };
 
@@ -637,9 +679,17 @@ async fn fuzz_like_chunkings_never_panic_and_match_extract() {
         let events = sse_events(&body);
         assert_invariants(&events, &body);
         let (expect_text, expect_calls) = denno_server::extract_tool_calls(&full);
-        assert_eq!(text_deltas(&events), expect_text, "case = {case}, full = {full:?}");
+        assert_eq!(
+            text_deltas(&events),
+            expect_text,
+            "case = {case}, full = {full:?}"
+        );
         let tools = tool_uses(&events);
-        assert_eq!(tools.len(), expect_calls.len(), "case = {case}, full = {full:?}");
+        assert_eq!(
+            tools.len(),
+            expect_calls.len(),
+            "case = {case}, full = {full:?}"
+        );
         for (i, got) in tools.iter().enumerate() {
             assert_eq!(got.0, expect_calls[i].name, "case = {case}");
             assert_eq!(got.1, expect_calls[i].input, "case = {case}");
