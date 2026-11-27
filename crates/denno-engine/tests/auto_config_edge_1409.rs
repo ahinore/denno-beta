@@ -74,7 +74,10 @@ fn assert_invariants(c: &GpuConfig, usable: u64) {
         assert!((0.0..=1.0).contains(&h), "min_hit が範囲外: {h}");
     }
     assert_eq!(c.reserve_mb, PLAN_RESERVE_MB);
-    assert_eq!(c.dense_est_mb, c.model_mb.saturating_mul(c.quant.dense_pct()) / 100);
+    assert_eq!(
+        c.dense_est_mb,
+        c.model_mb.saturating_mul(c.quant.dense_pct()) / 100
+    );
     // expert_gpu は expert_vram_mb > 0 と同値。
     assert_eq!(c.expert_gpu, c.expert_vram_mb > 0);
     assert_eq!(c.experts_on_gpu(), c.expert_vram_mb > 0 && c.expert_gpu);
@@ -154,7 +157,10 @@ fn plan_budgets_monotone_with_vram() {
                     p.expert_vram_mb,
                     c.expert_vram_mb
                 );
-                assert!(c.dense_est_mb == p.dense_est_mb, "{q:?}: dense 推定が揺れた");
+                assert!(
+                    c.dense_est_mb == p.dense_est_mb,
+                    "{q:?}: dense 推定が揺れた"
+                );
             }
             prev = Some(c);
         }
@@ -322,6 +328,10 @@ fn expected_keys(c: &GpuConfig) -> Vec<&'static str> {
     if c.pf_chunk.is_some() {
         v.push("DENNO_PF_CHUNK");
     }
+    // task 1377: GPU 前提の計画では、既定 off の GPU 経路も最後に必ず明示する
+    // (段や expert の有無によらず無条件)。
+    v.push("DENNO_MIX_GPU");
+    v.push("DENNO_ROUTER_GPU");
     v
 }
 
@@ -347,11 +357,7 @@ fn env_pairs_values_match_config() {
     // 32 GiB: 手動ピークと同じ値。min_hit は "0"。
     let c = plan(32 * GIB, model_bytes(ModelQuant::Q4), ModelQuant::Q4);
     let p = plan_env_pairs(&c);
-    let get = |k: &str| {
-        p.iter()
-            .find(|(n, _)| *n == k)
-            .map(|(_, v)| v.as_str())
-    };
+    let get = |k: &str| p.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
     assert_eq!(p[0], ("DENNO_VRAM_RESERVE_MB", "1024".to_string()));
     assert_eq!(get("DENNO_GPU_WEIGHT_MB"), Some("12000"));
     assert_eq!(get("DENNO_EXPERT_VRAM_MB"), Some("22000"));
@@ -361,15 +367,21 @@ fn env_pairs_values_match_config() {
     assert_eq!(get("DENNO_EXPERT_RAM_MB"), None);
     assert_eq!(get("DENNO_PF_PREAD_THREADS"), None);
     assert_eq!(get("DENNO_PF_CHUNK"), None);
+    // task 1377: 既定 off の GPU 経路も計画で明示する (最後の 2 本)。
+    assert_eq!(get("DENNO_MIX_GPU"), Some("1"));
+    assert_eq!(get("DENNO_ROUTER_GPU"), Some("1"));
+    assert_eq!(
+        p[p.len() - 2..],
+        [
+            ("DENNO_MIX_GPU", "1".to_string()),
+            ("DENNO_ROUTER_GPU", "1".to_string())
+        ]
+    );
 
     // 8 GiB: expert は載せるが min_hit は出さない。RAM tier と prefill は明示。
     let c8 = plan(8 * GIB, model_bytes(ModelQuant::Q4), ModelQuant::Q4);
     let p8 = plan_env_pairs(&c8);
-    let get8 = |k: &str| {
-        p8.iter()
-            .find(|(n, _)| *n == k)
-            .map(|(_, v)| v.as_str())
-    };
+    let get8 = |k: &str| p8.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
     assert_eq!(get8("DENNO_EXPERT_GPU_MIN_HIT"), None);
     assert_eq!(get8("DENNO_EXPERT_RAM_MB"), Some("auto"));
     assert_eq!(get8("DENNO_PF_PREAD_THREADS"), Some("8"));
@@ -387,6 +399,9 @@ fn env_pairs_values_match_config() {
     assert!(pt
         .iter()
         .any(|(n, v)| *n == "DENNO_EXPERT_VRAM_MB" && v == "0"));
+    // expert を切っても GPU 経路の明示 2 本は残る (無条件)。
+    assert!(pt.iter().any(|(n, v)| *n == "DENNO_MIX_GPU" && v == "1"));
+    assert!(pt.iter().any(|(n, v)| *n == "DENNO_ROUTER_GPU" && v == "1"));
 }
 
 #[test]
