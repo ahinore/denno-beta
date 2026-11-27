@@ -15374,3 +15374,1176 @@ fn exp_iq_lut_gate_is_wired() {
         "PTX の引数検査が無い"
     );
 }
+
+// ---------------------------------------------------------------------------
+// task 970: committed PTX / .cu / build_ptx.sh の横断監査 (ゼロ drift)
+// ---------------------------------------------------------------------------
+//
+// 個々のカーネル用テストは「その時の新カーネル」だけを見るので、既存の
+// target に .cu のカーネルを足して PTX を出し忘れる / 引数を変えて PTX を
+// 出し忘れる、という事故は誰も拾わない。ここでは build_ptx.sh の spec 表を
+// 唯一の正として、**全 target** について
+//   1. .cu ソースと .ptx が存在する
+//   2. .ptx の entry 集合 == .cu のカーネル集合 (マクロ生成も展開して数える)
+//   3. entry ごとに .ptx の .param 数 == .cu の引数個数
+//   4. .ptx / .cu の孤児 (spec から参照されないもの) が無い
+// を GPU 無しで検査する。`.cu` にカーネルを足したら PTX を再生成して
+// commit するまで赤くなる (nvcc はこのコンテナに無いので lab が作る)。
+
+/// build_ptx.sh の `spec()` 表を (target, "src|mode[|arch]") で返す。
+fn build_ptx_specs() -> std::collections::BTreeMap<String, String> {
+    let mut specs = std::collections::BTreeMap::new();
+    for line in BUILD_PTX_SH.lines() {
+        let t = line.trim_start();
+        let Some(rp) = t.find(')') else { continue };
+        let name = &t[..rp];
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        {
+            continue;
+        }
+        let rest = &t[rp..];
+        let Some(q) = rest.find("echo \"") else { continue };
+        let body = &rest[q + "echo \"".len()..];
+        let Some(end) = body.find('"') else { continue };
+        specs.insert(name.to_string(), body[..end].to_string());
+    }
+    specs
+}
+
+/// build_ptx.sh の `targets_all=(...)` を順序どおり返す。
+fn build_ptx_targets_all() -> Vec<String> {
+    let joined = BUILD_PTX_SH.replace("\\\n", " ");
+    let start = joined
+        .find("targets_all=(")
+        .expect("build_ptx.sh に targets_all が無い");
+    let rest = &joined[start + "targets_all=(".len()..];
+    let end = rest.find(')').expect("targets_all の閉じ括弧が無い");
+    rest[..end]
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// `//` と `/* */` を落とす (文字列リテラルの扱いは不要。カーネル宣言に
+/// 文字列は現れない前提で、コメントだけを消す)。
+fn strip_c_comments(src: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+        } else if b[i] == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push(' ');
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// バックスラッシュ改行を 1 行に畳む (マクロ本体を 1 本の論理行にする)。
+fn join_continuations(src: &str) -> String {
+    src.replace("\\\n", " ").replace("\\\r\n", " ")
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// `(` の位置 `open` から対応する `)` の直後までを返す。見つからなければ None。
+fn paren_after_bytes(s: &[u8], open: usize) -> Option<usize> {
+    debug_assert_eq!(s[open], b'(');
+    let mut depth = 0i32;
+    for (k, &c) in s.iter().enumerate().skip(open) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 引数リスト `params` のトップレベルの個数 (空は 0)。
+fn count_params(params: &str) -> usize {
+    let s = params.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    let mut depth = 0i32;
+    let mut n = 1usize;
+    for c in s.bytes() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => n += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// `#define` の論理行を (マクロ名, 本体) で返す (継続行は畳んだ後)。
+fn c_defines(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in join_continuations(src).lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("#define ") else { continue };
+        let rest = rest.trim_start();
+        let name_end = rest
+            .bytes()
+            .position(|c| !is_ident_byte(c))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if name.is_empty() {
+            continue;
+        }
+        let body = &rest[name_end..];
+        out.push((name.to_string(), body.to_string()));
+    }
+    out
+}
+
+/// .cu テキストのカーネル名 -> 引数個数。`__global__ [マクロ] void
+/// [__launch_bounds__(..)] NAME(params)` を拾い、`#define MACRO(NAME, ...)
+/// ... NAME(params)` のテンプレートは呼び出し `MACRO(実名, ...)` から実名を
+/// 展開する。`#define` の本体内の `__global__` は直接宣言として数えない。
+fn cu_kernels(src: &str) -> std::collections::BTreeMap<String, usize> {
+    let joined = strip_c_comments(&join_continuations(src));
+    let bytes = joined.as_bytes();
+
+    // `#define` 論理行のバイト範囲 (strip 後)。
+    let mut define_spans: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut line_start = 0usize;
+        for (k, &c) in bytes.iter().enumerate() {
+            if c == b'\n' {
+                if joined[line_start..k].trim_start().starts_with("#define ") {
+                    define_spans.push((line_start, k));
+                }
+                line_start = k + 1;
+            }
+        }
+        if line_start < bytes.len() && joined[line_start..].trim_start().starts_with("#define ") {
+            define_spans.push((line_start, bytes.len()));
+        }
+    }
+    let in_define = |pos: usize| define_spans.iter().any(|&(a, b)| pos >= a && pos < b);
+
+    let mut out = std::collections::BTreeMap::new();
+
+    // ---- 直接宣言 ----
+    let needle = b"__global__";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle && !in_define(i) {
+            let mut j = i + needle.len();
+            // `void` までトークンを読み飛ばす (間のマクロは括弧付きでも飛ばす)。
+            let mut found_void = false;
+            while j < bytes.len() {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"void")
+                    && (j + 4 >= bytes.len() || !is_ident_byte(bytes[j + 4]))
+                {
+                    j += 4;
+                    found_void = true;
+                    break;
+                }
+                if !is_ident_byte(bytes[j]) {
+                    break;
+                }
+                while j < bytes.len() && is_ident_byte(bytes[j]) {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'(' {
+                    match paren_after_bytes(bytes, k) {
+                        Some(e) => j = e,
+                        None => break,
+                    }
+                }
+            }
+            if found_void {
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if bytes[k..].starts_with(b"__launch_bounds__") {
+                    k += b"__launch_bounds__".len();
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'(' {
+                        if let Some(e) = paren_after_bytes(bytes, k) {
+                            k = e;
+                        }
+                    }
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                }
+                if k < bytes.len() && is_ident_byte(bytes[k]) {
+                    let ns = k;
+                    while k < bytes.len() && is_ident_byte(bytes[k]) {
+                        k += 1;
+                    }
+                    let name = joined[ns..k].to_string();
+                    let mut p = k;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < bytes.len() && bytes[p] == b'(' {
+                        if let Some(e) = paren_after_bytes(bytes, p) {
+                            if name != "NAME" {
+                                out.insert(name, count_params(&joined[p + 1..e - 1]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // ---- マクロ生成カーネル ----
+    for (macro_name, body) in c_defines(src) {
+        // テンプレート: 本体の `NAME(` の引数個数。
+        let Some(npos) = body.find("NAME(") else { continue };
+        let after_void = body[npos..].find('(').map(|o| npos + o);
+        let Some(open) = after_void else { continue };
+        let bb = body.as_bytes();
+        let Some(e) = paren_after_bytes(bb, open) else { continue };
+        let argn = count_params(&body[open + 1..e - 1]);
+        // 呼び出し `MACRO(実名, ...)` を `#define` の外から拾う。
+        let call = format!("{macro_name}(");
+        let mut from = 0usize;
+        while let Some(rel) = joined[from..].find(&call) {
+            let pos = from + rel;
+            from = pos + call.len();
+            if in_define(pos) {
+                continue;
+            }
+            let mut k = pos + call.len();
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let ns = k;
+            while k < bytes.len() && is_ident_byte(bytes[k]) {
+                k += 1;
+            }
+            if k > ns {
+                out.insert(joined[ns..k].to_string(), argn);
+            }
+        }
+    }
+
+    out
+}
+
+/// .ptx テキストの entry 名 -> `.param` 個数。
+fn ptx_kernels(src: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut idx = 0usize;
+    while let Some(rel) = src[idx..].find(".entry ") {
+        let start = idx + rel;
+        let mut p = start + ".entry ".len();
+        while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let ns = p;
+        while p < src.len() && is_ident_byte(src.as_bytes()[p]) {
+            p += 1;
+        }
+        if p == ns {
+            idx = start + 1;
+            continue;
+        }
+        let name = src[ns..p].to_string();
+        while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        idx = start + 1;
+        if p >= src.len() || src.as_bytes()[p] != b'(' {
+            continue;
+        }
+        let Some(e) = paren_after_bytes(src.as_bytes(), p) else { continue };
+        let n = src[p + 1..e - 1]
+            .lines()
+            .filter(|l| l.trim_start().starts_with(".param "))
+            .count();
+        out.insert(name, n);
+        idx = e;
+    }
+    out
+}
+
+#[test]
+fn all_ptx_entries_and_argcounts_match_cu_sources() {
+    let specs = build_ptx_specs();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    assert!(specs.len() >= 60, "spec 表の解析に失敗した (件数 {})", specs.len());
+    let mut checked_targets = 0usize;
+    let mut checked_entries = 0usize;
+    for (target, spec) in &specs {
+        let src_name = spec.split('|').next().unwrap();
+        let cu_path = dir.join(src_name);
+        let ptx_path = dir.join(format!("kernels_{target}.ptx"));
+        assert!(
+            cu_path.is_file(),
+            "[{target}] build_ptx.sh のソース {src_name} が無い"
+        );
+        assert!(
+            ptx_path.is_file(),
+            "[{target}] kernels_{target}.ptx が無い (lab で `bash build_ptx.sh {target}` を実行して commit する)"
+        );
+        let n = compare_cu_vs_ptx(
+            target,
+            &std::fs::read_to_string(&cu_path).unwrap(),
+            &std::fs::read_to_string(&ptx_path).unwrap(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        checked_entries += n;
+        checked_targets += 1;
+    }
+    assert_eq!(checked_targets, specs.len());
+    // 引数個数まで突き合わせた entry の総数 (回帰の目安。減ったらパーサが壊れた)。
+    assert!(
+        checked_entries >= 200,
+        "突き合わせた entry が少なすぎる ({checked_entries}) — 抽出漏れの疑い"
+    );
+}
+
+#[test]
+fn every_ptx_and_cu_file_has_a_build_target() {
+    let specs = build_ptx_specs();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("kernels が読めない")
+        .filter_map(|e| e.ok()?.file_name().to_str().map(|s| s.to_string()))
+        .collect();
+    names.sort();
+
+    let referenced: std::collections::BTreeSet<String> = specs
+        .values()
+        .map(|s| s.split('|').next().unwrap().trim_end_matches(".cu").to_string())
+        .collect();
+    let mut ptx_orphans = Vec::new();
+    let mut cu_orphans = Vec::new();
+    for n in &names {
+        if let Some(stem) = n.strip_prefix("kernels_").and_then(|s| s.strip_suffix(".ptx")) {
+            if !specs.contains_key(stem) {
+                ptx_orphans.push(stem.to_string());
+            }
+        }
+        if let Some(stem) = n.strip_suffix(".cu") {
+            if !referenced.contains(stem) {
+                cu_orphans.push(stem.to_string());
+            }
+        }
+    }
+    assert!(
+        ptx_orphans.is_empty(),
+        "spec に無い PTX がある (build_ptx.sh の target を足すか PTX を消す): {ptx_orphans:?}"
+    );
+    assert!(
+        cu_orphans.is_empty(),
+        "どの build_ptx.sh target からも参照されない .cu がある: {cu_orphans:?}"
+    );
+}
+
+#[test]
+fn build_ptx_targets_all_matches_spec_and_legacy_is_excluded() {
+    let specs = build_ptx_specs();
+    let targets = build_ptx_targets_all();
+    let legacy: Vec<&String> = specs
+        .keys()
+        .filter(|k| k.ends_with("_legacy"))
+        .collect();
+    // legacy (A/B 用) は `all` / `--list` に出さない契約。
+    for l in &legacy {
+        assert!(
+            !targets.contains(l),
+            "legacy target {l} が targets_all に入っている (all で作れてしまう)"
+        );
+    }
+    // targets_all は spec の非 legacy 全部と一致する。
+    let mut expected: Vec<String> = specs
+        .keys()
+        .filter(|k| !k.ends_with("_legacy"))
+        .cloned()
+        .collect();
+    expected.sort();
+    let mut got: Vec<String> = targets.clone();
+    got.sort();
+    assert_eq!(
+        got, expected,
+        "build_ptx.sh の targets_all と spec 表の非 legacy target が一致しない"
+    );
+    // mode は既知の 3 種のみ。
+    for (t, s) in &specs {
+        let mode = s.split('|').nth(1).unwrap_or("");
+        assert!(
+            matches!(mode, "nofmad" | "fmad" | "nofmad_legacy"),
+            "[{t}] 未知の mode: {mode:?}"
+        );
+        assert!(
+            s.ends_with(".cu") || s.contains(".cu|"),
+            "[{t}] spec のソースが .cu でない: {s}"
+        );
+    }
+}
+
+/// task 970: 上の横断監査のパーサが「本当に差分を拾う」ことの自己検査。
+/// 合成テキストで launch_bounds / マクロ生成 / 引数個数ずれを検出できることと、
+/// 実在の厄介な .cu (マクロ生成 / `__launch_bounds__` / マクロを挟んだ宣言) を
+/// 期待どおり展開できることを固定する。
+#[test]
+fn ptx_audit_parser_detects_drift() {
+    // --- 直接宣言 + __launch_bounds__ + マクロを挟んだ void ---
+    let cu = r#"
+#define LB __launch_bounds__(256, 4)
+extern "C" __global__ LB void k_a(int x, float* y) { }
+extern "C" __global__ void __launch_bounds__(64, 1)
+k_b(const unsigned char* const* w, int n) { }
+extern "C" __global__ void k_c() { }
+// extern "C" __global__ void k_dead(int a) {}
+"#;
+    let m = cu_kernels(cu);
+    assert_eq!(m.get("k_a"), Some(&2), "マクロを挟んだ void の引数");
+    assert_eq!(m.get("k_b"), Some(&2), "launch_bounds 後の名前と引数");
+    assert_eq!(m.get("k_c"), Some(&0), "引数なしカーネル");
+    assert!(!m.contains_key("k_dead"), "コメントアウトされた宣言を拾った");
+
+    // --- マクロ生成カーネル ---
+    let cu_macro = r#"
+#define GEN(NAME, TY) \
+extern "C" __global__ void NAME(const float* x, int n, TY t) { }
+GEN(k_x, 0)
+GEN(k_y, 1)
+"#;
+    let mm = cu_kernels(cu_macro);
+    assert_eq!(mm.get("k_x"), Some(&3), "マクロ生成の引数 (k_x)");
+    assert_eq!(mm.get("k_y"), Some(&3), "マクロ生成の引数 (k_y)");
+    assert!(!mm.contains_key("NAME"), "テンプレート名を実カーネルとして数えた");
+
+    // --- ptx 側 ---
+    let ptx = ".visible .entry k_a(\n\t.param .u64 k_a_param_0,\n\t.param .u32 k_a_param_1\n)\n{\n}\n.visible .entry k_b(\n\t.param .u64 x,\n\t.param .u32 y\n)\n{\n}\n";
+    let p = ptx_kernels(ptx);
+    assert_eq!(p.get("k_a"), Some(&2));
+    assert_eq!(p.get("k_b"), Some(&2));
+
+    // --- 差分検出: 引数個数がずれたら照合が落ちる ---
+    let mut bad = p.clone();
+    bad.insert("k_a".to_string(), 3);
+    let drift: Vec<_> = m
+        .iter()
+        .filter(|(k, v)| bad.get(*k).map_or(false, |w| w != *v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(drift, vec!["k_a".to_string()], "引数個数のずれを検出できない");
+
+    // --- 実ファイル: 厄介な 3 例を期待どおり展開できる ---
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let iqpf = cu_kernels(&std::fs::read_to_string(dir.join("kernels_exp_iq_pf.cu")).unwrap());
+    assert_eq!(iqpf.get("dno_exp_pf_iq2s"), Some(&9), "PF_KERNEL_256 の展開");
+    assert!(!iqpf.contains_key("NAME"), "exp_iq_pf に NAME が残った");
+    let ktc = cu_kernels(&std::fs::read_to_string(dir.join("kernels_exp_k_tc.cu")).unwrap());
+    assert_eq!(ktc.get("dno_exp_ktc_gu_q4k"), Some(&10), "KTC_GU_ENTRY の展開");
+    assert_eq!(ktc.get("dno_exp_ktc_dn_q4k"), Some(&9), "KTC_DN_ENTRY の展開");
+    let int8 = cu_kernels(&std::fs::read_to_string(dir.join("kernels_int8.cu")).unwrap());
+    assert_eq!(int8.get("dno_gemv_q4_0c2"), Some(&7), "Q4_GEMV_LAUNCH_BOUNDS の展開");
+}
+
+
+// ---------------------------------------------------------------------------
+// task 970 (2): ホスト側 ABI (src/cuda/*.rs) と commit 済み PTX の照合
+// ---------------------------------------------------------------------------
+//
+// 上の 3 本は .cu と .ptx の一致だけを見る。ホスト (Rust) が
+// `ptx_entry_params(&text, NAME) != Some(NARGS)` で起動前に弾いている
+// 期待値そのものが古いと、PTX を直してもホストが古い数で弾き続ける
+// (= 静かに CPU へフォールバックする)。ここでは src 側の
+//   1. カーネル名の const (&str / [&str; K]) が commit 済み PTX に存在する
+//   2. `X_NARGS` と `X_KERNEL_NAME(S)` / `X_NAMES` の組が PTX の .param 数と一致する
+//   3. `ptx_entry_params(...)` の検査サイト (名前と期待数が静的に読めるもの) が一致する
+// を GPU 無しで検査する。照合本体は関数に切り出して、合成入力で
+// 「ずれを本当に検出する」ことを別テストで固定する。
+
+/// `.cu` のカーネル集合と `.ptx` の entry 集合 / 引数個数を照合する。
+/// 一致したら entry 数を返す。ずれは PTX 再生成が必要な状態。
+fn compare_cu_vs_ptx(target: &str, cu_text: &str, ptx_text: &str) -> Result<usize, String> {
+    let cu = cu_kernels(cu_text);
+    let ptx = ptx_kernels(ptx_text);
+    if cu.is_empty() {
+        return Err(format!(
+            "[{target}] .cu からカーネルを 1 本も抽出できない (パーサの前提が崩れた)"
+        ));
+    }
+    let cu_only: Vec<&String> = cu.keys().filter(|k| !ptx.contains_key(*k)).collect();
+    let ptx_only: Vec<&String> = ptx.keys().filter(|k| !cu.contains_key(*k)).collect();
+    if !cu_only.is_empty() || !ptx_only.is_empty() {
+        return Err(format!(
+            "[{target}] PTX と .cu の entry 集合が違う (PTX 再生成が必要)。\
+             .cu のみ={cu_only:?} .ptx のみ={ptx_only:?}"
+        ));
+    }
+    for (name, &ncu) in &cu {
+        let nptx = ptx[name];
+        if nptx != ncu {
+            return Err(format!(
+                "[{target}] {name} の引数個数が PTX({nptx}) と .cu({ncu}) で違う (PTX 再生成が必要)"
+            ));
+        }
+    }
+    Ok(cu.len())
+}
+
+fn engine_src_files() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut ents: Vec<std::path::PathBuf> =
+            rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        ents.sort();
+        for p in ents {
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push((p.display().to_string(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut out,
+    );
+    out
+}
+
+/// entry 名 -> 現れた `.param` 個数の集合 (全 commit 済み PTX の合算)。
+fn committed_ptx_entries() -> std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>
+{
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .expect("kernels が読めない")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ptx"))
+        .collect();
+    files.sort();
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>> =
+        std::collections::BTreeMap::new();
+    for p in files {
+        let text = std::fs::read_to_string(&p).unwrap();
+        for (name, n) in ptx_kernels(&text) {
+            out.entry(name).or_default().insert(n);
+        }
+    }
+    out
+}
+
+/// 行頭の `[pub[(crate|super)] ]const NAME: ... = ...;` を (名前, 宣言) で返す。
+/// `as *const c_void` のような型注釈を宣言と取り違えないよう、行頭だけを見る。
+fn src_consts(text: &str) -> Vec<(String, String)> {
+    let text = strip_c_comments(text);
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find("const ") {
+        let pos = i + rel;
+        let line_start = text[..pos].rfind('\n').map(|x| x + 1).unwrap_or(0);
+        let prefix = text[line_start..pos].trim();
+        if !matches!(prefix, "" | "pub" | "pub(crate)" | "pub(super)") {
+            i = pos + 1;
+            continue;
+        }
+        let mut k = pos + "const ".len();
+        let ns = k;
+        while k < b.len() && is_ident_byte(b[k]) {
+            k += 1;
+        }
+        if k == ns {
+            i = k;
+            continue;
+        }
+        let name = text[ns..k].to_string();
+        let mut j = k;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        while j < b.len() {
+            let c = b[j];
+            if in_str {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match c {
+                    b'"' => in_str = true,
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b';' if depth == 0 => break,
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        out.push((name, text[k..j.min(b.len())].to_string()));
+        i = j.max(i + 1);
+    }
+    out
+}
+
+/// 宣言から `"..."` のリテラルを全部取り出す (&str / [&str; K] の両方)。
+/// `b"..."` (C 文字列) は対象外。
+fn decl_str_literals(decl: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let b = decl.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let byte_str = b[i] == b'"'
+            && i > 0
+            && b[i - 1] == b'b'
+            && (i < 2 || !is_ident_byte(b[i - 2]));
+        if b[i] == b'"' && !byte_str {
+            let mut j = i + 1;
+            let mut s = String::new();
+            while j < b.len() && b[j] != b'"' {
+                if b[j] == b'\\' {
+                    j += 1;
+                }
+                if j < b.len() {
+                    s.push(b[j] as char);
+                }
+                j += 1;
+            }
+            out.push(s);
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 宣言が `: usize = N;` なら N。
+fn decl_usize(decl: &str) -> Option<usize> {
+    let (head, tail) = decl.split_once('=')?;
+    if !head.contains("usize") {
+        return None;
+    }
+    tail.trim().trim_end_matches(';').trim().parse().ok()
+}
+
+/// src から (NARGS 定数, 名前 const) を集める。
+fn host_const_maps(
+    srcs: &[(String, String)],
+) -> (
+    std::collections::BTreeMap<String, usize>,
+    std::collections::BTreeMap<String, Vec<String>>,
+) {
+    let mut nums = std::collections::BTreeMap::new();
+    let mut strs: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (_, text) in srcs {
+        for (cname, decl) in src_consts(text) {
+            if let Some(n) = decl_usize(&decl) {
+                nums.insert(cname, n);
+            } else if decl.contains("&str") {
+                let lits = decl_str_literals(&decl);
+                if !lits.is_empty() {
+                    strs.insert(cname, lits);
+                }
+            }
+        }
+    }
+    (nums, strs)
+}
+
+type PtxMap = std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>;
+
+/// 1. カーネル名 const が PTX に存在し、複数 PTX で引数個数が揃っていること。
+fn check_host_name_consts(srcs: &[(String, String)], ptx: &PtxMap) -> Result<usize, String> {
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (path, text) in srcs {
+        for (cname, decl) in src_consts(text) {
+            if !decl.contains("&str") {
+                continue;
+            }
+            for lit in decl_str_literals(&decl) {
+                if !lit.starts_with("dno_") {
+                    continue;
+                }
+                if !ptx.contains_key(&lit) {
+                    return Err(format!(
+                        "{path}: const {cname} = {lit:?} が commit 済み PTX に無い \
+                         (カーネル名を変えたら PTX も再生成して commit する)"
+                    ));
+                }
+                names.insert(lit);
+            }
+        }
+    }
+    for n in &names {
+        if ptx[n].len() != 1 {
+            return Err(format!(
+                "{n} が複数の .param 数で PTX に現れる: {:?}",
+                ptx[n]
+            ));
+        }
+    }
+    Ok(names.len())
+}
+
+/// 2. `X_NARGS` と `X_KERNEL_NAME(S)` / `X_NAMES` の組が PTX と一致すること。
+/// 名前 const を持たない NARGS は `unpaired` に返す (3 の検査が受け持つ)。
+fn check_nargs_pairs(
+    ptx: &PtxMap,
+    nums: &std::collections::BTreeMap<String, usize>,
+    strs: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(usize, Vec<String>), String> {
+    let mut checked = 0usize;
+    let mut unpaired = Vec::new();
+    for (nname, n) in nums {
+        let Some(base) = nname.strip_suffix("_NARGS") else { continue };
+        let mut hit = false;
+        for suffix in ["_KERNEL_NAME", "_KERNEL_NAMES", "_NAME", "_NAMES", "_KERNEL"] {
+            let key = format!("{base}{suffix}");
+            let Some(names) = strs.get(&key) else { continue };
+            for nm in names {
+                if !nm.starts_with("dno_") {
+                    continue;
+                }
+                let Some(got) = ptx.get(nm) else {
+                    return Err(format!("{nname} が指す {nm} が commit 済み PTX に無い"));
+                };
+                if got.iter().next().copied() != Some(*n) {
+                    return Err(format!(
+                        "{nm} の引数個数: {nname}={n} だが PTX は {got:?} \
+                         (PTX か定数のどちらかが古い)"
+                    ));
+                }
+                hit = true;
+                checked += 1;
+            }
+        }
+        if !hit {
+            unpaired.push(nname.clone());
+        }
+    }
+    Ok((checked, unpaired))
+}
+
+/// `(` の位置 `open` から対応する `)` の位置 (排他)。
+fn paren_close(s: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, &c) in s.iter().enumerate().skip(open) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 3. `ptx_entry_params(&text, NAME) != Some(N)` / `assert_eq!(..., Some(N))` の
+///    静的検査サイトを PTX と照合する。(照合数, 未解決数) を返す。
+fn check_call_sites(
+    srcs: &[(String, String)],
+    ptx: &PtxMap,
+    nums: &std::collections::BTreeMap<String, usize>,
+    strs: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(usize, usize), String> {
+    let single: std::collections::BTreeMap<&str, &str> = strs
+        .iter()
+        .filter(|(_, v)| v.len() == 1)
+        .map(|(k, v)| (k.as_str(), v[0].as_str()))
+        .collect();
+    let mut checked = 0usize;
+    let mut unresolved = 0usize;
+    for (path, text) in srcs {
+        let text = strip_c_comments(text);
+        let b = text.as_bytes();
+        let mut from = 0usize;
+        while let Some(rel) = text[from..].find("ptx_entry_params(") {
+            let pos = from + rel;
+            from = pos + 1;
+            let open = pos + "ptx_entry_params".len();
+            let Some(close) = paren_close(b, open) else { continue };
+            let args = split_top_args(&text[open + 1..close]);
+            if args.len() < 2 {
+                continue;
+            }
+            // 第 2 引数がカーネル名。リテラルか、単一の &str const だけ解決する。
+            let a = &args[1];
+            let name = if a.starts_with('"') {
+                Some(a.trim_matches('"').to_string())
+            } else {
+                single.get(a.as_str()).map(|s| s.to_string())
+            };
+            let Some(name) = name.filter(|n| n.starts_with("dno_")) else {
+                unresolved += 1;
+                continue;
+            };
+            // 直後の `Some(N)` を期待数として読む。
+            let mut tail_end = (close + 1 + 160).min(text.len());
+            while tail_end > close + 1 && !text.is_char_boundary(tail_end) {
+                tail_end -= 1;
+            }
+            let tail = &text[close + 1..tail_end];
+            let Some(sp) = tail.find("Some(") else {
+                unresolved += 1;
+                continue;
+            };
+            let Some(sc) = paren_close(tail.as_bytes(), sp + "Some".len()) else {
+                unresolved += 1;
+                continue;
+            };
+            let inner = tail[sp + "Some(".len()..sc].trim();
+            let want = if let Ok(v) = inner.parse::<usize>() {
+                Some(v)
+            } else {
+                nums.get(inner).copied()
+            };
+            let Some(want) = want else {
+                unresolved += 1;
+                continue;
+            };
+            let Some(got) = ptx.get(&name) else {
+                return Err(format!(
+                    "{path}: 検査対象の {name} が commit 済み PTX に無い"
+                ));
+            };
+            if got.iter().next().copied() != Some(want) {
+                return Err(format!(
+                    "{path}: ptx_entry_params({name}) の期待値 {want} が PTX {got:?} と違う \
+                     (PTX か NARGS のどちらかが古い)"
+                ));
+            }
+            checked += 1;
+        }
+    }
+    Ok((checked, unresolved))
+}
+
+/// 4. `("dno_xxx", CONST_NARGS)` の表 (ループで回す名前と期待数) を PTX と照合する。
+/// (照合数, 表で使われた NARGS 定数名) を返す。
+fn check_name_nargs_tables(
+    srcs: &[(String, String)],
+    ptx: &PtxMap,
+    nums: &std::collections::BTreeMap<String, usize>,
+) -> Result<(usize, Vec<String>), String> {
+    let mut checked = 0usize;
+    let mut used: Vec<String> = Vec::new();
+    for (path, text) in srcs {
+        let text = strip_c_comments(text);
+        let b = text.as_bytes();
+        let mut from = 0usize;
+        while let Some(rel) = text[from..].find("\"dno_") {
+            let qs = from + rel;
+            let mut qe = qs + 1;
+            while qe < b.len() && b[qe] != b'"' {
+                qe += 1;
+            }
+            if qe >= b.len() {
+                break;
+            }
+            let name = text[qs + 1..qe].to_string();
+            from = qe + 1;
+            let mut k = qe + 1;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= b.len() || b[k] != b',' {
+                continue;
+            }
+            k += 1;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let ns = k;
+            while k < b.len() && is_ident_byte(b[k]) {
+                k += 1;
+            }
+            if k == ns {
+                continue;
+            }
+            let tok = &text[ns..k];
+            let mut m = k;
+            while m < b.len() && b[m].is_ascii_whitespace() {
+                m += 1;
+            }
+            if m >= b.len() || b[m] != b')' {
+                continue;
+            }
+            let want = match tok.parse::<usize>() {
+                Ok(v) => v,
+                Err(_) => match nums.get(tok) {
+                    Some(v) => {
+                        used.push(tok.to_string());
+                        *v
+                    }
+                    None => continue,
+                },
+            };
+            let Some(got) = ptx.get(&name) else {
+                return Err(format!(
+                    "{path}: 表の {name} が commit 済み PTX に無い"
+                ));
+            };
+            if got.iter().next().copied() != Some(want) {
+                return Err(format!(
+                    "{path}: 表の ({name}, {tok}={want}) が PTX {got:?} と違う"
+                ));
+            }
+            checked += 1;
+        }
+    }
+    used.sort();
+    used.dedup();
+    Ok((checked, used))
+}
+
+#[test]
+fn host_kernel_name_consts_exist_in_committed_ptx() {
+    let ptx = committed_ptx_entries();
+    let n = check_host_name_consts(&engine_src_files(), &ptx).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        n >= 50,
+        "カーネル名 const の抽出が少なすぎる ({n} 件) — パーサの前提が崩れた"
+    );
+}
+
+#[test]
+fn host_nargs_consts_match_committed_ptx() {
+    let ptx = committed_ptx_entries();
+    let srcs = engine_src_files();
+    let (nums, strs) = host_const_maps(&srcs);
+    let (checked, mut unpaired) =
+        check_nargs_pairs(&ptx, &nums, &strs).unwrap_or_else(|e| panic!("{e}"));
+    let (tables, used) =
+        check_name_nargs_tables(&srcs, &ptx, &nums).unwrap_or_else(|e| panic!("{e}"));
+    unpaired.retain(|n| !used.contains(n));
+    assert!(
+        tables >= 2,
+        "(名前, NARGS) 表の照合が少なすぎる ({tables} 組) — 表の形が変わった"
+    );
+    assert!(
+        checked >= 30,
+        "NARGS と名前 const の照合が少なすぎる ({checked} 組) — 命名規約が変わった"
+    );
+    // 残る 3 本は名前がリテラルで書かれた検査サイト
+    // (host_ptx_entry_params_checks_match_committed_ptx) が見る。
+    // ここが増えたら「どのテストも見ていない NARGS」が生まれたということ。
+    assert_eq!(
+        unpaired,
+        vec![
+            "FCBG_NARGS".to_string(),
+            "FDT2_NARGS".to_string(),
+            "FDT_NARGS".to_string()
+        ],
+        "名前 const も (名前, NARGS) 表も持たない NARGS が増えた: {unpaired:?}          — リテラル名の ptx_entry_params 検査か表を足すこと"
+    );
+}
+
+#[test]
+fn host_ptx_entry_params_checks_match_committed_ptx() {
+    let ptx = committed_ptx_entries();
+    let srcs = engine_src_files();
+    let (nums, strs) = host_const_maps(&srcs);
+    let (checked, unresolved) =
+        check_call_sites(&srcs, &ptx, &nums, &strs).unwrap_or_else(|e| panic!("{e}"));
+    // ループ変数 (`name`) で渡しているサイトは静的に解決できないので数だけ固定する。
+    assert!(
+        unresolved <= 30,
+        "解決できない検査サイトが増えすぎた ({unresolved}) — 呼び出し形が変わった"
+    );
+    assert!(
+        checked >= 25,
+        "ptx_entry_params の照合が少なすぎる ({checked} 件) — 呼び出し形が変わった"
+    );
+}
+
+#[test]
+fn host_name_nargs_tables_match_committed_ptx() {
+    let ptx = committed_ptx_entries();
+    let srcs = engine_src_files();
+    let (nums, _strs) = host_const_maps(&srcs);
+    let (checked, used) =
+        check_name_nargs_tables(&srcs, &ptx, &nums).unwrap_or_else(|e| panic!("{e}"));
+    assert!(checked >= 2, "表の照合が少なすぎる ({checked} 組)");
+    assert!(
+        used.len() >= 2,
+        "表から NARGS 定数の名前を取れなかった: {used:?}"
+    );
+}
+
+#[test]
+fn committed_ptx_arch_matches_build_ptx_spec() {
+    let specs = build_ptx_specs();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let mut checked = 0usize;
+    let mut legacy = 0usize;
+    for (target, spec) in &specs {
+        // legacy は A/B 用に実機 arch (compute_120) で作るので対象外。
+        if target.ends_with("_legacy") {
+            legacy += 1;
+            continue;
+        }
+        let arch = spec.split('|').nth(2).unwrap_or("compute_75");
+        let want = arch.replace("compute_", "sm_");
+        let text = std::fs::read_to_string(dir.join(format!("kernels_{target}.ptx"))).unwrap();
+        let got = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(".target "))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        assert_eq!(
+            got, want,
+            "[{target}] PTX の .target が {got:?} で spec の {arch} と違う \
+             (DENNO_ARCH を変えたまま生成していないか)"
+        );
+        checked += 1;
+    }
+    assert!(
+        legacy <= 5,
+        "legacy target が増えすぎた ({legacy}) — 除外の前提が変わった"
+    );
+    assert!(checked >= 70, "arch 照合が少なすぎる ({checked})");
+}
+
+// ---------------------------------------------------------------------------
+// task 970 (3): 上の照合が「ずれを本当に検出する」ことの自己検査
+// ---------------------------------------------------------------------------
+
+/// 実在の .cu/.ptx を 1 バイト壊して、照合が落ちることを固定する。
+/// (緑は分岐が発火した証拠ではないので、発火そのものを数える)
+#[test]
+fn ptx_cu_comparison_detects_real_file_drift() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let cu = std::fs::read_to_string(dir.join("kernels_elem.cu")).unwrap();
+    let ptx = std::fs::read_to_string(dir.join("kernels_elem.ptx")).unwrap();
+    let n = compare_cu_vs_ptx("elem", &cu, &ptx).expect("無傷の .cu/.ptx で落ちた");
+    assert!(n > 0);
+
+    // (a) `.param` を 1 本消す -> 引数個数のずれ
+    let p = ptx.find(".param ").expect(".param が無い");
+    let line_end = ptx[p..].find('\n').map(|x| p + x + 1).unwrap_or(ptx.len());
+    let broken = format!("{}{}", &ptx[..p], &ptx[line_end..]);
+    let err = compare_cu_vs_ptx("elem", &cu, &broken).expect_err(".param 削除を検出できない");
+    assert!(err.contains("引数個数"), "想定外のエラー: {err}");
+
+    // (b) entry 名を 1 文字変える -> entry 集合のずれ
+    let e = ptx.find(".entry ").expect(".entry が無い");
+    let ns = e + ".entry ".len();
+    let ne = ptx[ns..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|x| ns + x)
+        .unwrap();
+    let renamed = format!("{}X{}", &ptx[..ne], &ptx[ne..]);
+    let err = compare_cu_vs_ptx("elem", &cu, &renamed).expect_err("entry 改名を検出できない");
+    assert!(err.contains("entry 集合"), "想定外のエラー: {err}");
+
+    // (c) .cu にカーネルを 1 本足して PTX を出し忘れた状態
+    let extra = format!("{cu}\nextern \"C\" __global__ void dno_task970_probe(int a) {{ }}\n");
+    let err = compare_cu_vs_ptx("elem", &extra, &ptx).expect_err(".cu への追加を検出できない");
+    assert!(err.contains("entry 集合"), "想定外のエラー: {err}");
+}
+
+/// ホスト側の照合 (名前 const / NARGS / 検査サイト) が合成入力で発火すること。
+#[test]
+fn host_abi_checks_detect_drift() {
+    // `as *const c_void` と `b"..."` を宣言と取り違えないこと。
+    let src = r#"
+pub(crate) const K_NAME: &str = "dno_k1";
+pub(crate) const K_NAMES: [&str; 2] = ["dno_k2", "dno_k3"];
+pub(crate) const K_NARGS: usize = 3;
+fn f(p: *const c_void, q: *mut c_void) {
+    let s = b"dno_k1\0".as_ptr();
+    if ptx_entry_params(&text, K_NAME) != Some(K_NARGS) { }
+    if ptx_entry_params(&text, "dno_k2") != Some(3) { }
+}
+"#;
+    let srcs = vec![("synthetic.rs".to_string(), src.to_string())];
+    let (nums, strs) = host_const_maps(&srcs);
+    assert_eq!(nums.get("K_NARGS"), Some(&3));
+    assert_eq!(strs.get("K_NAMES").map(|v| v.len()), Some(2));
+    assert!(
+        !strs.contains_key("c_void"),
+        "`as *const c_void` を const 宣言として拾った"
+    );
+
+    let mut ptx: PtxMap = PtxMap::new();
+    for n in ["dno_k1", "dno_k2", "dno_k3"] {
+        ptx.insert(n.to_string(), [3usize].into_iter().collect());
+    }
+    assert_eq!(check_host_name_consts(&srcs, &ptx), Ok(3));
+    let (n, unpaired) = check_nargs_pairs(&ptx, &nums, &strs).unwrap();
+    assert_eq!(n, 3, "K_NARGS が K_NAME / K_NAMES の 3 本と組にならない");
+    assert!(unpaired.is_empty(), "未対応: {unpaired:?}");
+    let (c, u) = check_call_sites(&srcs, &ptx, &nums, &strs).unwrap();
+    assert_eq!((c, u), (2, 0), "検査サイトの解決数");
+    let tsrc = vec![(
+        "synthetic2.rs".to_string(),
+        "const K_NARGS: usize = 3;\nconst T: [(&str, usize); 1] = [(\"dno_k2\", K_NARGS)];\n"
+            .to_string(),
+    )];
+    let (tnums, _) = host_const_maps(&tsrc);
+    assert_eq!(
+        check_name_nargs_tables(&tsrc, &ptx, &tnums).map(|(c, _)| c),
+        Ok(1)
+    );
+    let mut bad2 = ptx.clone();
+    bad2.insert("dno_k2".to_string(), [2usize].into_iter().collect());
+    assert!(
+        check_name_nargs_tables(&tsrc, &bad2, &tnums).is_err(),
+        "表の引数個数のずれを検出できない"
+    );
+
+    // 名前が PTX に無い -> 1 が落ちる
+    let mut miss = ptx.clone();
+    miss.remove("dno_k3");
+    let err = check_host_name_consts(&srcs, &miss).expect_err("名前の欠落を検出できない");
+    assert!(err.contains("commit 済み PTX に無い"), "{err}");
+
+    // 引数個数が違う -> 2 と 3 が落ちる
+    let mut bad = ptx.clone();
+    bad.insert("dno_k1".to_string(), [4usize].into_iter().collect());
+    assert!(check_nargs_pairs(&bad, &nums, &strs).is_err(), "NARGS のずれを検出できない");
+    assert!(check_call_sites(&srcs, &bad, &nums, &strs).is_err(), "検査サイトのずれを検出できない");
+
+    // 同じ名前が別 PTX で違う .param 数 -> 1 が落ちる
+    let mut amb = ptx.clone();
+    amb.get_mut("dno_k1").unwrap().insert(5);
+    assert!(check_host_name_consts(&srcs, &amb).is_err(), "同名別 ABI を検出できない");
+}
