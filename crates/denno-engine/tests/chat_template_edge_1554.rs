@@ -37,7 +37,10 @@ const THINK_TPL: &str = "{%- if enable_thinking is defined and enable_thinking i
                          OFF{%- else %}THINK{%- endif %}";
 
 fn msg(role: &str, content: &str) -> ChatMessage {
-    ChatMessage { role: role.to_string(), content: content.to_string() }
+    ChatMessage {
+        role: role.to_string(),
+        content: content.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------- 空 messages
@@ -51,18 +54,26 @@ fn empty_messages_is_rejected_on_both_paths() {
     // テンプレート未搭載でも同じく拒否される (fallback も空入力では作られない)。
     let plain = tok_plain();
     assert!(plain.apply_chat_template(None, &[], None, None).is_err());
-    assert!(plain.apply_chat_template_base(None, &[], None, None).is_err());
+    assert!(plain
+        .apply_chat_template_base(None, &[], None, None)
+        .is_err());
 }
 
 #[test]
 fn system_only_without_messages_is_rejected() {
     // system は messages の代わりにはならない (messages が空なら system があっても Err)。
     let tpl = tok_with(ROLE_TPL);
-    assert!(tpl.apply_chat_template(Some("SYS"), &[], None, None).is_err());
-    assert!(tpl.apply_chat_template_base(Some("SYS"), &[], None, None).is_err());
+    assert!(tpl
+        .apply_chat_template(Some("SYS"), &[], None, None)
+        .is_err());
+    assert!(tpl
+        .apply_chat_template_base(Some("SYS"), &[], None, None)
+        .is_err());
 
     let plain = tok_plain();
-    assert!(plain.apply_chat_template(Some("SYS"), &[], None, None).is_err());
+    assert!(plain
+        .apply_chat_template(Some("SYS"), &[], None, None)
+        .is_err());
 }
 
 // ---------------------------------------------------------------- system
@@ -87,13 +98,16 @@ fn empty_system_is_dropped_by_template_path() {
 }
 
 #[test]
-fn empty_system_is_rendered_literally_by_fallback() {
-    // fallback 経路は空文字をそのまま整形する (テンプレート経路との差を固定)。
+fn empty_system_is_dropped_by_fallback_too() {
+    // task 947: fallback 経路も空 system を出力しない (テンプレート経路と同一の扱い)。
+    // task 1554 はこのテストを旧挙動 (`system: \n\n` を出す) のまま追加しており、
+    // 947 以降ずっと赤だった。契約は tokenizer.rs の in-crate テスト
+    // `empty_system_is_ignored_in_both_paths` と同じ。
     let plain = tok_plain();
     let out = plain
         .apply_chat_template(Some(""), &[msg("user", "U")], None, None)
         .unwrap();
-    assert_eq!(out, "system: \n\nuser: U\n\nassistant:");
+    assert_eq!(out, "user: U\n\nassistant:");
 }
 
 // ---------------------------------------------------------------- 複数ターン
@@ -121,7 +135,9 @@ fn multi_turn_base_omits_generation_prompt() {
     let tpl = tok_with(ROLE_TPL);
     let msgs = vec![msg("user", "u1"), msg("assistant", "a1"), msg("user", "u2")];
     let full = tpl.apply_chat_template(None, &msgs, None, None).unwrap();
-    let base = tpl.apply_chat_template_base(None, &msgs, None, None).unwrap();
+    let base = tpl
+        .apply_chat_template_base(None, &msgs, None, None)
+        .unwrap();
     assert_eq!(full, "[user]u1[assistant]a1[user]u2<gen>");
     assert_eq!(base, "[user]u1[assistant]a1[user]u2");
     // base は full の接頭辞で、差分は generation prompt のみ。
@@ -201,10 +217,14 @@ fn thinking_true_and_false_switch_branch() {
     let tpl = tok_with(THINK_TPL);
     let msgs = [msg("user", "u")];
 
-    let on = tpl.apply_chat_template(None, &msgs, None, Some(true)).unwrap();
+    let on = tpl
+        .apply_chat_template(None, &msgs, None, Some(true))
+        .unwrap();
     assert_eq!(on, "THINK");
 
-    let off = tpl.apply_chat_template(None, &msgs, None, Some(false)).unwrap();
+    let off = tpl
+        .apply_chat_template(None, &msgs, None, Some(false))
+        .unwrap();
     assert_eq!(off, "OFF");
 }
 
@@ -223,18 +243,22 @@ fn thinking_toggle_is_visible_through_defined_test() {
         "def"
     );
     assert_eq!(
-        tpl.apply_chat_template(None, &msgs, None, Some(true)).unwrap(),
+        tpl.apply_chat_template(None, &msgs, None, Some(true))
+            .unwrap(),
         "def"
     );
 }
 
 #[test]
 fn thinking_toggle_applies_to_base_rendering_too() {
-    let tpl = tok_with("{% if enable_thinking is defined and enable_thinking is false %}OFF\
-                        {% else %}THINK{% endif %}{{ messages | length }}");
+    let tpl = tok_with(
+        "{% if enable_thinking is defined and enable_thinking is false %}OFF\
+                        {% else %}THINK{% endif %}{{ messages | length }}",
+    );
     let msgs = [msg("user", "u")];
     assert_eq!(
-        tpl.apply_chat_template_base(None, &msgs, None, None).unwrap(),
+        tpl.apply_chat_template_base(None, &msgs, None, None)
+            .unwrap(),
         "THINK1"
     );
     assert_eq!(
@@ -252,12 +276,18 @@ fn thinking_toggle_applies_to_base_rendering_too() {
 #[test]
 fn thinking_toggle_does_not_alter_message_payload() {
     // thinking 分岐は制御用で、本文/role の描画結果を変えない。
-    let tpl = tok_with("{{ messages[0].role }}={{ messages[0].content }}|{{ \
-                        'THINK' if enable_thinking is not defined or enable_thinking else 'OFF' }}");
+    let tpl = tok_with(
+        "{{ messages[0].role }}={{ messages[0].content }}|{{ \
+                        'THINK' if enable_thinking is not defined or enable_thinking else 'OFF' }}",
+    );
     let msgs = [msg("user", "u1")];
     let a = tpl.apply_chat_template(None, &msgs, None, None).unwrap();
-    let b = tpl.apply_chat_template(None, &msgs, None, Some(true)).unwrap();
-    let c = tpl.apply_chat_template(None, &msgs, None, Some(false)).unwrap();
+    let b = tpl
+        .apply_chat_template(None, &msgs, None, Some(true))
+        .unwrap();
+    let c = tpl
+        .apply_chat_template(None, &msgs, None, Some(false))
+        .unwrap();
     assert_eq!(a, "user=u1|THINK");
     assert_eq!(b, a);
     assert_eq!(c, "user=u1|OFF");
