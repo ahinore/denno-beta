@@ -66,11 +66,14 @@ pub fn is_requantized_to_q8(ty: GgmlType) -> bool {
 }
 
 /// Q8_0 の行バイト数 (`cuda::gguf_row_bytes` の Q8_0 と同じ式)。
+///
+/// task 2032: `(k / 32) * 34` は k が 32 の倍数で u64 の上限付近だと積が
+/// 溢れる (k = 2^64 - 32 で 34 × (2^59 - 1) > u64::MAX)。見積りは飽和させる。
 pub fn q8_0_row_bytes(k: u64) -> Option<u64> {
     if k == 0 || k % 32 != 0 {
         return None;
     }
-    Some((k / 32) * 34)
+    Some((k / 32).saturating_mul(34))
 }
 
 /// MoE の expert 行列か (`ffn_gate_exps.weight` など)。
@@ -113,12 +116,13 @@ where
     let mut t = WeightTotals::default();
     for (name, ty, dims, nbytes) in tensors {
         if is_expert_weight(name) {
-            t.expert_bytes += nbytes;
+            // task 2032: 極端な `nbytes` を積んでも溢れない (飽和)。
+            t.expert_bytes = t.expert_bytes.saturating_add(nbytes);
             t.expert_tensors += 1;
             continue;
         }
         if is_device_weight(ty) {
-            t.dev_bytes += nbytes;
+            t.dev_bytes = t.dev_bytes.saturating_add(nbytes);
             t.dev_tensors += 1;
             t.max_k = t.max_k.max(dims[0]);
             t.max_n = t.max_n.max(dims[1]);
@@ -126,18 +130,18 @@ where
             // task 152: Q8_0 へ作り直してからデバイスへ載る。見積りは Q8_0 の行長。
             match q8_0_row_bytes(dims[0]) {
                 Some(rb) if dims[1] > 0 => {
-                    t.dev_bytes += rb.saturating_mul(dims[1]);
+                    t.dev_bytes = t.dev_bytes.saturating_add(rb.saturating_mul(dims[1]));
                     t.dev_tensors += 1;
                     t.max_k = t.max_k.max(dims[0]);
                     t.max_n = t.max_n.max(dims[1]);
                 }
                 _ => {
-                    t.host_bytes += nbytes;
+                    t.host_bytes = t.host_bytes.saturating_add(nbytes);
                     t.host_tensors += 1;
                 }
             }
         } else {
-            t.host_bytes += nbytes;
+            t.host_bytes = t.host_bytes.saturating_add(nbytes);
             t.host_tensors += 1;
         }
     }
@@ -286,13 +290,16 @@ pub fn flash_budget_from_parts(
 
 /// パートごとの集計を 1 つに足す (純関数)。本数とバイト数は和、`max_k` / `max_n`
 /// は最大値 (1 回の GEMV の staging 見積りはパートをまたがない)。
+///
+/// task 2032: バイト数の和は飽和させる (パート数が多く極端な `nbytes` でも
+/// u64 を溢れさせない)。通常の値では従来と同じ和になる。
 pub fn merge_totals(a: WeightTotals, b: WeightTotals) -> WeightTotals {
     WeightTotals {
-        dev_bytes: a.dev_bytes + b.dev_bytes,
+        dev_bytes: a.dev_bytes.saturating_add(b.dev_bytes),
         dev_tensors: a.dev_tensors + b.dev_tensors,
-        host_bytes: a.host_bytes + b.host_bytes,
+        host_bytes: a.host_bytes.saturating_add(b.host_bytes),
         host_tensors: a.host_tensors + b.host_tensors,
-        expert_bytes: a.expert_bytes + b.expert_bytes,
+        expert_bytes: a.expert_bytes.saturating_add(b.expert_bytes),
         expert_tensors: a.expert_tensors + b.expert_tensors,
         max_k: a.max_k.max(b.max_k),
         max_n: a.max_n.max(b.max_n),

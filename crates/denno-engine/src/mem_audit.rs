@@ -202,17 +202,24 @@ fn mib(bytes: usize) -> usize {
 /// 1 表ぶんの行を組む (純関数。GPU 無しで検証できる)。
 ///
 /// `dev` は `(空き MiB, 総 MiB)`。`None` は「ドライバに聞けなかった」。
+///
+/// task 2032: 合計と `総 MiB × 1 MiB` の変換は飽和させる。極端な総量
+/// (usize の上限付近) でも溢れず、表の値が回り込まない。
 pub fn table_lines(
     reason: &str,
     dev: Option<(usize, usize)>,
     rows: &[(&'static str, usize, usize)],
 ) -> Vec<String> {
-    let total: usize = rows.iter().map(|(_, _, b)| *b).sum();
-    let n: usize = rows.iter().map(|(_, c, _)| *c).sum();
+    let total: usize = rows
+        .iter()
+        .fold(0usize, |acc, (_, _, b)| acc.saturating_add(*b));
+    let n: usize = rows
+        .iter()
+        .fold(0usize, |acc, (_, c, _)| acc.saturating_add(*c));
     let mut out = Vec::new();
     match dev {
         Some((free, tot)) => {
-            let used = tot.saturating_sub(free) * (1 << 20);
+            let used = tot.saturating_sub(free).saturating_mul(1 << 20);
             let residual = used.saturating_sub(total);
             out.push(format!(
                 "[mem-audit] {reason}: dev used {} MiB / free {} MiB / total {} MiB, ledger {} MiB ({} 本), residual {} MiB (context + JIT + 断片)",
