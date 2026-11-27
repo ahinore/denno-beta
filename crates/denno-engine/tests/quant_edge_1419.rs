@@ -7,19 +7,20 @@
 //! デコード側では「全ゼロ」「f16 最小非正規」「f16 最大」「NaN」のスケールで
 //! panic しないこと、有限スケールでは有限値しか出さないことを確認する。
 //!
-//! MXFP4 は `dequant_block` が意図的に `unreachable!()` (UD-GGUF では未使用) で
-//! 落ちる型なので、寸法と行バイト数の検査だけを行い、デコード検査からは外す。
+//! MXFP4 は task 1587 でデコードを実装した (block 17 バイト = e(E8M0) + qs[16])。
+//! スケールが f16 ではなく E8M0 の 1 バイトなので、f16 スケールを書き換える
+//! 検査からは外し、寸法・行バイト数・panic しないことの検査に含める。
 
-use denno_engine::kquant::{dequant_row, dequant_supported, GgmlType};
+use denno_engine::kquant::{dequant_block_into, dequant_row, dequant_supported, GgmlType};
 use denno_engine::model::{exp_iq, exp_pf, moe_expert};
 use denno_engine::quant_matrix::{ALL_TYPES, DENSE_GPU, EXPERT_IQ, PREFILL_EXPERT_K};
 
-/// 実際に 1 ブロックをデコードできる型 (MXFP4 を除く)。
+/// 実際に 1 ブロックをデコードできる型 (task 1587 以降は全 25 型)。
 fn decodable_types() -> Vec<GgmlType> {
     ALL_TYPES
         .iter()
         .copied()
-        .filter(|t| *t != GgmlType::Mxfp4)
+        .filter(|t| dequant_supported(*t))
         .collect()
 }
 
@@ -255,5 +256,38 @@ fn nan_scale_does_not_panic() {
             out.iter().any(|v| !v.is_finite()),
             "{ty:?}: NaN スケールが NaN を伝播しなかった"
         );
+    }
+}
+
+/// task 1587: 公開 API の主張と実装が一致すること。
+///
+/// `dequant_supported` が true を返す型は公開の `dequant_row` /
+/// `dequant_block_into` で panic せず復元でき、その 2 経路は同じビット列になる。
+/// 逆に `dequant_supported` が false の型は `ALL_TYPES` に無い (表が唯一の定義)。
+/// ここが落ちるなら「対応していると言って落ちる型」が復活している。
+#[test]
+fn every_dequant_supported_type_decodes_without_panic() {
+    for ty in ALL_TYPES {
+        assert!(
+            dequant_supported(*ty),
+            "{ty:?}: dequant_supported が false (公開 API の主張と実装がずれた)"
+        );
+        let bs = ty.blck_size();
+        let ts = ty.type_size();
+        // 全ゼロ / 最小 / 交互 / f16 NaN になるバイト列 / 全 1。
+        for fill in [0x00u8, 0x01, 0x5a, 0xa5, 0x7e, 0xff] {
+            let block = vec![fill; ts];
+            let mut out = vec![0f32; bs];
+            dequant_block_into(*ty, &block, &mut out);
+            let row = dequant_row(*ty, &block, bs);
+            assert_eq!(row.len(), bs, "{ty:?}: 出力長");
+            for (i, (a, b)) in row.iter().zip(out.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{ty:?}[{i}] fill=0x{fill:02x}: row と block が不一致"
+                );
+            }
+        }
     }
 }

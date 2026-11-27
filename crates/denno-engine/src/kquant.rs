@@ -190,7 +190,10 @@ impl GgmlType {
         match self {
             GgmlType::F32 => 4,
             GgmlType::F16 | GgmlType::Bf16 => 2,
-            GgmlType::Q4_0 | GgmlType::IQ4Nl | GgmlType::Mxfp4 => 18,
+            GgmlType::Q4_0 | GgmlType::IQ4Nl => 18,
+            // block_mxfp4 = e(E8M0, 1 バイト) + qs[16] = 17 (QK_MXFP4 = 32)。
+            // ggml-common.h の static_assert(sizeof(block_mxfp4) == 1 + 16) と一致。
+            GgmlType::Mxfp4 => 17,
             GgmlType::Q4_1 => 20,
             GgmlType::Q5_0 => 22,
             GgmlType::Q5_1 => 24,
@@ -224,6 +227,21 @@ const IQ1S_DELTA: f32 = 0.125;
 #[inline]
 fn f16_to_f32(bytes: &[u8]) -> f32 {
     half::f16::from_le_bytes([bytes[0], bytes[1]]).to_f32()
+}
+
+/// E8M0 の 1 バイトを f32 のスケール 2^(e-128) へ (ggml-impl.h の
+/// `ggml_e8m0_to_fp32_half` と同一のビット列)。
+///
+/// e < 2 は正規化できないので非正規数 (e=0 -> 2^-128, e=1 -> 2^-127)、
+/// それ以外は指数部 (e-1) の正規数。NaN は無い (e=0xff も 2^127)。
+#[inline]
+fn e8m0_to_f32(e: u8) -> f32 {
+    let bits: u32 = if e < 2 {
+        0x0020_0000u32 << e
+    } else {
+        (e as u32 - 1) << 23
+    };
+    f32::from_bits(bits)
 }
 
 #[inline]
@@ -839,16 +857,24 @@ fn dequant_block(ty: GgmlType, x: &[u8], y: &mut [f32]) {
         }
 
         // ---- IQ4_NL: d + qs[16] (32 要素) ------------------------------------------
-        GgmlType::IQ4Nl | GgmlType::Mxfp4 => {
-            // MXFP4 は同じ 4bit テーブル構造だがテーブルが異なる (kvalues_mxfp4)。
-            // UD-GGUF では未使用のため IQ4_NL テーブルのみ実装し、MXFP4 はエラーにする。
-            if ty == GgmlType::Mxfp4 {
-                unreachable!("MXFP4 は未対応 (UD-GGUF では未使用)");
-            }
+        GgmlType::IQ4Nl => {
             let d = f16_to_f32(&x[0..2]);
             for j in 0..16 {
                 y[j] = d * KVALUES_IQ4NL[(x[2 + j] & 0xf) as usize] as f32;
                 y[j + 16] = d * KVALUES_IQ4NL[(x[2 + j] >> 4) as usize] as f32;
+            }
+        }
+
+        // ---- MXFP4: e(E8M0, 1 バイト) + qs[16] (32 要素、4bit テーブル) -------------
+        // llama.cpp ggml-quants.c の dequantize_row_mxfp4 と 1:1。ブロックは
+        // block_mxfp4 (ggml-common.h) = {uint8_t e; uint8_t qs[16]} の 17 バイトで、
+        // スケールは f16 ではなく E8M0 (2^(e-128))。表は kvalues_fp4
+        // (ggml の #define kvalues_mxfp4 kvalues_fp4)。
+        GgmlType::Mxfp4 => {
+            let d = e8m0_to_f32(x[0]);
+            for j in 0..16 {
+                y[j] = KVALUES_FP4[(x[1 + j] & 0xf) as usize] as f32 * d;
+                y[j + 16] = KVALUES_FP4[(x[1 + j] >> 4) as usize] as f32 * d;
             }
         }
 
@@ -1265,8 +1291,17 @@ pub(crate) mod refdev {
                 }
             }
 
-            // 未対応 (dequant_block が unreachable!)。テストからは呼ばない。
-            GgmlType::Mxfp4 => panic!("MXFP4 の参照実装は無い (未対応の型)"),
+            // MXFP4: e(E8M0) + qs[16]。block 17 バイト、32 要素。
+            GgmlType::Mxfp4 => {
+                // スケールは f64 の exp2 で書き、本体 (ビット組み立て) とは別経路にする。
+                let d = ((-128i32 + x[0] as i32) as f64).exp2();
+                for i in 0..32 {
+                    let byte = x[1 + i % 16];
+                    let q = if i < 16 { byte & 0x0f } else { byte >> 4 };
+                    let v = KVALUES_FP4[q as usize] as f64;
+                    y[i] = v * d;
+                }
+            }
         }
         y
     }
@@ -1329,6 +1364,7 @@ pub(crate) mod refdev {
             T::Q4K | T::Q5K => &[0, 2], // d + dmin (先頭)
             T::Q6K => &[208],           // d (末尾)
             T::Tq1_0 => &[52],          // d (末尾)
+            // MXFP4 のスケールは E8M0 の 1 バイト (build_block が別扱いする)。
             T::F32 | T::F16 | T::Bf16 | T::Iq1M | T::Mxfp4 => &[],
             _ => &[0], // ブロック先頭の d
         }
@@ -1357,6 +1393,12 @@ pub(crate) mod refdev {
             .collect();
         for &off in f16_scale_offsets(ty) {
             b[off..off + 2].copy_from_slice(&case.bits.to_le_bytes());
+        }
+        if ty == GgmlType::Mxfp4 {
+            // MXFP4 のスケールは f16 ではなく E8M0 の 1 バイト。ケースの f16 ビットの
+            // 上位バイトを指数として使う (0x7bff -> 123, 0x8000 -> 128, ...)。
+            // 12 * 2^(e-128) が f32 で有限に収まる範囲 (e <= 123) にしかならない。
+            b[0] = (case.bits >> 8) as u8;
         }
         if ty == GgmlType::Iq1M {
             write_iq1m_d(&mut b, case.bits);
@@ -1400,12 +1442,15 @@ pub(crate) mod refdev {
         n
     }
 
-    /// パリティ行列の対象型 (CPU で復元できる全型から MXFP4 を除いたもの)。
+    /// パリティ行列の対象型 (CPU で復元できる全型 = `dequant_supported` の全型)。
+    ///
+    /// MXFP4 も含む (task 1587 で `dequant_block` を実装し、`unreachable!()` を
+    /// 消した)。`dequant_supported` が true を返す型は必ずここに入る。
     pub(crate) fn parity_types() -> Vec<GgmlType> {
         ALL_TYPES
             .iter()
             .copied()
-            .filter(|t| dequant_supported(*t) && *t != GgmlType::Mxfp4)
+            .filter(|t| dequant_supported(*t))
             .collect()
     }
 }
@@ -1575,13 +1620,80 @@ mod tests {
         }
     }
 
-    /// MXFP4 は `dequant_supported` が true を返すのに `dequant_block` が
-    /// `unreachable!()` で落ちる (UD-GGUF では未使用)。既知の穴として固定する。
-    /// 実装するときはこのテストを消し、パリティ行列に加える。
+    /// MXFP4 (task 1587): block は 17 バイト = e(E8M0) + qs[16]、32 要素。
+    ///
+    /// 期待値は llama.cpp の表 (kvalues_fp4) とスケール (2^(e-128)) を手で展開した
+    /// 固定値で、`refdev` の参照実装とは独立に書く。e=127 -> スケール 0.5。
     #[test]
-    #[should_panic(expected = "MXFP4")]
-    fn mxfp4_dequant_is_a_known_gap() {
-        let _ = dequant_row(T::Mxfp4, &[0u8; 18], 32);
+    fn mxfp4_decodes_with_e8m0_scale_and_fp4_table() {
+        assert_eq!(
+            (T::Mxfp4.blck_size(), T::Mxfp4.type_size()),
+            (32, 17),
+            "block_mxfp4 の寸法 (ggml-common.h)"
+        );
+        let mut blk = [0u8; 17];
+        blk[0] = 127; // 2^(127-128) = 0.5
+        for j in 0..16 {
+            // 低ニブル = 要素 j は 15-j、高ニブル = 要素 16+j は j。
+            blk[1 + j] = (15 - j as u8) | ((j as u8) << 4);
+        }
+        let out = dequant_row(T::Mxfp4, &blk, 32);
+        // kvalues_fp4 * 0.5
+        let want = [
+            0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
+            -6.0,
+        ];
+        for j in 0..16 {
+            assert_eq!(out[j].to_bits(), want[15 - j].to_bits(), "低ニブル要素 {j}");
+            assert_eq!(
+                out[16 + j].to_bits(),
+                want[j].to_bits(),
+                "高ニブル要素 {}",
+                16 + j
+            );
+        }
+    }
+
+    /// MXFP4 のスケールは f16 ではなく E8M0 (2^(e-128))。境界の指数を f64 の
+    /// 2 の冪から作った期待値と比べる (非正規 2^-128 / 2^-127 を含む)。
+    #[test]
+    fn mxfp4_e8m0_scale_edges() {
+        for e in [0u8, 1, 2, 126, 127, 128, 200] {
+            let want = (2f64).powi(e as i32 - 128) as f32;
+            let mut blk = [0u8; 17];
+            blk[0] = e;
+            blk[1] = 0x01; // 要素 0 = +1, 要素 16 = 0
+            blk[2] = 0x60; // 要素 1 = 0, 要素 17 = +8 (kvalues_fp4[6])
+            let out = dequant_row(T::Mxfp4, &blk, 32);
+            assert_eq!(out[0].to_bits(), want.to_bits(), "e={e}: 1 * スケール");
+            assert_eq!(out[1].to_bits(), 0f32.to_bits(), "e={e}: 0 はスケールに依らない");
+            assert_eq!(
+                out[16].to_bits(),
+                0f32.to_bits(),
+                "e={e}: 高ニブル 0"
+            );
+            assert_eq!(
+                out[17].to_bits(),
+                (8.0f32 * want).to_bits(),
+                "e={e}: 8 * スケール"
+            );
+        }
+    }
+
+    /// e=0xff (2^127) は 12*2^127 が f32 の最大を超えるので inf になる。
+    /// llama.cpp の dequantize_row_mxfp4 (f32 の積) と同じ挙動で、panic しない。
+    #[test]
+    fn mxfp4_max_exponent_overflows_to_inf_like_llama_cpp() {
+        let mut blk = [0u8; 17];
+        blk[0] = 0xff;
+        blk[1] = 0x8f; // 低ニブル 15 (-12), 高ニブル 8 (0)
+        let out = dequant_row(T::Mxfp4, &blk, 32);
+        assert!(
+            out[0].is_infinite() && out[0].is_sign_negative(),
+            "-12 * 2^127 は -inf (実際 {})",
+            out[0]
+        );
+        assert_eq!(out[16], 0.0, "0 * 2^127 は 0");
     }
 }
 
