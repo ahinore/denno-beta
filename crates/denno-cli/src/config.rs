@@ -170,7 +170,7 @@ pub fn parse_str(text: &str, origin: &str) -> Result<FileConfig, String> {
                 "{origin}:{n}: キー `{key}` に使える文字は英数字 / `_` / `-` だけ"
             ));
         }
-        let value = parse_value(rest, origin, n)?;
+        let value = parse_value(rest, origin, n, key)?;
 
         let kind = kind_of(key)
             .ok_or_else(|| unknown_key_err(origin, n, key))?;
@@ -227,14 +227,24 @@ fn near(a: &str, b: &str) -> bool {
     diff <= 1
 }
 
-fn parse_value(rest: &str, origin: &str, n: usize) -> Result<Value, String> {
+/// エラー文に載せてよい値。秘密名のキーなら常に伏せる (`diag::is_secret_name`
+/// と同じ規約。名前だけで判定し、値は見ない)。
+fn show_config_value(key: &str, text: &str) -> String {
+    if diag::is_secret_name(key) {
+        "<redacted>".to_string()
+    } else {
+        format!("`{text}`")
+    }
+}
+
+fn parse_value(rest: &str, origin: &str, n: usize, key: &str) -> Result<Value, String> {
     if rest.is_empty() {
         return Err(format!("{origin}:{n}: 値が無い"));
     }
     let bytes = rest.as_bytes();
     if bytes[0] == b'"' {
         let (s, used) = parse_basic_string(rest, origin, n)?;
-        ensure_trailing(&rest[used..], origin, n)?;
+        ensure_trailing(&rest[used..], origin, n, key)?;
         return Ok(Value::Str(s));
     }
     if bytes[0] == b'\'' {
@@ -242,7 +252,7 @@ fn parse_value(rest: &str, origin: &str, n: usize) -> Result<Value, String> {
             format!("{origin}:{n}: 文字列の閉じ `'` が無い")
         })?;
         let s = rest[1..1 + close].to_string();
-        ensure_trailing(&rest[1 + close + 1..], origin, n)?;
+        ensure_trailing(&rest[1 + close + 1..], origin, n, key)?;
         return Ok(Value::Str(s));
     }
     // コメントを落として整数を試す
@@ -254,11 +264,15 @@ fn parse_value(rest: &str, origin: &str, n: usize) -> Result<Value, String> {
     if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         match body.parse::<i64>() {
             Ok(v) => Ok(Value::Int(v)),
-            Err(_) => Err(format!("{origin}:{n}: 整数として読めない: `{body}`")),
+            Err(_) => Err(format!(
+                "{origin}:{n}: 整数として読めない: {}",
+                show_config_value(key, body)
+            )),
         }
     } else {
         Err(format!(
-            "{origin}:{n}: 値 `{body}` は未対応。文字列は `\"...\"`、数値は 10 進整数で書く"
+            "{origin}:{n}: 値 {} は未対応。文字列は `\"...\"`、数値は 10 進整数で書く",
+            show_config_value(key, body)
         ))
     }
 }
@@ -294,12 +308,15 @@ fn parse_basic_string(s: &str, origin: &str, n: usize) -> Result<(String, usize)
     Err(format!("{origin}:{n}: 文字列の閉じ `\"` が無い"))
 }
 
-fn ensure_trailing(rest: &str, origin: &str, n: usize) -> Result<(), String> {
+fn ensure_trailing(rest: &str, origin: &str, n: usize, key: &str) -> Result<(), String> {
     let t = rest.trim();
     if t.is_empty() || t.starts_with('#') {
         Ok(())
     } else {
-        Err(format!("{origin}:{n}: 値の後ろに余分な文字 `{t}`"))
+        Err(format!(
+            "{origin}:{n}: 値の後ろに余分な文字 {}",
+            show_config_value(key, t)
+        ))
     }
 }
 
@@ -320,7 +337,8 @@ fn coerce(key: &str, kind: Kind, v: Value, origin: &str, n: usize) -> Result<Val
             Ok(Value::Int(i))
         }
         (Kind::Int { min, max }, Value::Str(s)) => Err(format!(
-            "{origin}:{n}: `{key}` は整数 {min}..={max} で書く (指定値 `{s}`)"
+            "{origin}:{n}: `{key}` は整数 {min}..={max} で書く (指定値 {})",
+            show_config_value(key, &s)
         )),
     }
 }
@@ -693,7 +711,8 @@ pub mod diag {
         if NON_SECRET_VALUE_NAMES.contains(&name) {
             return false;
         }
-        let k = name.to_ascii_uppercase();
+        // 区切りが `_` でなく `-` でも伏せる (`x-api-key` のような設定キー)。
+        let k = name.to_ascii_uppercase().replace('-', "_");
         k.contains("API_KEY")
             || k.contains("SECRET")
             || k.contains("TOKEN")

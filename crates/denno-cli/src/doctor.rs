@@ -404,17 +404,8 @@ fn fd_limits() -> FdLimitReport {
 /// (`DENNO_FLASH_MAX_TOKENS` / `DENNO_MAX_TOKENS` は公開してよい数値)。
 /// 綴りが 1 文字でも違えば伏せる — fail-closed。
 fn is_secret_key(key: &str) -> bool {
-    if crate::config::diag::NON_SECRET_VALUE_NAMES.contains(&key) {
-        return false;
-    }
-    let k = key.to_ascii_uppercase();
-    k.contains("API_KEY")
-        || k.contains("SECRET")
-        || k.contains("TOKEN")
-        || k.contains("PASSWORD")
-        || k.contains("AUTH")
-        || k.ends_with("_KEY")
-        || k.ends_with("_KEYS")
+    // 規約は config::diag と 1 本に保つ (綴りの揺れで片方だけ漏れるのを防ぐ)。
+    crate::config::diag::is_secret_name(key)
 }
 
 /// 与えられた (key, value) から `DENNO_*` だけを抜き、秘密を伏せて key 昇順に
