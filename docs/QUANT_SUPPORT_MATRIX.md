@@ -67,6 +67,11 @@ GGML の量子型ごとに、どの段 (stage) が GPU カーネルを持ち、�
 - **Q6_K の expert decode** も CPU (IQ 経路にも K 経路にも 6 型スロットが無い)。
 - **IQ 系の dense** は CPU。prefill では `gemv_batch` が行列を f32 に開いて
   トークンブロックで使い回す (`dequant_rows_f32`、作業域 O(n·k) の一時領域)。
+- **MXFP4 (id 39)** は block 17 バイト = `e`(E8M0, スケール 2^(e-128)) + `qs[16]`。
+  task 1587 で CPU デコードを実装した (llama.cpp `dequantize_row_mxfp4` と同値、
+  表は `kvalues_fp4`)。実装前は `dequant_supported` が true なのに
+  `kquant::dequant_block` が `unreachable!()` で落ちる不整合があった。
+  GPU カーネルは無いので 4 段とも CPU。UD-GGUF の既定モデルには現れない。
 - F32 / F16 / BF16 は `GgufLinear::gemv` の CPU 参照で、expert としては現れない。
 
 ## 3. ゲート (env)

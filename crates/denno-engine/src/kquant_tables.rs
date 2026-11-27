@@ -371,6 +371,11 @@ pub static KVALUES_IQ4NL: [i8; 16] = [
     1i8, 13i8, 25i8, 38i8, 53i8, 69i8, 89i8, 113i8,
 ];
 
+pub static KVALUES_FP4: [i8; 16] = [
+    0i8, 1i8, 2i8, 3i8, 4i8, 6i8, 8i8, 12i8,
+    0i8, -1i8, -2i8, -3i8, -4i8, -6i8, -8i8, -12i8,
+];
+
 pub static IQ1S_GRID: [u64; 2048] = [
     0xffffffffffffffffu64, 0xffffffffffffff01u64, 0xffffffffffff0000u64, 0xffffffffffff01ffu64, 0xffffffffffff0101u64, 0xffffffffff00ff00u64, 0xffffffffff000000u64, 0xffffffffff01ffffu64,
     0xffffffffff01ff01u64, 0xffffffffff0101ffu64, 0xffffffffff010101u64, 0xffffffff00ff0000u64, 0xffffffff0000ff00u64, 0xffffffff000000ffu64, 0xffffffff00000001u64, 0xffffffff00010000u64,

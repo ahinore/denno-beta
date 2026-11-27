@@ -30,6 +30,9 @@ WANT = {
     "iq3xxs_grid": "u32",
     "iq3s_grid": "u64",
     "kvalues_iq4nl": "i8",
+    # ggml-common.h は `kvalues_fp4` を定義し `kvalues_mxfp4` を別名にしている
+    # (#define kvalues_mxfp4 kvalues_fp4)。MXFP4 の 4bit 表。
+    "kvalues_fp4": "i8",
     "iq1s_grid": "u64",
 }
 
