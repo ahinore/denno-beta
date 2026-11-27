@@ -85,7 +85,8 @@ pub struct ConversationFile {
     pub model: String,
     #[serde(default)]
     pub system: Option<String>,
-    #[serde(default)]
+    /// `/save` は必ず書くので既定値は持たない。`messages` の無い JSON を
+    /// `/load` すると履歴が空で上書きされてしまうため、欠落はエラーにする。
     pub messages: Vec<Message>,
 }
 
@@ -221,8 +222,18 @@ impl Session {
         let resp = match self.authed(req).send_string(&body) {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
+                // Retry-After は 429/503 でだけ意味があるが、ヘッダがあれば
+                // そのまま添える (利用者が待ち時間を判断できる)。
+                let retry_after = r
+                    .header("retry-after")
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
                 let text = r.into_string().unwrap_or_default();
-                bail!("HTTP {code} from {url}: {}", text.trim())
+                let mut msg = format!("HTTP {code} from {url}: {}", summarize_body(&text));
+                if let Some(ra) = retry_after {
+                    msg.push_str(&format!(" (retry after {ra})"));
+                }
+                bail!("{msg}")
             }
             Err(e) => return Err(anyhow::Error::new(e)).with_context(|| format!("POST {url}")),
         };
@@ -261,12 +272,48 @@ impl Session {
         if !done {
             if !pending.is_empty() {
                 let line = String::from_utf8_lossy(&pending).to_string();
-                let _ = parser.push_line(&line);
+                if let Some(ev) = parser.push_line(&line) {
+                    let now = start.elapsed();
+                    done = handle_event(
+                        self.api,
+                        &ev,
+                        now,
+                        &mut stats,
+                        &mut text,
+                        &mut first_delta,
+                        &mut last_delta,
+                        out,
+                    )?;
+                }
             }
-            if let Some(ev) = parser.finish() {
-                let now = start.elapsed();
-                let _ = handle_event(self.api, &ev, now, &mut stats, &mut text, &mut first_delta, &mut last_delta, out)?;
+            if !done {
+                if let Some(ev) = parser.finish() {
+                    let now = start.elapsed();
+                    done = handle_event(
+                        self.api,
+                        &ev,
+                        now,
+                        &mut stats,
+                        &mut text,
+                        &mut first_delta,
+                        &mut last_delta,
+                        out,
+                    )?;
+                }
             }
+        }
+        // 終端イベント (anthropic: message_stop / openai: [DONE]) の前に切れた
+        // ストリームは成功として扱わない。途中までの text は既に stdout へ
+        // 出ているが、履歴には積まない (次のターンで同じ発話をやり直せる)。
+        if !done {
+            bail!(
+                "stream truncated: no terminal event ({}) after {} chars",
+                match self.api {
+                    Api::Anthropic => "message_stop",
+                    Api::Openai => "[DONE]",
+                },
+                text.chars().count()
+            );
         }
 
         stats.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -327,7 +374,23 @@ impl Session {
             messages: self.history.clone(),
         };
         let text = serde_json::to_string_pretty(&file)?;
-        std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+        // 途中で落ちても半端な JSON を残さない: 同じディレクトリの一時ファイルへ
+        // 書いてから rename する (rename は同一ファイルシステム内で原子的)。
+        let name = match path.file_name() {
+            Some(name) => name,
+            None => bail!("invalid save path {}", path.display()),
+        };
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".tmp-{}", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e)).with_context(|| {
+                format!("rename {} -> {}", tmp.display(), path.display())
+            });
+        }
         Ok(())
     }
 
@@ -416,6 +479,18 @@ impl Session {
         }
         Ok(true)
     }
+}
+
+/// エラー応答の本文を stderr 向けに短くする。プロキシが返す HTML を
+/// そのまま流さないため、1 行 200 文字までに切る。
+fn summarize_body(text: &str) -> String {
+    const LIMIT: usize = 200;
+    let text = text.trim();
+    let mut out: String = text.chars().take(LIMIT).collect();
+    if text.chars().count() > LIMIT {
+        out.push_str("...");
+    }
+    out
 }
 
 /// SSE 1 イベントを処理する。ストリーム終端なら true。
