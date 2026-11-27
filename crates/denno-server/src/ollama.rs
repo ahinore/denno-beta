@@ -505,7 +505,8 @@ fn build_params(
 fn check_model(state: &AppState, model: &str) -> Result<(), OllamaError> {
     if !model.is_empty() && model != state.model_name {
         return Err(OllamaError::not_found(format!(
-            "model '{model}' not found, try pulling it first"
+            "model '{}' not found, try pulling it first",
+            crate::redact_credential_tokens(model)
         )));
     }
     Ok(())
