@@ -205,8 +205,9 @@ pub(crate) fn gdn_dec_gemv_dn8_on() -> bool {
 
 /// task 496: dn8 の rows を env から決める (純関数)。
 ///
-/// `dn8` = 4 行 (np = 40 の形で items = 160 = 5 warp、埋まり 100%)、
-/// `dn8r2` / `dn8r6` / `dn8r8` で行数を変える (A/B 用)。
+/// `dn8r2` / `dn8r6` / `dn8r8` / `dn8r12` / `dn8r16` で行数を変える (A/B 用。
+/// `d8r*` / `dn8ar*` / `d8ar*` も同じ)。未設定とそれ以外の値は 8 行
+/// (lab t496c の既定モデル・depth8k で rows=8 が最良)。
 pub fn gdn_dn8_rows_from_value(v: Option<&str>) -> usize {
     match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("dn8r2") | Some("d8r2") | Some("dn8ar2") | Some("d8ar2") => 2,
@@ -282,7 +283,8 @@ fn gdn_dn8_plan(
 const GDN_DN8_OUT_ROWS: usize = 4;
 
 
-/// task 422: GDN の qkv/out 用の rows (純関数。既定 6 = block 960)。
+/// task 422: GDN の qkv/out 用の rows (純関数。既定 2 行 = t422c で rows=2 が最良)。
+/// `dn6r1` = 1 行、`dn6r4` = 4 行、`dn6r6` = 6 行 (block 960)、それ以外は 2 行。
 pub fn gdn_dn6_rows_from_value(v: Option<&str>) -> usize {
     match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("dn6r1") | Some("d6r1") => 1,

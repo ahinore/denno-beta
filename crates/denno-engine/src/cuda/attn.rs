@@ -4174,8 +4174,14 @@ pub(crate) fn parse_q4_gpu_attn_min(v: Option<&str>) -> usize {
 
 
 /// `DENNO_Q4_ATTN_MIRROR_MB` の解釈 (純関数)。未設定・不正値は既定。
-fn q4_attn_mirror_limit_from(v: Option<usize>) -> usize {
-    v.unwrap_or(Q4_GPU_ATTN_MIRROR_MB_DEFAULT) * 1024 * 1024
+///
+/// 値は MiB なのでバイトへ直すとき 1024 を 2 回掛ける。極端に大きい値
+/// (`usize::MAX` 付近) でも桁あふれで 0 や小さい上限へ化けないよう、掛け算は
+/// 飽和させる (飽和した上限 = ミラーを消さない側に倒す)。
+pub fn q4_attn_mirror_limit_from(v: Option<usize>) -> usize {
+    v.unwrap_or(Q4_GPU_ATTN_MIRROR_MB_DEFAULT)
+        .saturating_mul(1024)
+        .saturating_mul(1024)
 }
 
 
