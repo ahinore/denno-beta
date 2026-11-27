@@ -11,12 +11,37 @@ pub struct DennoTokenizer {
     bos_token: Option<String>,
     eos_token: Option<String>,
     pad_token: Option<String>,
+    /// P2396: decoder / pre_tokenizer に ByteLevel を持つか。piece_bytes の
+    /// 判定に使う (非 byte-level の語彙では "é" 等を UTF-8 のまま返す)。
+    byte_level: bool,
+}
+
+/// tokenizer.json の decoder / pre_tokenizer 配下に `"type": "ByteLevel"` が
+/// あるか (Sequence 等の入れ子も見る)。P2396。
+fn json_is_byte_level(v: &serde_json::Value) -> bool {
+    fn has(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(m) => {
+                if m.get("type").and_then(|t| t.as_str()) == Some("ByteLevel") {
+                    return true;
+                }
+                m.values().any(has)
+            }
+            serde_json::Value::Array(a) => a.iter().any(has),
+            _ => false,
+        }
+    }
+    ["decoder", "pre_tokenizer"]
+        .iter()
+        .any(|k| v.get(*k).map(has).unwrap_or(false))
 }
 
 impl DennoTokenizer {
     pub fn load(dir: &std::path::Path) -> Result<Self> {
         let tok = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("tokenizer.json の読込に失敗: {}", e))?;
+        let tok_json: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(dir.join("tokenizer.json"))?)?;
 
         let cfg: serde_json::Value = serde_json::from_reader(std::fs::File::open(
             dir.join("tokenizer_config.json"),
@@ -29,6 +54,7 @@ impl DennoTokenizer {
             bos_token: cfg["bos_token"].as_str().map(|s| s.to_string()),
             eos_token: cfg["eos_token"].as_str().map(|s| s.to_string()),
             pad_token: cfg["pad_token"].as_str().map(|s| s.to_string()),
+            byte_level: json_is_byte_level(&tok_json),
         })
     }
 
@@ -37,12 +63,16 @@ impl DennoTokenizer {
     pub fn from_json_str(tok_json: &str, chat_template: Option<String>) -> Result<Self> {
         let tok = Tokenizer::from_bytes(tok_json.as_bytes())
             .map_err(|e| anyhow::anyhow!("tokenizer JSON のパースに失敗: {}", e))?;
+        let byte_level = serde_json::from_str::<serde_json::Value>(tok_json)
+            .map(|v| json_is_byte_level(&v))
+            .unwrap_or(false);
         Ok(Self {
             tok,
             template: chat_template,
             bos_token: None,
             eos_token: None,
             pad_token: None,
+            byte_level,
         })
     }
 
@@ -68,10 +98,19 @@ impl DennoTokenizer {
     /// トークン id の piece をデコード空間のバイト列で返す (第21: 拘束デコードの
     /// 許容集合計算用)。byte-level BPE のトークン (Ġ/Ċ 等のエスケープ) は
     /// 生バイトへ変換するため、戻り値は `decode([id])` の UTF-8 バイト列と一致する。
-    /// ASCII 前提の簡易トークナイザ (テスト用 WordLevel ダミー) では素通しになる。
+    /// byte-level でない語彙 (WordLevel 等) は語彙文字列の UTF-8 バイト列。
+    ///
+    /// P2396: 以前は文字列だけで byte-level かを判定していたため、非 byte-level
+    /// 語彙の "é" (U+00E9) のような Latin-1 域の 1 文字が byte 0xE9 と誤解釈され、
+    /// UTF-8 でないバイト列を返していた。判定は tokenizer.json の decoder /
+    /// pre_tokenizer で行う。
     pub fn piece_bytes(&self, id: u32) -> Option<Vec<u8>> {
         let s = self.tok.id_to_token(id)?;
-        Some(byte_level_unescape(&s))
+        if self.byte_level {
+            Some(byte_level_unescape(&s))
+        } else {
+            Some(s.into_bytes())
+        }
     }
 
     /// テスト用: トークン id の表示文字列 (in-crate テストからのみ使用。
@@ -698,5 +737,48 @@ mod tests {
         let tok = DennoTokenizer::testutil_vocab_tokenizer(&[("hi", 1)], None).unwrap();
         assert_eq!(tok.piece_bytes(1), Some(b"hi".to_vec()));
         assert_eq!(tok.piece_bytes(9999), None);
+    }
+
+    #[test]
+    fn piece_bytes_non_byte_level_latin1_is_utf8() {
+        // P2396: 非 byte-level の "é" (U+00E9) は byte 0xE9 ではなく UTF-8。
+        // 以前は文字列だけで byte-level 判定していたため [233] を返していた。
+        let tok = DennoTokenizer::testutil_vocab_tokenizer(&[("é", 1), ("日本", 2)], None).unwrap();
+        assert_eq!(tok.piece_bytes(1), Some("é".as_bytes().to_vec()));
+        assert_eq!(tok.piece_bytes(1), Some(vec![0xC3, 0xA9]));
+        assert_eq!(tok.piece_bytes(2), Some("日本".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn byte_level_detection_reads_decoder_and_pre_tokenizer() {
+        // P2396: ByteLevel の有無は tokenizer.json の decoder / pre_tokenizer で判定。
+        let plain = serde_json::json!({
+            "decoder": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "vocab": {"a": 0}}
+        });
+        assert!(!json_is_byte_level(&plain));
+
+        let with_decoder = serde_json::json!({
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false},
+            "pre_tokenizer": null
+        });
+        assert!(json_is_byte_level(&with_decoder));
+
+        // Sequence の入れ子も見る
+        let nested = serde_json::json!({
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {}},
+                {"type": "ByteLevel", "add_prefix_space": false}
+            ]}
+        });
+        assert!(json_is_byte_level(&nested));
+
+        // pre_tokenizer 側だけでも検出する
+        let pre = serde_json::json!({
+            "decoder": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false}
+        });
+        assert!(json_is_byte_level(&pre));
     }
 }

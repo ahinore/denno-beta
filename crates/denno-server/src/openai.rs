@@ -1002,18 +1002,36 @@ fn normalize_logprobs(
     Ok(if want { Some(top_logprobs.unwrap_or(0) as usize) } else { None })
 }
 
+/// P2396: logprob を JSON の数値へ。JSON は NaN / ±Inf を表現できないため
+/// (`json!` は null にする)、非有限は有限値へ丸める。+Inf は確率 1 相当
+/// (logprob 0)、NaN / -Inf は f32 の最小有限値 (= 「ほぼ 0 の確率」) にする。
+fn wire_logprob(v: f32) -> f64 {
+    if v.is_finite() {
+        v as f64
+    } else if v == f32::INFINITY {
+        0.0
+    } else {
+        f32::MIN as f64
+    }
+}
+
 /// `content[]` 1 件 (`{token, logprob, bytes, top_logprobs}`)。
+///
+/// P2396: logits 由来の非有限値が混ざっても、ワイヤには有限の数値だけを出す。
+/// `top_logprobs` は丸めた後の値で降順に並べ直す (エンジン側の順位は
+/// `f32::total_cmp` なので NaN が先頭に来ることがある)。
 fn token_logprob_json(t: &TokenLogprob) -> Value {
+    let mut top: Vec<_> = t.top.iter().collect();
+    top.sort_by(|a, b| wire_logprob(b.logprob).total_cmp(&wire_logprob(a.logprob)));
     json!({
         "token": String::from_utf8_lossy(&t.bytes),
-        "logprob": t.logprob,
+        "logprob": wire_logprob(t.logprob),
         "bytes": t.bytes,
-        "top_logprobs": t
-            .top
+        "top_logprobs": top
             .iter()
             .map(|x| json!({
                 "token": String::from_utf8_lossy(&x.bytes),
-                "logprob": x.logprob,
+                "logprob": wire_logprob(x.logprob),
                 "bytes": x.bytes,
             }))
             .collect::<Vec<Value>>(),
