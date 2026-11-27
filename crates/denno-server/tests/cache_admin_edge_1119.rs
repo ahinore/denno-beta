@@ -12,13 +12,16 @@
 //! カウンタはプロセス全体の累積 (Relaxed の原子) なので、このバイナリのテストは
 //! `gate()` で直列化する (cache_admin_926 と同じ方針)。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use denno_engine::testutil::{dummy_tokenizer, DummyModel};
+use denno_engine::kv_cache::KvCache;
+use denno_engine::model::Model;
+use denno_engine::testutil::{dummy_tokenizer, DummyModel, DUMMY_EOS, DUMMY_VOCAB};
 use denno_engine::Engine;
 use denno_server::{AppState, EngineInfo, Scheduler};
 use http_body_util::BodyExt;
@@ -32,14 +35,14 @@ fn gate() -> MutexGuard<'static, ()> {
     COUNTER_GATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn app_with(api_key: Option<&str>) -> Router {
+fn state_with_model(api_key: Option<&str>, model: Box<dyn Model>) -> Arc<AppState> {
     let tok = dummy_tokenizer().unwrap();
-    let engine = Engine::from_parts(Box::new(DummyModel), tok, "denno-test", None);
+    let engine = Engine::from_parts(model, tok, "denno-test", None);
     let engine = Arc::new(Mutex::new(engine));
     let scheduler = Scheduler::spawn(engine.clone(), 8);
     let mut info = EngineInfo::from_engine(&engine.lock().unwrap());
     info.model_dir = "qwen-test-dir".to_string();
-    let state = Arc::new(AppState {
+    Arc::new(AppState {
         engine,
         info,
         api_key: api_key.map(|s| s.to_string()),
@@ -48,12 +51,70 @@ fn app_with(api_key: Option<&str>) -> Router {
         model_id: "Qwen/Qwen2.5-0.5B-Instruct".to_string(),
         default_repetition_penalty: None,
         temperature_cap: None,
-    });
-    denno_server::router(state)
+    })
+}
+
+fn app_with(api_key: Option<&str>) -> Router {
+    denno_server::router(state_with_model(api_key, Box::new(DummyModel)))
 }
 
 fn app() -> Router {
     app_with(None)
+}
+
+/// EOS を出さない決定論モデル。`max_tokens` (サーバ側で 4096 に clamp) まで
+/// 走り続けるので、生成 1 本の in-flight 窓がステップ数で決まる。管理呼び出しが
+/// 「生成がまだ始まっていない」間に終わってしまう競合を、窓の長さで吸収する。
+struct NeverEosModel {
+    ctx: usize,
+}
+
+impl Model for NeverEosModel {
+    fn context(&self) -> usize {
+        self.ctx
+    }
+
+    fn eos_ids(&self) -> &[u32] {
+        &[DUMMY_EOS]
+    }
+
+    fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> anyhow::Result<Vec<f32>> {
+        let _ = cache.kv_bufs(0, tokens.len());
+        cache.advance(tokens.len());
+        let last = tokens.last().copied().unwrap_or(0) as usize;
+        let mut logits = vec![0.0f32; DUMMY_VOCAB];
+        // 直近トークン +1 をピークにするが EOS は避ける (max_tokens まで走る)。
+        let mut peak = (last + 1) % DUMMY_VOCAB;
+        if peak as u32 == DUMMY_EOS {
+            peak = (peak + 1) % DUMMY_VOCAB;
+        }
+        let mut second = (peak + 1) % DUMMY_VOCAB;
+        if second as u32 == DUMMY_EOS {
+            second = (second + 1) % DUMMY_VOCAB;
+        }
+        logits[peak] = 5.0;
+        logits[second] = 1.0;
+        Ok(logits)
+    }
+
+    fn new_cache(&self) -> KvCache {
+        KvCache::new(1, 4, self.ctx)
+    }
+}
+
+/// `in_flight` が `want` 以上になるまで期限付きで待つ (時間ではなく観測値のバリア)。
+async fn wait_in_flight(state: &AppState, want: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        if state.scheduler.in_flight() >= want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "生成が in-flight にならない (in_flight = {})",
+        state.scheduler.in_flight()
+    );
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -254,7 +315,11 @@ async fn delete_drains_entries_then_returns_zero() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stats_and_flush_stay_sane_during_active_inference() {
     let _g = gate();
-    let app = app();
+    // EOS を出さないモデル + max_tokens=1024 で、生成 1 本が 1024 ステップ走る
+    // (管理呼び出しの数倍長い in-flight 窓)。管理呼び出しは「生成が実際に
+    // in-flight になった」バリアを待ってから始める。
+    let state = state_with_model(None, Box::new(NeverEosModel { ctx: 8192 }));
+    let app = denno_server::router(state.clone());
 
     // 先に prefix cache を温める (flush が実際に何か捨てる状態にする)。
     for _ in 0..2 {
@@ -263,7 +328,7 @@ async fn stats_and_flush_stay_sane_during_active_inference() {
     }
 
     // 生成タスクが実際に in-flight だった瞬間を観測できたか (kv_slots_busy > 0)。
-    let observed_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_busy = Arc::new(AtomicUsize::new(0));
 
     // 生成タスク: 各 8 リクエストを順に流す。
     let mut gens = Vec::new();
@@ -272,11 +337,15 @@ async fn stats_and_flush_stay_sane_during_active_inference() {
         gens.push(tokio::spawn(async move {
             let mut out = Vec::new();
             for _ in 0..8 {
-                out.push(post(&a, "/v1/messages", chat_body(32)).await);
+                out.push(post(&a, "/v1/messages", chat_body(1024)).await);
             }
             out
         }));
     }
+
+    // 観測バリア: 4 本が実際に in-flight に載るまで待つ (固定 sleep ではない)。
+    // これで管理呼び出しは「推論中」にだけ走る。
+    wait_in_flight(&state, 4).await;
 
     // 管理タスク: stats と flush を交互に多重で叩く。
     let mut admins = Vec::new();
@@ -291,7 +360,7 @@ async fn stats_and_flush_stay_sane_during_active_inference() {
                 assert!(stats["slots_used"].as_u64().is_some(), "{stats}");
                 assert!(stats["slots_capacity"].as_u64().unwrap_or(0) > 0, "{stats}");
                 let busy = stats["kv_slots_busy"].as_u64().unwrap_or(0);
-                seen.fetch_max(busy as usize, std::sync::atomic::Ordering::Relaxed);
+                seen.fetch_max(busy as usize, Ordering::Relaxed);
                 let (status, flushed) = delete(&a, "/v1/cache").await;
                 assert_eq!(status, StatusCode::OK, "flush: {flushed}");
                 assert!(flushed.get("flushed").is_some(), "{flushed}");
@@ -301,8 +370,26 @@ async fn stats_and_flush_stay_sane_during_active_inference() {
         }));
     }
 
-    // デッドロック検知: 全体を上限付きで待つ。
-    let all = async {
+    // デッドロック検知: 管理呼び出しを上限付きで待つ。
+    let admins_all = async {
+        for a in admins {
+            a.await.expect("管理タスクが panic した");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), admins_all)
+        .await
+        .expect("推論中の stats / flush がデッドロックした (120 秒超過)");
+
+    // 管理呼び出しの最中に、推論リクエストが実際にスロットを握っていたこと。
+    // (stats と DELETE が生成と重なった状態を観測できた = 「推論中」の実証)
+    let seen = observed_busy.load(Ordering::Relaxed);
+    assert!(
+        seen > 0,
+        "推論 in-flight の瞬間を観測できなかった (kv_slots_busy が常に 0)"
+    );
+
+    // 生成を回収する (4096 トークン × 8 本 × 4 だが、上限付きで待つ)。
+    let gens_all = async {
         for g in gens {
             let outs = g.await.expect("生成タスクが panic した");
             for (status, body) in outs {
@@ -313,20 +400,14 @@ async fn stats_and_flush_stay_sane_during_active_inference() {
                 );
             }
         }
-        for a in admins {
-            a.await.expect("管理タスクが panic した");
-        }
     };
-    tokio::time::timeout(Duration::from_secs(120), all)
+    tokio::time::timeout(Duration::from_secs(120), gens_all)
         .await
-        .expect("推論中の stats / flush がデッドロックした (120 秒超過)");
+        .expect("生成が 120 秒以内に完了しない");
 
-    // 管理呼び出しの最中に、推論リクエストが実際にスロットを握っていたこと。
-    // (stats と DELETE が生成と重なった状態を観測できた = 「推論中」の実証)
-    let seen = observed_busy.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(seen > 0, "推論 in-flight の瞬間を観測できなかった (kv_slots_busy が常に 0)");
-
-    // 事後も stats は健全。hit_rate は有限で [0, 1]。
+    // 事後も stats は健全。完了した生成が prefix を積むので最後に 1 回 flush する。
+    let (status, _) = delete(&app, "/v1/cache").await;
+    assert_eq!(status, StatusCode::OK);
     let (status, stats) = get(&app, "/v1/cache/stats").await;
     assert_eq!(status, StatusCode::OK, "{stats}");
     assert_valid_hit_rate(&stats);

@@ -82,6 +82,75 @@ fn release(gate: &Arc<(Mutex<bool>, Condvar)>) {
     cv.notify_all();
 }
 
+/// 3 セッションが prefill されるまで decode を止めない (= 全 admit を待つ) モデル。
+///
+/// `target` 本の prefill が終わるまでは decode を素直に進める。これでワーカーは
+/// 到着済みのジョブを pull し続けられる。prefill が `target` 本そろった時点で
+/// decode を `hold` が開くまで止めるので、「全 N 本が同時に in-flight」を
+/// スケジューリングの運ではなく到着数で作れる。EOS は出さない (decode 中の
+/// 早期完了を防ぐ)。prefill は forward に渡るトークン数 > 1 で判定する。
+struct BarrierModel {
+    prefills: usize,
+    target: usize,
+    hold: Arc<(Mutex<bool>, Condvar)>,
+    ctx: usize,
+}
+
+impl BarrierModel {
+    fn new(target: usize) -> (Self, Arc<(Mutex<bool>, Condvar)>) {
+        let hold = Arc::new((Mutex::new(false), Condvar::new()));
+        (
+            Self {
+                prefills: 0,
+                target,
+                hold: hold.clone(),
+                ctx: 8192,
+            },
+            hold,
+        )
+    }
+}
+
+impl Model for BarrierModel {
+    fn context(&self) -> usize {
+        self.ctx
+    }
+
+    fn eos_ids(&self) -> &[u32] {
+        &[DUMMY_EOS]
+    }
+
+    fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> anyhow::Result<Vec<f32>> {
+        let _ = cache.kv_bufs(0, tokens.len());
+        cache.advance(tokens.len());
+        if tokens.len() > 1 {
+            // prefill (プロンプト全体を 1 forward で処理する)
+            self.prefills += 1;
+        } else if self.prefills >= self.target {
+            // 全セッションが prefill 済み = 全 admit 済み。hold が開くまで止める。
+            let (lock, cv) = &*self.hold;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+        let last = tokens.last().copied().unwrap_or(0) as usize;
+        let mut logits = vec![0.0f32; DUMMY_VOCAB];
+        // EOS は出さない (max_tokens まで走らせる)。
+        let mut peak = (last + 1) % DUMMY_VOCAB;
+        if peak as u32 == DUMMY_EOS {
+            peak = (peak + 1) % DUMMY_VOCAB;
+        }
+        logits[peak] = 5.0;
+        logits[(peak + 1) % DUMMY_VOCAB] = 1.0;
+        Ok(logits)
+    }
+
+    fn new_cache(&self) -> KvCache {
+        KvCache::new(1, 4, self.ctx)
+    }
+}
+
 impl Model for GatedModel {
     fn context(&self) -> usize {
         self.ctx
@@ -168,6 +237,18 @@ fn messages_body() -> Value {
         "system": "You are a test.",
         "messages": [{"role": "user", "content": "t0"}],
         "max_tokens": 8,
+        "temperature": 0.0,
+    })
+}
+
+/// drain テスト用: max_tokens を大きく取り、BarrierModel が hold する前に
+/// 生成が早期完了しないようにする。
+fn messages_body_long() -> Value {
+    json!({
+        "model": "denno-test",
+        "system": "You are a test.",
+        "messages": [{"role": "user", "content": "t0"}],
+        "max_tokens": 4096,
         "temperature": 0.0,
     })
 }
@@ -375,21 +456,25 @@ async fn ready_503_body_is_self_describing_without_retry_after() {
 /// `pending() == 0 && in_flight() == 0` を上限付きで待つ。
 #[tokio::test]
 async fn in_flight_finish_during_drain_and_new_requests_are_rejected() {
-    let (model, gate) = GatedModel::new();
+    let (model, hold) = BarrierModel::new(3);
     let state = state_with(Scheduler::spawn, Box::new(model));
     let app: Router = denno_server::router(state.clone());
 
     // 3 本を同時に投げる (MAX_ACTIVE_SESSIONS = 4 以内なので全部 admit される)。
+    // max_tokens を大きく取り、BarrierModel が decode を止めるまでに生成が
+    // 早期完了しないようにする (3 本目の到着前に 1 本目が終わる競合を防ぐ)。
     let mut tasks = Vec::new();
     for _ in 0..3 {
         let a = app.clone();
         tasks.push(tokio::spawn(async move {
-            a.oneshot(post_request("/v1/messages", messages_body()))
+            a.oneshot(post_request("/v1/messages", messages_body_long()))
                 .await
                 .unwrap()
         }));
     }
 
+    // バリア: 3 本の prefill が終わる (= 3 本とも admit され decode で止まる) まで
+    // 待つ。固定 sleep ではなく観測値で待ち合わせる。
     wait_until("3 本が in_flight に計上される", || {
         state.scheduler.in_flight() == 3 && state.scheduler.pending() == 0
     })
@@ -436,7 +521,7 @@ async fn in_flight_finish_during_drain_and_new_requests_are_rejected() {
     assert!(!not_yet, "進行中があるのに idle と判定された");
 
     // 進行中を解放 → 3 本とも打ち切られず 200 で完走。
-    release(&gate);
+    release(&hold);
     for (i, t) in tasks.into_iter().enumerate() {
         let resp = tokio::time::timeout(WAIT, t)
             .await
