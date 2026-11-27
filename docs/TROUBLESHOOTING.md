@@ -66,13 +66,19 @@ loader の**存在**だけ見る)。`--dir` を省くとモデル検査はしな
 
 | エンドポイント | `serve` | `serve-flash` |
 |---|---|---|
-| `GET /health` (`/healthz` も同じ) | 常に 200 `{"status":"ok"}` | 常に 200 `{"ok":true,"model":"<name>"}` |
+| `GET /health` | 常に 200 `{"status":"ok"}` | 常に 200 `{"ok":true,"model":"<name>"}` |
 | `GET /ready` | モデルロード済み + ワーカー生存 + drain 中でないとき 200。それ以外は 503 (`loading` / `draining`) | drain 中でなければ 200。モデルは listen 前にロード済みなので `loading` は出ない。drain 中は 503 (`draining`) |
 | `GET /metrics` | **常に 200**。`DENNO_SERVER_METRICS` は記録の on/off だけ (§5.1) | `DENNO_METRICS` が on のときだけ 200。off は 404 `not_found_error` |
 | `GET /v1/telemetry/ws` | `DENNO_TELEMETRY` が `0` 以外のとき有効。未設定は無効で 503 (§5.3) | `DENNO_TELEMETRY` が `0` のときだけ無効 (§5.3) |
 
 `/health` / `/ready` / `/metrics` は API キーを要求しない (`serve` でも認証対象外)。
 `/v1/telemetry/ws` も `serve` の認証チェックを通らない。
+
+`/healthz` は `serve-flash` だけの別名 (`/health` と同じ本文を返す)。`serve` の
+axum ルータは `/health` と `/ready` しか登録していないので、`serve` に
+`/healthz` を投げると 404 `unknown_route` になる。`/readyz` はどちらのサーバーにも
+存在しない (404)。`/healthz` を実際に持つのは `serve-flash` と `denno-view`
+(§7 の viewer liveness) だけで、プローブ先を取り違えないこと。
 
 ---
 

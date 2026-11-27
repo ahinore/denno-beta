@@ -427,6 +427,12 @@ to `DENNO_DRAIN_TIMEOUT_MS` (default `10 s`). It does not read
 `/ready` for readiness; never point a readiness probe at `/health`, which stays
 `200` even while the model is loading or the server is draining.
 
+`denno serve` mounts exactly `/health` and `/ready`. `/healthz` and `/readyz`
+are not routes: a probe pointed at either gets `404` with
+`{"error":{"code":"unknown_route",...}}`. Only `serve-flash` (§4.4) and
+`denno-view` (§6) answer `/healthz`; nothing in this repository serves
+`/readyz`.
+
 Prometheus: scrape `GET /metrics` with
 `Content-Type: text/plain; version=0.0.4; charset=utf-8`. Series naming,
 histogram buckets, and example PromQL are in `docs/OBSERVABILITY.md`. Key
@@ -586,7 +592,7 @@ rate limiting, and timeouts.
 
 | Route | Semantics |
 |---|---|
-| `GET /health` and `GET /healthz` | `200` with `{"ok":true,"model":"<name>"}` |
+| `GET /health` and `GET /healthz` | `200` with `{"ok":true,"model":"<name>"}`; `/healthz` is a `serve-flash`-only alias (`denno serve` returns `404` for it) |
 | `GET /ready` | `200` while serving, `503` after a shutdown signal sets draining |
 | `GET /v1/models` | Advertised model, context length, capabilities |
 | `GET /metrics` | Prometheus text; when `DENNO_METRICS` is `0`/`false`/`no` the route does not exist (`404`) |
