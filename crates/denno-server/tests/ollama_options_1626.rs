@@ -35,7 +35,12 @@ use tower::ServiceExt;
 const MODEL: &str = "denno-test";
 
 fn app_with_cap(temperature_cap: Option<f32>) -> Router {
-    let engine = Engine::from_parts(Box::new(DummyModel), dummy_tokenizer().unwrap(), MODEL, None);
+    let engine = Engine::from_parts(
+        Box::new(DummyModel),
+        dummy_tokenizer().unwrap(),
+        MODEL,
+        None,
+    );
     let info = EngineInfo::from_engine(&engine);
     let engine = Arc::new(Mutex::new(engine));
     let scheduler = Scheduler::spawn(engine.clone(), 8);
@@ -67,7 +72,9 @@ impl Resp {
     /// Ollama 封筒 `{"error": "<string>"}` を検査してメッセージを返す。
     fn error_message(&self) -> String {
         let v = self.json();
-        let obj = v.as_object().unwrap_or_else(|| panic!("error 本文が object でない: {v}"));
+        let obj = v
+            .as_object()
+            .unwrap_or_else(|| panic!("error 本文が object でない: {v}"));
         assert_eq!(obj.len(), 1, "error 以外のキーが混ざっている: {v}");
         v["error"]
             .as_str()
@@ -92,7 +99,11 @@ async fn post_raw(app: &Router, uri: &str, body: &str) -> Resp {
         .unwrap_or("")
         .to_string();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    Resp { status, content_type, body: String::from_utf8_lossy(&bytes).to_string() }
+    Resp {
+        status,
+        content_type,
+        body: String::from_utf8_lossy(&bytes).to_string(),
+    }
 }
 
 async fn post(app: &Router, uri: &str, body: &Value) -> Resp {
@@ -147,7 +158,9 @@ fn summary(uri: &str, v: &Value) -> Summary {
     .to_string();
     Summary {
         text,
-        eval_count: v["eval_count"].as_u64().unwrap_or_else(|| panic!("eval_count 無し: {v}")),
+        eval_count: v["eval_count"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("eval_count 無し: {v}")),
         prompt_eval_count: v["prompt_eval_count"]
             .as_u64()
             .unwrap_or_else(|| panic!("prompt_eval_count 無し: {v}")),
@@ -203,15 +216,30 @@ async fn options_missing_empty_and_null_are_unspecified() {
             assert_eq!(r.status, StatusCode::OK, "{uri} options {name}: {}", r.body);
             let v = r.json();
             assert_eq!(v["done"], true, "{uri} options {name}: {v}");
-            assert_eq!(v["done_reason"], "stop", "{uri} options {name}: {v}");
-            assert!(v["eval_count"].as_u64().unwrap_or(0) >= 1, "{uri} options {name}: {v}");
+            // options 未指定 = temperature 既定 (1.0) = サンプリング。出力本文も
+            // done_reason も非決定的 (EOS を先に引けば text は空で eval_count=1、
+            // EOS を引かずに 1024 トークンへ達すれば done_reason="length")。
+            // ここで固定できるのは「受理され、生成が走り、プロンプトが変わらない」こと。
+            let reason = v["done_reason"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{uri} options {name}: done_reason 無し: {v}"));
+            assert!(
+                reason == "stop" || reason == "length",
+                "{uri} options {name}: 想定外の done_reason {reason:?}: {v}"
+            );
+            assert!(
+                v["eval_count"].as_u64().unwrap_or(0) >= 1,
+                "{uri} options {name}: {v}"
+            );
             let s = summary(uri, &v);
-            assert!(!s.text.is_empty(), "{uri} options {name}: {s:?}");
             prompt_counts.push((name, s.prompt_eval_count));
         }
         let (_, first) = prompt_counts[0];
         for (name, n) in &prompt_counts[1..] {
-            assert_eq!(*n, first, "{uri} options {name} がプロンプトを変えた: {prompt_counts:?}");
+            assert_eq!(
+                *n, first,
+                "{uri} options {name} がプロンプトを変えた: {prompt_counts:?}"
+            );
         }
     }
 }
@@ -251,15 +279,25 @@ async fn temperature_and_top_p_are_accepted_and_greedy_output_is_unchanged() {
         for opts in variants {
             let r = post(&app, uri, &body_for(uri, opts.clone())).await;
             assert_eq!(r.status, StatusCode::OK, "{uri} options={opts}: {}", r.body);
-            assert_eq!(summary(uri, &r.json()), base, "{uri} options={opts} が出力を変えた");
+            assert_eq!(
+                summary(uri, &r.json()),
+                base,
+                "{uri} options={opts} が出力を変えた"
+            );
         }
         // temperature > 0 はサンプリング (非決定的) なので受理だけを検査する。
-        for opts in [json!({"temperature": 0.5}), json!({"temperature": 1.0, "top_p": 0.9})] {
+        for opts in [
+            json!({"temperature": 0.5}),
+            json!({"temperature": 1.0, "top_p": 0.9}),
+        ] {
             let r = post(&app, uri, &body_for(uri, opts.clone())).await;
             assert_eq!(r.status, StatusCode::OK, "{uri} options={opts}: {}", r.body);
             let v = r.json();
             assert_eq!(v["done"], true, "{uri} options={opts}: {v}");
-            assert!(v["eval_count"].as_u64().unwrap_or(0) >= 1, "{uri} {opts}: {v}");
+            assert!(
+                v["eval_count"].as_u64().unwrap_or(0) >= 1,
+                "{uri} {opts}: {v}"
+            );
         }
     }
 }
@@ -324,7 +362,11 @@ async fn temperature_cap_does_not_reject_requests() {
         // greedy は cap の有無で変わらない。
         let (_, base) = baseline(&plain, uri).await;
         let r = post(&capped, uri, &body_for(uri, json!({"temperature": 0}))).await;
-        assert_eq!(summary(uri, &r.json()), base, "{uri} cap が greedy 出力を変えた");
+        assert_eq!(
+            summary(uri, &r.json()),
+            base,
+            "{uri} cap が greedy 出力を変えた"
+        );
         // 非有限の拒否は cap があっても同じ。
         let r = post(&capped, uri, &body_for(uri, json!({"temperature": 1e40}))).await;
         assert_400(&r, uri, &["temperature", "finite"]);
@@ -341,12 +383,20 @@ async fn positive_num_predict_is_applied() {
     for uri in URIS {
         let (_, base) = baseline(&app, uri).await;
         for n in [1u64, 2, 5] {
-            let r = post(&app, uri, &body_for(uri, json!({"temperature": 0, "num_predict": n}))).await;
+            let r = post(
+                &app,
+                uri,
+                &body_for(uri, json!({"temperature": 0, "num_predict": n})),
+            )
+            .await;
             assert_eq!(r.status, StatusCode::OK, "{uri} n={n}: {}", r.body);
             let s = summary(uri, &r.json());
             assert_eq!(s.eval_count, n, "{uri} n={n}: {s:?}");
             assert_eq!(s.done_reason, "length", "{uri} n={n}: {s:?}");
-            assert_eq!(s.prompt_eval_count, base.prompt_eval_count, "{uri} n={n} が prompt を変えた");
+            assert_eq!(
+                s.prompt_eval_count, base.prompt_eval_count,
+                "{uri} n={n} が prompt を変えた"
+            );
         }
     }
 }
@@ -358,7 +408,12 @@ async fn zero_and_negative_num_predict_mean_unspecified() {
         let (_, base) = baseline(&app, uri).await;
         // Ollama: -1 = 無制限, -2 = context 埋め。サーバー既定 (1024) へ戻す。
         for n in [0i64, -1, -2, -100] {
-            let r = post(&app, uri, &body_for(uri, json!({"temperature": 0, "num_predict": n}))).await;
+            let r = post(
+                &app,
+                uri,
+                &body_for(uri, json!({"temperature": 0, "num_predict": n})),
+            )
+            .await;
             assert_eq!(r.status, StatusCode::OK, "{uri} n={n}: {}", r.body);
             assert_eq!(summary(uri, &r.json()), base, "{uri} n={n} が未指定と違う");
         }
@@ -370,7 +425,12 @@ async fn num_predict_wrong_type_is_400_and_i64_max_is_accepted() {
     let app = app_with_cap(None);
     for uri in URIS {
         for bad in [json!(2.0), json!(1.5), json!("2"), json!(true), json!([2])] {
-            let r = post(&app, uri, &body_for(uri, json!({"num_predict": bad.clone()}))).await;
+            let r = post(
+                &app,
+                uri,
+                &body_for(uri, json!({"num_predict": bad.clone()})),
+            )
+            .await;
             assert_400(&r, uri, &["invalid request body"]);
         }
         // i64 を 1 超える値も 400。
@@ -379,7 +439,9 @@ async fn num_predict_wrong_type_is_400_and_i64_max_is_accepted() {
                 r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}],"stream":false,"options":{{"num_predict":9223372036854775808}}}}"#
             )
         } else {
-            format!(r#"{{"model":"{MODEL}","prompt":"hello","stream":false,"options":{{"num_predict":9223372036854775808}}}}"#)
+            format!(
+                r#"{{"model":"{MODEL}","prompt":"hello","stream":false,"options":{{"num_predict":9223372036854775808}}}}"#
+            )
         };
         let r = post_raw(&app, uri, &body).await;
         assert_400(&r, uri, &["invalid request body"]);
@@ -394,10 +456,17 @@ async fn num_predict_wrong_type_is_400_and_i64_max_is_accepted() {
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{uri} i64::MAX: {}", r.body);
-        assert_eq!(summary(uri, &r.json()), base, "{uri} i64::MAX が EOS 前の出力を変えた");
+        assert_eq!(
+            summary(uri, &r.json()),
+            base,
+            "{uri} i64::MAX が EOS 前の出力を変えた"
+        );
     }
     // 上限 clamp の規則そのもの (max_tokens_from → resolve_max_tokens)。
-    assert_eq!(denno_server::resolve_max_tokens(Some(5000), None), denno_server::MAX_TOKENS_CLAMP);
+    assert_eq!(
+        denno_server::resolve_max_tokens(Some(5000), None),
+        denno_server::MAX_TOKENS_CLAMP
+    );
     assert_eq!(denno_server::resolve_max_tokens(Some(10), None), 10);
     assert_eq!(
         denno_server::resolve_max_tokens(Some(usize::MAX), None),
@@ -419,18 +488,33 @@ async fn stop_string_and_array_truncate_the_same_way() {
         let stop = words[2].to_string(); // 3 語目で切る
 
         let mut results = Vec::new();
-        for stop_opts in [json!(stop.clone()), json!([stop.clone()]), json!(["zzz", stop.clone()])] {
+        for stop_opts in [
+            json!(stop.clone()),
+            json!([stop.clone()]),
+            json!(["zzz", stop.clone()]),
+        ] {
             let r = post(
                 &app,
                 uri,
                 &body_for(uri, json!({"temperature": 0, "stop": stop_opts})),
             )
             .await;
-            assert_eq!(r.status, StatusCode::OK, "{uri} stop={stop_opts}: {}", r.body);
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "{uri} stop={stop_opts}: {}",
+                r.body
+            );
             let s = summary(uri, &r.json());
-            assert!(!s.text.contains(&stop), "{uri} stop={stop_opts} が本文に残る: {s:?}");
+            assert!(
+                !s.text.contains(&stop),
+                "{uri} stop={stop_opts} が本文に残る: {s:?}"
+            );
             assert_eq!(s.done_reason, "stop", "{uri} stop={stop_opts}: {s:?}");
-            assert!(s.text.len() < base.text.len(), "{uri} stop={stop_opts} が切っていない: {s:?}");
+            assert!(
+                s.text.len() < base.text.len(),
+                "{uri} stop={stop_opts} が切っていない: {s:?}"
+            );
             results.push(s.text);
         }
         assert!(
@@ -453,7 +537,11 @@ async fn empty_stop_forms_mean_no_stop() {
             )
             .await;
             assert_eq!(r.status, StatusCode::OK, "{uri} stop={stop}: {}", r.body);
-            assert_eq!(summary(uri, &r.json()), base, "{uri} stop={stop} が出力を変えた");
+            assert_eq!(
+                summary(uri, &r.json()),
+                base,
+                "{uri} stop={stop} が出力を変えた"
+            );
         }
     }
 }
@@ -502,7 +590,11 @@ async fn unknown_options_are_ignored() {
         for opts in variants {
             let r = post(&app, uri, &body_for(uri, opts.clone())).await;
             assert_eq!(r.status, StatusCode::OK, "{uri} options={opts}: {}", r.body);
-            assert_eq!(summary(uri, &r.json()), base, "{uri} options={opts} が出力を変えた");
+            assert_eq!(
+                summary(uri, &r.json()),
+                base,
+                "{uri} options={opts} が出力を変えた"
+            );
         }
     }
 }
@@ -534,10 +626,15 @@ async fn stream_true_options_errors_are_json_400_before_ndjson() {
             .body
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("NDJSON 行が壊れた ({e}): {l:?}")))
+            .map(|l| {
+                serde_json::from_str(l).unwrap_or_else(|e| panic!("NDJSON 行が壊れた ({e}): {l:?}"))
+            })
             .collect();
         assert_eq!(lines.last().unwrap()["done"], true, "{uri}: {lines:?}");
         assert_eq!(lines.last().unwrap()["eval_count"], 3, "{uri}: {lines:?}");
-        assert!(lines[..lines.len() - 1].iter().all(|l| l["done"] == false), "{uri}: {lines:?}");
+        assert!(
+            lines[..lines.len() - 1].iter().all(|l| l["done"] == false),
+            "{uri}: {lines:?}"
+        );
     }
 }
