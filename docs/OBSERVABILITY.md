@@ -46,6 +46,8 @@ denno の観測面を 1 か所にまとめる。対象は次の 4 つ。
 | 系列 | 型 | ラベル | 意味 |
 |---|---|---|---|
 | `denno_model_info` | gauge | `model` | このプロセスが提供するモデル名。常に 1 |
+| `denno_server_ready` | gauge | (なし) | `/ready` と同じ判定。受付可能なら 1 |
+| `denno_server_draining` | gauge | (なし) | 停止処理に入っていれば 1 |
 | `denno_requests_in_flight` | gauge | (なし) | 実行中の生成リクエスト数 |
 | `denno_requests_queued` | gauge | (なし) | 受付済みでスケジューラの空きを待つ数 |
 | `denno_requests_completed_total` | counter | (なし) | 完走した生成リクエスト数 |
@@ -54,6 +56,11 @@ denno の観測面を 1 か所にまとめる。対象は次の 4 つ。
 | `denno_completion_tokens_total` | counter | (なし) | 完走リクエストが生成したトークン数 |
 | `denno_kv_cache_read_tokens_total` | counter | (なし) | KV prefix cache から再利用したプロンプトトークン数 |
 | `denno_kv_reuse_ratio` | gauge | (なし) | 累積の KV 再利用率 = 再利用 / プロンプト (プロンプト 0 なら 0) |
+| `denno_prefix_cache_hits_total` | counter | (なし) | prefix cache から 1 トークン以上再利用した完走リクエスト数 |
+| `denno_prefix_cache_misses_total` | counter | (なし) | prefix cache をまったく再利用しなかった完走リクエスト数 |
+| `denno_prefix_cache_reused_tokens_total` | counter | (なし) | prefix cache から供給したプロンプトトークン数 (完走分の累計) |
+| `denno_prefix_cache_hit_rate` | gauge | (なし) | 完走リクエストのうち prefix cache を再利用した割合 (累積) |
+| `denno_ratelimit_rejections_total` | counter | `reason` | レート制限が 429 で拒否した数。`reason` は `token_bucket` |
 | `denno_ttft_seconds` | histogram | `le` | 受付から最初のトークンまでの秒 |
 | `denno_tpot_seconds` | histogram | `le` | decode 中の平均トークン間隔 (秒) |
 | `denno_http_requests_total` | counter | `endpoint`, `status` | 応答した HTTP リクエスト数 |

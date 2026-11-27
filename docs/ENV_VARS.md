@@ -133,7 +133,7 @@ defaults are tuned for decode on a single device.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DENNO_TELEMETRY` | off in the library; `denno serve` treats unset as on; `serve-flash` disables only on the exact value `0` | `0` disables the telemetry frame stream. In the library, an unset value means off; `denno serve` normalises unset to enabled, and `serve-flash` enables it unless the value is exactly `0`. |
+| `DENNO_TELEMETRY` | off in the library and in `denno serve`; `serve-flash` disables only on the exact value `0` | `0` disables the telemetry frame stream. In the library and in `denno serve`, an unset value means off (set `DENNO_TELEMETRY=1` to enable); `serve-flash` enables it unless the value is exactly `0`. |
 | `DENNO_TELEM_LAZY` | enabled | Skip building top-8 / layer-activity / arch frames when no viewer is subscribed. `0`/`off`/`false` always builds them (A/B). |
 | `DENNO_TELEMETRY_TOPK` | off | `1` sends the top-k expert frame. Any other value keeps it off. |
 | `DENNO_TELEMETRY_ARCH` | off | Enables the architecture frame. Requires `DENNO_TELEM_EXPERT_SKIP` support for expert-skip data. |

@@ -1058,7 +1058,7 @@ When the variable is unset the cost is one branch and the numeric path is unchan
   suspect is the decode GEMV itself: 4.04 ms per layer at batch 1.
 - Record: `8c981776d` (instrumentation only).
 
-![Flash-Next decode by in-layer phase](img/p57_decode_breakdown.png)
+![Flash-Next decode by in-layer phase](../img/p57_decode_breakdown.png)
 
 ### task 98: m=1 fused GEMV for IQ4_NL (2026-11-01, this commit)
 

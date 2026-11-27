@@ -50,6 +50,7 @@ against either.
 | `denno inspect <path>` | Read only the GGUF header: architecture, quant histogram, VRAM estimate | Preflight without loading weights |
 | `denno tokenize --dir <dir>` | Tokenize text using only tokenizer metadata | Debug prompts and chat templates |
 | `denno doctor` | Check CPU SIMD, RAM, CUDA/Level Zero presence, missing GGUF parts | First thing to run on a new host |
+| `denno version` | Print crate version, enabled cargo features, and build target | Bug reports and support |
 
 ### Server flags
 
@@ -60,8 +61,10 @@ against either.
 | `serve` | `--name` | repo id | Advertised model id; clients send this as `model` |
 | `serve` | `--api-key` | unset | Require `x-api-key` / `Authorization: Bearer` |
 | `serve` | `--api-keys` | unset | Comma-separated keys; union with `--api-key` and `DENNO_API_KEYS` |
-| `serve` | `--max-tokens` | `256` | Default generation cap |
+| `serve` | `--max-tokens` | `256` (accepted, unused) | Parsed for CLI compatibility only; the server uses its own default of `1024` (explicit request values clamp at `4096`) |
 | `serve` | `--quant` | `fp32` | Weight quantization mode (`fp32` or `int8`) |
+| `serve` | `--repetition-penalty` | unset | Default `repetition_penalty` applied only when a request omits it |
+| `serve` | `--temperature-cap` | unset | Upper bound applied to the effective request temperature |
 | `serve` | `--prefix-cache-tokens` | context length | Multi-entry prefix-cache budget |
 | `serve` | `--max-queue-depth` (alias `--max-queue`) | `32` | Requests allowed to wait behind the one in flight |
 | `serve` | `--request-timeout-secs` | `0` (off) | Wall-clock limit per request |
@@ -140,6 +143,8 @@ completions/completions routes and all Ollama routes.
 | `GET` | `/api/version` | Version string |
 | `POST` | `/api/chat` | Chat facade |
 | `POST` | `/api/generate` | Generate facade |
+| `POST` | `/api/show` | Model metadata for one model |
+| `GET` | `/api/ps` | Running-model list |
 
 ### Operations and admin
 
@@ -175,6 +180,8 @@ completions/completions routes and all Ollama routes.
 | `GET` | `/2d` | 2D architecture map, interventions, ablation workbench |
 | `GET` | `/3d` | 3D topology view with chat |
 | `GET` | `/ws` | Viewer WebSocket proxying upstream telemetry |
+| `GET` | `/status` | Relay status JSON (upstream state, frame count, last frame time) |
+| `GET` | `/healthz` | Minimal liveness probe for the viewer process |
 | `GET` | `/chat` / `POST` | Chat page and relay to upstream `/v1/messages` |
 | `GET` | `ANY /api/*` | REST proxy to the upstream server |
 | `GET` | `/frames.mjs`, `/dash.mjs`, `/view2d.mjs`, `/nodes2d.mjs`, `/hud2d.mjs`, `/keys3d.mjs` | JS modules |
