@@ -1138,6 +1138,14 @@ fn main() -> Result<()> {
                 if paths.len() != 2 {
                     bail!("--compare needs exactly 2 paths (BASE NEW)");
                 }
+                // task 1846: NaN / +-Inf の閾値は `signed < -t` も `signed > t` も
+                // 偽になるため、退行検出が黙って無効になる (巨大な退行でも終了 0)。
+                // 有限値だけを受ける。
+                if let Some(t) = fail_on_regress_pct {
+                    if !t.is_finite() {
+                        bail!("--fail-on-regress-pct must be a finite number (got {t})");
+                    }
+                }
                 let out = bench::run_compare(&paths[0], &paths[1], fail_on_regress_pct)?;
                 if markdown {
                     print!("{}", out.markdown);
