@@ -2388,6 +2388,11 @@ mod http_req;
 
 use http_req::{read_req, HttpReq, ReqErr};
 
+// task 2241: 非推論 (管理) 経路の切り分けと応答ヘッダの契約。純関数だけなので
+// `tests/serve_flash_admin_audit_2241.rs` から同じものを直接叩ける。
+#[path = "serve_flash_admin.rs"]
+mod admin_route;
+
 /// task 1751: パースの失敗を 4xx/5xx の JSON で返す (接続断にしない)。
 fn send_req_err(stream: &mut TcpStream, e: &ReqErr) -> Result<()> {
     let ty = if e.status.starts_with('4') {
@@ -2405,18 +2410,22 @@ fn send_req_err(stream: &mut TcpStream, e: &ReqErr) -> Result<()> {
 fn head(stream: &mut TcpStream, status: &str, ctype: &str, extra: &str) -> Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n{extra}\r\n"
+        "{}",
+        admin_route::response_head(status, ctype, extra)
     )?;
     Ok(())
 }
 
 fn send_json(stream: &mut TcpStream, status: &str, v: &Value) -> Result<()> {
     let body = serde_json::to_vec(v)?;
-    head(
+    write!(
         stream,
-        status,
-        "application/json",
-        &format!("Content-Length: {}\r\n", body.len()),
+        "{}",
+        admin_route::admin_head(
+            status,
+            "application/json",
+            &format!("Content-Length: {}\r\n", body.len())
+        )
     )?;
     stream.write_all(&body)?;
     stream.flush()?;
@@ -2424,11 +2433,14 @@ fn send_json(stream: &mut TcpStream, status: &str, v: &Value) -> Result<()> {
 }
 
 fn send_text(stream: &mut TcpStream, status: &str, s: &str) -> Result<()> {
-    head(
+    write!(
         stream,
-        status,
-        "text/plain; charset=utf-8",
-        &format!("Content-Length: {}\r\n", s.len()),
+        "{}",
+        admin_route::admin_head(
+            status,
+            "text/plain; charset=utf-8",
+            &format!("Content-Length: {}\r\n", s.len())
+        )
     )?;
     stream.write_all(s.as_bytes())?;
     stream.flush()?;
@@ -2437,11 +2449,14 @@ fn send_text(stream: &mut TcpStream, status: &str, s: &str) -> Result<()> {
 
 /// task 347: Prometheus の exposition (text format 0.0.4)。
 fn send_metrics(stream: &mut TcpStream, body: &str) -> Result<()> {
-    head(
+    write!(
         stream,
-        "200 OK",
-        "text/plain; version=0.0.4; charset=utf-8",
-        &format!("Content-Length: {}\r\n", body.len()),
+        "{}",
+        admin_route::admin_head(
+            "200 OK",
+            "text/plain; version=0.0.4; charset=utf-8",
+            &format!("Content-Length: {}\r\n", body.len())
+        )
     )?;
     stream.write_all(body.as_bytes())?;
     stream.flush()?;
@@ -3385,7 +3400,7 @@ fn take_abort() -> bool {
 
 /// `POST /v1/abort` か (生成中も受け付ける経路。主スレッドを待たない)。
 fn is_abort_req(req: &HttpReq) -> bool {
-    req.method == "POST" && req.path.split('?').next() == Some("/v1/abort")
+    req.method == "POST" && admin_route::strip_query(&req.path) == "/v1/abort"
 }
 
 fn send_abort_reply(stream: &mut TcpStream) -> Result<()> {
@@ -3762,7 +3777,7 @@ fn handle_req(
     r: BufReader<TcpStream>,
     req: HttpReq,
 ) -> Result<()> {
-    let path = req.path.split('?').next().unwrap_or("/").to_string();
+    let path = admin_route::strip_query(&req.path).to_string();
     // 生成中でない間に来た停止要求 (読み取りスレッドを通らないテスト経路など)。
     if is_abort_req(&req) {
         return send_abort_reply(&mut stream);
@@ -3991,12 +4006,11 @@ fn handle_req(
             Err(msg) => send_json(&mut stream, "400 Bad Request", &err_json(&msg)),
         };
     }
-    if req.method != "POST" || path != "/v1/messages" {
-        return send_json(
-            &mut stream,
-            "404 Not Found",
-            &json!({"type": "error", "error": {"type": "not_found_error", "message": path}}),
-        );
+    // task 2241: ここまで来たのは「経路が無い」か「メソッド違い」。
+    // 既知の経路に未対応のメソッドは 405、未知の経路は 404 (denno-server と同じ)。
+    if !admin_route::is_inference(&req.method, &path) {
+        let (status, body) = admin_route::reject(&req.method, &path);
+        return send_json(&mut stream, status, &body);
     }
 
     let body: Value = match serde_json::from_slice(&req.body) {
@@ -4291,7 +4305,7 @@ fn spawn_acceptor(listener: TcpListener) -> std::sync::mpsc::Receiver<std::io::R
                 // task 347: `/metrics` は**読み取りスレッドで即答**する。生成中でも
                 // スクレイプが待たされない (計器は atomic だけなのでロック不要)。
                 if req.method == "GET"
-                    && req.path.split('?').next() == Some("/metrics")
+                    && admin_route::strip_query(&req.path) == "/metrics"
                     && metrics::enabled()
                 {
                     let mut stream = stream;
@@ -4989,6 +5003,8 @@ mod flash_tests {
     /// P51: 従来からの GET 応答はバイト列まで変えない (テレメトリの有無に依らない)。
     /// task 817: `/v1/models` は運用メタデータを足したので、旧フィールドが
     /// 残っていることを JSON で確認する (バイト列の固定は /health だけ)。
+    /// task 2241: 管理応答には `Cache-Control: no-store` が付く (状態を共有
+    /// キャッシュに残さない)。
     #[test]
     fn static_get_responses_are_byte_identical() {
         let (mut srv, mut cli) = loopback();
@@ -4999,6 +5015,7 @@ mod flash_tests {
             concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n",
                 "Access-Control-Allow-Origin: *\r\nConnection: close\r\n",
+                "Cache-Control: no-store\r\n",
                 "Content-Length: 23\r\n\r\n",
                 "{\"model\":\"m\",\"ok\":true}"
             )
