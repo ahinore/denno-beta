@@ -942,8 +942,10 @@ fn build_run(engine: &Arc<Mutex<Engine>>, job: Job, submitted: Instant, limits: 
     };
     // Stream ジョブは SSE アセンブラを持つ (index 0 の text block は admit が開ける)。
     // P793: OpenAI ストリームは生 delta をそのまま流すのでアセンブラを持たない。
+    // task 1741: tools がプロンプトに載っていない (`tool_choice: none` / tools 未宣言)
+    // ときは block を tool_use 化しない。非ストリーミングの `tools_active` と同じ規則。
     let asm = match (respond.is_some(), events.is_some()) {
-        (false, true) => Some(StreamAssembler::new(0)),
+        (false, true) => Some(StreamAssembler::with_tool_blocks(0, tools.is_some())),
         _ => None,
     };
     // s151 (B12): リクエストの壁時計はここで開く (セッションの生成区間 = prefill
