@@ -750,6 +750,14 @@ impl Engine {
             if restored {
                 lcp = entry_lcp;
                 hit = PrefixHit::Entry;
+                // P2187: 復元はスロットの KV 行を**別プロンプトの接頭辞**で
+                // 置き換える。`cached_prompts[slot]` を古いプロンプトのまま
+                // 残すと、prefill 前に解放されたセッション (クライアント切断)
+                // の後で「古いプロンプト」を再実行したときに、復元行を
+                // そのプロンプトの接頭辞として live 再利用してしまう。
+                // 不変条件 (`cached_prompts[s][i]` の KV は `caches[s]` の
+                // i 行目) を保つため、復元した接頭辞へ揃える。
+                self.cached_prompts[slot] = sess.prompt_ids[..entry_lcp].to_vec();
                 // task 917 監査: ヒットしたエントリの LRU 時刻を進める。
                 // 以前は `touch` がどこからも呼ばれず、eviction は実質
                 // 「挿入順」で選ばれていた (直前に使った文脈が先に捨てられる)。
@@ -4216,6 +4224,79 @@ mod tests {
             assert_eq!(out_b, want);
             assert_logits_bit_eq(&logits_b, &want_logits, "abort 後の補助");
         }
+    }
+
+    // ---------- P2187: Entry 復元後の cached_prompts 整合 (監査で発見) ----------
+
+    /// P2187 (監査): Entry 復元でスロットの KV 行が置き換わった直後に
+    /// prefill 前でセッションが解放されても、`cached_prompts[slot]` は
+    /// **実際に KV 行が入っているトークン列**でなければならない。
+    ///
+    /// 旧実装は Entry 復元時に `cached_prompts[slot]` を更新しなかったため、
+    /// 「A を prefill」→「別エントリから復元した B」→ (prefill 前に解放)
+    /// の後で A を再実行すると、B/エントリの KV 行を A の接頭辞として
+    /// live 再利用し、出力がフレッシュ実行と食い違った (slot 再利用時の
+    /// 残留状態)。修正は復元成功時に `cached_prompts[slot]` を復元した
+    /// 接頭辞へ揃えること。
+    #[test]
+    fn entry_restore_then_cancel_keeps_cached_prompt_consistent() {
+        use crate::testutil::kv_sensitive_engine;
+        // s163 (K4): prof のカウンタ窓と排他
+        let _g = crate::prof::counters_guard();
+
+        /// 生プロンプトを最後まで流し (出力, prefill 直後の logits) を返す。
+        /// chat template を通さないのでトークン列を直接指定できる。
+        fn run(e: &mut Engine, prompt: &str) -> (ChatOutput, Vec<f32>) {
+            let mut s = e.begin_completion(prompt, &params(5)).unwrap();
+            e.install_session(&mut s).unwrap();
+            assert!(!e.step_chat(&mut s, &mut |_| {}).unwrap(), "prefill で完了した");
+            let logits = s.logits.clone();
+            while !e.step_chat(&mut s, &mut |_| {}).unwrap() {}
+            e.release_session(&mut s);
+            (s.into_output(), logits)
+        }
+
+        let mut e = kv_sensitive_engine("p2187-entry-cancel", None).unwrap();
+        // 1) エントリ C = [0,1,9] (prefill 直後に退避される)
+        let _ = run(&mut e, "t0 t1 t9");
+        assert_eq!(e.prefix_cache_entries(), 1, "前提: エントリ C が退避されていない");
+        // 2) スロットに P = [0..7] を載せる (C とは 2 トークンだけ一致 → live)
+        let _ = run(&mut e, "t0 t1 t2 t3 t4 t5 t6 t7");
+        assert_eq!(e.last_prefix_hit(), PrefixHit::Live, "前提: live 再利用が選ばれていない");
+        let slot = e
+            .caches
+            .iter()
+            .position(|c| c.len() > 0)
+            .expect("KV 行が書かれたスロットが無い");
+        assert_eq!(e.cached_prompts[slot], vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // 3) B = [0,1,9,10,11] はエントリ C (LCP 3) から復元される
+        let mut b = e.begin_completion("t0 t1 t9 t10 t11", &params(5)).unwrap();
+        e.install_session(&mut b).unwrap();
+        assert_eq!(e.last_prefix_hit(), PrefixHit::Entry, "前提: Entry 復元が選ばれていない");
+        assert_eq!(b.slot, Some(slot), "前提: 同じスロットに載っていない");
+        assert_eq!(e.caches[slot].len(), 3, "復元行数が想定と違う");
+        // 復元で置き換わった KV 行のトークン列と cached_prompts が一致すること
+        assert_eq!(
+            e.cached_prompts[slot],
+            vec![0, 1, 9],
+            "Entry 復元後に cached_prompts が古いプロンプトのまま (残留状態)"
+        );
+
+        // 4) prefill 前に解放 (クライアント切断相当)
+        e.release_session(&mut b);
+        assert_eq!(e.slot_busy_count(), 0, "解放後もスロットが busy");
+        assert_eq!(e.slot_reserved_total(), 0, "解放後も予約が残っている");
+
+        // 5) P を再実行: フレッシュなエンジンと出力・logits がビット一致すること
+        let (got, got_logits) = run(&mut e, "t0 t1 t2 t3 t4 t5 t6 t7");
+        let mut fresh = kv_sensitive_engine("p2187-entry-cancel-ref", None).unwrap();
+        let (want, want_logits) = run(&mut fresh, "t0 t1 t2 t3 t4 t5 t6 t7");
+        assert_eq!(
+            got, want,
+            "Entry 復元 → 解放 → 同一 prompt の再実行がフレッシュ実行と不一致"
+        );
+        assert_logits_bit_eq(&got_logits, &want_logits, "Entry 復元 → 解放 → 再 prefill");
     }
 
     // ---------- P58-4: 失敗したリクエストの後始末 (予約の解放 + KV 破棄) ----------
