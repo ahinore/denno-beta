@@ -349,6 +349,11 @@ impl Quant8Linear {
     /// ので、何行ずつ書いても `quantize` の結果と**バイト一致**する。
     pub fn quantize_rows_into(&mut self, r0: usize, w: &[f32]) {
         assert_eq!(self.k * self.n, self.w.len(), "q8 quantize_rows: 次元不整合");
+        // k=0 は「要素なし」の正当な形。剰余 (w.len() % k) の前に抜ける
+        // (0 除算で panic させない)。上の次元検査で w は空であることが確定する。
+        if self.k == 0 {
+            return;
+        }
         assert_eq!(w.len() % self.k, 0, "q8 quantize_rows: w が k の倍数でない");
         let rows = w.len() / self.k;
         assert!(r0 + rows <= self.n, "q8 quantize_rows: 行範囲が n を超過");
@@ -450,6 +455,12 @@ impl Q4Linear {
             self.n * Self::row_bytes(self.k),
             "q4 quantize_rows: 次元不整合"
         );
+        // k=0 は「要素なし」の正当な形。剰余 (w.len() % k) の前に抜ける
+        // (0 除算で panic させない)。blocks は上の検査で空が確定している。
+        if self.k == 0 {
+            assert!(w.is_empty(), "q4 quantize_rows: k=0 なのに w が空でない");
+            return;
+        }
         assert_eq!(w.len() % self.k, 0, "q4 quantize_rows: w が k の倍数でない");
         let rows = w.len() / self.k;
         assert!(r0 + rows <= self.n, "q4 quantize_rows: 行範囲が n を超過");
