@@ -1908,13 +1908,14 @@ async fn header_hygiene(req: axum::extract::Request, next: axum::middleware::Nex
 /// task 931: 推論エンドポイントのレート制限層。
 ///
 /// 無効時 (既定) は何もせず素通しする。有効時も /health / /ready / /metrics と
-/// 推論以外のパス、OPTIONS (プリフライト) は消費しない。
+/// 推論以外のパスは消費しない。消費するのは POST だけ (推論ルートは全て POST。
+/// OPTIONS のプリフライトや HEAD / GET の 405 でバケットを枯らせない)。
 async fn rate_limit_middleware(
     limiter: Arc<ratelimit::RateLimiter>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if limiter.is_enabled() && req.method() != axum::http::Method::OPTIONS {
+    if limiter.is_enabled() && req.method() == axum::http::Method::POST {
         if let ratelimit::Decision::Deny { retry_after_secs } = limiter.check(req.uri().path()) {
             // task 1011: `/metrics` の拒否カウンタ (Relaxed の原子加算 1 回)。
             metrics::record_rate_limit_rejection();
