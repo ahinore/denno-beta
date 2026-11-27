@@ -248,6 +248,11 @@ pub fn redact_path_and_query(path: &str) -> String {
 /// [`redact_path_and_query`] で伏せる (ヘッダ値は決して載せない)。
 /// 経過時間は `latency_ms` (task 1101 の新名) と `duration_ms`
 /// (既存の収集系との互換のため同値で残す) の両方に入れる。
+///
+/// task 1696: どちらのフィールドも常に有限の f64 にする。`serde_json` は
+/// NaN / ±inf を `null` に落とすため、そのまま渡すと収集側で「latency が
+/// 無い行」になり突き合わせが壊れる。有限値は 1 bit も変えない
+/// (非有限と負値だけを 0.0 に丸める)。
 pub fn access_log_line(
     method: &str,
     path: &str,
@@ -260,6 +265,11 @@ pub fn access_log_line(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let path = redact_path_and_query(path);
+    let duration_ms = if duration_ms.is_finite() && duration_ms >= 0.0 {
+        duration_ms
+    } else {
+        0.0
+    };
     serde_json::json!({
         "ts_ms": ts_ms,
         "method": method,
