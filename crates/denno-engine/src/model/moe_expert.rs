@@ -879,6 +879,32 @@ const PAR_MIN_CHUNK_ROWS: usize = 64;
 /// 1 スレッドあたり最小行数。320 行 / 16 スレッド = 20 行を許す。
 pub(crate) const PAR_MIN_CHUNK_ROWS_TIGHT: usize = 16;
 
+/// この監査 (task 1642) が使うキャッシュライン幅。x86_64 は 64 B。
+/// 値の計算には使わない (粒度の監査だけ)。
+/// `par` feature 無しのビルドでは行分割そのものが無いので未使用になる。
+#[cfg_attr(not(feature = "par"), allow(dead_code))]
+pub(crate) const CACHE_LINE_BYTES: usize = 64;
+
+/// 1 チャンク (1 スレッド) が担当する行数を決める純粋関数。
+///
+/// `n_out.div_ceil(threads)` を下限 `min_chunk` で持ち上げ、`n_out` で切る。
+/// **値には影響しない** (どの行をどのスレッドが回るかだけ) が、粒度には効く:
+///
+/// - `min_chunk` が大きいとチャンク数 `n_out.div_ceil(rows)` が `threads` を
+///   下回り、遊ぶスレッドが出る (例: 640 行 / 16 スレッド / `min_chunk` 64 は
+///   10 チャンク = 6 スレッド遊び)。
+/// - 1 行 4 バイトなので、`rows * 4` が [`CACHE_LINE_BYTES`] の倍数でないとき
+///   チャンク境界がラインの内側に落ちる。隣り合う 2 スレッドが同じラインの
+///   別々の 4 バイトへ書く形になり、false sharing の条件が成立する
+///   (`rows % 16 != 0`)。境界の行数が 16 の倍数なら成立しない。
+///
+/// task 1642 の `row_chunk_granularity_contract` と
+/// `row_chunk_boundaries_and_cache_lines` がこの 2 点を固定する。
+#[cfg_attr(not(feature = "par"), allow(dead_code))]
+fn row_chunk_rows(n_out: usize, threads: usize, min_chunk: usize) -> usize {
+    n_out.div_ceil(threads.max(1)).max(min_chunk).min(n_out)
+}
+
 /// `n_out` 行を rayon で分けて `f(chunk_blocks, chunk_out)` を回す。
 ///
 /// **行は互いに独立**なので、どの行をどのスレッドが担当しても各要素の計算順序は
@@ -931,7 +957,7 @@ fn for_each_row_chunk<F>(
     let rows = if chunk_override > 0 {
         n_out.div_ceil(chunk_override)
     } else {
-        n_out.div_ceil(threads).max(min_chunk).min(n_out)
+        row_chunk_rows(n_out, threads, min_chunk)
     };
     let bytes = rows * rb;
     if lbl != 0 {
@@ -9989,6 +10015,334 @@ mod tests {
                     par[r].to_bits(),
                     seq[r].to_bits(),
                     "{ty:?}: 行 {r} がビット一致しない"
+                );
+            }
+        }
+    }
+
+    /// task 1642: 行チャンクの粒度の契約 (純粋関数 [`row_chunk_rows`])。
+    ///
+    /// 期待値は「`n_out.div_ceil(threads)` を下限 `min_chunk` で持ち上げ、
+    /// `n_out` で切る」の手計算。**値には影響しない**が、チャンク数が
+    /// スレッド数を下回ると遊ぶスレッドが出る (640 行 / 16 スレッド /
+    /// 下限 64 は 10 チャンク = 6 本遊び) ことをここで固定する。
+    #[test]
+    fn row_chunk_granularity_contract() {
+        // (n_out, threads, min_chunk) -> (rows, chunks)
+        let cases = [
+            (640usize, 8usize, PAR_MIN_CHUNK_ROWS, 80usize, 8usize),
+            // 実形状 + 16 スレッド: 640/16 = 40 だが下限 64 が勝ち 10 チャンク。
+            (640, 16, PAR_MIN_CHUNK_ROWS, 64, 10),
+            // 下限を 32 / 16 に下げれば 16 本すべて埋まる。
+            (640, 16, 32, 40, 16),
+            (640, 16, PAR_MIN_CHUNK_ROWS_TIGHT, 40, 16),
+            // hc down の実形 (320 行 / 16 スレッド = 20 行)。
+            (320, 16, PAR_MIN_CHUNK_ROWS_TIGHT, 20, 16),
+            (320, 8, PAR_MIN_CHUNK_ROWS, 64, 5),
+            (512, 8, PAR_MIN_CHUNK_ROWS, 64, 8),
+            (1024, 8, PAR_MIN_CHUNK_ROWS, 128, 8),
+            // 小さい形 (行並列の門番 512 未満) は下限がそのまま効く。
+            (96, 8, PAR_MIN_CHUNK_ROWS, 64, 2),
+            (96, 8, PAR_MIN_CHUNK_ROWS_TIGHT, 16, 6),
+            (100, 16, PAR_MIN_CHUNK_ROWS_TIGHT, 16, 7),
+            // 端数: `n_out` で切るので rows が n_out を超えない。
+            (4, 8, PAR_MIN_CHUNK_ROWS, 4, 1),
+            (1, 8, PAR_MIN_CHUNK_ROWS, 1, 1),
+        ];
+        for (n_out, threads, min_chunk, want_rows, want_chunks) in cases {
+            let rows = row_chunk_rows(n_out, threads, min_chunk);
+            assert_eq!(
+                rows, want_rows,
+                "n_out={n_out} threads={threads} min_chunk={min_chunk}: rows"
+            );
+            assert_eq!(
+                n_out.div_ceil(rows),
+                want_chunks,
+                "n_out={n_out} threads={threads} min_chunk={min_chunk}: チャンク数"
+            );
+        }
+        // 0 スレッドは 1 に丸める (rayon の current_num_threads は 1 以上だが防御)。
+        assert_eq!(row_chunk_rows(640, 0, 1), 640);
+    }
+
+    /// task 1642: 出力行の false sharing 監査。
+    ///
+    /// `out.par_chunks_mut(rows)` は 1 行 4 バイトなので、チャンク境界の
+    /// バイトオフセットは `k * rows * 4`。これが [`CACHE_LINE_BYTES`] の倍数で
+    /// ないとき、隣り合う 2 チャンク (= 2 スレッド) が同じラインの別の 4 バイトへ
+    /// 書く形になり false sharing の条件が成立する。
+    ///
+    /// ここで固定する事実:
+    /// - `rows % 16 == 0` (rows*4 が 64 の倍数) なら境界はライン頭に揃う。
+    /// - 実形状 640 行 / 16 スレッド / 下限 64 の 64 行、8 スレッドの 80 行は揃う。
+    /// - hc down の tight 経路 (320 行 / 16 スレッド = 20 行 = 80 B 刻み) は
+    ///   16 チャンク中 12 境界がライン内に落ちる。
+    /// - 640 行 / 16 スレッド / 下限 32 の 40 行 (160 B 刻み) は 16 中 8 境界。
+    /// 値のビット一致とは独立 (書き込みは各チャンクの自分の行だけ)。
+    #[test]
+    fn row_chunk_boundaries_and_cache_lines() {
+        fn misaligned_boundaries(rows: usize, n_out: usize) -> usize {
+            let chunks = n_out.div_ceil(rows);
+            (1..chunks)
+                .filter(|k| (k * rows * 4) % CACHE_LINE_BYTES != 0)
+                .count()
+        }
+
+        // 16 の倍数の行数はライン境界に揃う。
+        for rows in [16usize, 32, 64, 80, 128] {
+            assert_eq!(rows * 4 % CACHE_LINE_BYTES, 0, "rows={rows} の前提");
+            assert_eq!(
+                misaligned_boundaries(rows, 640),
+                0,
+                "rows={rows}: 境界がライン内に落ちた"
+            );
+        }
+        // 既定の門番で選ばれる実形状の行数は揃う側。
+        let rows = row_chunk_rows(640, 16, PAR_MIN_CHUNK_ROWS);
+        assert_eq!(rows, 64);
+        assert_eq!(misaligned_boundaries(rows, 640), 0);
+        let rows = row_chunk_rows(640, 8, PAR_MIN_CHUNK_ROWS);
+        assert_eq!(rows, 80);
+        assert_eq!(misaligned_boundaries(rows, 640), 0);
+
+        // tight 経路 (hc down) は 20 行 = 80 B 刻み。16 チャンク中 12 境界が
+        // ライン内 (k=4,8,12 だけが 64 B に揃う)。
+        let rows = row_chunk_rows(320, 16, PAR_MIN_CHUNK_ROWS_TIGHT);
+        assert_eq!(rows, 20);
+        assert_eq!(rows * 4 % CACHE_LINE_BYTES, 16);
+        assert_eq!(misaligned_boundaries(rows, 320), 12);
+
+        // 下限 32 にしたときの 40 行 = 160 B 刻みは 16 中 8 境界 (偶数 k だけ揃う)。
+        let rows = row_chunk_rows(640, 16, 32);
+        assert_eq!(rows, 40);
+        assert_eq!(rows * 4 % CACHE_LINE_BYTES, 32);
+        assert_eq!(misaligned_boundaries(rows, 640), 8);
+
+        // 小さい形の端数チャンク (96 行 / 16 行 = 6 チャンク、最後は 96 行ちょうど) も
+        // 境界はライン頭。
+        let rows = row_chunk_rows(96, 8, PAR_MIN_CHUNK_ROWS_TIGHT);
+        assert_eq!(rows, 16);
+        assert_eq!(misaligned_boundaries(rows, 96), 0);
+    }
+
+    /// task 1642: 小さい形と大きい形の両方で、行チャンク幅を振っても
+    /// 同じ入口の逐次実行と**ビット一致**する。
+    ///
+    /// (a) [`expert_gemv_inner`] に `min_rows = 1` を渡して門番を外し、
+    ///     `min_chunk` を 1 / 16 / 64 / 128 と振る (チャンク数も境界のライン
+    ///     アラインメントも変わる)。Q4_K / Q5_K / IQ3_S は融合カーネル、
+    ///     Q5_1 / Q8_0 はこの入口では**スカラー経路** (`dequant_row_into` +
+    ///     [`dot_seq`]) なので、CPU fallback の基準側も同時に通る。
+    /// (b) 本番入口 ([`expert_gemv_any`]) と全行逐次入口
+    ///     ([`expert_gemv_any_seq`]) の一致 (Q5_1 / Q8_0 は専用カーネルへ
+    ///     振られるので、こちらで経路を揃えて比べる)。
+    ///
+    /// 行は独立なので、どの分割でも 1 行の累積順はカーネル内のまま変わらない。
+    /// 既存の `seq_entry_matches_row_parallel_entry_on_large_matrix` は
+    /// 既定粒度の 3 型だけなので、型 (Q5_K / IQ3_S)・粒度・小さい形を足す。
+    #[test]
+    fn row_par_bitwise_across_chunk_widths_small_and_large() {
+        let _g = moe_test_lock();
+        for (ty, n_in) in [
+            (GgmlType::Q4K, 512usize),
+            (GgmlType::Q5K, 512),
+            (GgmlType::Q5_1, 256),
+            (GgmlType::Q8_0, 256),
+            (GgmlType::IQ3S, 256),
+        ] {
+            // 96 行 = 門番 512 未満 (小さい形)、640 行 = 実形状 (大きい形)。
+            for n_out in [96usize, 640] {
+                let blocks = make_expert(ty, n_in, n_out, 0);
+                let x = make_x(n_in);
+                // (a) 同じ入口 (expert_gemv_inner) の par=false を基準にする。
+                let mut want = vec![0.0f32; n_out];
+                expert_gemv_inner(
+                    ty,
+                    &blocks,
+                    n_in,
+                    n_out,
+                    &x,
+                    &mut want,
+                    false,
+                    PAR_MIN_ROWS,
+                    PAR_MIN_CHUNK_ROWS,
+                )
+                .expect("逐次");
+                assert!(
+                    want.iter().any(|v| *v != 0.0),
+                    "{ty:?} n_out={n_out}: 出力が全 0 (比較が無意味)"
+                );
+                for min_chunk in [1usize, PAR_MIN_CHUNK_ROWS_TIGHT, PAR_MIN_CHUNK_ROWS, 128] {
+                    let mut got = vec![0.0f32; n_out];
+                    expert_gemv_inner(
+                        ty,
+                        &blocks,
+                        n_in,
+                        n_out,
+                        &x,
+                        &mut got,
+                        true,
+                        1,
+                        min_chunk,
+                    )
+                    .expect("行並列");
+                    assert_eq!(
+                        got.len(),
+                        want.len(),
+                        "{ty:?} n_out={n_out} min_chunk={min_chunk}"
+                    );
+                    for (r, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            w.to_bits(),
+                            "{ty:?} n_out={n_out} min_chunk={min_chunk} 行 {r}: \
+                             got={g} ({:#010x}) want={w} ({:#010x})",
+                            g.to_bits(),
+                            w.to_bits()
+                        );
+                    }
+                }
+                // (b) 本番入口の par / seq (既定粒度)。
+                let mut want = vec![0.0f32; n_out];
+                expert_gemv_any_seq(ty, &blocks, n_in, n_out, &x, &mut want).expect("全行");
+                let mut got = vec![0.0f32; n_out];
+                expert_gemv_any(ty, &blocks, n_in, n_out, &x, &mut got).expect("行並列");
+                for (r, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "{ty:?} n_out={n_out} 本番入口 行 {r}: got={g} want={w}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// task 1642: 行並列の門番 (`PAR_MIN_ROWS`) が小さい行列で分割せず、
+    /// 大きい行列で分割することをカウンタで確かめる (緑 = 発火の証拠、ではない)。
+    #[test]
+    fn row_par_gate_skips_small_matrix_and_fires_large() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _g = moe_test_lock();
+        let ty = GgmlType::Q8_0;
+        let n_in = 256usize;
+        let x = make_x(n_in);
+
+        // 96 行 < PAR_MIN_ROWS: 分割しない (呼び出しスレッドだけで全行)。
+        let small = make_expert(ty, n_in, 96, 0);
+        let mut o = vec![0.0f32; 96];
+        let before = ROW_PAR_REGIONS.load(Relaxed);
+        expert_gemv_inner(
+            ty,
+            &small,
+            n_in,
+            96,
+            &x,
+            &mut o,
+            true,
+            PAR_MIN_ROWS,
+            PAR_MIN_CHUNK_ROWS,
+        )
+        .unwrap();
+        assert_eq!(
+            ROW_PAR_REGIONS.load(Relaxed),
+            before,
+            "96 行 (< PAR_MIN_ROWS) で行並列 region が立った"
+        );
+
+        // 640 行 >= PAR_MIN_ROWS: 分割する。
+        let large = make_expert(ty, n_in, 640, 0);
+        let mut o2 = vec![0.0f32; 640];
+        expert_gemv_inner(
+            ty,
+            &large,
+            n_in,
+            640,
+            &x,
+            &mut o2,
+            true,
+            PAR_MIN_ROWS,
+            PAR_MIN_CHUNK_ROWS,
+        )
+        .unwrap();
+        assert!(
+            ROW_PAR_REGIONS.load(Relaxed) > before,
+            "640 行で行並列 region が発火していない"
+        );
+    }
+
+    /// task 1642 マイクロベンチ (手動・相対比較用): CPU fallback GEMV の
+    /// 行チャンク幅とスレッド数の関係。**絶対値は環境依存なので合否に使わない。**
+    ///
+    /// 形は小さい方 (96x256) と実形状 (640x2560)、型は Q8_0 (スカラー経路) と
+    /// Q4K (AVX2 融合経路)。`min_chunk` を 16 / 32 / 64 / 128 と振り、行並列と
+    /// 逐次 (`par=false`) の ns/行、チャンク数、ライン内に落ちる境界数を出す。
+    /// `cargo test --release -p denno-engine --lib bench_row_par_chunk_granularity -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_row_par_chunk_granularity() {
+        if !fused_ready("bench_row_par_chunk_granularity") {
+            return;
+        }
+        let _g = moe_test_lock();
+        let threads = rayon::current_num_threads();
+        let reps = 20usize;
+        for (ty, n_in, n_out) in [
+            (GgmlType::Q8_0, 256usize, 96usize),
+            (GgmlType::Q4K, 2560, 640),
+        ] {
+            let blocks = make_expert(ty, n_in, n_out, 0);
+            let x = make_x(n_in);
+            let mut out = vec![0.0f32; n_out];
+            let mut seq_ns = f64::MAX;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                expert_gemv_inner(
+                    ty,
+                    &blocks,
+                    n_in,
+                    n_out,
+                    &x,
+                    &mut out,
+                    false,
+                    PAR_MIN_ROWS,
+                    PAR_MIN_CHUNK_ROWS,
+                )
+                .unwrap();
+                seq_ns = seq_ns.min(t.elapsed().as_nanos() as f64);
+            }
+            eprintln!(
+                "[bench1642] {ty:?} {n_out}x{n_in} threads={threads} seq {:.1} ns/行",
+                seq_ns / n_out as f64
+            );
+            for min_chunk in [16usize, 32, 64, 128] {
+                let rows = row_chunk_rows(n_out, threads, min_chunk);
+                let chunks = n_out.div_ceil(rows);
+                let misaligned = (1..chunks)
+                    .filter(|k| (k * rows * 4) % CACHE_LINE_BYTES != 0)
+                    .count();
+                let mut par_ns = f64::MAX;
+                for _ in 0..reps {
+                    let t = std::time::Instant::now();
+                    expert_gemv_inner(
+                        ty,
+                        &blocks,
+                        n_in,
+                        n_out,
+                        &x,
+                        &mut out,
+                        true,
+                        1,
+                        min_chunk,
+                    )
+                    .unwrap();
+                    par_ns = par_ns.min(t.elapsed().as_nanos() as f64);
+                }
+                eprintln!(
+                    "[bench1642] {ty:?} {n_out}x{n_in} min_chunk={min_chunk}: rows={rows} chunks={chunks} \
+                     line_misaligned_boundaries={misaligned} par {:.1} ns/行 ({:.2}x vs seq)",
+                    par_ns / n_out as f64,
+                    seq_ns / par_ns
                 );
             }
         }
