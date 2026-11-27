@@ -918,8 +918,11 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     // ここが 0 のままなら鎖は従来経路で、測った数字は ZC の効果ではない。
     {
         let (zx, zo) = denno_engine::gpu_report::mix_zc_hits();
-        if zx != 0 || zo != 0 {
-            eprintln!("[mix-zc] no_h2d={zx} no_d2h={zo} ({tag})");
+        // task 1617: 門番が損な形を落とした回数 (ホストの pinned を GPU の
+        // 入力にしない)。0 でなければ指定が危険な形に当たっていた。
+        let zg = denno_engine::gpu_report::mix_zc_guard_hits();
+        if zx != 0 || zo != 0 || zg != 0 {
+            eprintln!("[mix-zc] no_h2d={zx} no_d2h={zo} guard={zg} ({tag})");
             denno_engine::gpu_report::mix_zc_reset();
         }
     }

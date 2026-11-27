@@ -48,6 +48,16 @@ pub fn mix_zc_hits() -> (u64, u64) {
     (0, 0)
 }
 
+/// task 1617: ゼロコピーの門番が損な形 (ホストの pinned を GPU の入力に
+/// する経路) を落とした回数。0 でなければ `DENNO_MIX_ZC` の指定が
+/// 危険な形に当たっていた (t1377a: gate/gdn 344 -> 9119 ms)。
+pub fn mix_zc_guard_hits() -> u64 {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::mix_zc_guard_hits();
+    #[cfg(not(feature = "cuda"))]
+    0
+}
+
 /// task 392: GDN の ba matvec を qkv GEMV と重ねた層数の行
 /// (`DENNO_GDN_BA_PAR=1` のときだけ 1 行 = 分岐が発火した証拠)。
 pub fn gdn_ba_par_line() -> Option<String> {
