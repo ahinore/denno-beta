@@ -41,10 +41,9 @@ Routes that are **not** implemented by `denno serve` and answer `501` through
 the fallback are listed in section 6.
 
 `denno serve-flash` (the hand-written server in
-`crates/denno-cli/src/serve_flash.rs`) is a different, smaller route set:
-`/health`, `/ready`, `/metrics`, `POST /v1/messages`, `GET /v1/models`, and the
-`/v1/steer/*` extensions. Everything else in this document is about
-`denno serve`.
+`crates/denno-cli/src/serve_flash.rs`) is a different, smaller surface. Its
+route set is listed in section 4.8; everything else in this document is about
+`denno serve` unless stated otherwise.
 
 ## 2. Authentication
 
@@ -87,9 +86,15 @@ every protocol, including streaming and error responses:
 | `x-request-id` | echoed if the client sent a sane ASCII value, otherwise generated; always present |
 | `x-denno-ttft-ms` | completed non-streaming JSON responses only |
 | `x-denno-decode-tps` | completed non-streaming JSON responses only |
-| `cache-control` | `no-store` on SSE, every inference path, and `/metrics` |
+| `cache-control` | `no-store` on SSE, every inference path, `/metrics`, and the cache admin routes (`GET /v1/cache/stats`, `DELETE /v1/cache`) |
 | `x-accel-buffering` | `no` on SSE |
 | `retry-after` | set on `429` and on overloaded `503` responses |
+
+The cache admin routes (`GET /v1/cache/stats`, `DELETE /v1/cache`) are not
+inference paths, but their responses reflect per-process state and a
+side-effecting flush, so the header layer marks them `cache-control: no-store`
+as well. All other admin/status routes (`/v1/models`, `/api/tags`, `/api/ps`,
+and so on) do not get `no-store`.
 
 Content type behaviour:
 
@@ -347,6 +352,83 @@ is `404`. It returns `license`, `modelfile`, `parameters` (empty string),
 `size_vram: 0`, and an `expires_at` about 100 years in the future (denno never
 unloads the model).
 
+### 4.8 denno serve-flash surface
+
+`serve-flash` is a hand-written HTTP/1.1 server (`crates/denno-cli/src/serve_flash.rs`),
+not the axum router from section 1. It has no authentication layer, and it does
+not share the header-hygiene middleware of `denno serve`.
+
+Route set (all implemented by `serve_flash.rs`):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/health`, `/healthz` | `{"ok":true,"model":"<served name>"}` |
+| GET | `/ready` | `status` is `ready` or `draining`; `503` while draining |
+| GET | `/metrics` | Prometheus text; removed (`404`) when `DENNO_METRICS` is off |
+| GET | `/v1/models` | single-model list (shape below) |
+| POST | `/v1/messages` | Anthropic Messages subset (SSE when `stream: true`) |
+| POST | `/v1/abort` | `{"aborted":bool,"generating":bool}`; accepted while generating |
+| GET | `/v1/limits` | `max_tokens_default`, `max_tokens_limit`, `max_context_tokens` |
+| GET | `/v1/model/shape` | engine shape used by the viewer |
+| GET/POST/DELETE | `/v1/intervene` | read / apply / clear interventions |
+| GET | `/v1/model/choices` | model list from `DENNO_MODEL_CHOICES`; `switchable:false` with an empty list when unset |
+| POST | `/v1/model/select` | `200` when already selected, `202` when a restart is scheduled, `400` when switching is not configured |
+| GET | `/v1/cache/stats` | prefix-cache counters (`slots_used`, `slots_capacity`, `hits`, `misses`, `hit_rate`, `total_reused_tokens`) |
+| GET | `/v1/cache` | current context slots and token counts |
+| DELETE | `/v1/cache` | drop all cached contexts |
+| GET | `/v1/experts/stats` | expert residency by tier |
+| GET | `/v1/steer` | steering status |
+| POST | `/v1/steer/record`, `/v1/steer/record/stop` | residual recording |
+| DELETE | `/v1/steer/snapshots/{name}` | delete a snapshot |
+| POST/DELETE | `/v1/steer/apply` | apply / clear a snapshot |
+| POST | `/v1/steer/analyze` | abliteration analysis |
+| GET | `/v1/steer/export` | snapshot export |
+| POST | `/v1/steer/import` | snapshot import |
+| POST | `/v1/steer/recipe/export`, `/v1/steer/recipe/import` | recipe export / import |
+| GET | `/v1/telemetry/ws` | WebSocket telemetry stream (same frames as `denno serve`) |
+
+Anything else, including a known path with the wrong method, answers `404`
+with `{"type":"error","error":{"type":"not_found_error","message":"<path>"}}`.
+There is no `405` and no OpenAI or Ollama protocol.
+
+`GET /v1/models` returns `{"object":"list","data":[{...}]}` where the single
+element has `id`, `object`, `type`, `display_name`, `created_at` (RFC 3339
+string), `context_length`, `capabilities` (`anthropic`, `openai`, `tools`,
+`streaming`, `telemetry`), and `owned_by: "denno"` unless
+`DENNO_MODELS_OWNED_BY` disables it. It does not expose `aliases` or `slots`.
+
+`POST /v1/messages` differences from section 4.1:
+
+- `model` is accepted but ignored (one model per process). There is no
+  `404 not_found_error` for a mismatched model name.
+- `max_tokens` defaults to and is clamped at `DENNO_FLASH_MAX_TOKENS`
+  (`--max-tokens`); there is no separate `4096` clamp.
+- Thinking is controlled by the boolean `enable_thinking` (default `false`),
+  not by an Anthropic `thinking` object. `tools` are rendered into the prompt.
+- The SSE sequence is `message_start`, `content_block_start`,
+  `content_block_delta`*, `content_block_stop`, `message_delta`,
+  `message_stop`. There is no `ping` keep-alive, and `usage` contains only
+  `input_tokens` / `output_tokens` (no cache counters). A generation failure
+  mid-stream is sent as an `event: error` frame.
+
+Response headers and limits:
+
+- JSON responses are `application/json` with no charset; SSE is
+  `text/event-stream` and carries `Cache-Control: no-cache` and
+  `X-Accel-Buffering: no`. This server does not add `x-content-type-options`,
+  `x-request-id`, or `cache-control: no-store` (including on `/v1/cache*`).
+- Every response carries `Access-Control-Allow-Origin: *` and
+  `Connection: close`.
+- Request parsing limits come from `DENNO_FLASH_MAX_LINE` (default 8192 bytes),
+  `DENNO_FLASH_MAX_HEADERS` (default 100), and `DENNO_FLASH_MAX_BODY` (default
+  64 MiB). A line or header-count overflow is `431`, a body overflow is `413`,
+  chunked transfer encoding is `400`, a missing `Host` on HTTP/1.1 is `400`,
+  and a read timeout is `408`.
+- Error bodies use the Anthropic-style envelope on every path:
+  `{"type":"error","error":{"type":"<kind>","message":"..."}}`, where `<kind>`
+  is `invalid_request_error` for `4xx`, `not_found_error` for unknown paths,
+  `overloaded_error` for a draining `503`, and `api_error` for `5xx`.
+
 ## 5. Feature matrix
 
 | Feature | Anthropic `/v1/messages` | OpenAI `/v1/chat/completions` | OpenAI `/v1/completions` | Ollama `/api/chat` | Ollama `/api/generate` |
@@ -425,6 +507,12 @@ Three quirks are worth calling out because they surprise proxy authors:
    completions**, because each protocol's convention for "capacity, retry
    later" differs. All three set `Retry-After`.
 
+`serve-flash` does not use this table. It answers every path with the
+Anthropic-shaped envelope (`{"type":"error","error":{"type":...,"message":...}}`):
+`invalid_request_error` for handler and parse `4xx` (including `400`, `408`,
+`413`, `431`), `not_found_error` for an unknown path or wrong method, and
+`api_error` for `5xx`. There is no `401` (no auth) and no `405`.
+
 Rate limiting, when enabled via `DENNO_RATE_LIMIT_RPM` / `DENNO_RATE_LIMIT_BURST`,
 applies only to the six inference paths (`/v1/messages`,
 `/v1/messages/count_tokens`, `/v1/chat/completions`, `/v1/completions`,
@@ -452,7 +540,8 @@ Watch for:
 
 Point the Anthropic SDK at `http://127.0.0.1:8080` without a `/v1` suffix
 change (the SDK appends `/v1/messages`). Set `x-api-key` (or
-`Authorization: Bearer`). `anthropic-version` is accepted but not validated.
+`Authorization: Bearer <key>`). `anthropic-version` is accepted but not
+validated.
 
 Watch for:
 
@@ -504,3 +593,7 @@ Watch for:
 | Ollama metadata handlers | `crates/denno-server/src/ollama.rs` (`tags`, `show`, `ps`) |
 | Rate-limit paths and error type/code | `crates/denno-server/src/ratelimit.rs` |
 | `/metrics` content type | `crates/denno-server/src/lib.rs` (`metrics_endpoint`) |
+| Cache admin paths and `no-store` | `crates/denno-server/src/lib.rs` (`CACHE_STATS_PATH`, `CACHE_FLUSH_PATH`, `is_cache_admin_path`, `header_hygiene`) |
+| serve-flash routes and static responses | `crates/denno-cli/src/serve_flash.rs` (`handle`, `get_static`, `ready_response`) |
+| serve-flash request limits and status codes | `crates/denno-cli/src/serve_flash.rs` (`ReqLimits`, `read_req_limited`, `ReqErr`, `send_req_err`) |
+| serve-flash SSE sequence | `crates/denno-cli/src/serve_flash.rs` (`sse_event` call sites in the `/v1/messages` handler) |
