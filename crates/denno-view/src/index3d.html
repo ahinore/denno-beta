@@ -2000,7 +2000,7 @@ async function startReplay() {
 
 // ===== ビューワ内チャット ==================================================
 // 既定は同一オリジンの /chat (denno-view が上流 8098 の /v1/messages へ中継し、SSE を素通しする)。
-// ?api=http://host:8098 を渡すと直接つなぐ。
+// ?api=<origin> を渡すと直接つなぐ (例: 同じホストの別ポート)。
 const CHAT_API = Q.get('api') || '';
 const CHAT_URL = CHAT_API ? CHAT_API + '/v1/messages' : '/chat';
 // 生成上限はサーバー (/v1/limits) から読む。取れないときの既定は 4096。
