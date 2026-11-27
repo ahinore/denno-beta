@@ -6857,11 +6857,13 @@ pub(crate) struct TcGemm {
 }
 
 
-/// テンソルコア GEMM のどちらを使うか (br169 / task 176 の v2 / task 181 の小さい N 用)。
+/// テンソルコア GEMM のどちらを使うか (br169 / task 176 の v2 / task 181 の小さい N 用 /
+/// task 1612 の int8 試作)。
 pub(crate) enum TcSel {
     V1(&'static TcGemm),
     V2(&'static Tc2Gemm),
     Sn(&'static SnGemm),
+    V3(&'static Tc3Gemm),
 }
 
 
@@ -6963,6 +6965,13 @@ pub(crate) fn pf_gemm_fast_ok(
     n_out: usize,
     min_m: usize,
 ) -> bool {
+    // task 1612: int8 mma の試作 (既定 off)。
+    if mma_i8_on()
+        && pf_tc3_eligible(ty, nt, n_in, n_out, min_m)
+        && tc3_gemm_kernels().is_some()
+    {
+        return true;
+    }
     if pf_tc2_gemm_on()
         && pf_tc2_eligible(ty, nt, n_in, n_out, min_m)
         && tc2_gemm_kernels().is_some()
@@ -7017,6 +7026,99 @@ pub(crate) fn tc2_func(fns: &Tc2Gemm, ty: crate::kquant::GgmlType) -> Option<CUf
         T::Q4K => Some(fns.q4k),
         T::Q5K => Some(fns.q5k),
         _ => None,
+    }
+}
+
+
+// ===========================================================================
+// task 1612: prefill の Q8_0 射影を **int8** の tensor core で回す試作
+// ===========================================================================
+//
+// OPT-F。tc2 (`kernels_gemm_tc2.cu`) は bf16 の `wmma` 16x16x16 で 2 段の
+// **レジスタ** プリフェッチを回している。ここでは
+//   1. `cp.async.cg.shared.global` (16 B) の 2 段パイプライン (重みタイルを
+//      非同期で smem へ入れる。global の待ちを mma と重ねる)
+//   2. `mma.sync.aligned.m16n8k32` (s8 x s8 -> s32) の直接 PTX
+// で回す。int8 の mma は同じ 1 命令で 4,096 MAC を積むので、TC のスループットは
+// bf16 の 2 倍 (RTX 5090 の INT8 838 TOPS 対 BF16 419 TFLOPS)。
+//
+// 数値: x を 32 要素ブロックごとに int8 へ対称量子化する (丸めは rn、±127 飽和)。
+// 重みは Q8_0 のまま。Q8_0 のスケールが 32 要素ごとに違うので、ブロックを
+// またいで s32 を積むことはできず、ブロックごとに `dW * dX` を掛けて f32 へ
+// 足す (要素あたり cvt + fma の 2 命令。int8 の 4,096 MAC に対して 32 要素
+// ぶんなので、ALU の 75% を使ってちょうど TC が埋まる勘定)。
+// 値は bf16 経路とも CPU の f32 経路とも一致しない (prefill の射影は
+// ビット一致契約の外)。誤差は「x の int8 量子化」ぶんだけ。
+//
+// 既定 **off** (`DENNO_CUDA_MMA_I8=1` で on)。PTX は実行時読み込みで、無ければ
+// tc2 → br169 → 従来カーネルへ fail closed (`[pf-tc3]` の 1 行だけ出す)。
+//
+// PTX: `bash build_ptx.sh gemm_tc3` (arch は gemm_tc2 と同じ compute_90)。
+
+/// 1 ブロックのタイル (`kernels_gemm_tc3.cu` の TC3_BM / TC3_BN / TC3_BK と一致)。
+pub(crate) const TC3_BM: usize = 128;
+
+pub(crate) const TC3_BN: usize = 64;
+
+/// k ステップ = Q8_0 ブロック 8 個 (256 要素)。16 B 整列のコピーが成立する
+/// 最小の粒度 (`n_in % 256 == 0` が前提)。
+pub(crate) const TC3_BK: usize = 256;
+
+/// smem の重み行ストライド (バイト。34 x 8 = 272)。
+pub(crate) const TC3_LD: usize = 272;
+
+/// smem 上の Q8_0 ブロック数 (1 k ステップぶん)。
+pub(crate) const TC3_BLOCKS: usize = 8;
+
+/// 静的共有メモリの合計 (`TC3_SMEM_BYTES` = sW 2 x 64 x 272 + sWd 2 x 8 x 64 x 2)。
+pub(crate) const TC3_SMEM_BYTES: usize = 36_864;
+
+/// 1 起動でまとめるトークン数の上限 (tc2 と同じ)。
+pub(crate) const TC3_MAX_TOKENS: usize = 2048;
+
+
+/// smem の見積りがカーネル側の `TC3_SMEM_BYTES` と一致することのコンパイル時検査。
+const _: [(); TC3_SMEM_BYTES] =
+    [(); 2 * TC3_BN * TC3_LD + 2 * TC3_BLOCKS * TC3_BN * 2];
+
+
+#[cfg(test)]
+pub(crate) static PF_TC3_GEMM_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+#[cfg(test)]
+pub(crate) fn set_pf_tc3_gemm_for_test(v: Option<bool>) {
+    PF_TC3_GEMM_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+/// int8 mma のカーネル (PTX は実行時読み込み)。
+pub(crate) struct Tc3Gemm {
+    /// モジュールは生かしておく必要がある (関数ハンドルの持ち主)。
+    #[allow(dead_code)]
+    module: CUmodule,
+    i8_w: CUfunction,
+}
+
+
+pub(crate) static TC3_GEMM: OnceLock<Option<Tc3Gemm>> = OnceLock::new();
+
+
+/// PTX の置き場所。`DENNO_CUDA_MMA_I8_PTX` があればそれ、無ければクレートの
+/// `kernels/kernels_gemm_tc3.ptx`。
+pub(crate) fn tc3_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_CUDA_MMA_I8_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gemm_tc3.ptx"),
     }
 }
 

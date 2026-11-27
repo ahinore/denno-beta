@@ -1757,6 +1757,7 @@ pub(crate) fn gemm_try(
     let tile = gemm_try_tile_for(
         pf_tc_gemm_on(),
         pf_tc2_gemm_on(),
+        mma_i8_on(),
         ty,
         nt,
         k,
@@ -1888,6 +1889,7 @@ pub(crate) fn pf_tc_gemm_eligible(nt: usize, n_in: usize, n_out: usize, min_m: u
 fn gemm_try_tile_for(
     tc_on: bool,
     tc2_on: bool,
+    i8_on: bool,
     ty: crate::kquant::GgmlType,
     nt: usize,
     k: usize,
@@ -1899,10 +1901,12 @@ fn gemm_try_tile_for(
         && pf_tc_gemm_eligible(nt, k, n, min_m);
     // task 176: v2 カーネルも 2,048 トークンまで 1 起動で畳める (Q4_K / Q5_K も含む)。
     let tc2 = tc2_on && pf_tc2_eligible(ty, nt, k, n, min_m);
+    // task 1612: int8 mma の試作 (既定 off。Q8_0 専用)。
+    let i8 = i8_on && pf_tc3_eligible(ty, nt, k, n, min_m);
     // task 181: N が小さい形 (shared 640 / out 2560) も BN=64 のカーネルで
     // 2,048 トークンまで畳める (ゲートは env。既定 off)。
     let sn = pf_tc_smalln_on() && pf_tc_smalln_eligible(ty, nt, k, n, min_m);
-    if tc || tc2 || sn {
+    if tc || tc2 || i8 || sn {
         TC_MAX_TOKENS
     } else {
         128
@@ -2204,6 +2208,162 @@ pub(crate) fn tc2_gemm_launch(
         ];
         unsafe {
             ctx.launch_async(f, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;
+        }
+        t0 += m;
+    }
+    Ok(())
+}
+
+
+/// `DENNO_CUDA_MMA_I8` の値の解釈 (純関数)。`1`・`on`・`true`・`yes` だけが on。
+///
+/// **既定 off** (task 1612 の試作)。x を int8 へ量子化するので値が bf16 経路
+/// (tc2) から変わる。A/B と切り戻しのために既定では撃たない。
+pub(crate) fn mma_i8_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => false,
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+    }
+}
+
+
+/// int8 mma のカーネルを使うか (**既定 off**。`DENNO_CUDA_MMA_I8=1` で on)。
+pub(crate) fn mma_i8_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_TC3_GEMM_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| mma_i8_from_value(std::env::var("DENNO_CUDA_MMA_I8").ok().as_deref()))
+}
+
+
+/// この形を int8 mma のカーネルで回せるか (純関数。カーネルの前提と同じ)。
+///
+/// Q8_0 専用・`n_in % 256 == 0` (k ステップ = Q8_0 ブロック 8 個で、16 B 整列の
+/// ベクトルコピーが成立する粒度)・`n_out % 64 == 0`。tc2 と違って N の下限は
+/// 無い (BN=64 なので shared expert の 640 も 10 ブロックで埋まる)。
+pub(crate) fn pf_tc3_eligible(
+    ty: crate::kquant::GgmlType,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    min_m: usize,
+) -> bool {
+    matches!(ty, crate::kquant::GgmlType::Q8_0)
+        && n_in > 0
+        && n_in % TC3_BK == 0
+        && nt >= min_m.max(1)
+        && n_out > 0
+        && n_out % TC3_BN == 0
+}
+
+
+/// 立つブロック数 (純関数。診断・テスト用)。
+#[cfg(test)]
+pub(crate) fn pf_tc3_blocks(nt: usize, n_out: usize) -> usize {
+    if n_out % TC3_BN != 0 {
+        return 0;
+    }
+    (n_out / TC3_BN) * nt.div_ceil(TC3_BM)
+}
+
+
+/// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける
+/// (= 二度と試さない)。**current context を張った後に呼ぶこと**。
+pub(crate) fn tc3_gemm_kernels() -> Option<&'static Tc3Gemm> {
+    if TC3_GEMM.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    TC3_GEMM
+        .get_or_init(|| {
+            let path = tc3_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[pf-tc3] PTX が読めない ({}) : {e} → 従来の GEMM へ",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            image.push(0); // cuModuleLoadData は NUL 終端の PTX を期待する
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-tc3] cuModuleLoadData 失敗 → 従来の GEMM へ");
+                    return None;
+                }
+                // 変数名は kernel_invariants の起動サイト表 (`module_get_function` と
+                // `fns.X` の対応) が読む。
+                let mut i8_w: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(
+                    &mut i8_w,
+                    module,
+                    b"dno_gemm_tc3_i8_w\0".as_ptr() as *const c_char,
+                ) != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-tc3] PTX に dno_gemm_tc3_i8_w が無い → 従来の GEMM へ");
+                    return None;
+                }
+                Some(Tc3Gemm { module, i8_w })
+            }
+        })
+        .as_ref()
+}
+
+
+/// int8 mma のカーネルを `TC3_MAX_TOKENS` 行ずつ起動する (w / x / out はデバイス)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tc3_gemm_launch(
+    ctx: &CudaCtx,
+    fns: &Tc3Gemm,
+    wptr: CUdeviceptr,
+    xptr: CUdeviceptr,
+    optr: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+) -> Result<()> {
+    if nt == 0 {
+        return Ok(());
+    }
+    let grid_x = (n_out / TC3_BN) as u32;
+    let mut t0 = 0usize;
+    while t0 < nt {
+        let m = (nt - t0).min(TC3_MAX_TOKENS);
+        let grid_y = m.div_ceil(TC3_BM) as u32;
+        let (mut pw, mut px, mut po) = (
+            wptr,
+            xptr + (t0 * n_in * 4) as CUdeviceptr,
+            optr + (t0 * n_out * 4) as CUdeviceptr,
+        );
+        let (mut m_c, mut ni_c, mut no_c, mut rb_c) = (
+            m as c_int,
+            n_in as c_int,
+            n_out as c_int,
+            row_bytes as c_int,
+        );
+        let mut args = [
+            &mut pw as *mut _ as *mut c_void,
+            &mut px as *mut _ as *mut c_void,
+            &mut po as *mut _ as *mut c_void,
+            &mut m_c as *mut _ as *mut c_void,
+            &mut ni_c as *mut _ as *mut c_void,
+            &mut no_c as *mut _ as *mut c_void,
+            &mut rb_c as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(fns.i8_w, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;
         }
         t0 += m;
     }
@@ -3236,64 +3396,76 @@ mod pf_tc_tests {
             (640, 2560),
         ] {
             assert_eq!(
-                gemm_try_tile_for(true, false, T::Q8_0, 512, k, n, 64),
+                gemm_try_tile_for(true, false, false, T::Q8_0, 512, k, n, 64),
                 TC_MAX_TOKENS
             );
             // 小さい N のゲートも切れば 128 (従来のまとめ幅)。
             set_pf_tc_smalln_for_test(Some(false));
-            let off = gemm_try_tile_for(false, false, T::Q8_0, 512, k, n, 64);
+            let off = gemm_try_tile_for(false, false, false, T::Q8_0, 512, k, n, 64);
             set_pf_tc_smalln_for_test(None);
             assert_eq!(off, 128, "k={k} n={n}: 小さい N のゲートが切れていない");
         }
         // 小さい N 用が既定 on: N < 4096 の形は Q8_0 / Q4_K とも 2,048 まで。
         for (k, n) in [(6144usize, 2560usize), (640, 2560)] {
             assert_eq!(
-                gemm_try_tile_for(false, false, T::Q8_0, 512, k, n, 64),
+                gemm_try_tile_for(false, false, false, T::Q8_0, 512, k, n, 64),
                 TC_MAX_TOKENS,
                 "k={k} n={n}: smallN がまとめ幅を広げていない"
             );
         }
         assert_eq!(
-            gemm_try_tile_for(false, false, T::Q4K, 512, 2560, 640, 64),
+            gemm_try_tile_for(false, false, false, T::Q4K, 512, 2560, 640, 64),
             TC_MAX_TOKENS
         );
         // 19 トークンの next turn は従来の 128 のまま (1 回で収まる)。
         assert_eq!(
-            gemm_try_tile_for(true, false, T::Q8_0, 19, 2560, 16384, 64),
+            gemm_try_tile_for(true, false, false, T::Q8_0, 19, 2560, 16384, 64),
             128
         );
         // Q8_0 以外と、ブロック形が合わない形も従来のまま。
         assert_eq!(
-            gemm_try_tile_for(true, false, T::Q5K, 512, 2560, 16384, 64),
+            gemm_try_tile_for(true, false, false, T::Q5K, 512, 2560, 16384, 64),
             128
         );
         assert_eq!(
-            gemm_try_tile_for(true, false, T::Q8_0, 512, 2559, 16384, 64),
+            gemm_try_tile_for(true, false, false, T::Q8_0, 512, 2559, 16384, 64),
             128
         );
         assert_eq!(
-            gemm_try_tile_for(true, false, T::Q8_0, 512, 2560, 1000, 64),
+            gemm_try_tile_for(true, false, false, T::Q8_0, 512, 2560, 1000, 64),
             128
         );
         // task 176: v2 だけが使える形 (Q5K / Q4K) でも 2,048 までまとめる。
         assert_eq!(
-            gemm_try_tile_for(false, true, T::Q5K, 512, 2560, 10240, 64),
+            gemm_try_tile_for(false, true, false, T::Q5K, 512, 2560, 10240, 64),
             TC_MAX_TOKENS
         );
         assert_eq!(
-            gemm_try_tile_for(false, true, T::Q4K, 512, 2560, 6144, 64),
+            gemm_try_tile_for(false, true, false, T::Q4K, 512, 2560, 6144, 64),
             TC_MAX_TOKENS
         );
         // v2 の条件 (出力行 128 の倍数・ブロック数) を満たさない形は、task 181 の
         // 小さい N 用 (N < 4096) が受けるので 2,048 までまとめる。
         assert_eq!(
-            gemm_try_tile_for(false, true, T::Q8_0, 512, 6144, 2560, 64),
+            gemm_try_tile_for(false, true, false, T::Q8_0, 512, 6144, 2560, 64),
             TC_MAX_TOKENS
         );
         // 64 の倍数でない出力行はどの TC 経路にも入らない (128 のまま)。
         assert_eq!(
-            gemm_try_tile_for(false, true, T::Q8_0, 512, 6144, 2600, 64),
+            gemm_try_tile_for(false, true, false, T::Q8_0, 512, 6144, 2600, 64),
             128
+        );
+        // task 1612: int8 の試作 (既定 off) だけが使える形でも 2,048 までまとめる。
+        assert_eq!(
+            gemm_try_tile_for(false, false, true, T::Q8_0, 512, 2560, 640, 64),
+            TC_MAX_TOKENS,
+            "int8 がまとめ幅を広げていない"
+        );
+        // k が 256 の倍数でない形は int8 の前提外 (従来の 128 のまま)。
+        assert_eq!(
+            gemm_try_tile_for(false, false, true, T::Q8_0, 512, 2400, 10240, 64),
+            128,
+            "k=2400 は 256 の倍数でない"
         );
         assert_eq!(TC_MAX_TOKENS, 2048);
     }
@@ -3395,6 +3567,316 @@ mod pf_tc_tests {
         assert_eq!(pf_tc2_blocks(2048, 10240), 80 * 16);
         // 出力行が 128 の倍数でない形は 0 (適格判定で落ちる)。
         assert_eq!(pf_tc2_blocks(512, 10240 + 64), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // task 1612: int8 mma (`kernels_gemm_tc3.cu`) のゲート・適格性・索引ミラー
+    // ------------------------------------------------------------------
+
+    /// `DENNO_CUDA_MMA_I8` の真理値表 (**既定 off**。明示的な on だけが立つ)。
+    #[test]
+    fn mma_i8_gate_truth_table() {
+        assert!(!mma_i8_from_value(None), "未設定は既定 off (試作)");
+        for v in ["0", "off", "false", "no", "", " OFF ", "2", "on!", "disabled"] {
+            assert!(!mma_i8_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON ", " True "] {
+            assert!(mma_i8_from_value(Some(v)), "{v}");
+        }
+    }
+
+    /// 強制上書きが効くこと (set/戻しを対で行う)。
+    #[test]
+    fn mma_i8_gate_force_switch() {
+        let before = mma_i8_on();
+        set_pf_tc3_gemm_for_test(Some(true));
+        assert!(mma_i8_on());
+        set_pf_tc3_gemm_for_test(Some(false));
+        assert!(!mma_i8_on());
+        set_pf_tc3_gemm_for_test(None);
+        assert_eq!(mma_i8_on(), before);
+    }
+
+    /// 実モデルの形で int8 の適格性が期待どおりになること。
+    ///
+    /// 14k cold prefill の 1 チャンク (nt=512) の射影:
+    ///   ssm qkv 512 x 2560 x 10240 / z 512 x 2560 x 6144 /
+    ///   out 512 x 6144 x 2560 / shared 512 x 2560 x 640 / full qkv 512 x 2560 x 13312。
+    #[test]
+    fn pf_tc3_eligibility_real_shapes() {
+        use crate::kquant::GgmlType as T;
+        for (k, n) in [
+            (2560usize, 10240usize),
+            (2560, 6144),
+            (6144, 2560),
+            (2560, 640),
+            (2560, 13312),
+        ] {
+            assert!(pf_tc3_eligible(T::Q8_0, 512, k, n, 64), "k={k} n={n}");
+            assert!(pf_tc3_eligible(T::Q8_0, 1, k, n, 1), "M=1 k={k} n={n}");
+        }
+        // Q8_0 専用 (int8 の重みが要る)。
+        assert!(!pf_tc3_eligible(T::Q4K, 512, 2560, 10240, 64));
+        assert!(!pf_tc3_eligible(T::Q5K, 512, 2560, 10240, 64));
+        assert!(!pf_tc3_eligible(T::Q5_1, 512, 2560, 10240, 64));
+        // k は 256 の倍数 (16 B 整列のコピー粒度)。
+        assert!(!pf_tc3_eligible(T::Q8_0, 512, 2400, 10240, 64));
+        assert!(pf_tc3_eligible(T::Q8_0, 512, 5120, 10240, 64));
+        // 出力行は 64 の倍数。
+        assert!(!pf_tc3_eligible(T::Q8_0, 512, 2560, 10240 + 32, 64));
+        assert!(pf_tc3_eligible(T::Q8_0, 512, 2560, 64, 64));
+        // M の下限。
+        assert!(!pf_tc3_eligible(T::Q8_0, 512, 2560, 10240, 513));
+        // 2048 トークン (まとめ幅の上限) でも適格。
+        assert!(pf_tc3_eligible(T::Q8_0, 2048, 2560, 10240, 64));
+    }
+
+    /// `pf_tc3_blocks` の数え方 (純関数)。
+    #[test]
+    fn pf_tc3_blocks_count() {
+        assert_eq!(pf_tc3_blocks(512, 10240), 160 * 4);
+        assert_eq!(pf_tc3_blocks(512, 2560), 40 * 4);
+        assert_eq!(pf_tc3_blocks(128, 640), 10);
+        assert_eq!(pf_tc3_blocks(19, 640), 10);
+        assert_eq!(pf_tc3_blocks(2048, 10240), 160 * 16);
+        assert_eq!(pf_tc3_blocks(512, 2600), 0);
+    }
+
+    /// `kernels_gemm_tc3.cu` のフラグメント索引を CPU ミラーで確かめる。
+    ///
+    /// PTX ISA の m16n8k32 (.s8) の表をそのまま写す:
+    ///   A: a0 = (row g, k 4t..4t+3)  a1 = (row g+8, 同)  a2 = (row g, k 16+4t..)  a3 = (row g+8, 同)
+    ///   B: b0 = (k 4t..4t+3, col g)  b1 = (k 16+4t.., col g)
+    ///   D: (row g, col 2t), (g, 2t+1), (g+8, 2t), (g+8, 2t+1)
+    /// GPU 実測の代わりではない。取り違えだけが落ちる。
+    #[test]
+    fn pf_tc3_fragment_index_mirror() {
+        // 1. A フラグメント: 16 トークン x 32 k を 32 レーン x 4 レジスタ x 4 要素が
+        //    ちょうど 1 回覆う。
+        let mut seen = vec![false; 16 * 32];
+        for lane in 0..32usize {
+            let (g, t) = (lane >> 2, lane & 3);
+            let slots = [
+                (g, t * 4),
+                (g + 8, t * 4),
+                (g, 16 + t * 4),
+                (g + 8, 16 + t * 4),
+            ];
+            for (row, k0) in slots {
+                assert!(row < 16 && k0 + 4 <= 32, "A の範囲外 row={row} k0={k0}");
+                for u in 0..4usize {
+                    let idx = row * 32 + k0 + u;
+                    assert!(!seen[idx], "A の二重担当 row={row} k={}", k0 + u);
+                    seen[idx] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&b| b), "A の取りこぼし");
+
+        // 2. B フラグメント: k 32 x 行 8 を 32 レーン x 2 レジスタ x 4 要素が覆う。
+        let mut seen = vec![false; 32 * 8];
+        for lane in 0..32usize {
+            let (g, t) = (lane >> 2, lane & 3);
+            for (k0, n) in [(t * 4, g), (16 + t * 4, g)] {
+                for u in 0..4usize {
+                    let idx = (k0 + u) * 8 + n;
+                    assert!(!seen[idx], "B の二重担当 k={} n={n}", k0 + u);
+                    seen[idx] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&b| b), "B の取りこぼし");
+
+        // 3. D フラグメント: 16 x 8 を 4 要素ずつ。列は 2t, 2t+1 = スケールを読む行。
+        let mut seen = vec![false; 16 * 8];
+        for lane in 0..32usize {
+            let (g, t) = (lane >> 2, lane & 3);
+            for (row, col) in [
+                (g, 2 * t),
+                (g, 2 * t + 1),
+                (g + 8, 2 * t),
+                (g + 8, 2 * t + 1),
+            ] {
+                let idx = row * 8 + col;
+                assert!(!seen[idx], "D の二重担当 row={row} col={col}");
+                seen[idx] = true;
+            }
+        }
+        assert!(seen.iter().all(|&b| b), "D の取りこぼし");
+
+        // 4. warp の担当: 8 warp x 16 トークン = 128、8 出力タイル x 8 行 = 64。
+        let mut toks = vec![false; TC3_BM];
+        for warp in 0..8usize {
+            for i in 0..16usize {
+                let tok = warp * 16 + i;
+                assert!(tok < TC3_BM && !toks[tok], "トークンの二重担当 {tok}");
+                toks[tok] = true;
+            }
+        }
+        assert!(toks.iter().all(|&b| b), "トークンの取りこぼし");
+        assert_eq!(8 * 8, TC3_BN, "出力タイルの本数が TC3_BN と違う");
+
+        // 5. 重みのコピー: 64 行 x 17 チャンク (272 B) を 256 スレッドが覆う。
+        let mut chunks = vec![false; (TC3_BN) * (TC3_LD / 16)];
+        for tid in 0..256usize {
+            let (r, wc) = (tid >> 2, tid & 3);
+            let mut c = wc;
+            while c < TC3_LD / 16 {
+                let idx = r * (TC3_LD / 16) + c;
+                assert!(!chunks[idx], "重みチャンクの二重コピー r={r} c={c}");
+                chunks[idx] = true;
+                c += 4;
+            }
+        }
+        assert!(chunks.iter().all(|&b| b), "重みチャンクの取りこぼし");
+
+        // 6. smem: 見積りがカーネル側の define と一致し 48 KiB に収まる。
+        let smem = 2 * TC3_BN * TC3_LD + 2 * TC3_BLOCKS * TC3_BN * 2;
+        assert_eq!(smem, TC3_SMEM_BYTES, "共有メモリの合計が .cu と違う");
+        assert_eq!(smem, 36_864);
+        assert!(smem <= 48 * 1024, "静的 smem の上限 (48 KiB) を超える");
+        // 16 B コピーの整列: 行ストライドと k ステップが 16 の倍数。
+        assert_eq!(TC3_LD % 16, 0, "TC3_LD が 16 の倍数でない (cp.async の整列)");
+        assert_eq!(TC3_BK / 32 * 34 % 16, 0, "k ステップのバイト数が 16 の倍数でない");
+        // 4 B 読みの分岐: qs の先頭 (34b + 2) は b が奇数のときだけ 4 の倍数。
+        for b in 0..TC3_BLOCKS {
+            let off = b * 34 + 2;
+            assert_eq!(off % 4 == 0, b % 2 == 1, "ブロック {b} の整列条件が違う");
+        }
+    }
+
+    /// int8 量子化の誤差 (f64 真値との比較)。
+    ///
+    /// x を 32 要素ブロックごとに対称量子化し、重みは Q8_0 (q * d) のまま積む。
+    /// 誤差は x の丸めだけ (重み側は bf16 経路も同じ Q8_0 を読む)。
+    /// 相対誤差の目安: ブロック amax の 1/254 が 1 要素の丸め幅なので、
+    /// 和の相対誤差は rms(x) に対する比で ~1e-3 台に収まる。
+    #[test]
+    fn pf_tc3_i8_quant_error_vs_f64() {
+        // 決定的な xorshift (テストは並列に走るのでスレッド局所で持つ)。
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32) / (1u32 << 24) as f32 - 0.5
+        };
+        const K: usize = 2560;
+        const NN: usize = 16;
+        const MM: usize = 8;
+
+        // 重み (Q8_0 相当): 32 要素ブロックごとに d = amax/127、q = round(w/d)。
+        let mut wq = vec![0i8; NN * K];
+        let mut wd = vec![0f32; NN * K / 32];
+        for n in 0..NN {
+            for b in 0..K / 32 {
+                let mut raw = [0f32; 32];
+                let mut amax = 0f32;
+                for r in raw.iter_mut() {
+                    let v = next() * 6.0;
+                    *r = v;
+                    amax = amax.max(v.abs());
+                }
+                let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                wd[n * (K / 32) + b] = d;
+                for i in 0..32 {
+                    let q = if d > 0.0 { (raw[i] / d).round() } else { 0.0 };
+                    wq[n * K + b * 32 + i] = q.clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+
+        // x (残流に近い形: 平均 0・裾の重い分布) と参照。
+        let mut x = vec![0f32; MM * K];
+        for v in x.iter_mut() {
+            let u = next();
+            *v = u * 4.0 + u * u * u * 12.0;
+        }
+        let mut ref_dot = vec![0f64; MM * NN];
+        for m in 0..MM {
+            for n in 0..NN {
+                let mut acc = 0f64;
+                for k in 0..K {
+                    let b = k / 32;
+                    acc += (wq[n * K + k] as f64) * (wd[n * (K / 32) + b] as f64)
+                        * (x[m * K + k] as f64);
+                }
+                ref_dot[m * NN + n] = acc;
+            }
+        }
+
+        // カーネルと同じ道: x をブロックで量子化し、ブロックごとに dW*dX を掛けて
+        // f32 へ足す (fma)。積和は s32。
+        let mut cand = vec![0f32; MM * NN];
+        for m in 0..MM {
+            for b in 0..K / 32 {
+                let mut amax = 0f32;
+                for i in 0..32 {
+                    amax = amax.max(x[m * K + b * 32 + i].abs());
+                }
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                let dx = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                let mut qx = [0i32; 32];
+                for i in 0..32 {
+                    qx[i] = (x[m * K + b * 32 + i] * inv).round_ties_even().clamp(-127.0, 127.0)
+                        as i32;
+                }
+                for n in 0..NN {
+                    let dw = wd[n * (K / 32) + b];
+                    let mut acc = 0i32;
+                    for i in 0..32 {
+                        acc += (wq[n * K + b * 32 + i] as i32) * qx[i];
+                    }
+                    cand[m * NN + n] = (acc as f32).mul_add(dw * dx, cand[m * NN + n]);
+                }
+            }
+        }
+
+        // bf16 経路 (tc2) の誤差も同じデータで測る (x と重みを bf16 に丸めて f32 で積む)。
+        let to_bf16 = |v: f32| -> f32 {
+            let b = v.to_bits();
+            let r = (b.wrapping_add(0x7fff + ((b >> 16) & 1))) & 0xffff_0000u32;
+            f32::from_bits(r)
+        };
+        let mut bf16 = vec![0f32; MM * NN];
+        for m in 0..MM {
+            for n in 0..NN {
+                let mut acc = 0f32;
+                for k in 0..K {
+                    let b = k / 32;
+                    let w = to_bf16((wq[n * K + k] as f32) * wd[n * (K / 32) + b]);
+                    acc += w * to_bf16(x[m * K + k]);
+                }
+                bf16[m * NN + n] = acc;
+            }
+        }
+        let mut bnum = 0f64;
+        for i in 0..MM * NN {
+            let d = bf16[i] as f64 - ref_dot[i];
+            bnum += d * d;
+        }
+
+        // 誤差 (rms 比と最大絶対誤差)。和が 0 に近い要素があるので rms で見る。
+        let mut num = 0f64;
+        let mut den = 0f64;
+        let mut max_abs = 0f64;
+        let mut max_rel = 0f64;
+        for i in 0..MM * NN {
+            let d = cand[i] as f64 - ref_dot[i];
+            num += d * d;
+            den += ref_dot[i] * ref_dot[i];
+            max_abs = max_abs.max(d.abs());
+            if ref_dot[i].abs() > 1.0 {
+                max_rel = max_rel.max(d.abs() / ref_dot[i].abs());
+            }
+        }
+        let rms_rel = (num / den).sqrt();
+        let bf16_rms = (bnum / den).sqrt();
+        assert!(den > 0.0, "参照が全部 0");
+        // 相対 rms は 1% 未満 (実測は 0.4% 程度)。bf16 経路も同じ枠で見る。
+        assert!(rms_rel < 0.01, "int8 の相対 rms 誤差が大きい: {rms_rel}");
+        assert!(bf16_rms < 0.01, "bf16 の相対 rms 誤差が大きい: {bf16_rms}");
+        assert!(max_abs.is_finite());
     }
 
     /// task 181: 小さい N 用のゲートは **既定 on** (`DENNO_PF_TC_SMALLN=0` で off)。
@@ -5204,6 +5686,12 @@ pub(crate) fn pf2_gemm(
     }
     // 1. v2 (Q8_0 / Q4_K / Q5_K。型ごとにカーネルを選ぶ)。
     let tc_kind = pf2_tc_kind(ty, nt, n_in, n_out);
+    // 1a. task 1612: int8 mma の試作 (既定 off。Q8_0 専用)。
+    if mma_i8_on() && pf_tc3_eligible(ty, nt, n_in, n_out, 1) {
+        if let Some(tc3) = tc3_gemm_kernels() {
+            return tc3_gemm_launch(ctx, tc3, w, x, y, nt, n_in, n_out, rb);
+        }
+    }
     if tc_kind == 2 && pf_tc2_gemm_on() {
         if let Some(tc2) = tc2_gemm_kernels() {
             return tc2_gemm_launch(ctx, tc2, ty, w, x, y, nt, n_in, n_out, rb);

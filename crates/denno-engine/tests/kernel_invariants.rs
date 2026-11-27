@@ -6983,6 +6983,191 @@ fn pf_tc2_gemm_is_bf16_mma_and_kquant() {
 }
 
 // ---------------------------------------------------------------------------
+// task 1612: prefill の Q8_0 射影を int8 の mma + cp.async で回す試作
+// (`kernels_gemm_tc3.cu`)
+// ---------------------------------------------------------------------------
+
+const TC3_SRC: &str = include_str!("../kernels/kernels_gemm_tc3.cu");
+
+/// カーネルとホストのタイル定数・共有メモリ・起動形状が一致すること。
+#[test]
+fn pf_tc3_gemm_tile_matches_host() {
+    let d = defines(TC3_SRC);
+    let bm = eval_define("TC3_BM", &d);
+    let bn = eval_define("TC3_BN", &d);
+    let bk = eval_define("TC3_BK", &d);
+    let ld = eval_define("TC3_LD", &d);
+    let blocks = eval_define("TC3_BLOCKS", &d);
+    let thr = eval_define("TC3_THREADS", &d);
+    let smem_def = eval_define("TC3_SMEM_BYTES", &d);
+    assert_eq!(bm, 128, "TC3_BM が 128 でない");
+    assert_eq!(bn, 64, "TC3_BN が 64 でない");
+    assert_eq!(bk, 256, "TC3_BK が 256 でない (Q8_0 ブロック 8 個)");
+    assert_eq!(ld, 272, "TC3_LD が 272 でない (34 x 8)");
+    assert_eq!(blocks, 8, "TC3_BLOCKS が 8 でない");
+    assert_eq!(thr, 256, "TC3_THREADS が 256 でない");
+
+    // ホスト側のミラー定数 (cuda/mod.rs) と一致すること。
+    assert_eq!(rust_const("TC3_BM"), bm, "TC3_BM のミラーが不一致");
+    assert_eq!(rust_const("TC3_BN"), bn, "TC3_BN のミラーが不一致");
+    assert_eq!(rust_const("TC3_BK"), bk, "TC3_BK のミラーが不一致");
+    assert_eq!(rust_const("TC3_LD"), ld, "TC3_LD のミラーが不一致");
+    assert_eq!(rust_const("TC3_BLOCKS"), blocks, "TC3_BLOCKS のミラーが不一致");
+    assert_eq!(
+        rust_const("TC3_SMEM_BYTES"),
+        smem_def,
+        "TC3_SMEM_BYTES のミラーが不一致"
+    );
+    assert_eq!(
+        rust_const("TC3_MAX_TOKENS"),
+        2048,
+        "まとめ幅が tc2 と違う (gemm_try の分割規則が変わる)"
+    );
+
+    // warp の配置: 8 warp x 16 トークン = BM、8 出力タイル x 8 行 = BN。
+    assert_eq!(8 * 16, bm, "warp のトークン分担が BM と合わない");
+    assert_eq!(8 * 8, bn, "出力タイルの本数が BN と合わない");
+    assert_eq!(8 * 32, thr, "1 ブロックのスレッド数が 8 warp でない");
+
+    // 共有メモリ: sW 2 x BN x LD (バイト) + sWd 2 x BLOCKS x BN x 2。
+    let expect = 2 * bn * ld + 2 * blocks * bn * 2;
+    assert_eq!(expect, smem_def, "TC3_SMEM_BYTES の見積りが違う");
+    assert!(
+        expect <= 48 * 1024,
+        "静的共有メモリ {expect} B が 48 KiB を超える"
+    );
+    for decl in [
+        "__shared__ __align__(16) unsigned char sW[2 * TC3_BN * TC3_LD];",
+        "__shared__ __align__(16) unsigned short sWd[2 * TC3_BLOCKS * TC3_BN];",
+    ] {
+        assert!(TC3_SRC.contains(decl), "共有メモリの宣言が変わった: {decl}");
+    }
+
+    // 起動形状: blockDim 256・動的 smem 0 (カーネルは静的配列)。
+    assert!(
+        cuda_rs().contains("ctx.launch_async(fns.i8_w, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;"),
+        "ホストが動的 smem を渡している (カーネルは静的配列なので 0 のはず)"
+    );
+}
+
+/// カーネルが int8 の mma と cp.async の 2 段パイプラインであること。
+#[test]
+fn pf_tc3_gemm_is_int8_mma_with_cp_async() {
+    // 入口 (extern "C" なので PTX の名前がそのまま引ける)。
+    assert!(
+        TC3_SRC.contains("extern \"C\" __global__ void dno_gemm_tc3_i8_w("),
+        "入口 dno_gemm_tc3_i8_w が無い"
+    );
+    assert!(
+        cuda_rs().contains("b\"dno_gemm_tc3_i8_w\\0\""),
+        "cuda/mod.rs が dno_gemm_tc3_i8_w を読んでいない"
+    );
+    // 直接 PTX の int8 mma (bf16 の wmma ではないこと)。
+    assert!(
+        TC3_SRC.contains("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32"),
+        "int8 の mma.m16n8k32 が無い"
+    );
+    assert!(
+        !TC3_SRC.contains("wmma::"),
+        "bf16 の wmma が残っている (int8 の直接 PTX でない)"
+    );
+    // cp.async の 2 段 (16 B コピー・commit・wait_group)。
+    for s in [
+        "cp.async.cg.shared.global [%0], [%1], 16;",
+        "cp.async.commit_group;",
+        "cp.async.wait_group %0;",
+    ] {
+        assert!(TC3_SRC.contains(s), "cp.async の命令が変わった: {s}");
+    }
+    // 2 段パイプライン: k ループの中で「次のステップを流し込む」が現ステップの
+    // mma より前にあること。
+    let loop_at = TC3_SRC
+        .find("for (int st = 0; st < nstep; ++st)")
+        .expect("k ループが無い");
+    let body = &TC3_SRC[loop_at..];
+    let fill = body.find("dno_tc3_fill(sW, sWd, w, n0, row_bytes, st + 1").expect("先読みが無い");
+    let mma = body.find("dno_tc3_mma(").expect("ループ内に mma が無い");
+    assert!(fill < mma, "先読みが mma より後にある (レイテンシが隠れない)");
+    assert!(
+        body.contains("dno_tc3_cp_wait<1>();"),
+        "2 段の wait (wait_group 1) が無い"
+    );
+    // x の量子化は shfl で amax を揃える (32 要素ブロックをレーン 4 本で見る)。
+    assert!(
+        TC3_SRC.contains("__shfl_xor_sync(0xffffffffu, a, 1)")
+            && TC3_SRC.contains("__shfl_xor_sync(0xffffffffu, a, 2)"),
+        "x のブロック amax を shfl で揃えていない"
+    );
+    assert!(
+        TC3_SRC.contains("__float2int_rn(v * inv)"),
+        "int8 への丸めが rn でない"
+    );
+    // shfl.sync はフルマスクなので、nt の外のトークンでも **分岐せずに** 呼ぶ
+    // (分岐すると末尾ブロックで warp が止まる。lab t1612a で踏んだ)。
+    for s in [
+        "dno_tc3_q8(x + t0off, tok0 < nt, k0, t, &a0, &a2, &dx0);",
+        "dno_tc3_q8(x + t1off, tok1 < nt, k0, t, &a1, &a3, &dx1);",
+    ] {
+        assert!(TC3_SRC.contains(s), "q8 の呼び出しが分岐している: {s}");
+    }
+    assert!(
+        !TC3_SRC.contains("if (tok0 < nt) {\n                dno_tc3_q8"),
+        "q8 が if の内側にある (shfl.sync が揃わない)"
+    );
+    // スケールの読み出しは **タイル j の行** (j*8 + 2t) でなければならない。
+    // j*8 を落とすと全タイルが n タイル 0 のスケールを使い、出力が壊れる
+    // (lab t1612b で踏んだ)。
+    assert!(
+        TC3_SRC.contains("db + b * TC3_BN + j * 8 + 2 * t"),
+        "スケールの行に j*8 が入っていない (全タイルが同じスケールになる)"
+    );
+    // Q8_0 のブロック長 (34 B) と 4 B 読みの分岐。
+    assert!(
+        TC3_SRC.contains("+ b * 34") && TC3_SRC.contains("if (b & 1)"),
+        "Q8_0 のブロック配置 / 整列の分岐が変わった"
+    );
+    // 既定 off のゲート名 (cuda/mod.rs と build_ptx.sh の両方に出る)。
+    assert!(
+        cuda_rs().contains("\"DENNO_CUDA_MMA_I8\""),
+        "ゲート env DENNO_CUDA_MMA_I8 が無い"
+    );
+    assert!(
+        cuda_rs().contains("DENNO_CUDA_MMA_I8_PTX"),
+        "PTX 差し替え env が無い"
+    );
+
+    // build_ptx.sh: この target は compute_90 (int8 mma と cp.async は sm_80 以降)。
+    assert!(
+        BUILD_PTX_SH.contains("gemm_tc3)     echo \"kernels_gemm_tc3.cu|fmad|compute_90\""),
+        "build_ptx.sh の gemm_tc3 が compute_90 でない"
+    );
+    let targets = BUILD_PTX_SH
+        .lines()
+        .find(|l| l.starts_with("targets_all="))
+        .unwrap_or("");
+    assert!(
+        targets.contains(" gemm_tc3 "),
+        "build_ptx.sh の targets_all に gemm_tc3 が無い"
+    );
+    // 既存の gemm_tc2 の規則はそのまま。
+    assert!(
+        BUILD_PTX_SH.contains("gemm_tc2)     echo \"kernels_gemm_tc2.cu|fmad|compute_90\""),
+        "gemm_tc2 の spec 行が変わった"
+    );
+
+    // PTX がツリーに在れば入口も在ること (lab の再生成後に効く)。
+    let ptx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("kernels")
+        .join("kernels_gemm_tc3.ptx");
+    if let Ok(text) = std::fs::read_to_string(&ptx) {
+        assert!(
+            text.contains(".entry dno_gemm_tc3_i8_w"),
+            "kernels_gemm_tc3.ptx に dno_gemm_tc3_i8_w が無い"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // task 181: prefill の N が小さい射影用の BF16 テンソルコア GEMM
 // (`kernels_gemm_sn.cu`。BN=64 のタイル)
 // ---------------------------------------------------------------------------
