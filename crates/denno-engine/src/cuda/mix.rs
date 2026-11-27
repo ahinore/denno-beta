@@ -3878,8 +3878,9 @@ pub fn mix_dn6_reset() {
 
 /// `DENNO_MIX_QK` / `DENNO_GDN_DEC_GEMV` の値から dn6 の rows を決める (純関数)。
 ///
-/// `dn6` / `d6` = 4 行 (実測で選ぶ)、`dn6r2` = 2 行、`dn6r6` = 6 行
-/// (GDN の qkv/out は 6 行 = block 960)。それ以外は既定 4。
+/// `dn6r1` = 1 行、`dn6r4` = 4 行、`dn6r6` = 6 行 (GDN の qkv/out は
+/// block 960)、`dn6r8` = 8 行。未設定とそれ以外 (`dn6` / `d6` を含む) は
+/// 既定 2 行 (lab t422b で rows=2 が最良)。
 pub fn mix_dn6_rows_from_value(v: Option<&str>) -> usize {
     match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("dn6r1") | Some("d6r1") => 1,
