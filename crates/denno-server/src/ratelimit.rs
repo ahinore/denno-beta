@@ -13,7 +13,9 @@
 //!
 //! 制限の対象は推論エンドポイントだけ ([`is_inference_path`])。/health /
 //! /ready / /metrics は明示的に素通しする ([`RATE_LIMIT_BYPASS_PATHS`])。
-//! CORS プリフライト (OPTIONS) は消費しない。
+//! 消費するのは POST だけで、CORS プリフライト (OPTIONS) や HEAD / GET は
+//! 消費しない (推論ルートは全て POST。405 で終わるだけのリクエストで
+//! バケットを枯らせないため)。
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -189,7 +191,10 @@ impl TokenBucket {
         Err(secs)
     }
 
-    /// 時刻 `now` 時点の残トークン (テスト・診断用。状態は変えない)。
+    /// 時刻 `now` 時点の残トークン (テスト・診断用)。
+    ///
+    /// 遅延補充はここでも行う (状態は「`now` 時点まで補充済み」に進むだけで、
+    /// その後の取得判定は変わらない)。
     pub fn available_tokens(&self, now: Instant) -> f64 {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed = now.saturating_duration_since(st.last).as_secs_f64();
