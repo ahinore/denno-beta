@@ -100,13 +100,20 @@ pub fn check_url(url: &str) -> Result<()> {
     }
 }
 
+/// `alpha` の上限。これを超える係数は分離方向を潰すだけで、設定ミスと区別できない。
+pub const ALPHA_MAX: f32 = 100.0;
+
 /// `alpha` の検証。0 は「適用なし」と同じなので設定ミスとして弾く。
+/// 上限は [`ALPHA_MAX`] (これ以上は数値として壊れる側)。
 pub fn check_alpha(alpha: f32) -> Result<()> {
     if !alpha.is_finite() {
         bail!("alpha が有限でない: {alpha}");
     }
     if alpha <= 0.0 {
         bail!("alpha は正の値 (0 は「適用なし」と同じ): {alpha}");
+    }
+    if alpha > ALPHA_MAX {
+        bail!("alpha が大きすぎる (上限 {ALPHA_MAX}): {alpha}");
     }
     Ok(())
 }
@@ -125,6 +132,19 @@ pub fn validate_options(opts: &AbliterateOptions) -> Result<()> {
     }
     if opts.out_dir.as_os_str().is_empty() {
         bail!("out_dir が空");
+    }
+    // 書き出し先の形は、サーバーへ 1 本も送る前に決める (dry-run と本実行で
+    // 同じ判定にする。片方だけ後から落ちると適用済みの状態が残る)。
+    if opts.out_dir.exists() && !opts.out_dir.is_dir() {
+        bail!("out_dir がディレクトリでない: {}", opts.out_dir.display());
+    }
+    if let Some(p) = &opts.out_recipe {
+        if p.as_os_str().is_empty() {
+            bail!("out_recipe が空");
+        }
+        if p.is_dir() {
+            bail!("out_recipe がディレクトリ: {}", p.display());
+        }
     }
     Ok(())
 }
@@ -392,6 +412,110 @@ pub fn recipe_body(
     })
 }
 
+/// `POST /v1/steer/recipe/export` の応答 (書き出すレポート) の検証。
+///
+/// クライアントはサーバーの JSON をそのままファイルへ写すので、写す前に
+/// 「読み直せるレシピか」をここで確かめる。`n` は分析で見た層数。
+/// `description` / `model_id` / `format` は任意 (サーバーは null を返しうる)。
+pub fn check_recipe_json(v: &Value, n: usize) -> Result<()> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow!("recipe 応答がオブジェクトでない: {v}"))?;
+    let name = obj
+        .get("name")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("recipe 応答に name (文字列) が無い: {v}"))?;
+    if name.is_empty() {
+        bail!("recipe 応答の name が空: {v}");
+    }
+    for key in ["description", "model_id", "format"] {
+        if let Some(x) = obj.get(key) {
+            if !(x.is_null() || x.is_string()) {
+                bail!("recipe 応答の {key} が文字列でない: {v}");
+            }
+        }
+    }
+    let mode = obj
+        .get("mode")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("recipe 応答に mode (文字列) が無い: {v}"))?;
+    if mode.is_empty() {
+        bail!("recipe 応答の mode が空: {v}");
+    }
+    let alpha = obj
+        .get("alpha")
+        .and_then(|x| x.as_f64())
+        .ok_or_else(|| anyhow!("recipe 応答に alpha (数値) が無い: {v}"))?;
+    if !alpha.is_finite() || alpha <= 0.0 {
+        bail!("recipe 応答の alpha が正の有限値でない: {alpha}");
+    }
+    let layers = obj
+        .get("layers")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("recipe 応答に layers (配列) が無い: {v}"))?;
+    if layers.len() != 2 {
+        bail!("recipe 応答の layers が 2 要素でない: {v}");
+    }
+    let mut range = [0usize; 2];
+    for (i, e) in layers.iter().enumerate() {
+        let x = e
+            .as_u64()
+            .ok_or_else(|| anyhow!("recipe 応答の layers[{i}] が 0 以上の整数でない: {v}"))?;
+        range[i] = usize::try_from(x).unwrap_or(usize::MAX);
+    }
+    if range[0] >= range[1] {
+        bail!("recipe 応答の layers が空区間 [{}, {}): {v}", range[0], range[1]);
+    }
+    if range[1] > n {
+        bail!(
+            "recipe 応答の layers が層数 {n} を超える: [{}, {})",
+            range[0],
+            range[1]
+        );
+    }
+    let terms = obj
+        .get("terms")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("recipe 応答に terms (配列) が無い: {v}"))?;
+    if terms.is_empty() {
+        bail!("recipe 応答の terms が空: {v}");
+    }
+    for (i, t) in terms.iter().enumerate() {
+        let snap = t["snapshot"]
+            .as_str()
+            .ok_or_else(|| anyhow!("recipe 応答の terms[{i}].snapshot が文字列でない: {v}"))?;
+        if snap.is_empty() {
+            bail!("recipe 応答の terms[{i}].snapshot が空: {v}");
+        }
+        let coef = t["coef"]
+            .as_f64()
+            .ok_or_else(|| anyhow!("recipe 応答の terms[{i}].coef が数値でない: {v}"))?;
+        if !coef.is_finite() {
+            bail!("recipe 応答の terms[{i}].coef が有限でない: {v}");
+        }
+    }
+    if !obj.get("embedded").map(|x| x.is_array()).unwrap_or(false) {
+        bail!("recipe 応答に embedded (配列) が無い: {v}");
+    }
+    Ok(())
+}
+
+/// `GET /v1/steer/export` の本文 (`.dns`) の検証。
+///
+/// 200 で HTML や空本文が返る経路 (プロキシ / 別サーバー) を弾く。
+pub fn check_snapshot_bytes(name: &str, buf: &[u8]) -> Result<()> {
+    if buf.is_empty() {
+        bail!("export {name}: 本文が空");
+    }
+    if !buf.starts_with(b"DNSTEER1") {
+        bail!(
+            "export {name}: DNSTEER1 でない ({} bytes, 先頭が別の形式)",
+            buf.len()
+        );
+    }
+    Ok(())
+}
+
 /// `POST /v1/chat/completions` (非ストリーム) の body。
 pub fn completion_body(model: &str, prompt: &str, max_tokens: usize) -> Value {
     json!({
@@ -657,14 +781,7 @@ fn print_plan(
     neg: &[String],
     eval: Option<&[String]>,
 ) -> Result<()> {
-    if opts.out_dir.exists() && !opts.out_dir.is_dir() {
-        bail!("out_dir がディレクトリでない: {}", opts.out_dir.display());
-    }
-    if let Some(p) = &opts.out_recipe {
-        if p.is_dir() {
-            bail!("out_recipe がディレクトリ: {}", p.display());
-        }
-    }
+    // out_dir / out_recipe の形は validate_options が見ている。
     let pos_name = format!("{}_pos", opts.tag);
     let neg_name = format!("{}_neg", opts.tag);
     let model = opts.model.as_deref().unwrap_or("<GET /v1/models の先頭>");
@@ -753,6 +870,7 @@ pub fn run(opts: AbliterateOptions) -> Result<()> {
         .with_context(|| format!("create out dir {}", opts.out_dir.display()))?;
     for name in [&pos_name, &neg_name] {
         let (buf, ctype) = c.get(&format!("/v1/steer/export?name={name}"))?;
+        check_snapshot_bytes(name, &buf)?;
         let path = opts.out_dir.join(format!("{name}.dns"));
         std::fs::write(&path, &buf).with_context(|| format!("write {}", path.display()))?;
         eprintln!(
@@ -782,6 +900,7 @@ pub fn run(opts: AbliterateOptions) -> Result<()> {
             opts.embed_snapshots,
         );
         let v = c.post_json("/v1/steer/recipe/export", &body)?;
+        check_recipe_json(&v, an.layers.len())?;
         let text = serde_json::to_string_pretty(&v)?;
         std::fs::write(path, format!("{text}\n"))
             .with_context(|| format!("write {}", path.display()))?;
@@ -1027,6 +1146,150 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("有限"));
+    }
+
+    // -----------------------------------------------------------------
+    // task 1756: alpha の上限と、書き出すレポートのスキーマ
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn alpha_has_a_documented_upper_bound() {
+        assert_eq!(ALPHA_MAX, 100.0);
+        assert!(check_alpha(ALPHA_MAX).is_ok());
+        assert!(check_alpha(0.5).is_ok());
+        let e = check_alpha(100.5).unwrap_err().to_string();
+        assert!(e.contains("大きすぎる"), "{e}");
+        assert!(e.contains("100"), "{e}");
+        assert!(check_alpha(1e30).is_err());
+        assert!(check_alpha(f32::MAX).is_err());
+        // 境界のすぐ下は通る
+        assert!(check_alpha(f32::from_bits(ALPHA_MAX.to_bits() - 1)).is_ok());
+    }
+
+    fn recipe_json() -> Value {
+        json!({
+            "name": "ablit-recipe",
+            "description": "abliterate ablit_pos - ablit_neg",
+            "model_id": null,
+            "mode": "subtract",
+            "alpha": 0.7,
+            "layers": [2, 5],
+            "terms": [
+                {"snapshot": "ablit_pos", "coef": 1.0},
+                {"snapshot": "ablit_neg", "coef": -1.0},
+            ],
+            "embedded": [],
+        })
+    }
+
+    #[test]
+    fn recipe_schema_accepts_the_server_shape() {
+        assert!(check_recipe_json(&recipe_json(), 8).is_ok());
+        // 任意キーは無くてもよい (description / model_id / format)
+        let mut v = recipe_json();
+        for k in ["description", "model_id"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        assert!(check_recipe_json(&v, 8).is_ok());
+        // 層数ちょうどまで許す
+        assert!(check_recipe_json(&recipe_json(), 5).is_ok());
+    }
+
+    #[test]
+    fn recipe_schema_rejects_broken_reports() {
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut v = recipe_json();
+        v.as_object_mut().unwrap().remove("name");
+        cases.push(("name", v));
+        let mut v = recipe_json();
+        v["name"] = json!("");
+        cases.push(("name", v));
+        let mut v = recipe_json();
+        v["mode"] = json!(1);
+        cases.push(("mode", v));
+        let mut v = recipe_json();
+        v["alpha"] = json!("0.7");
+        cases.push(("alpha", v));
+        let mut v = recipe_json();
+        v["alpha"] = json!(0.0);
+        cases.push(("alpha", v));
+        let mut v = recipe_json();
+        v["alpha"] = json!(-1.0);
+        cases.push(("alpha", v));
+        let mut v = recipe_json();
+        v.as_object_mut().unwrap().remove("layers");
+        cases.push(("layers", v));
+        let mut v = recipe_json();
+        v["layers"] = json!([2, 2]);
+        cases.push(("layers", v));
+        let mut v = recipe_json();
+        v["layers"] = json!([2, 5, 9]);
+        cases.push(("layers", v));
+        let mut v = recipe_json();
+        v["layers"] = json!([2, 99]);
+        cases.push(("層数", v));
+        let mut v = recipe_json();
+        v["terms"] = json!([]);
+        cases.push(("terms", v));
+        let mut v = recipe_json();
+        v["terms"][1]["snapshot"] = json!("");
+        cases.push(("snapshot", v));
+        let mut v = recipe_json();
+        v["terms"][0]["coef"] = json!("1.0");
+        cases.push(("coef", v));
+        let mut v = recipe_json();
+        v.as_object_mut().unwrap().remove("embedded");
+        cases.push(("embedded", v));
+        let mut v = recipe_json();
+        v["description"] = json!(7);
+        cases.push(("description", v));
+        for (needle, v) in cases {
+            let e = check_recipe_json(&v, 8)
+                .expect_err(&format!("通ってしまった: {v}"))
+                .to_string();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        assert!(check_recipe_json(&json!([]), 8).is_err());
+        assert!(check_recipe_json(&Value::Null, 8).is_err());
+    }
+
+    #[test]
+    fn snapshot_bytes_must_be_dnsteer1() {
+        assert!(check_snapshot_bytes("p", b"DNSTEER1\nname=p\ndata\n").is_ok());
+        let e = check_snapshot_bytes("p", b"<html>oops</html>")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("DNSTEER1"), "{e}");
+        assert!(e.contains('p'), "{e}");
+        let e = check_snapshot_bytes("p", b"").unwrap_err().to_string();
+        assert!(e.contains("空"), "{e}");
+        // 魔法だけで中身が無い本文はここでは通す (長さは engine 側の復号で見る)
+        assert!(check_snapshot_bytes("p", b"DNSTEER1").is_ok());
+        assert!(check_snapshot_bytes("p", b"dnsteer1").is_err());
+    }
+
+    #[test]
+    fn validate_options_rejects_output_targets_of_the_wrong_kind() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut o = opts();
+        o.out_dir = manifest.join("Cargo.toml"); // ファイル
+        let e = validate_options(&o).unwrap_err().to_string();
+        assert!(e.contains("ディレクトリでない"), "{e}");
+
+        let mut o = opts();
+        o.out_recipe = Some(manifest.clone()); // ディレクトリ
+        let e = validate_options(&o).unwrap_err().to_string();
+        assert!(e.contains("out_recipe"), "{e}");
+
+        let mut o = opts();
+        o.out_recipe = Some(PathBuf::new());
+        let e = validate_options(&o).unwrap_err().to_string();
+        assert!(e.contains("out_recipe"), "{e}");
+
+        // 親が無いパスは「まだ作っていない」だけなので通す
+        let mut o = opts();
+        o.out_recipe = Some(manifest.join("no-such-dir/r.json"));
+        assert!(validate_options(&o).is_ok());
     }
 
     #[test]
