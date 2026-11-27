@@ -29,7 +29,7 @@ Scope notes:
 | `DENNO_FLASH_DIR` | unset | Model directory to load (required unless supplied another way). |
 | `DENNO_FLASH_NAME` | `qwen3.8-flash-next` | Model name advertised by `/v1/models`. |
 | `DENNO_FLASH_MAX_CTX` | `4096` | Maximum context length in tokens. |
-| `DENNO_FLASH_MAX_TOKENS` | `512` | Default generated-token cap when a request omits `max_tokens`. |
+| `DENNO_FLASH_MAX_TOKENS` | `512` | Default generated-token cap and hard upper bound: a request that omits `max_tokens` gets this value, and a larger explicit value is clamped to it. |
 | `DENNO_FLASH_MODEL_REUSE` | enabled | Reuse the decoder across requests. `0`/`false`/`no` rebuilds the model each request (slower, re-uploads weights). |
 | `DENNO_FLASH_PREFIX_SPLICE` | enabled | Splice the cached prefix when the new prompt extends it. `0` disables and falls back to full prefill. |
 | `DENNO_MTP_PATH` | unset | MTP / drafter weights path. Unset disables speculative decode. |
@@ -49,6 +49,27 @@ Scope notes:
 | `DENNO_DRAIN_TIMEOUT_MS` | unset | Drain wait in milliseconds; lower priority than `DENNO_DRAIN_TIMEOUT_SECS`. Also honoured by `serve-flash` shutdown. |
 | `DENNO_MODEL_ALIASES` | unset | `denno serve`: comma-separated `alias` or `alias=target` entries. An `alias=target` entry is ignored unless `target` matches the running model. |
 | `DENNO_SERVER_METRICS` | enabled | `denno serve`: `0`/`false`/`no` stops Prometheus `/metrics` recording. The `/metrics` endpoint remains available. |
+| `DENNO_METRICS` | enabled | `serve-flash`: `0`/`false`/`no` removes `GET /metrics` entirely (the route answers `404`). |
+| `DENNO_MODELS_OWNED_BY` | enabled | `serve-flash`: `0`/`false`/`no` omits `owned_by: "denno"` from `GET /v1/models`. |
+| `DENNO_FLASH_MAX_LINE` | `8192` | `serve-flash`: maximum bytes for the request line and for each header line. A longer line answers `431`. `0`, invalid, or unset means the default. |
+| `DENNO_FLASH_MAX_HEADERS` | `100` | `serve-flash`: maximum number of header lines. Exceeding it answers `431`. `0`, invalid, or unset means the default. |
+| `DENNO_FLASH_MAX_BODY` | `67108864` (64 MiB) | `serve-flash`: maximum request body in bytes (from `Content-Length`). Exceeding it answers `413`. `0`, invalid, or unset means the default. |
+| `DENNO_FLASH_STRICT_ENV` | off | `serve-flash`: `1`/`true`/`on`/`yes` aborts startup when the `DENNO_*` diagnostics report any warning. Other spellings leave the default (warn only). |
+| `DENNO_MODEL_CHOICES` | unset | `serve-flash`: path to a model-choice file (one `id\|dir\|label\|env` per line, `#` comments). Unset makes `GET /v1/model/choices` report `switchable:false` and `POST /v1/model/select` fail with `400`. |
+| `DENNO_MODEL_SELECT` | unset | `serve-flash`: path to the file that records the selected model id. Required together with `DENNO_MODEL_CHOICES` for model switching. |
+
+## serve-flash context slots and speculative decode
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DENNO_FLASH_AUX_CTX` | enabled | Keep a secondary (aux) context slot for short side requests. `0`/`false`/`no` disables it. |
+| `DENNO_FLASH_AUX_TOK` | `2048` | Token cap for the aux context; values below `8` are raised to `8`. |
+| `DENNO_FLASH_AUX_RATIO` | `4` | Route a request to the aux context when it is at most `1/N` of the main context. `0` disables length-based routing. |
+| `DENNO_FLASH_MAX_BATCH` | `1` | Concurrent decode batch size. Clamped to `1..=8`; unset, invalid, or `0` means `1`. |
+| `DENNO_SPEC` | off | `1` enables n-gram speculative decode. Effective only for greedy requests (`temperature <= 0`) and when layer-activity telemetry is off. |
+| `DENNO_SPEC_K` | `4` | Maximum draft length when `DENNO_SPEC` is on. Clamped to `1..=16`. |
+| `DENNO_SPEC_MIN_P` | `0` (off) | Minimum first-token probability for a draft candidate. Clamped to `0.0..=1.0`. |
+| `DENNO_SPEC_STATS` | off | `1` prints one acceptance-rate line per request when speculative decode ran. |
 
 ## Model / VRAM and RAM budget
 
@@ -112,7 +133,7 @@ defaults are tuned for decode on a single device.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DENNO_TELEMETRY` | off in the library; `denno serve` treats unset as on | `0` disables the telemetry frame stream. In the library, an unset value means off; the server normalises unset to enabled. |
+| `DENNO_TELEMETRY` | off in the library; `denno serve` treats unset as on; `serve-flash` disables only on the exact value `0` | `0` disables the telemetry frame stream. In the library, an unset value means off; `denno serve` normalises unset to enabled, and `serve-flash` enables it unless the value is exactly `0`. |
 | `DENNO_TELEM_LAZY` | enabled | Skip building top-8 / layer-activity / arch frames when no viewer is subscribed. `0`/`off`/`false` always builds them (A/B). |
 | `DENNO_TELEMETRY_TOPK` | off | `1` sends the top-k expert frame. Any other value keeps it off. |
 | `DENNO_TELEMETRY_ARCH` | off | Enables the architecture frame. Requires `DENNO_TELEM_EXPERT_SKIP` support for expert-skip data. |
