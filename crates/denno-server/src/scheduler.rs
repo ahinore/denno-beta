@@ -68,6 +68,16 @@
 //!   - worker が死んで `try_send` が `Disconnected` を返す場合も [`QueueFull`]
 //!     として返す (`submit_*` の戻り値型を広げないため)。ワーカーの死活は
 //!     `/ready` (`Lifecycle::worker_alive`) が別途報告する。
+//!
+//! - task 2401: クライアント切断後始末の横断監査 (実装は変えず、不変条件を
+//!   テストで固定)。Anthropic SSE / OpenAI SSE / Ollama NDJSON の応答ストリームを
+//!   0 / 1 / 3 chunk 受信時点で drop しても、同時接続下で各 Run は独立に
+//!   打ち切られ、`in_flight == 0` / `pending == 0` / `slot_busy_count() == 0` に
+//!   戻る。待ち行列の非ストリーム要求の切断も、worker が pull した時点で
+//!   `admit_job` の `client_gone` 判定 (または次のステップ境界スイープ) が拾い、
+//!   キュー容量と KV スロットを解放する — 切断済みジョブが pull までキュー容量を
+//!   占有するのは既知の限界 (漏れではない)。検証は
+//!   `crates/denno-server/tests/client_disconnect_audit_2401.rs`。
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
