@@ -1801,13 +1801,23 @@ pub fn is_inference_path(path: &str) -> bool {
     INFERENCE_PATHS.contains(&path)
 }
 
+/// task 1746: prefix cache 管理のパスか。
+///
+/// 管理統計と副作用のある flush の応答は、共有キャッシュに残すと
+/// 別クライアントへ古い / 他人の状態を見せることになるので `no-store` にする。
+/// パスは [`CACHE_STATS_PATH`] / [`CACHE_FLUSH_PATH`] の定数で持つ。
+fn is_cache_admin_path(path: &str) -> bool {
+    path == CACHE_STATS_PATH || path == CACHE_FLUSH_PATH
+}
+
 /// task 1036: 全応答に付けるヘッダ衛生層。
 ///
 /// - `x-content-type-options: nosniff` を全応答に付ける (MIME スニッフィング禁止)。
 /// - SSE (`text/event-stream`) は `cache-control: no-store` と
 ///   `x-accel-buffering: no` (nginx 等のプロキシが chunk を溜めない) を付ける。
 ///   content-type は `text/event-stream` のまま (SSE は仕様上 UTF-8)。
-/// - 推論系の応答と `/metrics` は `cache-control: no-store`。
+/// - 推論系の応答と `/metrics`、prefix cache 管理 (`/v1/cache/stats` /
+///   `/v1/cache`) は `cache-control: no-store`。
 /// - 2xx/3xx の `application/json` / `text/*` は `charset=utf-8` を補う
 ///   (既に charset があるものは触らない)。
 ///
@@ -1831,7 +1841,7 @@ async fn header_hygiene(req: axum::extract::Request, next: axum::middleware::Nex
         // 既存テスト (drain_edge_1274) があるため。SSE は仕様上 UTF-8)。
         return resp;
     }
-    if is_inference_path(&path) || path == "/metrics" {
+    if is_inference_path(&path) || path == "/metrics" || is_cache_admin_path(&path) {
         set_header_str(&mut resp, "cache-control", "no-store");
     }
     if status.is_success() && !ct.contains("charset") {
