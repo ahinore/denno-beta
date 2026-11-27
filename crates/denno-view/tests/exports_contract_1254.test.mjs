@@ -71,10 +71,10 @@ const SNAPSHOT = {
     consts: {"HUD_SCHEMA": 1, "PRESET_KIND": "denno-view/preset", "PRESET_SCHEMA": 1, "SPEC_KIND_MIN": 18},
   },
   reconnect: {
-    fns: ["backoffDelay", "clampAttempt", "connectionBanner", "connectionStatus", "createReconnect", "formatRetry", "isOffline", "normaliseOptions"],
+    fns: ["backoffDelay", "clampAttempt", "connectionBanner", "connectionStatus", "createReconnect", "formatRetry", "isOffline", "isStaleStatus", "normaliseOptions", "staleLabel"],
     classes: [],
     objects: ["RECONNECT_DEFAULTS"],
-    consts: {"RECONNECT_SCHEMA": 1},
+    consts: {"RECONNECT_SCHEMA": 1, "STALE_AFTER_MS": 5000},
   },
 };
 
@@ -139,6 +139,6 @@ for (const name of MODULE_NAMES) {
 
 test('総 export 数がスナップショットで固定される', () => {
   const total = MODULE_NAMES.reduce((n, m) => n + namesOf(MODULES[m]).length, 0);
-  // 352 + reconnect.mjs の 10 export (task 1106)
-  assert.equal(total, 362);
+  // 352 + reconnect.mjs の 13 export (task 1106 の 10 + task 1521 の 3)
+  assert.equal(total, 365);
 });
