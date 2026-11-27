@@ -1929,6 +1929,12 @@ pub fn lm_tile_from_value(v: Option<&str>) -> usize {
 /// task 814: `DENNO_PF_LM_TILE` が未設定ならメモリ空きに応じた配分
 /// ([`super::pf_budget`]) を使う (空きが十分なら [`DEFAULT_LM_TILE`])。
 pub fn lm_tile(nt: usize) -> usize {
+    // task 1607: `DENNO_PF_ONEPASS=1` はタイル = 全トークン (1 パス) を要求する。
+    // プールが借りられないときは呼び出し側がチャンク優先へ落ちるので、ここで
+    // 上限を外しても安全側 (fail closed) のまま。
+    if onepass_on() {
+        return nt;
+    }
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let t = V
         .get_or_init(|| {
@@ -1943,6 +1949,39 @@ pub fn lm_tile(nt: usize) -> usize {
     } else {
         t
     }
+}
+
+/// `DENNO_PF_ONEPASS=1`: 層優先 prefill の MoE を **1 パス** (タイル = 全トークン)
+/// に固定し、大きい計画の上限を「実空き + 追い出せる expert の全部」まで広げる
+/// (task 1607、**既定 off**)。
+///
+/// # 何を解くか
+///
+/// 14k では `h` (routed 行 + shared 行) が約 1.3 GB になり、`DENNO_PF_LM_TILE`
+/// の既定 5,120 のままだと 3 パス = expert 重みの読みが 3 倍になる。task 279 の
+/// `DENNO_PF_POOL_BIG` (既定 on) は空きが足りるとき既にタイルを 14,018 へ上げて
+/// 1 パスにする (lab t1602a: `形を上げた ... 3 → 1 パス / 作業域 4094 MiB`)。
+/// このゲートは、その昇格が **固定上限 4,864 MiB と余白 1,024 MiB** に阻まれる
+/// 場合でも 1 パスを選ばせるための切り札 (代償は expert の追い出し増)。
+///
+/// # 既定 off の理由
+///
+/// 作業域をカードの実空きまで使うので、prefill 後の decode の作業集合
+/// (expert の LRU) を削る。速度の A/B は lab で取り、既定は従来のままにする。
+pub const ONEPASS_ENV: &str = "DENNO_PF_ONEPASS";
+
+/// [`ONEPASS_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+pub fn onepass_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// 1 パス固定が on か (プロセスで 1 回だけ env を読む)。
+pub fn onepass_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| onepass_from_value(std::env::var(ONEPASS_ENV).ok().as_deref()))
 }
 
 /// `DENNO_PF_LM_RESERVE=1`: 層優先 prefill の作業域を **外部予約**として
@@ -8311,5 +8350,20 @@ mod tests {
         assert_eq!(stream_residency(), (2, 100, 8, 400));
         stats_reset();
         assert_eq!(stream_residency(), (0, 0, 0, 0), "リクエスト終端で戻る");
+    }
+
+    /// task 1607: `DENNO_PF_ONEPASS` の真理値表 (既定 off・明示的な真値だけ on)。
+    #[test]
+    fn onepass_gate_is_strictly_opt_in() {
+        assert!(!onepass_from_value(None), "既定 off");
+        assert!(!onepass_from_value(Some("")));
+        assert!(!onepass_from_value(Some("0")));
+        assert!(!onepass_from_value(Some("off")));
+        assert!(!onepass_from_value(Some(" false ")));
+        assert!(!onepass_from_value(Some("x")));
+        assert!(onepass_from_value(Some("1")));
+        assert!(onepass_from_value(Some("on")));
+        assert!(onepass_from_value(Some("TRUE")));
+        assert!(onepass_from_value(Some(" yes ")));
     }
 }
