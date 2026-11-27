@@ -6152,4 +6152,57 @@ mod tests {
         assert_eq!((n_mlp, n_gdn, n_full), (NL, 48, 16), "層構成 (64 = 48 GDN + 16 full)");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// task 1632: interleaved partial RoPE (Qwen3.5/Qwen3.8 経路) を f64 参照と
+    /// 位置 0 / 2048 / 8192 / 32768 / 131072 で突き合わせる。角度の f32 丸めが
+    /// 位置に比例して増えるので、許容値は位置に線形 (実測の約 2 倍)。
+    #[test]
+    fn rope_partial_interleaved_matches_f64_reference_at_long_positions() {
+        let (heads, dh, n_rot) = (24usize, 256usize, 64usize);
+        let mut s = 0x1632_0001u64;
+        let src: Vec<f32> = (0..heads * dh)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let tol = |pos: usize| 2.0e-6 + 8.0e-8 * pos as f64;
+        for &theta in &[10_000.0f32, 5.0e6, 1.0e7] {
+            for &pos in &[0usize, 2048, 8192, 32_768, 131_072] {
+                let mut x = src.clone();
+                rope_partial_interleaved(&mut x, heads, dh, n_rot, pos, theta);
+                let mut max_err = 0.0f64;
+                for h in 0..heads {
+                    let base = h * dh;
+                    for d in 0..n_rot / 2 {
+                        let ang =
+                            pos as f64 * (theta as f64).powf(-2.0 * d as f64 / n_rot as f64);
+                        let (c, sn) = (ang.cos(), ang.sin());
+                        let (x1, x2) = (src[base + 2 * d] as f64, src[base + 2 * d + 1] as f64);
+                        let e0 = x1 * c - x2 * sn;
+                        let e1 = x1 * sn + x2 * c;
+                        max_err = max_err
+                            .max((x[base + 2 * d] as f64 - e0).abs())
+                            .max((x[base + 2 * d + 1] as f64 - e1).abs());
+                        // partial 契約: n_rot 以降は無回転。
+                        for d2 in n_rot..dh {
+                            assert_eq!(
+                                x[base + d2].to_bits(),
+                                src[base + d2].to_bits(),
+                                "pos={pos} head={h} d={d2}: n_rot 以降が変わった"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    max_err <= tol(pos),
+                    "theta={theta} pos={pos}: f64 参照との差 {max_err:.3e} が許容 {:.3e} を超えた",
+                    tol(pos)
+                );
+                assert!(x.iter().all(|v| v.is_finite()), "pos={pos}: 非有限値");
+            }
+        }
+    }
 }

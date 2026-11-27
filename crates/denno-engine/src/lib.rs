@@ -38,6 +38,10 @@ pub mod gpu_report;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testutil;
 
+/// task 1632: RoPE / 周波数表の f64 参照監査 (テスト時のみ)。
+#[cfg(test)]
+mod rope_audit;
+
 pub use engine::{ChatMessage, ChatOutput, ChatSession, Engine, GenParams, PrefixHit, StopReason};
 pub use engine::{TokenLogprob, TopLogprob};
 pub use quant::{Linear, Quant8Linear, QuantMode};
