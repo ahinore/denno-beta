@@ -7,10 +7,13 @@ import { readFileSync } from 'node:fs';
 import {
   RECONNECT_SCHEMA,
   RECONNECT_DEFAULTS,
+  STALE_AFTER_MS,
   normaliseOptions,
   clampAttempt,
   backoffDelay,
   isOffline,
+  isStaleStatus,
+  staleLabel,
   formatRetry,
   connectionStatus,
   connectionBanner,
@@ -209,6 +212,56 @@ test('createReconnect: options は既定値の写しで、外から壊せない'
   assert.equal(o.baseMs, 200);
   o.baseMs = 9999;
   assert.equal(rc.options.baseMs, 200, '内部設定が書き換わった');
+});
+
+// task 1671: task 1521 で足した stale 判定の export を、名前だけでなく挙動でも固定する
+// (export 契約スナップショット = exports_contract_1254.test.mjs と対になる)。
+test('STALE_AFTER_MS は 5 s で固定されている', () => {
+  assert.equal(STALE_AFTER_MS, 5000);
+});
+
+test('isStaleStatus: upstream.stale を最優先で尊重する', () => {
+  assert.equal(isStaleStatus({ upstream: { stale: true, last_frame_age_ms: 0 } }), true);
+  assert.equal(isStaleStatus({ upstream: { stale: false, last_frame_age_ms: 1 } }), false);
+});
+
+test('isStaleStatus: 経過時間が閾値を超えたら stale', () => {
+  assert.equal(isStaleStatus({ upstream: { last_frame_age_ms: STALE_AFTER_MS } }), false);
+  assert.equal(isStaleStatus({ upstream: { last_frame_age_ms: STALE_AFTER_MS + 1 } }), true);
+  assert.equal(isStaleStatus({ upstream: { last_frame_age_ms: 999 } }, 1000), false);
+  assert.equal(isStaleStatus({ upstream: { last_frame_age_ms: 1001 } }, 1000), true);
+});
+
+test('isStaleStatus: 経過時間が無い / 壊れた入力は stale 扱い', () => {
+  for (const bad of [undefined, null, {}, { upstream: null }, { upstream: {} },
+    { upstream: { last_frame_age_ms: NaN } }, { upstream: { last_frame_age_ms: '12' } }]) {
+    assert.equal(isStaleStatus(bad), true, `入力 ${JSON.stringify(bad)} は stale のはず`);
+  }
+  // 不正な閾値は既定へ落ちる。
+  assert.equal(isStaleStatus({ upstream: { last_frame_age_ms: STALE_AFTER_MS } }, -1), false);
+  assert.equal(isStaleStatus({ upstream: { last_frame_age_ms: STALE_AFTER_MS } }, NaN), false);
+});
+
+test('staleLabel: fresh なら空文字、stale なら 1 行', () => {
+  assert.equal(staleLabel({ upstream: { last_frame_age_ms: 0 } }), '');
+  assert.equal(
+    staleLabel({ upstream: { last_frame_age_ms: 12_400 } }),
+    'telemetry stale - last frame 12 s ago'
+  );
+  // 端数は切り捨て、負値は 0 s に丸める。
+  assert.equal(
+    staleLabel({ upstream: { last_frame_age_ms: 1_999 } }, 1_000),
+    'telemetry stale - last frame 1 s ago'
+  );
+  assert.equal(
+    staleLabel({ upstream: { stale: true, last_frame_age_ms: -5 } }),
+    'telemetry stale - last frame 0 s ago'
+  );
+});
+
+test('staleLabel: 経過時間が無いときは取得不能の文言', () => {
+  assert.equal(staleLabel({}), 'telemetry stale - no frames received');
+  assert.equal(staleLabel(undefined), 'telemetry stale - no frames received');
 });
 
 // コメント行は除いて、実際のコードだけを見る。
