@@ -88,6 +88,65 @@ pub fn cfg_u64(cfg: &serde_json::Value, key: &str) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("config.json に {} がありません", key))
 }
 
+/// config.json の attention / 埋め込み形状の自己整合を検証する。
+///
+/// 壊れたメタデータ (0 ヘッド・0 の KV ヘッド・KV ヘッドの除数不正・
+/// 0 の語彙/文脈長) を、ロード後の panic や 0 除算ではなく
+/// **ロード時の説明付き Err** にするための共通関門。
+/// `head_dim` は呼び出し側が決めた実効値 (未指定なら `hidden_size / heads`)。
+pub fn validate_attn_config(
+    hidden: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    vocab: usize,
+    ctx: usize,
+) -> Result<()> {
+    let mut errs: Vec<String> = Vec::new();
+    if hidden == 0 {
+        errs.push("hidden_size が 0".to_string());
+    }
+    if heads == 0 {
+        errs.push("num_attention_heads が 0 (head 分割の除数)".to_string());
+    }
+    if head_dim == 0 {
+        errs.push("head_dim が 0".to_string());
+    }
+    if kv_heads == 0 {
+        errs.push("num_key_value_heads が 0".to_string());
+    }
+    if heads != 0 && kv_heads != 0 && heads % kv_heads != 0 {
+        errs.push(format!(
+            "num_attention_heads({heads}) が num_key_value_heads({kv_heads}) の整数倍でない (GQA の repeat 規約)"
+        ));
+    }
+    if vocab == 0 {
+        errs.push("vocab_size が 0".to_string());
+    }
+    if ctx == 0 {
+        errs.push("max_position_embeddings が 0".to_string());
+    }
+    if !errs.is_empty() {
+        bail!("config.json の形状が不正: {}", errs.join(" / "));
+    }
+    Ok(())
+}
+
+/// `hidden_size == num_attention_heads * head_dim` を要求するファミリー
+/// (GPT-2 / Llama 系) 用の追加検査。Qwen3.5 は `heads*dh != hidden` が正
+/// (27B: 6144→5120) なので呼ばない。
+pub fn validate_hidden_matches_heads(hidden: usize, heads: usize, head_dim: usize) -> Result<()> {
+    match heads.checked_mul(head_dim) {
+        Some(h) if h == hidden => Ok(()),
+        Some(h) => bail!(
+            "config.json の形状が不正: num_attention_heads({heads}) * head_dim({head_dim}) = {h} が hidden_size({hidden}) と違う"
+        ),
+        None => bail!(
+            "config.json の形状が不正: num_attention_heads({heads}) * head_dim({head_dim}) が usize を超える"
+        ),
+    }
+}
+
 /// config.json の model_type からファミリーを決めてロードする。
 /// `mode` が Int8 の場合は線形層の重みをロード時に int8 へオフライン量子化する
 /// (P3。デフォルトの Fp32 は従来動作を完全維持)。
