@@ -6983,6 +6983,191 @@ fn pf_tc2_gemm_is_bf16_mma_and_kquant() {
 }
 
 // ---------------------------------------------------------------------------
+// task 1612: prefill の Q8_0 射影を int8 の mma + cp.async で回す試作
+// (`kernels_gemm_tc3.cu`)
+// ---------------------------------------------------------------------------
+
+const TC3_SRC: &str = include_str!("../kernels/kernels_gemm_tc3.cu");
+
+/// カーネルとホストのタイル定数・共有メモリ・起動形状が一致すること。
+#[test]
+fn pf_tc3_gemm_tile_matches_host() {
+    let d = defines(TC3_SRC);
+    let bm = eval_define("TC3_BM", &d);
+    let bn = eval_define("TC3_BN", &d);
+    let bk = eval_define("TC3_BK", &d);
+    let ld = eval_define("TC3_LD", &d);
+    let blocks = eval_define("TC3_BLOCKS", &d);
+    let thr = eval_define("TC3_THREADS", &d);
+    let smem_def = eval_define("TC3_SMEM_BYTES", &d);
+    assert_eq!(bm, 128, "TC3_BM が 128 でない");
+    assert_eq!(bn, 64, "TC3_BN が 64 でない");
+    assert_eq!(bk, 256, "TC3_BK が 256 でない (Q8_0 ブロック 8 個)");
+    assert_eq!(ld, 272, "TC3_LD が 272 でない (34 x 8)");
+    assert_eq!(blocks, 8, "TC3_BLOCKS が 8 でない");
+    assert_eq!(thr, 256, "TC3_THREADS が 256 でない");
+
+    // ホスト側のミラー定数 (cuda/mod.rs) と一致すること。
+    assert_eq!(rust_const("TC3_BM"), bm, "TC3_BM のミラーが不一致");
+    assert_eq!(rust_const("TC3_BN"), bn, "TC3_BN のミラーが不一致");
+    assert_eq!(rust_const("TC3_BK"), bk, "TC3_BK のミラーが不一致");
+    assert_eq!(rust_const("TC3_LD"), ld, "TC3_LD のミラーが不一致");
+    assert_eq!(rust_const("TC3_BLOCKS"), blocks, "TC3_BLOCKS のミラーが不一致");
+    assert_eq!(
+        rust_const("TC3_SMEM_BYTES"),
+        smem_def,
+        "TC3_SMEM_BYTES のミラーが不一致"
+    );
+    assert_eq!(
+        rust_const("TC3_MAX_TOKENS"),
+        2048,
+        "まとめ幅が tc2 と違う (gemm_try の分割規則が変わる)"
+    );
+
+    // warp の配置: 8 warp x 16 トークン = BM、8 出力タイル x 8 行 = BN。
+    assert_eq!(8 * 16, bm, "warp のトークン分担が BM と合わない");
+    assert_eq!(8 * 8, bn, "出力タイルの本数が BN と合わない");
+    assert_eq!(8 * 32, thr, "1 ブロックのスレッド数が 8 warp でない");
+
+    // 共有メモリ: sW 2 x BN x LD (バイト) + sWd 2 x BLOCKS x BN x 2。
+    let expect = 2 * bn * ld + 2 * blocks * bn * 2;
+    assert_eq!(expect, smem_def, "TC3_SMEM_BYTES の見積りが違う");
+    assert!(
+        expect <= 48 * 1024,
+        "静的共有メモリ {expect} B が 48 KiB を超える"
+    );
+    for decl in [
+        "__shared__ __align__(16) unsigned char sW[2 * TC3_BN * TC3_LD];",
+        "__shared__ __align__(16) unsigned short sWd[2 * TC3_BLOCKS * TC3_BN];",
+    ] {
+        assert!(TC3_SRC.contains(decl), "共有メモリの宣言が変わった: {decl}");
+    }
+
+    // 起動形状: blockDim 256・動的 smem 0 (カーネルは静的配列)。
+    assert!(
+        cuda_rs().contains("ctx.launch_async(fns.i8_w, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;"),
+        "ホストが動的 smem を渡している (カーネルは静的配列なので 0 のはず)"
+    );
+}
+
+/// カーネルが int8 の mma と cp.async の 2 段パイプラインであること。
+#[test]
+fn pf_tc3_gemm_is_int8_mma_with_cp_async() {
+    // 入口 (extern "C" なので PTX の名前がそのまま引ける)。
+    assert!(
+        TC3_SRC.contains("extern \"C\" __global__ void dno_gemm_tc3_i8_w("),
+        "入口 dno_gemm_tc3_i8_w が無い"
+    );
+    assert!(
+        cuda_rs().contains("b\"dno_gemm_tc3_i8_w\\0\""),
+        "cuda/mod.rs が dno_gemm_tc3_i8_w を読んでいない"
+    );
+    // 直接 PTX の int8 mma (bf16 の wmma ではないこと)。
+    assert!(
+        TC3_SRC.contains("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32"),
+        "int8 の mma.m16n8k32 が無い"
+    );
+    assert!(
+        !TC3_SRC.contains("wmma::"),
+        "bf16 の wmma が残っている (int8 の直接 PTX でない)"
+    );
+    // cp.async の 2 段 (16 B コピー・commit・wait_group)。
+    for s in [
+        "cp.async.cg.shared.global [%0], [%1], 16;",
+        "cp.async.commit_group;",
+        "cp.async.wait_group %0;",
+    ] {
+        assert!(TC3_SRC.contains(s), "cp.async の命令が変わった: {s}");
+    }
+    // 2 段パイプライン: k ループの中で「次のステップを流し込む」が現ステップの
+    // mma より前にあること。
+    let loop_at = TC3_SRC
+        .find("for (int st = 0; st < nstep; ++st)")
+        .expect("k ループが無い");
+    let body = &TC3_SRC[loop_at..];
+    let fill = body.find("dno_tc3_fill(sW, sWd, w, n0, row_bytes, st + 1").expect("先読みが無い");
+    let mma = body.find("dno_tc3_mma(").expect("ループ内に mma が無い");
+    assert!(fill < mma, "先読みが mma より後にある (レイテンシが隠れない)");
+    assert!(
+        body.contains("dno_tc3_cp_wait<1>();"),
+        "2 段の wait (wait_group 1) が無い"
+    );
+    // x の量子化は shfl で amax を揃える (32 要素ブロックをレーン 4 本で見る)。
+    assert!(
+        TC3_SRC.contains("__shfl_xor_sync(0xffffffffu, a, 1)")
+            && TC3_SRC.contains("__shfl_xor_sync(0xffffffffu, a, 2)"),
+        "x のブロック amax を shfl で揃えていない"
+    );
+    assert!(
+        TC3_SRC.contains("__float2int_rn(v * inv)"),
+        "int8 への丸めが rn でない"
+    );
+    // shfl.sync はフルマスクなので、nt の外のトークンでも **分岐せずに** 呼ぶ
+    // (分岐すると末尾ブロックで warp が止まる。lab t1612a で踏んだ)。
+    for s in [
+        "dno_tc3_q8(x + t0off, tok0 < nt, k0, t, &a0, &a2, &dx0);",
+        "dno_tc3_q8(x + t1off, tok1 < nt, k0, t, &a1, &a3, &dx1);",
+    ] {
+        assert!(TC3_SRC.contains(s), "q8 の呼び出しが分岐している: {s}");
+    }
+    assert!(
+        !TC3_SRC.contains("if (tok0 < nt) {\n                dno_tc3_q8"),
+        "q8 が if の内側にある (shfl.sync が揃わない)"
+    );
+    // スケールの読み出しは **タイル j の行** (j*8 + 2t) でなければならない。
+    // j*8 を落とすと全タイルが n タイル 0 のスケールを使い、出力が壊れる
+    // (lab t1612b で踏んだ)。
+    assert!(
+        TC3_SRC.contains("db + b * TC3_BN + j * 8 + 2 * t"),
+        "スケールの行に j*8 が入っていない (全タイルが同じスケールになる)"
+    );
+    // Q8_0 のブロック長 (34 B) と 4 B 読みの分岐。
+    assert!(
+        TC3_SRC.contains("+ b * 34") && TC3_SRC.contains("if (b & 1)"),
+        "Q8_0 のブロック配置 / 整列の分岐が変わった"
+    );
+    // 既定 off のゲート名 (cuda/mod.rs と build_ptx.sh の両方に出る)。
+    assert!(
+        cuda_rs().contains("\"DENNO_CUDA_MMA_I8\""),
+        "ゲート env DENNO_CUDA_MMA_I8 が無い"
+    );
+    assert!(
+        cuda_rs().contains("DENNO_CUDA_MMA_I8_PTX"),
+        "PTX 差し替え env が無い"
+    );
+
+    // build_ptx.sh: この target は compute_90 (int8 mma と cp.async は sm_80 以降)。
+    assert!(
+        BUILD_PTX_SH.contains("gemm_tc3)     echo \"kernels_gemm_tc3.cu|fmad|compute_90\""),
+        "build_ptx.sh の gemm_tc3 が compute_90 でない"
+    );
+    let targets = BUILD_PTX_SH
+        .lines()
+        .find(|l| l.starts_with("targets_all="))
+        .unwrap_or("");
+    assert!(
+        targets.contains(" gemm_tc3 "),
+        "build_ptx.sh の targets_all に gemm_tc3 が無い"
+    );
+    // 既存の gemm_tc2 の規則はそのまま。
+    assert!(
+        BUILD_PTX_SH.contains("gemm_tc2)     echo \"kernels_gemm_tc2.cu|fmad|compute_90\""),
+        "gemm_tc2 の spec 行が変わった"
+    );
+
+    // PTX がツリーに在れば入口も在ること (lab の再生成後に効く)。
+    let ptx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("kernels")
+        .join("kernels_gemm_tc3.ptx");
+    if let Ok(text) = std::fs::read_to_string(&ptx) {
+        assert!(
+            text.contains(".entry dno_gemm_tc3_i8_w"),
+            "kernels_gemm_tc3.ptx に dno_gemm_tc3_i8_w が無い"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // task 181: prefill の N が小さい射影用の BF16 テンソルコア GEMM
 // (`kernels_gemm_sn.cu`。BN=64 のタイル)
 // ---------------------------------------------------------------------------
@@ -8713,7 +8898,7 @@ fn gdn_scan3_kernel_is_wired() {
         .find(|l| l.starts_with("targets_all="))
         .unwrap_or("");
     assert!(
-        targets.trim_end().ends_with("gdn_scan3)"),
+        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6)"),
         "targets_all の末尾に gdn_scan3 が無い: {targets}"
     );
 }
@@ -11101,7 +11286,7 @@ fn task397_gdn_pf_wy5_kernel_is_wired() {
     assert!(targets.contains("gdn_pf_wy5"), "targets_all に gdn_pf_wy5 が無い");
     // task 407: 末尾は wy6 / wy6p (自分の分を足すときは必ず末尾に足す)。
     assert!(
-        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "targets_all の末尾に無い (merge で衝突する)"
     );
     // 書き戻しの非同期化 (`DENNO_PF_GDN_WB_ASYNC`)。
@@ -12646,7 +12831,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
         "build_ptx.sh に wy6p の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
     // kprof: 未完了の段を捨てない (捨てると段の合計が小さく出る)。
@@ -12763,7 +12948,7 @@ fn task407_gdn_pf_wy7_kernel_is_wired() {
         "build_ptx.sh に wy7q の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
 }
@@ -12958,7 +13143,7 @@ fn task418_mix_dn5_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13052,7 +13237,7 @@ fn task422_mix_dn6_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13126,7 +13311,7 @@ fn task496_mix_dn8_lane_packed_gemv_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "targets_all の末尾に足していない"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13397,6 +13582,63 @@ fn task431_mix_zc_out_with_fused_up_and_side_stream_h2d_are_wired() {
     );
 }
 
+/// task 1617: `DENNO_MIX_ZC=os` の +318% 退行 (t1377a: decode 34.2 -> 143.1
+/// ms/tok、gate/gdn 344 -> 9119 ms) の門番。原因は D2H を消した先 (ホストの
+/// pinned) を `DENNO_GDN_X_MIX` が GDN の qkv GEMV の入力に控えること
+/// (GEMV は行ごとに入力全要素を読むので PCIe 読みが行数倍に増幅する)。
+///
+/// 門番は (1) ホストの pinned を GPU 側の控えに渡さない / (2) zc_x は
+/// 読みの増幅が上限を超える形では落とす / (3) zc_out と defer を併用しない。
+#[test]
+fn task1617_mix_zc_host_pinned_guard_is_wired() {
+    // 純関数 3 本と上限。
+    assert!(
+        cuda_rs().contains("pub const MIX_ZC_HOST_READ_CAP: usize = 1 << 20;"),
+        "読みの増幅の上限が無い"
+    );
+    assert!(
+        cuda_rs().contains("pub fn mix_zc_x_ok(k: usize, n_rows: usize) -> bool {"),
+        "zc_x の門番が無い"
+    );
+    assert!(
+        cuda_rs().contains("pub fn mix_zc_arm_host_ptr_ok(zc_out: bool) -> bool {"),
+        "控えの門番が無い"
+    );
+    assert!(
+        cuda_rs().contains("pub fn mix_zc_effective_defer(defer: bool, zc_out: bool) -> bool {"),
+        "defer の門番が無い"
+    );
+    let f = fn_body(cuda_rs(), "pub fn maybe_gpu_mix_q_chain_into(");
+    // (1) 控えは門番を通ってから撃つ (zc_out のホストポインタを渡さない)。
+    assert!(
+        f.contains("if mix_zc_arm_host_ptr_ok(zc_out) {"),
+        "GDN の控えが門番を通っていない (ホストの pinned を GEMV の入力にする)"
+    );
+    assert!(
+        f.contains("crate::cuda::gdn_x_in_mix_arm(mdev, e);"),
+        "控えそのものが消えている"
+    );
+    // (2) zc_x は読みの増幅で落とす。
+    assert!(
+        f.contains("if zc_x && !mix_zc_x_ok(k1, n1) {"),
+        "zc_x が形を見ていない"
+    );
+    // (3) zc_out の回は defer を解く。
+    assert!(
+        f.contains("let defer = mix_zc_effective_defer(defer, zc_out);"),
+        "zc_out と defer の併用が残っている"
+    );
+    // 発火の証拠 (門番が落とした回数) を診断行に出す。
+    assert!(
+        SERVE_FLASH_SRC.contains("guard={zg}"),
+        "serve_flash.rs の [mix-zc] に guard が無い"
+    );
+    assert!(
+        cuda_rs().contains("pub fn mix_zc_guard_hits() -> u64 {"),
+        "門番の計数が無い"
+    );
+}
+
 /// task 431: mix down を 1 対 = 4 レーンで回す `dno_mix_gemv_q8_0_dn7` の配線。
 ///
 /// mix down は 3.48 MB を 245 GB/s でしか読めていない (9.4 warp/SM)。
@@ -13474,7 +13716,7 @@ fn task431_dn7_down_four_lanes_per_pair_is_wired() {
 fn task437_up4_four_lanes_per_pair_up_is_wired() {
     // 新しい .cu と target を足した (PTX は lab が生成して commit する)。
     assert!(
-        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "build_ptx.sh の targets_all に mix_up4 が無い"
     );
     assert!(
@@ -15210,7 +15452,7 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
         "build_ptx.sh に attn_dec5 の spec が無い"
     );
     assert!(
-        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3)"),
+        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
         "targets_all に attn_dec5 が無い"
     );
     let ptx = root.join("kernels_attn_dec5.ptx");
@@ -16368,9 +16610,11 @@ fn host_nargs_consts_match_committed_ptx() {
     assert_eq!(
         unpaired,
         vec![
+            "DEC6_NARGS".to_string(),
             "FCBG_NARGS".to_string(),
             "FDT2_NARGS".to_string(),
-            "FDT_NARGS".to_string()
+            "FDT_NARGS".to_string(),
+            "QKV_POST_NARGS".to_string()
         ],
         "名前 const も (名前, NARGS) 表も持たない NARGS が増えた: {unpaired:?}          — リテラル名の ptx_entry_params 検査か表を足すこと"
     );
@@ -16546,4 +16790,169 @@ fn f(p: *const c_void, q: *mut c_void) {
     let mut amb = ptx.clone();
     amb.get_mut("dno_k1").unwrap().insert(5);
     assert!(check_host_name_consts(&srcs, &amb).is_err(), "同名別 ABI を検出できない");
+}
+
+/// task 860: `kernels_qkv_post.cu` (Q/K 正規化 + RoPE + KV 行追記の融合) の配線。
+///
+/// GPU 無しでは走らせられないので、**ホストと .cu の契約**だけを固定する:
+/// カーネル名 / 引数 17 個の並び / unfused と同じ丸めの式 / KV 行への直書き /
+/// build_ptx.sh の target (`nofmad`) / ホスト側のゲート名と PTX のパスと ABI 数。
+/// 数値は CPU ミラーと lab の A/B (md5 と [fused-qkv-post]) が見る。
+#[test]
+fn qkv_post_kernel_wiring() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let cu = std::fs::read_to_string(dir.join("kernels_qkv_post.cu"))
+        .expect("kernels_qkv_post.cu が無い");
+    let sig = cu
+        .find("extern \"C\" __global__ void dno_dec_qknorm_rope_kv(")
+        .expect("dno_dec_qknorm_rope_kv の定義が無い");
+    let body = &cu[sig..];
+    let head = &body[..body.find(')').expect("引数リストが閉じない")];
+    let names = [
+        "const float* __restrict__ qkv",
+        "float* __restrict__ q_out",
+        "float* __restrict__ gate_out",
+        "float* __restrict__ k_out",
+        "float* __restrict__ kv_out",
+        "float* __restrict__ dst_k_row",
+        "float* __restrict__ dst_v_row",
+        "const float* __restrict__ wq",
+        "const float* __restrict__ wk",
+        "DnoRopeCsKv cs",
+        "int heads",
+        "int kv_heads",
+        "int dh",
+        "int n_rot",
+        "int qg_dim",
+        "int kv_dim",
+        "float eps",
+    ];
+    let mut at = 0usize;
+    for n in names {
+        let pos = head[at..]
+            .find(n)
+            .unwrap_or_else(|| panic!("引数 {n} がこの順に無い"));
+        at += pos + n.len();
+    }
+    // 正規化と rope は unfused の `dno_dec_qknorm_rope` と同じ演算列。
+    assert!(
+        cu.contains("sn[i] = __fmul_rn(__fmul_rn(sh[i], inv), w[i]);"),
+        "正規化の式が違う"
+    );
+    assert!(
+        cu.contains("v = __fsub_rn(__fmul_rn(sn[i], c), __fmul_rn(sn[i + half], s));"),
+        "rope 前半の式が違う"
+    );
+    assert!(
+        cu.contains("v = __fadd_rn(__fmul_rn(sn[j], s), __fmul_rn(sn[i], c));"),
+        "rope 後半の式が違う"
+    );
+    // KV 行への直書き (D2D を省く本体)。
+    assert!(cu.contains("dst_k_row[o] = v;"), "K 行への直書きが無い");
+    // V のミラー行は K と別バッファなので、位置は K と同じ `kh * dh + i`
+    // (lab t860b の自己診断で `voff + i` が別の行を壊していたのを直した)。
+    assert!(
+        cu.contains("dst_v_row[(size_t)kh * (size_t)dh + (size_t)i] = v;"),
+        "V 行への直書きが無い"
+    );
+    assert!(
+        !cu.contains("dst_v_row[voff"),
+        "V 行に kv_out の [K | V] 並び (voff) を使ってはいけない"
+    );
+    // build_ptx.sh: target が nofmad で、targets_all の末尾に居る。
+    assert!(
+        BUILD_PTX_SH.contains("qkv_post)     echo \"kernels_qkv_post.cu|nofmad\""),
+        "build_ptx.sh の qkv_post が nofmad でない"
+    );
+    assert!(
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6)"),
+        "targets_all の末尾に qkv_post が無い"
+    );
+    // ホスト側: ゲート名・PTX のパス・カーネル名・ABI の本数。
+    for s in [
+        "DENNO_CUDA_FUSED_QKV_POST",
+        "kernels_qkv_post.ptx",
+        "dno_dec_qknorm_rope_kv",
+        "QKV_POST_NARGS",
+    ] {
+        assert!(cuda_rs().contains(s), "cuda 側に {s} が無い");
+    }
+}
+
+/// task 1602: decode の KV ミラーを bf16 で持つ (`DENNO_CUDA_KV_BF16`) の配線。
+///
+/// GPU 無しでは走らせられないので、**ホストと .cu / PTX の契約**だけを固定する:
+/// カーネル名と引数 (12 本 / 7 本) / bf16 のロードと変換の丸め / build_ptx.sh の
+/// target と arch / ホスト側のゲート名・PTX のパス・変換の呼び出し。
+#[test]
+fn kv_bf16_mirror_wiring() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let cu = std::fs::read_to_string(dir.join("kernels_attn_dec6.cu"))
+        .expect("kernels_attn_dec6.cu が無い");
+    let ptx = std::fs::read_to_string(dir.join("kernels_attn_dec6.ptx"))
+        .expect("kernels_attn_dec6.ptx が無い");
+    // .cu: 2 本のカーネルと、bf16 のロード (8 要素 = 16 B) と丸め。
+    assert!(
+        cu.contains("extern \"C\" __global__ void dno_attn_flashdec_t2b("),
+        "dno_attn_flashdec_t2b の定義が無い"
+    );
+    assert!(
+        cu.contains("extern \"C\" __global__ void dno_kv_f32_to_bf16_d("),
+        "dno_kv_f32_to_bf16_d の定義が無い"
+    );
+    assert!(
+        cu.contains("const __nv_bfloat16 *__restrict__ kc"),
+        "K が bf16 のポインタでない (f32 を読む版と取り違えている)"
+    );
+    assert!(
+        cu.contains("__floats2bfloat162_rn(v[0], v[1])"),
+        "変換の丸めが prefill v4 と違う"
+    );
+    // PTX: 引数の個数 (第 3 版と同じ 12 本 / 変換 7 本)。
+    let m = ptx_kernels(&ptx);
+    assert_eq!(m.get("dno_attn_flashdec_t2b"), Some(&12), "t2b の引数");
+    assert_eq!(
+        m.get("dno_kv_f32_to_bf16_d"),
+        Some(&7),
+        "変換カーネルの引数"
+    );
+    // build_ptx.sh: target が nofmad + compute_90 で、targets_all の末尾に居る。
+    assert!(
+        BUILD_PTX_SH.contains("attn_dec6)    echo \"kernels_attn_dec6.cu|nofmad|compute_90\""),
+        "build_ptx.sh の attn_dec6 の spec が違う"
+    );
+    assert!(
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6)"),
+        "targets_all の末尾に attn_dec6 が無い"
+    );
+    // ホスト側: ゲート名・PTX のパス・カーネル名・変換の呼び出し・
+    // decode の入口 (1 行追記と attention の選択) が配線されている。
+    for s in [
+        "DENNO_CUDA_KV_BF16",
+        "kernels_attn_dec6.ptx",
+        "DEC6_NARGS",
+        "DEC6_CONV_NARGS",
+        "dno_attn_flashdec_t2b",
+        "dno_kv_f32_to_bf16_d",
+        "fn mirror_row_reserve_bf16(",
+        "fn mirror_append_bf16(",
+        "fn launch_kv_conv(",
+        "dec6_shape_ok(",
+    ] {
+        assert!(cuda_rs().contains(s), "cuda 側に {s} が無い");
+    }
+    // f32 を手放すのは変換が通った後だけ (失敗したら f32 で回せる)。
+    let attn = cuda_rs();
+    let conv = attn
+        .find("fn mirror_append_bf16(")
+        .expect("mirror_append_bf16 が無い");
+    let body = &attn[conv..];
+    let launch = body.find("launch_kv_conv(").expect("変換の起動が無い");
+    let commit = body
+        .find("mirror_row_commit16(")
+        .expect("台帳の前進が無い");
+    assert!(
+        launch < commit,
+        "変換の起動より先に f32 を手放している (失敗時に戻れない)"
+    );
 }

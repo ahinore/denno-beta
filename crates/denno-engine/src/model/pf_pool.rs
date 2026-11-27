@@ -866,6 +866,18 @@ pub fn pool_budget(cap: usize, free: Option<usize>, evictable: usize, reserve: u
     }
 }
 
+/// task 1607: `DENNO_PF_ONEPASS` のときの大きい計画の上限 (純関数)。
+///
+/// 固定上限 ([`PF_POOL_BIG_MB_ENV`]) を無視して「実空き + 追い出せる expert の
+/// 全部」まで使う。1 パスを選ぶためだけの切り札で、実空きが読めないときは
+/// 従来の上限をそのまま返す (fail closed)。
+pub fn onepass_big_cap(free: Option<usize>, evictable: usize, base_cap: usize) -> usize {
+    match free {
+        Some(f) => base_cap.max(f.saturating_add(evictable)),
+        None => base_cap,
+    }
+}
+
 /// 大きい計画の候補 (純関数)。戻り値は `(chunk, tile)` の並び。
 ///
 /// 並びは「MoE のパス数が少ない順 → チャンクが大きい順」。パス数は
@@ -953,6 +965,19 @@ mod tests {
             stage_bytes: 512 << 20,
             stage_slots: 3,
         }
+    }
+
+    /// task 1607: 1 パス固定の上限は固定上限より広がり、実空きが読めないときは
+    /// 従来の上限のまま (fail closed)。
+    #[test]
+    fn onepass_big_cap_widens_only_with_free() {
+        let base = 4864usize << 20;
+        let free = 3087usize << 20;
+        let evict = 4864usize << 20;
+        assert_eq!(onepass_big_cap(Some(free), evict, base), free + evict);
+        assert_eq!(onepass_big_cap(None, evict, base), base);
+        // 実空き + 追い出せる分が固定上限より小さければ固定上限を下回らない。
+        assert_eq!(onepass_big_cap(Some(1 << 20), 1 << 20, base), base);
     }
 
     #[test]

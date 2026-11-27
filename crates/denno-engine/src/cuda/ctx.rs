@@ -2434,7 +2434,13 @@ impl CudaCtx {
         // task 176: v2 カーネルが使える形 (Q8_0 / Q4_K / Q5_K・出力行 128 の倍数・
         // 十分なブロック数) は v2 を優先し、だめなら br169 のカーネルへ。
         let mut tc_sel: Option<TcSel> = None;
-        if pf_tc2_gemm_on() && pf_tc2_eligible(ty, nt, n_in, n_out, pf_tc_min_m()) {
+        // task 1612: int8 mma の試作 (既定 off)。Q8_0 だけを先に受ける。
+        if mma_i8_on() && pf_tc3_eligible(ty, nt, n_in, n_out, pf_tc_min_m()) {
+            if let Some(f) = tc3_gemm_kernels() {
+                tc_sel = Some(TcSel::V3(f));
+            }
+        }
+        if tc_sel.is_none() && pf_tc2_gemm_on() && pf_tc2_eligible(ty, nt, n_in, n_out, pf_tc_min_m()) {
             if let Some(f) = tc2_gemm_kernels() {
                 tc_sel = Some(TcSel::V2(f));
             }
@@ -2487,6 +2493,9 @@ impl CudaCtx {
                 match sel {
                     TcSel::V2(f) => tc2_gemm_launch(
                         self, f, ty, dev_w.ptr, xb.ptr, ob.ptr, nt, n_in, n_out, rb,
+                    )?,
+                    TcSel::V3(f) => tc3_gemm_launch(
+                        self, f, dev_w.ptr, xb.ptr, ob.ptr, nt, n_in, n_out, rb,
                     )?,
                     TcSel::Sn(f) => sn_gemm_launch(
                         self, f, ty, dev_w.ptr, xb.ptr, ob.ptr, nt, n_in, n_out, rb,
@@ -3168,6 +3177,11 @@ unsafe impl Send for Tc2Gemm {}
 unsafe impl Sync for Tc2Gemm {}
 
 
+unsafe impl Send for Tc3Gemm {}
+
+unsafe impl Sync for Tc3Gemm {}
+
+
 unsafe impl Send for SnGemm {}
 
 unsafe impl Sync for SnGemm {}
@@ -3217,6 +3231,11 @@ unsafe impl Sync for FdtKernels {}
 unsafe impl Send for Fdt2Kernels {}
 
 unsafe impl Sync for Fdt2Kernels {}
+
+
+unsafe impl Send for Dec6Kernels {}
+
+unsafe impl Sync for Dec6Kernels {}
 
 
 unsafe impl Send for FcbgKernels {}

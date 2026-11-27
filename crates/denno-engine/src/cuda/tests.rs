@@ -1761,6 +1761,46 @@ pub(crate) mod tests {
         assert_eq!(mix_h2s_hits(), 0);
     }
 
+    /// task 1617: ゼロコピーの門番。`DENNO_MIX_ZC=os` の D2H 削除は
+    /// `mixed` をホストの pinned に置くが、そのポインタを GDN / full attn の
+    /// GEMV の入力に控えると、GEMV が行ごとに入力全要素を PCIe 越しに読み直す
+    /// (t1377a: decode 34.2 -> 143.1 ms/tok、gate/gdn 344 -> 9119 ms)。
+    /// 実形 (n_embd = 2,560 / qkv は 1 万行規模) では 1 層で 100 MB 級になる。
+    #[test]
+    fn task1617_mix_zc_host_pinned_never_feeds_a_gemv() {
+        // 門番 1: ホストの pinned を GEMV の入力にする向き (zc_x) は、
+        // 読みの増幅 n_rows * k * 4 が 1 MiB を超える形では落とす。
+        assert!(!mix_zc_x_ok(10240, 320), "実形の down を通してしまう");
+        assert!(!mix_zc_x_ok(320, 10240), "実形の up を通してしまう");
+        assert_eq!(10240usize * 320 * 4, 13_107_200, "増幅の見積り (13 MB)");
+        // 小さい形 (1 MiB 以下) は通る = 分岐の両側が生きている。
+        assert!(mix_zc_x_ok(64, 4));
+        assert!(mix_zc_x_ok(MIX_ZC_HOST_READ_CAP / 4, 1));
+        assert!(!mix_zc_x_ok(MIX_ZC_HOST_READ_CAP / 4 + 1, 1));
+        // 0 は形の検査に任せる (ここでは落とさない)。
+        assert!(mix_zc_x_ok(0, 320));
+        assert!(mix_zc_x_ok(10240, 0));
+        // 門番 2: GPU 側の控えに渡してよいのはデバイスメモリのときだけ。
+        assert!(mix_zc_arm_host_ptr_ok(false), "従来経路の dm は控えてよい");
+        assert!(!mix_zc_arm_host_ptr_ok(true), "ホストの pinned を控えてしまう");
+        // `os` は D2H を消す (= zc_out) ので、控えは必ず落ちる。
+        assert_eq!(mix_zc_from_value(Some("os")), (false, true));
+        assert!(!mix_zc_arm_host_ptr_ok(mix_zc_from_value(Some("os")).1));
+        // 門番 3: zc_out の回は defer しない (ホストに値がある)。
+        assert!(mix_zc_effective_defer(true, false), "従来の defer は残る");
+        assert!(!mix_zc_effective_defer(true, true), "zc_out と defer が併用される");
+        assert!(!mix_zc_effective_defer(false, true));
+        assert!(!mix_zc_effective_defer(false, false));
+        // 発火の計数はリセットできる。
+        mix_zc_reset();
+        assert_eq!(mix_zc_guard_hits(), 0);
+        note_mix_zc_guard();
+        note_mix_zc_guard();
+        assert_eq!(mix_zc_guard_hits(), 2, "門番の計数が進まない");
+        mix_zc_reset();
+        assert_eq!(mix_zc_guard_hits(), 0, "リセットが効かない");
+    }
+
     /// task 382: ZC のゲートを立てても、CUDA が無い環境では鎖そのものが
     /// 走らないので H2D/D2H を省いた回数は 0 のまま (fail soft)。
     #[test]
@@ -10085,6 +10125,34 @@ mod task448_tests {
         set_attn_fdec_cbg_for_test(Some(false));
         assert!(!attn_fdec_cbg_on());
         set_attn_fdec_cbg_for_test(None);
+    }
+
+    /// task 1602: bf16 の KV ミラーは**既定 off**、真値のときだけ on。
+    #[test]
+    fn task1602_kv_bf16_gate_truth_table() {
+        for v in ["1", "on", "true", "yes", " ON ", "True"] {
+            assert!(parse_kv_bf16(Some(v)), "{v:?} が on でない");
+        }
+        for v in ["0", "off", "false", "no", "", "auto", "x", "  "] {
+            assert!(!parse_kv_bf16(Some(v)), "{v:?} が on になっている");
+        }
+        assert!(!parse_kv_bf16(None), "未設定が on になっている (既定 off)");
+        set_kv_bf16_for_test(Some(true));
+        assert!(kv_bf16_on());
+        set_kv_bf16_for_test(Some(false));
+        assert!(!kv_bf16_on());
+        set_kv_bf16_for_test(None);
+    }
+
+    /// task 1602: bf16 版の形の門 (16 B 整列 = dh / kv_dim が 8 の倍数)。
+    #[test]
+    fn task1602_dec6_shape_gate() {
+        // dh と kv_dim が 8 の倍数で、タイルの smem が収まる形だけ通す。
+        assert!(dec6_shape_ok(128, 256, 16));
+        assert!(!dec6_shape_ok(128, 252, 16), "kv_dim が 8 の倍数でない");
+        assert!(!dec6_shape_ok(124, 256, 16), "dh が 8 の倍数でない");
+        // タイル版の門 (fdt_shape_ok) も同時に見ている。
+        assert!(!dec6_shape_ok(128, 256, 0), "tile=0 が通った");
     }
 
     /// task 520 (2): grid 入れ替えは**既定 off**、真値のときだけ on。

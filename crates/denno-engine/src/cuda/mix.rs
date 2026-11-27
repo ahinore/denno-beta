@@ -4854,9 +4854,71 @@ pub(crate) fn mix_zc_h2d_stream_set_for_test(v: Option<bool>) {
 }
 
 
+// ===========================================================================
+// task 1617: ゼロコピーで **ホストの pinned を GPU カーネルの入力にしない**
+// ===========================================================================
+//
+// t1377a (既定モデル UD-IQ3_XXS、`DENNO_MIX_ZC=os`) の実測: decode 34.2 ->
+// 143.1 ms/tok、内訳は gate/gdn が 344 -> 9119 ms。原因は D2H を消した先
+// (ホストの pinned) を `DENNO_GDN_X_MIX` (既定 on) が **そのまま GDN の qkv
+// GEMV の入力に控える**こと。GEMV は 1 出力行ごとに x の全要素
+// (n_embd = 2,560 = 10 KB) を読むので、行数 (qkv は 1 層で 1 万行規模) ぶん
+// PCIe 越しの読みが増幅する。pinned は GPU の L2 に載らないため 1 層で
+// 100 MB 級になり、待ちが秒オーダーへ跳ねる。D2H を消して浮くのは 10 KB の
+// 1 往復 (数 us) だけなので、この形は常に損。
+//
+// 門番は 3 つ:
+//   1. ホストの pinned は GPU 側の控え ([`gdn_x_in_mix_arm`]) に渡さない
+//      ([`mix_zc_arm_host_ptr_ok`])。控えの無い GDN / full attn は従来どおり
+//      ホストの値を H2D する (同じバイト列 = 値は不変)。
+//   2. ホストの pinned を GEMV の入力にする向き (zc_x) は、行数 x k の読みが
+//      上限 ([`MIX_ZC_HOST_READ_CAP`]) を超える形では落とす ([`mix_zc_x_ok`])。
+//   3. zc_out の回はホストの pinned に値があるので defer (待ちの後ろ倒し) と
+//      併用しない ([`mix_zc_effective_defer`])。併用すると控えを禁じた側と
+//      噛み合わず、GDN の入力が無くなる。
+
+/// ホストの pinned を GEMV の入力にしたときに許す PCIe 読みの上限 (1 回)。
+///
+/// 読みは `n_rows * k * 4` バイト (GEMV は行ごとに入力の全要素を読む)。
+/// 1 MiB を超える形は H2D 1 本 (k * 4 バイト) のほうが常に安い。
+pub const MIX_ZC_HOST_READ_CAP: usize = 1 << 20;
+
+
+/// task 1617: ホストの pinned を入力に使う向き (zc_x) を許すか (純関数)。
+///
+/// 実形 (down k=10,240 / n=320、up k=320 / n=10,240) はどちらも 13 MB の
+/// 読みになり落ちる。小さい形 (k * n * 4 <= 1 MiB) だけ通す。
+pub fn mix_zc_x_ok(k: usize, n_rows: usize) -> bool {
+    if k == 0 || n_rows == 0 {
+        return true;
+    }
+    (k as u128)
+        .saturating_mul(n_rows as u128)
+        .saturating_mul(4)
+        <= MIX_ZC_HOST_READ_CAP as u128
+}
+
+
+/// task 1617: GPU 側の控え (`gdn_x_in_mix_arm` / `full_x_in_mix_take`) に
+/// 渡してよいか (純関数)。zc_out の `mixed` はホストの pinned なので渡さない。
+pub fn mix_zc_arm_host_ptr_ok(zc_out: bool) -> bool {
+    !zc_out
+}
+
+
+/// task 1617: 実際に defer するか (純関数)。zc_out の回はホストに値があるので
+/// 後ろ倒しにしない (控えを禁じた側と併用できない)。
+pub fn mix_zc_effective_defer(defer: bool, zc_out: bool) -> bool {
+    defer && !zc_out
+}
+
+
 static MIX_ZC_X_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static MIX_ZC_OUT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// task 1617: ゼロコピーの門番が「損な形」を落とした回数 (発火の証拠)。
+static MIX_ZC_GUARD_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// task 431: xn の H2D を別ストリームへ出した回数 (発火の証拠)。
 static MIX_H2S_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4888,6 +4950,19 @@ pub fn mix_zc_reset() {
     use std::sync::atomic::Ordering as AO;
     MIX_ZC_X_HITS.store(0, AO::Relaxed);
     MIX_ZC_OUT_HITS.store(0, AO::Relaxed);
+    MIX_ZC_GUARD_HITS.store(0, AO::Relaxed);
+}
+
+
+/// task 1617: ゼロコピーの門番が損な形を落とした回数 (診断)。
+pub fn mix_zc_guard_hits() -> u64 {
+    MIX_ZC_GUARD_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+/// task 1617: 門番の計数を 1 つ進める。
+pub(crate) fn note_mix_zc_guard() {
+    MIX_ZC_GUARD_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 
@@ -5139,8 +5214,25 @@ pub fn maybe_gpu_mix_q_chain_into(
         }
         // task 382: device から見える pinned を用意する。確保に失敗したら
         // その方向だけ従来経路へ落ちる (鎖そのものは止めない)。
+        // task 1617: ホストの pinned を GEMV の入力にする向きは、読みの増幅
+        // (n_rows * k * 4) が上限を超える形では落とす (門番 1)。
+        let mut zc_guard = false;
         let mut zc_x = zc.0 && down_kind == MixGemv::V5 && up_kind == MixGemv::V5;
+        if zc_x && !mix_zc_x_ok(k1, n1) {
+            zc_x = false;
+            zc_guard = true;
+        }
         let mut zc_out = zc.1;
+        // task 1617: zc_out の `mixed` はホストの pinned なので、GPU 側の
+        // 控えには渡さない (門番 2)。控えの無い GDN / full attn は従来どおり
+        // ホストの値を H2D する (同じバイト列 = 値は不変)。
+        // 併せて defer (待ちの後ろ倒し) も解く (門番 3): ホストに値があるので
+        // 後ろ倒しにする意味が無く、控えを禁じた側と噛み合わない。
+        let defer_req = defer;
+        let defer = mix_zc_effective_defer(defer, zc_out);
+        if defer_req && !defer {
+            zc_guard = true;
+        }
         if zc_x && MapMem::ensure(xmap, k1 * 4).is_err() {
             zc_x = false;
         }
@@ -5647,8 +5739,20 @@ pub fn maybe_gpu_mix_q_chain_into(
         // task 392: この鎖が作った `mixed` (= 次の段の入力 cur) のデバイス
         // コピーを控える。ssm 層の GDN submission が同じバイト列を H2D で
         // 上げ直さずに読めるようにするため (`DENNO_GDN_X_MIX`、既定 on)。
+        // task 1617: 控えてよいのは **デバイスメモリのときだけ**。zc_out の
+        // `mixed` はホストの pinned で、GEMV が行ごとに PCIe 越しに読み直す
+        // (t1377a: gate/gdn 344 -> 9119 ms)。控えを渡さなければ GDN は従来
+        // どおりホストの値を H2D する (同じバイト列 = 値は不変)。
         if crate::cuda::gdn_x_mix_on() {
-            crate::cuda::gdn_x_in_mix_arm(mdev, e);
+            if mix_zc_arm_host_ptr_ok(zc_out) {
+                crate::cuda::gdn_x_in_mix_arm(mdev, e);
+            } else {
+                zc_guard = true;
+            }
+        }
+        // task 1617: 門番が損な形を落とした回数 (1 呼び出し 1 回まで)。
+        if zc_guard {
+            note_mix_zc_guard();
         }
         // task 364: 鎖に積んだルータ GEMV の重み参照を手放す (同期の後)。
         drop(router_w);

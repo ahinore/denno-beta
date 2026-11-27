@@ -918,8 +918,11 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     // ここが 0 のままなら鎖は従来経路で、測った数字は ZC の効果ではない。
     {
         let (zx, zo) = denno_engine::gpu_report::mix_zc_hits();
-        if zx != 0 || zo != 0 {
-            eprintln!("[mix-zc] no_h2d={zx} no_d2h={zo} ({tag})");
+        // task 1617: 門番が損な形を落とした回数 (ホストの pinned を GPU の
+        // 入力にしない)。0 でなければ指定が危険な形に当たっていた。
+        let zg = denno_engine::gpu_report::mix_zc_guard_hits();
+        if zx != 0 || zo != 0 || zg != 0 {
+            eprintln!("[mix-zc] no_h2d={zx} no_d2h={zo} guard={zg} ({tag})");
             denno_engine::gpu_report::mix_zc_reset();
         }
     }
@@ -1036,6 +1039,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     if let Some(line) = denno_engine::gpu_report::gdn_x_mix_line() {
         eprintln!("{line}");
     }
+    // task 860: Q/K 正規化 + RoPE + KV 行追記の融合
+    // (`DENNO_CUDA_FUSED_QKV_POST=1` のときだけ 1 行)。
+    if let Some(line) = denno_engine::gpu_report::fused_qkv_post_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::fused_qkv_post_reset();
     // task 464: mix の鎖の D2H と待ちを省いた (ssm 層) 数。控えを使った層数
     // (`[gdn-x-mix]` と同じ数) も並べるので、`gdn_x_mix_reset` より**先**に出す。
     // ゲート on で 1 層も通らなければ行は出ない (= 分岐が発火した証拠)。

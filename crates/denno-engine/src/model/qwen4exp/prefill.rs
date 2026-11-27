@@ -5626,8 +5626,15 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         let base_tile = crate::model::exp_pf::lm_tile(nt_all);
         let base = self.pf_pool_need_for(nt_all, base_tile, chunk.min(nt_all), hc, lr);
         let cap = crate::model::pf_pool::pf_pool_bytes();
-        let reserve = self.pf_pool_reserve_for(nt_all);
-        if !crate::model::pf_pool::pf_pool_big_on() {
+        // task 1607: `DENNO_PF_ONEPASS` は 1 パスを優先する切り札。余白を 0 にし、
+        // 大きい計画の上限を実空き + 追い出せる expert の全部まで広げる (既定 off)。
+        let onepass = crate::model::exp_pf::onepass_on();
+        let reserve = if onepass {
+            0
+        } else {
+            self.pf_pool_reserve_for(nt_all)
+        };
+        if !crate::model::pf_pool::pf_pool_big_on() && !onepass {
             return (base, cap, false, reserve);
         }
         // task 878: free-only 計画では上限を実空きだけから決め、expert の LRU は
@@ -5638,7 +5645,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         } else {
             crate::model::pf_pool::pf_pool_big_bytes()
         };
-        if big_cap <= cap {
+        if big_cap <= cap && !onepass {
             return (base, cap, false, reserve);
         }
         let max_chunk = crate::model::pf_pool::big_chunk_max();
@@ -5656,6 +5663,16 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         // prefill の後半の数 MiB の確保が断片化で落ちる (lab t286c の
         // UD-Q4_K_XL 14k: 空き 3 MiB で 3 MiB の確保が error 2)。
         let free = crate::cuda::dev_mem_mb().map(|(f, _)| (f as usize) << 20);
+        // task 1607: 1 パス固定では固定上限を無視する。
+        let big_cap = if onepass {
+            crate::model::pf_pool::onepass_big_cap(
+                free,
+                crate::model::expert_vram::resident_bytes(),
+                big_cap,
+            )
+        } else {
+            big_cap
+        };
         let evictable = if free_only {
             0
         } else {

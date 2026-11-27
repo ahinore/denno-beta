@@ -228,6 +228,11 @@ pub(crate) mod dec_full_dev {
         pin_out: Option<PinMem>,
         pin_kv: Option<PinMem>,
         norms: Vec<Option<Norms>>,
+        // task 860: 融合カーネルの自己診断 (`DENNO_QKV_POST_XCHECK`) 専用。
+        x_q: Option<DevBuffer>,
+        x_g: Option<DevBuffer>,
+        x_k: Option<DevBuffer>,
+        x_kv: Option<DevBuffer>,
     }
 
     impl St {
@@ -244,6 +249,10 @@ pub(crate) mod dec_full_dev {
                 pin_out: None,
                 pin_kv: None,
                 norms: Vec::new(),
+                x_q: None,
+                x_g: None,
+                x_k: None,
+                x_kv: None,
             }
         }
     }
@@ -677,6 +686,18 @@ pub(crate) mod dec_full_dev {
         }
         kp_mark!("fd_qkv");
 
+        // task 1602: decode の KV ミラーを bf16 で持つ回か (`DENNO_CUDA_KV_BF16`、
+        // 既定 off)。第 3 版 (タイル) が選ばれる形のときだけ。他の経路 (split /
+        // prefill / 短い文脈) は f32 のミラーのまま。
+        let kv_bf16 = kv_bf16_on()
+            && dec6_kernels().is_some()
+            && attn_flashdec_enabled()
+            && a.len >= attn_flashdec_min_ctx()
+            && attn_fdec_tile_on()
+            && attn_fdec_ilp_on()
+            && fdt2_kernels().is_some()
+            && dec6_shape_ok(a.dh, kv_dim, attn_fdec_tile());
+
         // 2) q/k 正規化 + rope + gate 取り出し
         let kernels = dev_kernels()?;
         Scratch::ensure(&mut st.qout, qd * 4)?;
@@ -700,7 +721,61 @@ pub(crate) mod dec_full_dev {
             st.kout.as_ref().expect("ensure 済み").ptr(),
             st.kv.as_ref().expect("ensure 済み").ptr(),
         );
-        {
+        // task 860: 融合カーネル (`DENNO_CUDA_FUSED_QKV_POST`) が使える回は、
+        // ミラーの 1 行を先に確保して K/V をカーネルから直接書く (D2D 2 本と
+        // ホストの mirror_book が消える)。確保できない・起動に失敗した回は
+        // 下の従来 2 段へ戻る (fail closed。台帳は起動成功後にだけ進める)。
+        let mut fused_row: Option<(CUdeviceptr, CUdeviceptr)> = None;
+        // task 1602: bf16 のミラーは K/V を bf16 で持つので、融合カーネルの
+        // 「f32 の行へ直接書く」経路は使わない (従来の 2 段 + 変換へ)。
+        if qkv_post::fused_qkv_post_on() && !kv_bf16 {
+            if let Some(row) =
+                mirror_row_reserve(a.cache_id, a.n_layer, kv_dim, a.layer, a.layer_gen, a.len)
+            {
+                let norms = st.norms[a.layer].as_ref().expect("直前に用意した");
+                let args = qkv_post::QkvPostArgs {
+                    qkv: qkv_ptr,
+                    q_out: qout,
+                    gate_out: gout,
+                    k_out: kout,
+                    kv_out: kv,
+                    dst_k_row: row.dst_k,
+                    dst_v_row: row.dst_v,
+                    wq: norms.q.ptr(),
+                    wk: norms.k.ptr(),
+                    cs: &cs[..2 * half],
+                    heads: a.heads,
+                    kv_heads: nkv,
+                    dh: a.dh,
+                    n_rot: a.n_rot,
+                    qg_dim: 2 * qd,
+                    kv_dim,
+                    eps: a.eps,
+                };
+                match qkv_post::launch_qknorm_rope_kv(ctx, &args) {
+                    Ok(()) => {
+                        mirror_row_commit(a.cache_id, a.layer, a.len, a.layer_gen);
+                        fused_row = Some((row.kb, row.vb));
+                        // task 860: 診断 (`DENNO_QKV_POST_XCHECK`) の回だけ、
+                        // 旧カーネルを別バッファへ撃って突き合わせる。
+                        if qkv_post::xcheck_want() {
+                            if let Err(e) = xcheck_compare(
+                                ctx, st, a, &cs[..2 * half], qkv_ptr, &args, row.dst_k, row.dst_v,
+                            ) {
+                                eprintln!("[qkv-post-xcheck] 比較に失敗: {e:#}");
+                            }
+                        }
+                    }
+                    // 起動側で数えている (形/起動) のでここでは数えない。
+                    Err(_) => {}
+                }
+            } else {
+                qkv_post::note_fused_qkv_post_reserve_fail();
+            }
+        }
+        if fused_row.is_some() {
+            kp_mark!("fd_prep");
+        } else {
             let norms = st.norms[a.layer].as_ref().expect("直前に用意した");
             let (mut p_qkv, mut p_q, mut p_g, mut p_k, mut p_kv) =
                 (qkv_ptr, qout, gout, kout, kv);
@@ -740,79 +815,17 @@ pub(crate) mod dec_full_dev {
         }
         kp_mark!("fd_prep");
 
-        // 3) KV ミラー 1 行を D2D で追記
-        let (mkptr, mvptr) = match mirror_append(
-            a.cache_id,
-            a.n_layer,
-            kv_dim,
-            a.layer,
-            a.layer_gen,
-            a.len,
-            kout,
-            kv + (kv_dim * 4) as u64,
-        ) {
-            Some(p) => p,
-            None => {
-                // task 572: ミラーが遅れている回は、足りない行だけをホストの K/V から
-                // 埋めてから追記をやり直す (`DENNO_FULL_DEC_MIRROR_FILL`, 既定 off)。
-                // 埋めるのは 1 回だけ。以降は普通の 1 行 D2D 追記に戻る。
-                let mut filled = false;
-                if mirror_fill_on() {
-                    let host_len = a.len.saturating_sub(1);
-                    let (kn, vn) = (
-                        a.k_host.len() / kv_dim.max(1),
-                        a.v_host.len() / kv_dim.max(1),
-                    );
-                    if host_len > 0 && kn >= host_len && vn >= host_len {
-                        let have =
-                            q4_attn_mirror_have_rows(a.cache_id, a.n_layer, kv_dim, a.layer, a.layer_gen)
-                                .unwrap_or(0);
-                        if let Some(gap) =
-                            mirror_fill_gap_ok(host_len, have, mirror_fill_max_rows())
-                        {
-                            if q4_attn_mirror_prepare(
-                                a.cache_id,
-                                a.n_layer,
-                                kv_dim,
-                                a.layer,
-                                a.layer_gen,
-                                host_len,
-                                a.k_host,
-                                a.v_host,
-                                false,
-                            )
-                            .is_ok()
-                            {
-                                filled = true;
-                                MIRROR_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                MIRROR_FILL_ROWS
-                                    .fetch_add(gap as u64, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-                if !filled {
-                    bail!("ミラーの 1 行追記ができない (全行シードが必要)");
-                }
-                mirror_append(
-                    a.cache_id,
-                    a.n_layer,
-                    kv_dim,
-                    a.layer,
-                    a.layer_gen,
-                    a.len,
-                    kout,
-                    kv + (kv_dim * 4) as u64,
-                )
-                .ok_or_else(|| anyhow!("ミラーを埋めた後も 1 行追記ができない"))?
-            }
+        // 3) KV ミラー 1 行を D2D で追記 (融合カーネルが直接書いた回は省く)
+        let (mkptr, mvptr, mk_bf16) = match fused_row {
+            Some(p) => (p.0, p.1, false),
+            None => append_mirror_row(ctx, a, kv_dim, kout, kv, kv_bf16)?,
         };
         kp_mark!("fd_mirror");
 
         // 4) attention (デバイス入力・出力)。task 460: 融合版 (combine + gate) を
         //    選んだときは a_gated = true で返る (下の出力ゲートを飛ばす)。
         let (aptr, a_gated) = attn_launch(
-            ctx, qout, mkptr, mvptr, a.len, kv_dim, a.heads, a.group, a.dh, a.scale, gout,
+            ctx, qout, mkptr, mvptr, a.len, kv_dim, a.heads, a.group, a.dh, a.scale, gout, mk_bf16,
         )?;
         kp_mark!("fd_attn");
 
@@ -1040,18 +1053,33 @@ pub(crate) mod dec_full_dev {
         Some(q4_mirror_have(&m.state, layer, usize::MAX, gen))
     }
 
-    /// ミラーへ 1 行だけ D2D で追記する。全行シードが要るときは None。
+    /// ミラーの 1 行の書き込み先 (このトークンの行の先頭) と、attention に渡す
+    /// バッファの先頭ポインタ。
+    struct MirrorRow {
+        /// K の行の先頭 (`(len-1) * kv_dim * 4` を足した位置)。
+        dst_k: CUdeviceptr,
+        /// V の行の先頭。
+        dst_v: CUdeviceptr,
+        /// バッファの先頭 (attention の引数)。
+        kb: CUdeviceptr,
+        vb: CUdeviceptr,
+    }
+
+    /// task 860: ミラーへ 1 行の書き込み先を確保する。
+    ///
+    /// 前提検査 (台帳が `len - 1` まで進んでいること・容量) と LRU の更新だけを
+    /// 行い、**D2D も台帳の前進もまだやらない**。融合カーネルから直接書く回は
+    /// [`mirror_row_commit`] を起動成功後に呼ぶ (起動に失敗した回に台帳だけ
+    /// 進むと、次の層が空の行を読む)。
     #[allow(clippy::too_many_arguments)]
-    fn mirror_append(
+    fn mirror_row_reserve(
         cache_id: u64,
         n_layer: usize,
         kv_dim: usize,
         layer: usize,
         gen: u64,
         len: usize,
-        src_k: CUdeviceptr,
-        src_v: CUdeviceptr,
-    ) -> Option<(CUdeviceptr, CUdeviceptr)> {
+    ) -> Option<MirrorRow> {
         if len == 0 || layer >= n_layer {
             return None;
         }
@@ -1105,21 +1133,451 @@ pub(crate) mod dec_full_dev {
             return None;
         }
         let off = ((len - 1) * row_bytes) as u64;
+        let (kbase, vbase) = (kb.ptr(), vb.ptr());
+        Some(MirrorRow {
+            dst_k: kbase + off,
+            dst_v: vbase + off,
+            kb: kbase,
+            vb: vbase,
+        })
+    }
+
+    /// task 860: [`mirror_row_reserve`] の後に台帳を 1 行進める
+    /// (行の書き込みが通ったときだけ)。
+    fn mirror_row_commit(cache_id: u64, layer: usize, len: usize, gen: u64) {
+        let Some(mirrors) = Q4_ATTN_MIRRORS.get() else {
+            return;
+        };
+        let mut ms = match mirrors.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let Some((_, m, _)) = ms.iter_mut().find(|(k, _, _)| *k == cache_id) else {
+            return;
+        };
+        q4_mirror_note(&mut m.state, layer, len, gen);
+    }
+
+    /// ミラーへ 1 行だけ D2D で追記する。全行シードが要るときは None。
+    ///
+    /// 確保 ([`mirror_row_reserve`]) → D2D 2 本 → 台帳 ([`mirror_row_commit`])。
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_append(
+        cache_id: u64,
+        n_layer: usize,
+        kv_dim: usize,
+        layer: usize,
+        gen: u64,
+        len: usize,
+        src_k: CUdeviceptr,
+        src_v: CUdeviceptr,
+    ) -> Option<(CUdeviceptr, CUdeviceptr)> {
+        let row = mirror_row_reserve(cache_id, n_layer, kv_dim, layer, gen, len)?;
+        let row_bytes = kv_dim * 4;
         let lib = lib().ok()?;
         unsafe {
-            if (lib.memcpy_dtod_async)(kb.ptr() + off, src_k, row_bytes, std::ptr::null_mut())
+            if (lib.memcpy_dtod_async)(row.dst_k, src_k, row_bytes, std::ptr::null_mut())
                 != CUDA_SUCCESS
             {
                 return None;
             }
-            if (lib.memcpy_dtod_async)(vb.ptr() + off, src_v, row_bytes, std::ptr::null_mut())
+            if (lib.memcpy_dtod_async)(row.dst_v, src_v, row_bytes, std::ptr::null_mut())
                 != CUDA_SUCCESS
             {
                 return None;
             }
         }
+        mirror_row_commit(cache_id, layer, len, gen);
+        Some((row.kb, row.vb))
+    }
+
+    /// task 1602: bf16 のミラーの 1 行ぶんの書き込み先と、attention に渡す
+    /// バッファの先頭 (ポインタはすべて bf16 = 1 要素 2 B)。
+    struct MirrorRow16 {
+        dst_k: CUdeviceptr,
+        dst_v: CUdeviceptr,
+        kb: CUdeviceptr,
+        vb: CUdeviceptr,
+    }
+
+    /// task 1602: f32 の K/V の行 `[0, n)` を bf16 へ落とす (変換カーネル 1 発)。
+    ///
+    /// `k_src` / `v_src` は f32 の行 `[0, n)` の先頭、`kb` / `vb` は bf16 の
+    /// 書き込み先の先頭。カーネルは 4 要素単位なので `kv_dim` は 8 の倍数が前提
+    /// (呼び出し側が `dec6_shape_ok` で見ている)。
+    #[allow(clippy::too_many_arguments)]
+    fn launch_kv_conv(
+        ctx: &CudaCtx,
+        f: CUfunction,
+        k_src: CUdeviceptr,
+        v_src: CUdeviceptr,
+        kb: CUdeviceptr,
+        vb: CUdeviceptr,
+        n: usize,
+        kv_dim: usize,
+    ) -> Result<()> {
+        if n == 0 || kv_dim == 0 || kv_dim % 8 != 0 {
+            return Ok(());
+        }
+        let (mut pk, mut pv, mut pkb, mut pvb) = (k_src, v_src, kb, vb);
+        let (mut r0, mut n_c, mut kv_c) = (0 as c_int, n as c_int, kv_dim as c_int);
+        let mut args: Vec<*mut c_void> = vec![
+            &mut pk as *mut _ as *mut c_void,
+            &mut pv as *mut _ as *mut c_void,
+            &mut pkb as *mut _ as *mut c_void,
+            &mut pvb as *mut _ as *mut c_void,
+            &mut r0 as *mut _ as *mut c_void,
+            &mut n_c as *mut _ as *mut c_void,
+            &mut kv_c as *mut _ as *mut c_void,
+        ];
+        let threads = 128u32;
+        let total = n.saturating_mul(kv_dim) / 4;
+        let blocks = (((total as u32) + threads - 1) / threads).max(1);
+        unsafe {
+            ctx.launch_async(f, (blocks, 1, 1), (threads, 1, 1), 0, &mut args)?;
+        }
+        Ok(())
+    }
+
+    /// task 1602: bf16 のミラーに 1 行の書き込み先を確保する。
+    ///
+    /// 前提: f32 のミラーが `len - 1` 行まで載っていること。まだ bf16 に
+    /// 落としていない行 `[len16, len - 1)` を変換カーネルで落とす。
+    /// **f32 はここでは手放さない** (呼び出し側が新しい行の変換まで通ってから
+    /// [`mirror_drop_f32`] を呼ぶ。途中で失敗したら f32 のまま回せる)。
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_row_reserve_bf16(
+        ctx: &CudaCtx,
+        cache_id: u64,
+        n_layer: usize,
+        kv_dim: usize,
+        layer: usize,
+        gen: u64,
+        len: usize,
+    ) -> Option<MirrorRow16> {
+        if len == 0 || layer >= n_layer {
+            return None;
+        }
+        let k = dec6_kernels()?;
+        let mirrors = Q4_ATTN_MIRRORS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut ms = match mirrors.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let now = std::time::Instant::now();
+        let mut meta: Vec<MirrorMeta> = ms
+            .iter()
+            .map(|(k, m, t)| MirrorMeta {
+                key: *k,
+                bytes: m.bytes(),
+                last: *t,
+                pending: false,
+            })
+            .collect();
+        let evicted = lru_evict_keys(&mut meta, q4_attn_mirror_limit_bytes(), cache_id);
+        if !evicted.is_empty() {
+            ms.retain(|(k, _, _)| !evicted.contains(k));
+        }
+        let idx = match ms.iter().position(|(k, _, _)| *k == cache_id) {
+            Some(i) => {
+                ms[i].2 = now;
+                i
+            }
+            None => return None, // decode は prefill が作ったミラーにだけ乗る
+        };
+        let m = &mut ms[idx].1;
+        if m.kv_dim != kv_dim || m.state.len.len() != n_layer {
+            return None;
+        }
+        if len > m.state.cap {
+            return None;
+        }
+        let have = q4_mirror_have(&m.state, layer, len, gen);
+        if have + 1 != len {
+            return None;
+        }
+        // bf16 のバッファ (cap + 予備行) を確保する。
+        if m.k16[layer].is_none() || m.v16[layer].is_none() {
+            let bytes = q4_mirror_alloc_rows(m.state.cap)
+                .checked_mul(kv_dim)?
+                .checked_mul(2)?;
+            let kb = DevBuffer::alloc_tagged(bytes, crate::mem_audit::TAG_ATTN_MIRROR).ok()?;
+            let vb = DevBuffer::alloc_tagged(bytes, crate::mem_audit::TAG_ATTN_MIRROR).ok()?;
+            m.k16[layer] = Some(kb);
+            m.v16[layer] = Some(vb);
+            m.len16[layer] = 0;
+        }
+        let done = m.len16[layer];
+        if done < len - 1 {
+            let (fk, fv) = (m.k[layer].as_ref()?, m.v[layer].as_ref()?);
+            let (kb, vb) = (m.k16[layer].as_ref()?, m.v16[layer].as_ref()?);
+            if kb.bytes() < len * kv_dim * 2 || vb.bytes() < len * kv_dim * 2 {
+                return None;
+            }
+            let off = (done * kv_dim) as u64;
+            let r = launch_kv_conv(
+                ctx,
+                k.f_conv,
+                fk.ptr() + off * 4,
+                fv.ptr() + off * 4,
+                kb.ptr() + off * 2,
+                vb.ptr() + off * 2,
+                len - 1 - done,
+                kv_dim,
+            );
+            if r.is_err() {
+                return None;
+            }
+            m.len16[layer] = len - 1;
+        }
+        let (kb, vb) = (m.k16[layer].as_ref()?, m.v16[layer].as_ref()?);
+        let row = ((len - 1) * kv_dim) as u64;
+        Some(MirrorRow16 {
+            dst_k: kb.ptr() + row * 2,
+            dst_v: vb.ptr() + row * 2,
+            kb: kb.ptr(),
+            vb: vb.ptr(),
+        })
+    }
+
+    /// task 1602: bf16 のミラーへ 1 行追記する。
+    ///
+    /// 変換が通ったら f32 のバッファを手放す (VRAM 半減)。失敗したら `None`
+    /// (f32 は残っているので従来の 1 行 D2D へ戻れる)。
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_append_bf16(
+        ctx: &CudaCtx,
+        cache_id: u64,
+        n_layer: usize,
+        kv_dim: usize,
+        layer: usize,
+        gen: u64,
+        len: usize,
+        src_k: CUdeviceptr,
+        src_v: CUdeviceptr,
+    ) -> Option<(CUdeviceptr, CUdeviceptr)> {
+        let k = dec6_kernels()?;
+        let row = mirror_row_reserve_bf16(ctx, cache_id, n_layer, kv_dim, layer, gen, len)?;
+        launch_kv_conv(
+            ctx, k.f_conv, src_k, src_v, row.dst_k, row.dst_v, 1, kv_dim,
+        )
+        .ok()?;
+        // 変換が通った。台帳を進めて f32 を手放す。
+        mirror_row_commit16(cache_id, layer, len, gen);
+        Some((row.kb, row.vb))
+    }
+
+    /// task 1602: bf16 の台帳を 1 行進め、f32 のバッファを手放す。
+    fn mirror_row_commit16(cache_id: u64, layer: usize, len: usize, gen: u64) {
+        let Some(mirrors) = Q4_ATTN_MIRRORS.get() else {
+            return;
+        };
+        let mut ms = match mirrors.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let Some((_, m, _)) = ms.iter_mut().find(|(k, _, _)| *k == cache_id) else {
+            return;
+        };
+        m.len16[layer] = len;
+        m.k[layer] = None;
+        m.v[layer] = None;
+        m.f32_dropped[layer] = true;
         q4_mirror_note(&mut m.state, layer, len, gen);
-        Some((kb.ptr(), vb.ptr()))
+    }
+
+    /// task 860: 融合カーネルの自己診断 (`DENNO_QKV_POST_XCHECK=<先頭 N 回>`)。
+    ///
+    /// 同じ入力で旧 `dno_dec_qknorm_rope` を別バッファへ撃ち、q / gate / k /
+    /// kv_out / ミラーへ直書きした行の最大絶対差を 1 行で出す。数値経路は
+    /// 変えない (ゲート off では呼ばれない)。
+    #[allow(clippy::too_many_arguments)]
+    fn xcheck_compare(
+        ctx: &CudaCtx,
+        st: &mut St,
+        a: &Call<'_>,
+        cs: &[f32],
+        qkv_ptr: CUdeviceptr,
+        fused: &qkv_post::QkvPostArgs<'_>,
+        dst_k: CUdeviceptr,
+        dst_v: CUdeviceptr,
+    ) -> Result<()> {
+        let kernels = dev_kernels()?;
+        let qd = a.heads * a.dh;
+        let kv_dim = a.kv_dim;
+        let nkv = a.heads / a.group;
+        Scratch::ensure(&mut st.x_q, qd * 4)?;
+        Scratch::ensure(&mut st.x_g, qd * 4)?;
+        Scratch::ensure(&mut st.x_k, kv_dim * 4)?;
+        Scratch::ensure(&mut st.x_kv, 2 * kv_dim * 4)?;
+        let (xq, xg, xk, xkv) = (
+            st.x_q.as_ref().expect("ensure 済み").ptr(),
+            st.x_g.as_ref().expect("ensure 済み").ptr(),
+            st.x_k.as_ref().expect("ensure 済み").ptr(),
+            st.x_kv.as_ref().expect("ensure 済み").ptr(),
+        );
+        let mut cs_arr = [0f32; 2 * CS_MAX];
+        cs_arr[..cs.len()].copy_from_slice(cs);
+        {
+            let (mut p_qkv, mut p_q, mut p_g, mut p_k, mut p_kv) =
+                (qkv_ptr, xq, xg, xk, xkv);
+            let (mut p_wq, mut p_wk) = (fused.wq, fused.wk);
+            let mut p_cs = cs_arr;
+            let (mut heads_c, mut nkv_c, mut dh_c) =
+                (a.heads as c_int, nkv as c_int, a.dh as c_int);
+            let (mut nrot_c, mut qg_c, mut kvd_c) =
+                (a.n_rot as c_int, (2 * qd) as c_int, kv_dim as c_int);
+            let mut eps_c = a.eps;
+            let mut args: Vec<*mut c_void> = vec![
+                &mut p_qkv as *mut _ as *mut c_void,
+                &mut p_q as *mut _ as *mut c_void,
+                &mut p_g as *mut _ as *mut c_void,
+                &mut p_k as *mut _ as *mut c_void,
+                &mut p_kv as *mut _ as *mut c_void,
+                &mut p_wq as *mut _ as *mut c_void,
+                &mut p_wk as *mut _ as *mut c_void,
+                &mut p_cs as *mut _ as *mut c_void,
+                &mut heads_c as *mut _ as *mut c_void,
+                &mut nkv_c as *mut _ as *mut c_void,
+                &mut dh_c as *mut _ as *mut c_void,
+                &mut nrot_c as *mut _ as *mut c_void,
+                &mut qg_c as *mut _ as *mut c_void,
+                &mut kvd_c as *mut _ as *mut c_void,
+                &mut eps_c as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                ctx.launch_async(
+                    kernels.f_norm,
+                    ((a.heads + nkv) as u32, 1, 1),
+                    (a.dh as u32, 1, 1),
+                    (2 * a.dh * 4) as u32,
+                    &mut args,
+                )?;
+            }
+        }
+        ctx.sync()?;
+        let read = |p: CUdeviceptr, n: usize| -> Result<Vec<f32>> {
+            DevBuffer::view(p, n * 4).to_vec::<f32>(n)
+        };
+        let diff = |x: &[f32], y: &[f32]| -> f32 {
+            x.iter()
+                .zip(y.iter())
+                .fold(0.0f32, |m, (p, q)| m.max((p - q).abs()))
+        };
+        let old_q = read(xq, qd)?;
+        let old_g = read(xg, qd)?;
+        let old_k = read(xk, kv_dim)?;
+        let old_kv = read(xkv, 2 * kv_dim)?;
+        let new_q = read(fused.q_out, qd)?;
+        let new_g = read(fused.gate_out, qd)?;
+        let new_k = read(fused.k_out, kv_dim)?;
+        let new_kv = read(fused.kv_out, 2 * kv_dim)?;
+        let new_dk = read(dst_k, kv_dim)?;
+        let new_dv = read(dst_v, kv_dim)?;
+        eprintln!(
+            "[qkv-post-xcheck] len={} q={} g={} k={} kv={} dst_k={} dst_v={}",
+            a.len,
+            diff(&new_q, &old_q),
+            diff(&new_g, &old_g),
+            diff(&new_k, &old_k),
+            diff(&new_kv, &old_kv),
+            diff(&new_dk, &old_kv[..kv_dim]),
+            diff(&new_dv, &old_kv[kv_dim..]),
+        );
+        Ok(())
+    }
+
+    /// task 572 / 860: ミラーへ 1 行追記する (融合カーネルが書かなかった回)。
+    ///
+    /// ミラーが遅れている回は、足りない行だけをホストの K/V から埋めてから
+    /// 追記をやり直す (`DENNO_FULL_DEC_MIRROR_FILL`, 既定 off)。埋めるのは
+    /// 1 回だけ。以降は普通の 1 行 D2D 追記に戻る。
+    fn append_mirror_row(
+        ctx: &CudaCtx,
+        a: &Call<'_>,
+        kv_dim: usize,
+        kout: CUdeviceptr,
+        kv: CUdeviceptr,
+        bf16: bool,
+    ) -> Result<(CUdeviceptr, CUdeviceptr, bool)> {
+        let src_v = kv + (kv_dim * 4) as u64;
+        // task 1602: bf16 のミラーが使える回は、この行も bf16 へ落として
+        // f32 を手放す (VRAM 半減)。失敗したら f32 のまま (f32 は残っている)。
+        if bf16 {
+            if let Some((k, v)) = mirror_append_bf16(
+                ctx,
+                a.cache_id,
+                a.n_layer,
+                kv_dim,
+                a.layer,
+                a.layer_gen,
+                a.len,
+                kout,
+                src_v,
+            ) {
+                return Ok((k, v, true));
+            }
+        }
+        if let Some((k, v)) = mirror_append(
+            a.cache_id,
+            a.n_layer,
+            kv_dim,
+            a.layer,
+            a.layer_gen,
+            a.len,
+            kout,
+            src_v,
+        ) {
+            return Ok((k, v, false));
+        }
+        let mut filled = false;
+        if mirror_fill_on() {
+            let host_len = a.len.saturating_sub(1);
+            let (kn, vn) = (
+                a.k_host.len() / kv_dim.max(1),
+                a.v_host.len() / kv_dim.max(1),
+            );
+            if host_len > 0 && kn >= host_len && vn >= host_len {
+                let have =
+                    q4_attn_mirror_have_rows(a.cache_id, a.n_layer, kv_dim, a.layer, a.layer_gen)
+                        .unwrap_or(0);
+                if let Some(gap) = mirror_fill_gap_ok(host_len, have, mirror_fill_max_rows()) {
+                    if q4_attn_mirror_prepare(
+                        a.cache_id,
+                        a.n_layer,
+                        kv_dim,
+                        a.layer,
+                        a.layer_gen,
+                        host_len,
+                        a.k_host,
+                        a.v_host,
+                        false,
+                    )
+                    .is_ok()
+                    {
+                        filled = true;
+                        MIRROR_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        MIRROR_FILL_ROWS
+                            .fetch_add(gap as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if !filled {
+            bail!("ミラーの 1 行追記ができない (全行シードが必要)");
+        }
+        mirror_append(
+            a.cache_id,
+            a.n_layer,
+            kv_dim,
+            a.layer,
+            a.layer_gen,
+            a.len,
+            kout,
+            src_v,
+        )
+        .map(|(k, v)| (k, v, false))
+        .ok_or_else(|| anyhow!("ミラーを埋めた後も 1 行追記ができない"))
     }
 
     /// attention をデバイス入出力で 2 発打ち、出力のデバイスポインタを返す。
@@ -1137,6 +1595,8 @@ pub(crate) mod dec_full_dev {
         scale: f32,
         // task 460: combine + ゲートの融合を使うときのゲート (0 = 融合しない)。
         gate: CUdeviceptr,
+        // task 1602: K/V が bf16 のミラー (`DENNO_CUDA_KV_BF16`)。
+        bf16: bool,
     ) -> Result<(CUdeviceptr, bool)> {
         let n_kv = heads / group;
         let qd = heads * dh;
@@ -1165,12 +1625,21 @@ pub(crate) mod dec_full_dev {
                 } else {
                     None
                 };
+                // task 1602: bf16 のミラーなら K/V は bf16 版で読む。f32 版で
+                // 読むと値が壊れるので、選べないときは起動しない (明示エラー)。
+                let dec6_k = if bf16 { dec6_kernels() } else { None };
+                if bf16 && dec6_k.is_none() {
+                    bail!("bf16 の KV ミラーだが bf16 版のカーネルが選べない");
+                }
                 let tile_k = if t2_k.is_none() && shape_ok {
                     fdt_kernels()
                 } else {
                     None
                 };
-                let (f_dec, shmem) = if let Some(k2) = t2_k {
+                let (f_dec, shmem) = if let Some(k6) = dec6_k {
+                    dec6_log(len, n_split, tile);
+                    (k6.f_t2b, fdt_smem_bytes(tile, dh) as u32)
+                } else if let Some(k2) = t2_k {
                     fdt2_log(len, n_split, tile);
                     (k2.f_t2, fdt_smem_bytes(tile, dh) as u32)
                 } else if let Some(kt) = tile_k {
@@ -1297,6 +1766,11 @@ pub(crate) mod dec_full_dev {
             }
         }
         // 従来の split 経路 (短い文脈はこちらが既定)。
+        if bf16 {
+            // task 1602: split カーネルは K/V を f32 で読む。bf16 のミラーを
+            // 渡すと壊れるので、ここへは来ない (来たら明示エラー)。
+            bail!("bf16 の KV ミラーは flashdec の経路でしか使えない");
+        }
         let (f_dec, f_cb) = match (ctx.f_attn_dec, ctx.f_attn_dec_cb) {
             (Some(a), Some(b)) => (a, b),
             _ => bail!("attention の split カーネルが無い"),
@@ -4206,6 +4680,54 @@ pub(crate) fn attn_fdec_ilp_on() -> bool {
 }
 
 
+/// `DENNO_CUDA_KV_BF16` の解釈 (純関数)。**既定 off**。
+///
+/// decode の間だけ KV ミラーを bf16 で持ち、flash decoding 第 3 版の K/V の
+/// 読みを半分にする (VRAM も半分)。明示的な真値 (`1` / `on` / `true` / `yes`)
+/// のときだけ on。
+pub(crate) fn parse_kv_bf16(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+/// テスト用: bf16 ミラーのゲートを差し替える (`None` で env の解釈に戻す)。
+#[cfg(test)]
+#[doc(hidden)]
+pub fn set_kv_bf16_for_test(on: Option<bool>) {
+    KV_BF16_FORCE.store(
+        match on {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+
+/// decode の KV ミラーを bf16 で持つか (`DENNO_CUDA_KV_BF16`、既定 off)。
+pub(crate) fn kv_bf16_on() -> bool {
+    #[cfg(test)]
+    {
+        let f = KV_BF16_FORCE.load(std::sync::atomic::Ordering::Relaxed);
+        if f >= 0 {
+            return f == 1;
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_kv_bf16(std::env::var("DENNO_CUDA_KV_BF16").ok().as_deref()))
+}
+
+
+/// テスト用のゲート (-1 = env を見る)。
+#[cfg(test)]
+pub(crate) static KV_BF16_FORCE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+
 /// `DENNO_ATTN_FLASHDEC_KHX` の解釈 (純関数)。**既定 off**。
 ///
 /// grid を (n_kv, n_split) に入れ替えて、同じ row の kv head 0/1 の半分
@@ -4388,6 +4910,15 @@ pub(crate) struct Q4AttnMirror {
     state: Q4MirrorState,
     k: Vec<Option<DevBuffer>>,
     v: Vec<Option<DevBuffer>>,
+    // task 1602: decode の間だけ使う bf16 のミラー (`DENNO_CUDA_KV_BF16`)。
+    // f32 の `k` / `v` は prefill の正本。decode に入るときに bf16 へ落として
+    // **f32 を手放す** (VRAM 半減)。次に prefill が来たら f32 を全行 H2D し直す。
+    k16: Vec<Option<DevBuffer>>,
+    v16: Vec<Option<DevBuffer>>,
+    /// bf16 のミラーが正しく持っている行数 (層ごと)。
+    len16: Vec<usize>,
+    /// f32 のバッファを手放した層 (再び prefill が来たら作り直す)。
+    f32_dropped: Vec<bool>,
 }
 
 
@@ -4402,6 +4933,10 @@ impl Q4AttnMirror {
             },
             k: (0..n_layer).map(|_| None).collect(),
             v: (0..n_layer).map(|_| None).collect(),
+            k16: (0..n_layer).map(|_| None).collect(),
+            v16: (0..n_layer).map(|_| None).collect(),
+            len16: vec![0; n_layer],
+            f32_dropped: vec![false; n_layer],
         }
     }
 
@@ -4409,6 +4944,8 @@ impl Q4AttnMirror {
         self.k
             .iter()
             .chain(self.v.iter())
+            .chain(self.k16.iter())
+            .chain(self.v16.iter())
             .filter_map(|b| b.as_ref())
             .map(|b| b.bytes())
             .sum()
@@ -4543,6 +5080,13 @@ fn q4_attn_grow(m: &mut Q4AttnMirror, new_cap: usize, kv_dim: usize) -> Result<(
         }
     }
     m.state.cap = new_cap;
+    // task 1602: cap が変わったら bf16 のミラーは行の対応が変わるので作り直す
+    // (次の decode で f32 から落とし直す)。
+    for l in 0..m.state.len.len() {
+        m.k16[l] = None;
+        m.v16[l] = None;
+        m.len16[l] = 0;
+    }
     Ok(())
 }
 
@@ -4579,6 +5123,17 @@ fn q4_attn_mirror_sync(
         // task 174: 片方でも作り直したら、その層は中身を失っている。台帳を
         // 0 にして次の `have` で全行 H2D させる (古い行数を信じない)。
         m.state.len[layer] = 0;
+    }
+    if kv_bf16_on() {
+        // task 1602: bf16 のミラーは decode 専用。prefill が来たら手放して
+        // 次の decode で f32 から落とし直す (prefill は f32 を読む)。
+        if pf {
+            m.k16[layer] = None;
+            m.v16[layer] = None;
+            m.len16[layer] = 0;
+        }
+        // f32 を手放していた層は、上の None 検査で確保し直し + 全行 H2D 済み。
+        m.f32_dropped[layer] = false;
     }
     // task 174: カーネルへ渡す行数が実バッファに収まっていることを毎回確かめる
     // (OOB 読みを「illegal address」ではなく明示エラーにする)。確保は
