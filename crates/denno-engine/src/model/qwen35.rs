@@ -38,7 +38,7 @@ use crate::gguf::GgufFile;
 use crate::gdn::{forward_token_core, GdnCore, GdnParams};
 use crate::kquant::GgmlType;
 use crate::kv_cache::KvCache;
-use crate::model::{cfg_u64, Model};
+use crate::model::{cfg_u64, validate_attn_config, Model};
 use crate::quant::{next_q8_uid, Linear, Q4Linear, Quant8Linear, QuantMode};
 use crate::tensor::{rmsnorm, softmax};
 
@@ -561,6 +561,17 @@ impl Qwen35 {
         let partial = rp["partial_rotary_factor"].as_f64().unwrap_or(0.25) as f64;
         let n_rot = (dh as f64 * partial).round() as usize;
 
+        // 壊れた config.json は GGUF を開く前に拒否する (0 除算・形状の潰れ・
+        // RoPE の範囲外をロード後の panic や静かな誤読にしない)。
+        validate_attn_config(e, heads, kv_heads, dh, vocab, ctx)?;
+        // partial MRoPE は head の先頭 n_rot 要素だけを回す。head_dim を超えると
+        // 隣の head の領域を書き換える (最後の head では範囲外)。
+        if n_rot == 0 || n_rot > dh {
+            bail!(
+                "config.json の形状が不正: rope_parameters.partial_rotary_factor から出る n_rot ({n_rot}) が 1..=head_dim ({dh}) の範囲外"
+            );
+        }
+
         // GDN ハイパーパラメータ
         let gdn_p = GdnParams {
             n_embd: e,
@@ -575,6 +586,22 @@ impl Qwen35 {
         // ggml_repeat 相当) は n_v_heads が n_k_heads の整数倍であることを要求する
         // (0.8B 1x・9B 2x・27B 3x。llama.cpp delta-net-base も H_v % H_k == 0 を
         // assert)。割り切れない構成はロード時に拒否する。
+        // 0 は剰余 (0 除算) で panic するので、その前に説明付きで拒否する。
+        if gdn_p.n_k_heads == 0 || gdn_p.n_v_heads == 0 {
+            bail!(
+                "config.json の形状が不正: linear_num_key_heads ({}) / linear_num_value_heads ({}) が 0 (タイル repeat の除数)",
+                gdn_p.n_k_heads,
+                gdn_p.n_v_heads
+            );
+        }
+        if gdn_p.head_k_dim == 0 || gdn_p.head_v_dim == 0 || gdn_p.d_conv == 0 {
+            bail!(
+                "config.json の形状が不正: linear_key_head_dim ({}) / linear_value_head_dim ({}) / linear_conv_kernel_dim ({}) が 0",
+                gdn_p.head_k_dim,
+                gdn_p.head_v_dim,
+                gdn_p.d_conv
+            );
+        }
         if gdn_p.n_v_heads % gdn_p.n_k_heads != 0 {
             bail!(
                 "linear_num_value_heads ({}) が linear_num_key_heads ({}) の整数倍ではありません (GDN k/q head タイル repeat 規約)",
@@ -661,6 +688,9 @@ impl Qwen35 {
         }
 
         let n_layer = cfg_u64(tc, "num_hidden_layers")? as usize;
+        if n_layer == 0 {
+            bail!("config.json の形状が不正: num_hidden_layers が 0");
+        }
 
         // 層数の整合確認 (MTP/nextn 除外): GGUF の block_count は MTP (nextn)
         // 層を含み得る (27B: block_count=65 = trunk 64 + nextn 1・

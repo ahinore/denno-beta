@@ -6,12 +6,12 @@
 //! [out,in] 形で保持するため bt カーネルで計算する。lm_head (tied: wte を転置
 //! 使用) も int8 モードでは量子化コピーを持つ。
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::path::Path;
 
 use crate::kv_cache::KvCache;
 use crate::load::WeightStore;
-use crate::model::{cfg_u64, Model};
+use crate::model::{cfg_u64, validate_attn_config, validate_hidden_matches_heads, Model};
 use crate::quant::{Linear, QuantMode};
 use crate::tensor::{add_bias, gelu_inplace, layernorm, softmax};
 
@@ -54,6 +54,15 @@ impl Gpt2 {
         let vocab = cfg_u64(cfg, "vocab_size")? as usize;
         let n_layer = cfg_u64(cfg, "n_layer")? as usize;
         let eos = cfg["eos_token_id"].as_u64().unwrap_or(50256) as u32;
+
+        // GPT-2 は head_dim を config に持たない (n_embd / n_head)。
+        // 0 ヘッドでも 0 除算で panic せず、検証で説明付きエラーにする。
+        let dh = if heads == 0 { 0 } else { e / heads };
+        validate_attn_config(e, heads, heads, dh, vocab, ctx)?;
+        validate_hidden_matches_heads(e, heads, dh)?;
+        if n_layer == 0 {
+            bail!("config.json の形状が不正: n_layer が 0");
+        }
 
         // 単一ファイル / 分割 checkpoint を透過的に開く
         let ws = WeightStore::open(dir)?;

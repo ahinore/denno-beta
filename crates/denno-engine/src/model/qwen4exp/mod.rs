@@ -420,6 +420,34 @@ impl Qwen4ExpParams {
         if full_attn_interval == 0 {
             errs.push("qwen4exp.full_attention_interval: 0 は不正".to_string());
         }
+        if n_ctx == 0 {
+            errs.push("qwen4exp.context_length: 0 は不正".to_string());
+        }
+        // GQA の repeat 規約: head_count は head_count_kv の整数倍
+        if n_head != 0 && n_head_kv != 0 && n_head % n_head_kv != 0 {
+            errs.push(format!(
+                "qwen4exp.attention.head_count: {n_head} が head_count_kv = {n_head_kv} の整数倍でない (GQA の repeat 規約)"
+            ));
+        }
+        // top-k (expert_used_count) は 1..=expert_count。0 や超過は
+        // moe_ffn の前提 (assert) を破るのでメタデータ段階で拒否する。
+        if n_expert_used == 0 {
+            errs.push("qwen4exp.expert_used_count: 0 は不正".to_string());
+        } else if n_expert != 0 && n_expert_used > n_expert {
+            errs.push(format!(
+                "qwen4exp.expert_used_count: {n_expert_used} が expert_count = {n_expert} を超える"
+            ));
+        }
+        if n_vocab == 0 {
+            errs.push("qwen4exp.tokenizer.ggml.tokens: 0 件 (語彙が空)".to_string());
+        }
+        // RoPE は head の先頭 n_rot 要素だけを回す (interleaved の偶数ペア)。
+        // 範囲外・奇数は隣の head を壊す/末尾を回さない静かな誤読になる。
+        if n_rot == 0 || n_rot > n_embd_head_k || n_rot % 2 != 0 {
+            errs.push(format!(
+                "qwen4exp.rope.dimension_count: {n_rot} が 1..=key_length({n_embd_head_k}) の偶数でない"
+            ));
+        }
         // HC は 1 だと混ぜる対象が無い (transformers / vLLM / SGLang も <=1 を拒否)
         if n_hc <= 1 {
             errs.push(format!(

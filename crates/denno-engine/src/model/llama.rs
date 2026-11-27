@@ -8,13 +8,13 @@
 //! int8 モードで embedding とは別に lm_head 用の量子化コピーを作る
 //! (decode 時の logits matvec も int8 帯域の対象にするため)。
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use rayon::prelude::*;
 use std::path::Path;
 
 use crate::kv_cache::KvCache;
 use crate::load::WeightStore;
-use crate::model::{cfg_u64, Model};
+use crate::model::{cfg_u64, validate_attn_config, validate_hidden_matches_heads, Model};
 use crate::quant::{Linear, QuantMode};
 use crate::tensor::{add_bias, rmsnorm, rope_rows, silu_inplace};
 
@@ -59,10 +59,22 @@ impl LlamaQwen2 {
         let e = cfg_u64(cfg, "hidden_size")? as usize;
         let heads = cfg_u64(cfg, "num_attention_heads")? as usize;
         let kv_heads = cfg["num_key_value_heads"].as_u64().unwrap_or(heads as u64) as usize;
-        let dh = cfg["head_dim"].as_u64().map(|v| v as usize).unwrap_or(e / heads);
+        // heads == 0 でも panic せず、検証で説明付きエラーにする
+        let dh = cfg["head_dim"]
+            .as_u64()
+            .map(|v| v as usize)
+            .unwrap_or(if heads == 0 { 0 } else { e / heads });
         let ff = cfg_u64(cfg, "intermediate_size")? as usize;
         let ctx = cfg["max_position_embeddings"].as_u64().unwrap_or(32768) as usize;
         let vocab = cfg_u64(cfg, "vocab_size")? as usize;
+        let n_layer = cfg_u64(cfg, "num_hidden_layers")? as usize;
+        // 壊れた config.json は重みを開く前に拒否する (0 除算・形状の潰れを
+        // ロード後の panic にしない)。
+        validate_attn_config(e, heads, kv_heads, dh, vocab, ctx)?;
+        validate_hidden_matches_heads(e, heads, dh)?;
+        if n_layer == 0 {
+            bail!("config.json の形状が不正: num_hidden_layers が 0");
+        }
         let kv_dim = kv_heads * dh;
         let eps = cfg["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let theta = cfg["rope_theta"].as_f64().unwrap_or(1_000_000.0) as f32;
@@ -89,8 +101,7 @@ impl LlamaQwen2 {
         let g = |name: &str| ws.get_f32(name);
         let go = |name: &str| ws.get_f32_opt(name);
 
-        let mut layers = Vec::with_capacity(cfg_u64(cfg, "num_hidden_layers")? as usize);
-        let n_layer = layers.capacity();
+        let mut layers = Vec::with_capacity(n_layer);
         let mut quant_bytes = 0usize;
         let mut lin = |w: Vec<f32>, k: usize, n: usize| -> Linear {
             let l = Linear::new(w, k, n, quant);
