@@ -345,14 +345,24 @@ pub fn moe_ffn(x: &[f32], p: &MoeParams, out: &mut [f32]) {
     let sel = select_topk(&probs, k);
 
     // 4. 再正規化 (選択 index 昇順に逐次加算した和で割る)
+    //
+    // task 2217: 和が非有限 / 0 のときだけ一様 1/k へ落ちる規則を足した
+    // (`prefill::router_renorm_sum` と同じ規則)。有限 logits では最大確率の expert が
+    // 必ず選ばれ和は正なので、この枝は通らず数値は 1 ビットも変わらない。通るのは
+    // NaN / inf の logits で softmax が行ごと壊れたときだけで、以前は NaN が
+    // expert FFN まで伝播していた (参照実装と本番経路で挙動が食い違っていた)。
     let mut weights = vec![0.0f32; k];
     if p.norm_topk_prob {
         let mut sum = 0.0f32;
         for &i in &sel {
             sum += probs[i];
         }
-        for (t, &i) in sel.iter().enumerate() {
-            weights[t] = probs[i] / sum;
+        if sum.is_finite() && sum > 0.0 {
+            for (t, &i) in sel.iter().enumerate() {
+                weights[t] = probs[i] / sum;
+            }
+        } else {
+            weights.fill(1.0f32 / k as f32);
         }
     } else {
         for (t, &i) in sel.iter().enumerate() {
