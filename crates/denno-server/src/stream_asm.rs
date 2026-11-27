@@ -48,12 +48,23 @@ pub struct StreamAssembler {
     scan: String,
     /// 出力済み tool_use block 数 (0 = テキストのみストリーム)
     blocks_emitted: usize,
+    /// block を tool_use へ変換するか。false は「ツール非公開」
+    /// (`tool_choice: none` / tools 未宣言) のストリームで、生テキストとして流す
+    /// (非ストリーミングの `tools_active = false` と同一規則)。
+    tool_blocks: bool,
 }
 
 impl StreamAssembler {
     /// Stream ジョブ用に構築する (`admit` が既に text block `open_index` を
-    /// 開けている前提)。
+    /// 開けている前提)。tool block の変換は有効。
     pub fn new(open_index: usize) -> Self {
+        Self::with_tool_blocks(open_index, true)
+    }
+
+    /// `tool_blocks = false` なら block 境界の検出をせず、delta をそのまま
+    /// text_delta として流す (ツールがプロンプトに無いとき、非ストリーミングの
+    /// 生テキストとパリティを取る)。
+    pub fn with_tool_blocks(open_index: usize, tool_blocks: bool) -> Self {
         Self {
             events: Vec::new(),
             next_index: open_index + 1,
@@ -62,11 +73,18 @@ impl StreamAssembler {
             keep: String::new(),
             scan: String::new(),
             blocks_emitted: 0,
+            tool_blocks,
         }
     }
 
     /// detok 済み delta piece を供給し、確定した分のイベントを積む。
     pub fn push_delta(&mut self, delta: &str) {
+        if !self.tool_blocks {
+            // ツール非公開: `<tool_call>` もただの本文として流す。
+            self.keep.push_str(delta);
+            self.flush_text();
+            return;
+        }
         self.scan.push_str(delta);
         loop {
             let Some(s) = self.scan.find(TOOL_CALL_OPEN) else {
@@ -297,6 +315,46 @@ mod tests {
             let (text, calls, _) = run_asm(full, chunk);
             assert_eq!(text, clean, "chunk = {chunk}");
             assert!(calls.is_empty(), "chunk = {chunk}");
+        }
+    }
+
+    /// task 1741: `tool_blocks = false` (ツール非公開) では完全な block でも
+    /// tool_use 化せず、非ストリーミングと同じ生テキストとして流す。
+    #[test]
+    fn text_only_mode_keeps_tool_block_as_text() {
+        let full = format!(
+            "Checking.\n{}\nDone.",
+            block("get_weather", "<parameter=city>\nTokyo\n</parameter>")
+        );
+        // 非ストリーミングの tools_active=false は extract を通さない = 生テキスト。
+        for chunk in [1, 2, 3, 7, 100] {
+            let mut asm = StreamAssembler::with_tool_blocks(0, false);
+            let mut events = Vec::new();
+            let bytes = full.as_bytes();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let mut end = (pos + chunk).min(bytes.len());
+                while end < bytes.len() && !full.is_char_boundary(end) {
+                    end += 1;
+                }
+                asm.push_delta(&full[pos..end]);
+                events.extend(asm.take_events());
+                pos = end;
+            }
+            asm.finish();
+            events.extend(asm.take_events());
+            assert_eq!(asm.blocks_emitted(), 0, "chunk = {chunk}");
+            let mut text = String::new();
+            for ev in &events {
+                assert_ne!(
+                    ev["content_block"]["type"], "tool_use",
+                    "chunk = {chunk}: tool_use block が出た: {ev}"
+                );
+                if ev["type"] == "content_block_delta" && ev["delta"]["type"] == "text_delta" {
+                    text.push_str(ev["delta"]["text"].as_str().unwrap());
+                }
+            }
+            assert_eq!(text, full.trim(), "chunk = {chunk}");
         }
     }
 
