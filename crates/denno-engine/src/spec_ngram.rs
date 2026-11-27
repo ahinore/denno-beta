@@ -9,9 +9,19 @@
 //! 末尾へ移動する (最新の継続ほど draft に採用されやすい)。
 //!
 //! 上限: エントリ (キー) 数 [`Self::max_entries`] を超えたら**挿入順**で
-//! 先頭から落とす (FIFO 駆逐。キーの再出現で順序を更新しない —
-//! decode ステップごとに 3 回の登録しか起きないので O(1) を保つ)。
+//! 先頭から落とす (FIFO 駆逐。キーの再出現で順序を更新しない — decode
+//! ステップごとに 3 回の登録しか起きないので O(1) を保つ)。
 //! 1 キーの候補数は [`Self::cand_keep`] まで (古いものから落とす)。
+//!
+//! 引き当てのコストは [`Self::draft`] / [`Self::draft_after`] とも
+//! `max_suffix` 回のハッシュ参照で頭打ち (履歴長に依存しない)。
+//! [`offer_draft`] は履歴全体をコピーしない [`Self::draft_after`] を使う
+//! (16K 文脈でも 1 ステップあたり `max_suffix` 個の u32 しか触らない)。
+//!
+//! 差分 feed: 直前の feed の末尾は継続列が `max_draft` に満たない (切れて
+//! いる) ので、次の feed でその位置を登録し直す。切れた短い継続が伸びた
+//! 継続の接頭辞なら、同じ位置のまま長い方に置き換える (候補の順序 = 出現
+//! 位置の順序は変えない)。
 
 use std::collections::{HashMap, VecDeque};
 
@@ -81,12 +91,21 @@ impl NgramIndex {
     /// トークン列を登録する。
     ///
     /// 初回は全体を、以降は追加分だけを渡すのを想定する。`toks` が既に
-    /// feed 済み (長さ `<= self.fed()`) なら何もしない。**途中を飛ばした feed**
-    /// (前回より短い列から長い列への切り替え) も安全側で全体を登録し直す
-    /// (重複登録は「末尾への移動」になるだけなので辞書の意味は変わらない)。
+    /// feed 済みと同じ長さなら末尾の切れた位置を登録し直すだけで内容は変わらない。
+    /// **途中を飛ばした feed** (前回より短い列から長い列への切り替え) も安全側で
+    /// 全体を登録し直す (重複登録は「末尾への移動」になるだけなので辞書の意味は
+    /// 変わらない)。
     pub fn feed(&mut self, toks: &[u32]) {
-        // 差分の起点。縮んだら全体を見直す (fed は末尾へ進むだけ)。
-        let start = if toks.len() >= self.fed { self.fed } else { 0 };
+        // 差分の起点。直前の feed の末尾は継続列が `max_draft` に満たない
+        // (切れている) ので、その位置だけ戻って登録し直す。位置は昇順のまま
+        // なので「最新の候補が末尾」の不変条件を保つ。縮んだら全体を見直す
+        // (fed は末尾へ進むだけ)。
+        let start = if toks.len() >= self.fed {
+            self.fed
+                .saturating_sub(self.max_draft.saturating_sub(1))
+        } else {
+            0
+        };
         for i in start..toks.len() {
             let n = self.max_suffix.min(i);
             // suffix の長さが長い順に登録 (draft は最長一致から引くため)。
@@ -99,7 +118,8 @@ impl NgramIndex {
         self.fed = self.fed.max(toks.len());
     }
 
-    /// キーに継続候補を 1 件登録する (重複は末尾へ移動)。
+    /// キーに継続候補を 1 件登録する (重複は末尾へ移動、切れた短い候補は
+    /// 同じ位置のまま伸びた継続へ置換)。
     fn insert(&mut self, key: Box<[u32]>, cont: Box<[u32]>) {
         if self.cand_keep == 0 {
             return;
@@ -110,12 +130,23 @@ impl NgramIndex {
                 if let Some(pos) = cands.iter().position(|c| c == &cont) {
                     let c = cands.remove(pos).expect("pos は有効");
                     cands.push_back(c);
-                } else {
-                    if cands.len() >= self.cand_keep {
-                        cands.pop_front();
-                    }
-                    cands.push_back(cont);
+                    return;
                 }
+                // 切れていた短い継続 (差分 feed の末尾) が伸びた継続の接頭辞なら、
+                // **同じ位置のまま**長い方に置き換える (候補の順序 = 出現位置の
+                // 順序を保つ。draft は min(len, k) しか使わないので長い方が
+                // 常に同等以上。照合は貪欲なので出力は不変)。
+                if let Some(pos) = cands
+                    .iter()
+                    .position(|c| c.len() < cont.len() && cont.starts_with(c))
+                {
+                    cands[pos] = cont;
+                    return;
+                }
+                if cands.len() >= self.cand_keep {
+                    cands.pop_front();
+                }
+                cands.push_back(cont);
             }
             None => {
                 // 上限に達していたら最古のキーを落とす (挿入順 FIFO)。
@@ -141,6 +172,8 @@ impl NgramIndex {
     /// 最長一致 (`min(max_suffix, toks.len())`) から短くして探し、最初に見つかった
     /// キーの**最新の候補** (末尾) から最大 `k` トークンを返す。どの長さでも
     /// 見つからなければ空 (呼び出し側は通常 decode にフォールバックする)。
+    ///
+    /// コストは `max_suffix` 回のハッシュ参照 (履歴長に依存しない)。
     pub fn draft(&self, toks: &[u32], k: usize) -> Vec<u32> {
         if k == 0 || self.max_draft == 0 {
             return Vec::new();
@@ -148,18 +181,50 @@ impl NgramIndex {
         let n = self.max_suffix.min(toks.len());
         for s in (1..=n).rev() {
             let key = &toks[toks.len() - s..];
-            if let Some(cands) = self.map.get(key) {
-                // 最新の候補から (末尾)。空の継続は飛ばす (feed の末尾位置は
-                // 継続がまだ無い — 登録はされるが 0 長)。
-                for c in cands.iter().rev() {
-                    if !c.is_empty() {
-                        let take = c.len().min(k);
-                        return c[..take].to_vec();
-                    }
-                }
+            if let Some(draft) = self.lookup(key, k) {
+                return draft;
             }
         }
         Vec::new()
+    }
+
+    /// `confirmed` の直後に `q0` を置いた列の末尾で引く (task 1637)。
+    ///
+    /// [`Self::draft`] に `confirmed ++ [q0]` を渡すのと結果は同じだが、
+    /// 履歴全体をコピーしない。触るのは末尾 `max_suffix` 個のトークンだけ
+    /// なので、16K 文脈でも 1 回のコストは履歴長に依存しない。
+    pub fn draft_after(&self, confirmed: &[u32], q0: u32, k: usize) -> Vec<u32> {
+        if k == 0 || self.max_draft == 0 || self.max_suffix == 0 {
+            return Vec::new();
+        }
+        // 論理列 = confirmed ++ [q0]。長さは confirmed.len() + 1。
+        let n = self.max_suffix.min(confirmed.len() + 1);
+        let mut key: Vec<u32> = Vec::with_capacity(self.max_suffix);
+        for s in (1..=n).rev() {
+            key.clear();
+            // 末尾 s 個のうち、最後の 1 個が q0、残り s-1 個が confirmed の末尾。
+            let take = s - 1;
+            key.extend_from_slice(&confirmed[confirmed.len() - take..]);
+            key.push(q0);
+            if let Some(draft) = self.lookup(&key, k) {
+                return draft;
+            }
+        }
+        Vec::new()
+    }
+
+    /// `key` の最新の非空候補から最大 `k` トークンを返す。
+    fn lookup(&self, key: &[u32], k: usize) -> Option<Vec<u32>> {
+        let cands = self.map.get(key)?;
+        // 最新の候補から (末尾)。空の継続は飛ばす (feed の末尾位置は
+        // 継続がまだ無い — 登録はされるが 0 長)。
+        for c in cands.iter().rev() {
+            if !c.is_empty() {
+                let take = c.len().min(k);
+                return Some(c[..take].to_vec());
+            }
+        }
+        None
     }
 }
 
@@ -185,10 +250,9 @@ pub fn offer_draft(
     logits: &[f32],
     min_p: f32,
 ) -> Vec<u32> {
-    let mut key: Vec<u32> = Vec::with_capacity(confirmed.len() + 1);
-    key.extend_from_slice(confirmed);
-    key.push(q0);
-    let draft = idx.draft(&key, k);
+    // task 1637: 履歴全体 (16K トークンでも) をコピーしない。触るのは末尾
+    // `max_suffix` 個だけ (旧実装は `confirmed ++ [q0]` を毎ステップ確保していた)。
+    let draft = idx.draft_after(confirmed, q0, k);
     if draft.is_empty() || min_p <= 0.0 {
         return draft;
     }
@@ -328,6 +392,170 @@ mod tests {
         d.feed(&[1, 2]);
         assert!(d.fed() >= fed1);
         assert_eq!(d.draft(&[1, 2], 2), vec![3, 4]);
+    }
+
+    /// task 1637: `draft_after` は `confirmed ++ [q0]` を `draft` に渡すのと
+    /// 同じ結果で、履歴長に依存しない (履歴全体をコピーしない)。
+    #[test]
+    fn draft_after_matches_draft_with_appended_q0() {
+        // 決定的な擬似乱数 (LCG)。環境やハッシュ順に依存しない。
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for (suf, keep, draft_len) in [(1usize, 1usize, 1usize), (3, 4, 8), (4, 16, 3)] {
+            for trial in 0..40usize {
+                let n = (trial % 7) * 3;
+                let toks: Vec<u32> = (0..n).map(|_| next() % 5).collect();
+                let mut d = idx(suf, 100, keep, draft_len);
+                d.feed(&toks);
+                for q in 0..5u32 {
+                    let k = (trial % 5) + 1;
+                    let mut key = toks.clone();
+                    key.push(q);
+                    assert_eq!(
+                        d.draft_after(&toks, q, k),
+                        d.draft(&key, k),
+                        "suf={suf} keep={keep} draft={draft_len} toks={toks:?} q={q} k={k}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// task 1637: 差分 feed で切れていた末尾の継続が伸びる。古い短い候補は
+    /// 残さない (残すと draft が途中で切れる)。
+    #[test]
+    fn incremental_feed_extends_tail_continuation() {
+        let mut d = idx(2, 100, 8, 4);
+        d.feed(&[7, 8, 9]);
+        assert_eq!(d.draft(&[7, 8], 4), vec![9], "まだ 1 トークンしか無い");
+        d.feed(&[7, 8, 9, 10, 11]);
+        assert_eq!(d.draft(&[7, 8], 4), vec![9, 10, 11], "伸びた継続");
+        assert_eq!(d.draft(&[9, 10], 4), vec![11]);
+        // さらに伸ばしても同じ (何度 feed しても短い候補は戻らない)。
+        d.feed(&[7, 8, 9, 10, 11, 12]);
+        assert_eq!(d.draft(&[7, 8], 4), vec![9, 10, 11, 12]);
+    }
+
+    /// task 1637: 16K 履歴でも引き当ては末尾 `max_suffix` 個だけを見る。
+    /// 結果が周期どおりであることと、`draft_after` が同じであることを見る。
+    #[test]
+    fn sixteen_k_history_lookup_is_bounded() {
+        const PERIOD: u32 = 37;
+        let val = |i: u32| i % PERIOD + 100;
+        let mut d = idx(3, 100_000, 8, 4);
+        let toks: Vec<u32> = (0..16_384).map(val).collect();
+        d.feed(&toks);
+        assert_eq!(d.fed(), 16_384);
+        let last = toks.len() as u32 - 1;
+        // 末尾 3 トークンの継続は 1 周期前の同じ位置から引ける。
+        let want: Vec<u32> = (1..=4).map(|j| val(last + j)).collect();
+        assert_eq!(d.draft(&toks, 4), want);
+        // 履歴全体を渡さなくても同じ (16K のコピーを作らない経路)。
+        let mut key = toks.clone();
+        key.push(want[0]);
+        assert_eq!(d.draft_after(&toks, want[0], 4), d.draft(&key, 4));
+        // 先頭を切り落とした履歴でも同じ (見るのは末尾だけ)。q0 = 次トークン
+        // なので、引けるのはさらにその次から。
+        let tail = &toks[toks.len() - 8..];
+        let want2: Vec<u32> = (2..=5).map(|j| val(last + j)).collect();
+        assert_eq!(d.draft_after(tail, want[0], 4), want2, "末尾 8 個で足りる");
+    }
+
+    /// task 1637: min_p の境界は「p < min_p で落とす」(p == min_p は通す)。
+    #[test]
+    fn min_p_boundary_is_inclusive() {
+        let mut d = idx(3, 100, 8, 4);
+        d.feed(&[1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3]);
+        let ctx: Vec<u32> = vec![1, 2, 3, 4, 1, 2, 3];
+        // 一様分布 (8 要素) なら draft[0] = 1 の確率はちょうど 1/8 (f32 で正確)。
+        let logits = [0.0f32; 8];
+        let p = 1.0f32 / 8.0;
+        assert_eq!(
+            offer_draft(&d, &ctx, 4, 4, &logits, p),
+            vec![1, 2, 3],
+            "p == min_p は通す"
+        );
+        assert!(
+            offer_draft(&d, &ctx, 4, 4, &logits, p + 1e-6).is_empty(),
+            "p < min_p は落とす"
+        );
+        // p = 1.0 の候補は min_p = 1.0 でも通す。
+        let peaked = [0.0f32, 100.0];
+        assert_eq!(
+            offer_draft(&d, &ctx, 4, 4, &peaked, 1.0),
+            vec![1, 2, 3],
+            "p = 1.0 は min_p = 1.0 を通す"
+        );
+    }
+
+    /// task 1637: 空 / 短い列 / 語彙外 / NaN でも panic しない (フィルタは
+    /// 掛からないだけで draft はそのまま返る)。
+    #[test]
+    fn degenerate_inputs_never_panic() {
+        let mut d = idx(3, 100, 8, 4);
+        assert!(d.draft(&[], 4).is_empty(), "空の履歴");
+        assert!(d.draft_after(&[], 0, 4).is_empty(), "空の履歴 (q0 のみ)");
+        d.feed(&[]);
+        d.feed(&[1]);
+        assert!(d.draft(&[1], 4).is_empty(), "継続の無い 1 トークン");
+        assert!(d.draft_after(&[], 1, 4).is_empty());
+        d.feed(&[1, 2]);
+        assert_eq!(d.draft(&[1], 4), vec![2]);
+        // k = 0 は常に空。
+        assert!(d.draft(&[1], 0).is_empty());
+        assert!(d.draft_after(&[1], 2, 0).is_empty());
+        // draft[0] が語彙の外 → フィルタを飛ばして draft を返す (panic しない)。
+        // 辞書は [1] → [2] なので、q0 = 1 で draft は [2]。
+        let ctx: Vec<u32> = Vec::new();
+        assert_eq!(offer_draft(&d, &ctx, 1, 4, &[0.0f32], 0.9), vec![2]);
+        // NaN の logits → 比較が false になり draft はそのまま返る。
+        let nan = [f32::NAN; 3];
+        assert_eq!(offer_draft(&d, &ctx, 1, 4, &nan, 0.9), vec![2]);
+        // 空の logits でも panic しない。
+        assert_eq!(offer_draft(&d, &ctx, 1, 4, &[], 0.9), vec![2]);
+    }
+
+    /// task 1637: 反復列を大量に feed してもエントリ数は上限内で、draft は
+    /// 周期どおり (切れた短い候補が最新として残らない)。
+    #[test]
+    fn long_repetitive_stream_stays_within_bounds() {
+        let mut d = idx(3, 50, 8, 4);
+        let toks: Vec<u32> = std::iter::repeat([1u32, 2, 3])
+            .take(10_000)
+            .flatten()
+            .collect();
+        d.feed(&toks);
+        assert!(d.len() <= 50, "エントリ上限を超えた: {}", d.len());
+        // 最新の候補はストリーム末尾の位置 (継続が 3 本で切れている) なので
+        // 3 本。draft は max_draft を超えない。
+        assert_eq!(d.draft(&toks, 4), vec![1, 2, 3]);
+        // 2 回目の feed でも変わらない (差分経路)。
+        d.feed(&toks);
+        assert!(d.len() <= 50);
+        assert_eq!(d.draft(&toks, 4), vec![1, 2, 3]);
+        // 末尾を 1 つ伸ばしても上限内で draft の長さは max_draft 以下
+        // (末尾位置の候補は常に切れている = 最新が短い。伸長は
+        // `incremental_feed_extends_tail_continuation` が見る)。
+        let mut longer = toks.clone();
+        longer.push(1);
+        d.feed(&longer);
+        assert!(d.len() <= 50);
+        assert!(d.draft(&longer, 4).len() <= 4);
+    }
+
+    /// task 1637: エントリ上限 0 は「何も引けない辞書」(panic しない)。
+    #[test]
+    fn zero_entry_capacity_stores_nothing() {
+        let mut d = idx(3, 0, 8, 4);
+        d.feed(&[1, 2, 3, 4, 5]);
+        assert_eq!(d.len(), 0);
+        assert!(d.draft(&[1, 2, 3], 4).is_empty());
+        assert!(d.draft_after(&[1, 2, 3], 4, 4).is_empty());
     }
 
     /// task 112: `offer_draft` は「`q0` を含む末尾」で辞書を引くので、

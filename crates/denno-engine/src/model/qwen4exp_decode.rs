@@ -108,6 +108,10 @@ pub struct SpecStep {
     pub logits: Vec<f32>,
     /// draft のうち貪欲照合で受理された本数 (診断・受理率の計測用)。
     pub n_accepted: usize,
+    /// 実際に照合した draft の本数 (task 1637)。`max_ctx` で切り詰めた後の値
+    /// なので、呼び出し側が渡した `draft.len()` より小さいことがある。
+    /// 受理率の分母はこれを使う (切り詰めを見落とすと accept が過小に出る)。
+    pub n_offered: usize,
 }
 
 /// task 206: 1 つの文脈 (会話) ぶんの decoder 状態 = トークン列 + モデルの系列状態。
@@ -623,6 +627,7 @@ impl Qwen4ExpDecoder {
             eos: eos_hit,
             logits,
             n_accepted: n_acc,
+            n_offered: draft.len(),
         })
     }
 }

@@ -1274,6 +1274,31 @@ fn spec_rejection_keeps_stream_and_logits_identical_to_off() {
     assert_eq!(got, want, "棄却混在の greedy 出力が off と一致しない");
 }
 
+/// task 1637: 受理率の分母 `n_offered` は `max_ctx` で切り詰めた後の本数。
+///
+/// serve の `[SPEC] accept=` は `n_accepted / n_offered`。旧配線は呼び出し側の
+/// `draft.len()` を分母にしていたので、`max_ctx` が近いと accept が過小に出た。
+#[test]
+fn spec_offered_is_counted_after_max_ctx_truncation() {
+    let dir = TempDir::new("specoff");
+    let f = open_synth(&dir, "model.gguf", false, None);
+    let max_ctx = 64usize;
+    let mut on = make_decoder_full(&f, max_ctx);
+    let l = on.prefill(&PROMPT).expect("prefill");
+    let q0 = greedy(&l);
+    // room = max_ctx - (tokens + 1) = 64 - 4 = 60。61 本の draft を渡す。
+    let draft: Vec<u32> = (0..=60u32).map(|i| (i % N_VOCAB as u32 + 1) % N_VOCAB as u32).collect();
+    assert_eq!(draft.len(), 61);
+    let st = on.spec_verify(q0, &draft, None).expect("spec_verify");
+    assert_eq!(st.n_offered, 60, "切り詰め後の本数が分母: {st:?}");
+    assert!(st.n_accepted <= st.n_offered, "受理が分母を超えた: {st:?}");
+    // 切り詰めが起きない長さなら n_offered == draft.len()。
+    let mut off = make_decoder_full(&f, max_ctx);
+    let l = off.prefill(&PROMPT).expect("prefill");
+    let st2 = off.spec_verify(greedy(&l), &draft[..3], None).expect("spec_verify");
+    assert_eq!(st2.n_offered, 3, "切り詰め無し: {st2:?}");
+}
+
 /// EOS 到達で打ち切る (EOS は受理せず食わない)。
 ///
 /// 打ち切った後の状態は、通常 decode で同じところまで進めた状態と
