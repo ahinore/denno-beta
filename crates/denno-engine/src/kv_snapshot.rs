@@ -516,6 +516,22 @@ fn decode(bytes: &[u8]) -> Result<Decoded, SnapshotError> {
     if kv_dim == 0 {
         return Err(SnapshotError::ShapeMismatch("kv_dim が 0".into()));
     }
+    // P2386: 層数はペイロード長から上限を導く (層あたり最低 4 バイトの tag)。
+    // 未検証の n_layers = u32::MAX をそのまま `Vec::with_capacity` に渡すと
+    // 72 バイトのファイル 1 本で ~100 GB を確保して abort する。
+    // 「宣言された層数に対してペイロードが短い」ので既存の長さ検証と同じ
+    // `Truncated` を返す (後段の `Reader` が尽きる場合と同型)。
+    if n_layers > payload.len() / 4 {
+        return Err(SnapshotError::Truncated {
+            expected: HEADER_LEN.saturating_add(n_layers.saturating_mul(4)),
+            actual: bytes.len(),
+        });
+    }
+    if gdn_layers > n_layers {
+        return Err(SnapshotError::ShapeMismatch(format!(
+            "gdn_layers {gdn_layers} > n_layers {n_layers}"
+        )));
+    }
 
     let mut k = Vec::with_capacity(n_layers);
     let mut v = Vec::with_capacity(n_layers);
@@ -531,6 +547,21 @@ fn decode(bytes: &[u8]) -> Result<Decoded, SnapshotError> {
         if tag & !3 != 0 {
             return Err(SnapshotError::ShapeMismatch(format!(
                 "layer {layer} の tag {tag} に未知ビット"
+            )));
+        }
+        // P2386: KV と GDN は排他 (エンコーダの `layer_has_kv` が保証)。
+        // 両ビットを立てた tag を通すと、GDN 層に KV を書き込もうとして
+        // `restore` が空バッファへ copy し OOB panic する。
+        if has_kv && has_gdn {
+            return Err(SnapshotError::ShapeMismatch(format!(
+                "layer {layer} の tag {tag} が KV と GDN を同時に立てている"
+            )));
+        }
+        // P2386: n_tokens = 0 で KV 層を持つストリームは復元できない
+        // (空スナップショット層は GDN 層として扱われ、`restore` が panic する)。
+        if has_kv && n_tokens == 0 {
+            return Err(SnapshotError::ShapeMismatch(format!(
+                "layer {layer} が n_tokens 0 で KV を持つ"
             )));
         }
         if has_kv {
