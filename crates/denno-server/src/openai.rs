@@ -300,7 +300,7 @@ pub(crate) async fn model_by_id(
         return Err(OaError::new(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            format!("model: {id} not found"),
+            format!("model: {} not found", crate::redact_credential_tokens(&id)),
         ));
     }
     Ok(Json(model_object(&state)))
@@ -1075,7 +1075,7 @@ pub async fn chat_completions(
     if !req.model.is_empty() && !model_matches(&state, &req.model) {
         return Err(OaError::from(ApiError::not_found(format!(
             "model: {} not found",
-            req.model
+            crate::redact_credential_tokens(&req.model)
         ))));
     }
     if req.messages.is_empty() {
@@ -1717,7 +1717,7 @@ pub async fn completions(
     if !req.model.is_empty() && !model_matches(&state, &req.model) {
         return Err(OaError::from(ApiError::not_found(format!(
             "model: {} not found",
-            req.model
+            crate::redact_credential_tokens(&req.model)
         ))));
     }
     let prompt = normalize_prompt(&req.prompt)?;

@@ -305,6 +305,76 @@ pub fn json_body_error_message(e: &serde_json::Error) -> String {
     format!("invalid request body: {}", redact_quoted_values(&e.to_string()))
 }
 
+/// 資格情報の形をした部分文字列を `<redacted>` に置き換える。
+///
+/// エラー応答は診断のためクライアント入力の一部 (パス・model 識別子・
+/// 相関 ID) を反映する。そこへ資格情報が紛れ込んだ場合 (URL や model
+/// フィールドへの取り違え) だけを伏せる。prefix は実在する資格情報の綴りに
+/// 限定してあるので、通常の識別子 (`denno-test` / `Qwen/Qwen2.5-0.5B-Instruct`
+/// / `disk-space` など) は 1 文字も変えない。冪等。
+pub fn redact_credential_tokens(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "pk-",
+        "rk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "ya29.",
+        "hvs.",
+        "eyJ",
+    ];
+    fn is_token_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 直前が英数字 / `_` なら語の途中 (例: `disk-space` の `sk-`) なので伏せない。
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let mut end = None;
+        if boundary {
+            for p in PREFIXES {
+                if !bytes[i..].starts_with(p.as_bytes()) {
+                    continue;
+                }
+                let mut j = i + p.len();
+                while j < bytes.len() && is_token_byte(bytes[j]) {
+                    j += 1;
+                }
+                // 短すぎる語 (`sk-learn` 等) と数字を含まない語は資格情報とみなさない。
+                let rest = &input[i + p.len()..j];
+                if rest.len() >= 10 && rest.bytes().any(|b| b.is_ascii_digit()) {
+                    end = Some(j);
+                }
+                break;
+            }
+        }
+        if let Some(end) = end {
+            out.push_str("<redacted>");
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("i は UTF-8 境界");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// 文字列中の `"..."` (バックスラッシュエスケープ込み) の中身を伏せる。
 ///
 /// `serde_json` のメッセージで二重引用符が付くのはクライアント入力の値だけ
@@ -1774,27 +1844,34 @@ pub fn unimplemented_openai_hint(path: &str) -> Option<&'static str> {
 /// `/v1/responses`) だけは 501 の封筒へ振り替える。メソッドは問わない
 /// (経路そのものが無いので 405 は立てられない)。
 async fn route_not_found(req: axum::extract::Request) -> Response {
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path().to_string();
     let method = req.method().clone();
-    if let Some(hint) = unimplemented_openai_hint(&path) {
+    if let Some(hint) = unimplemented_openai_hint(&raw_path) {
         return openai_error_envelope(
             StatusCode::NOT_IMPLEMENTED,
             "api_error",
             "not_implemented",
             None::<&str>,
-            format!("{method} {path} is not implemented: {hint}"),
+            format!(
+                "{method} {} is not implemented: {hint}",
+                redact_credential_tokens(&raw_path)
+            ),
         );
     }
     openai_error_response(
         StatusCode::NOT_FOUND,
         "unknown_route",
-        format!("Unknown route: {} {}", method, path),
+        format!(
+            "Unknown route: {} {}",
+            method,
+            redact_credential_tokens(&raw_path)
+        ),
     )
 }
 
 /// task 916: 既知ルートへの未対応メソッド (405)。
 async fn method_not_allowed(req: axum::extract::Request) -> Response {
-    let path = req.uri().path().to_string();
+    let path = redact_credential_tokens(req.uri().path());
     openai_error_response(
         StatusCode::METHOD_NOT_ALLOWED,
         "method_not_allowed",
@@ -2035,6 +2112,10 @@ pub fn sanitize_request_id_bytes(raw: &[u8]) -> Option<String> {
         }
     }
     if out.is_empty() {
+        None
+    } else if redact_credential_tokens(&out) != out {
+        // task 2261: 資格情報の形をした ID は相関用エコーにも載せない
+        // (応答ヘッダに鍵が戻る経路を塞ぐ)。新しい ID を振る。
         None
     } else {
         Some(out)
@@ -2667,7 +2748,7 @@ fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat,
     if !openai::model_matches(state, &req.model) {
         return Err(ApiError::not_found(format!(
             "model: {} not found",
-            req.model
+            redact_credential_tokens(&req.model)
         )));
     }
     if req.messages.is_empty() {
