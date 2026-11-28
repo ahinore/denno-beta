@@ -242,7 +242,7 @@ built-in default. Empty or whitespace-only values count as unset.
 | `DENNO_REQUEST_TIMEOUT_SECS` | `0` (off) | Per-request wall-clock limit (`serve`) |
 | `DENNO_PREFIX_CACHE_MAX_TOKENS` | context length | Prefix-cache token budget (`serve`) |
 | `DENNO_MODEL_ALIASES` | unset | Extra `model` aliases, `alias` or `alias=target`, comma-separated |
-| `DENNO_DRAIN_TIMEOUT_MS` | `10000` | How long shutdown waits for in-flight generation |
+| `DENNO_DRAIN_TIMEOUT_MS` | unset (10 s fallback) | How long shutdown waits for in-flight generation, in milliseconds; lower priority than `DENNO_DRAIN_TIMEOUT_SECS` |
 | `DENNO_DRAIN_TIMEOUT_SECS` | unset | Same limit in seconds; takes precedence over the ms variable |
 | `DENNO_SERVER_METRICS` | on | `0`/`false`/`no` stops recording metrics (`serve`); the route stays |
 | `DENNO_METRICS` | on | `0`/`false`/`no` removes `/metrics` (`serve-flash`) |

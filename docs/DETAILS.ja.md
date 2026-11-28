@@ -36,7 +36,7 @@ rtx5090 / UD-IQ3_XXS の段ごとの内訳(温まった状態、`8ae66f334` の 
 | 変数 | 効果 |
 |---|---|
 | `DENNO_CUDA=1` | GPU 経路を有効化(付けなければ同じバイナリが CPU で動く。概ね一桁遅い) |
-| `DENNO_PREFILL_BATCH=1`、`DENNO_PREFILL_BATCH_CHUNK=512` | prefill を GPU バッチ GEMM で回す(chunk の既定は 8、実測で 512 が最良。1024 より上げると退行) |
+| `DENNO_PREFILL_BATCH=1`、`DENNO_PREFILL_BATCH_CHUNK=512` | prefill を GPU バッチ GEMM で回す(chunk の既定は 512、ストリーミング経路では 1024。実測で 512 が最良。1024 より上げると退行) |
 | `DENNO_GPU_WEIGHT_MB`、`DENNO_EXPERT_VRAM_MB` | dense 重みと expert キャッシュの VRAM 予算。dense 重みが先の枠を食い切ると expert が CPU に落ち、decode が概ね半分になる |
 | `DENNO_EXPERT_IQ_GPU=1`、`DENNO_EXPERT_GPU_MIN_HIT=0` | IQ 系の expert を VRAM に置いて GPU で計算する / 当たり率の下限を付けずに全部 GPU に回す |
 | `DENNO_EXPERT_GPU=1`、`DENNO_EXPERT_BATCH=1` | 選択 expert を GPU に載せる(旧経路)/ まとめて処理する |

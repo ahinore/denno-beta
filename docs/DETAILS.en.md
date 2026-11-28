@@ -34,7 +34,7 @@ Where the time goes, rtx5090 / UD-IQ3_XXS (warm, measured on the development bra
 | Variable | Effect |
 |---|---|
 | `DENNO_CUDA=1` | enable the GPU path (without it the same build runs on the CPU, roughly an order of magnitude slower) |
-| `DENNO_PREFILL_BATCH=1`, `DENNO_PREFILL_BATCH_CHUNK=512` | batched GPU GEMM for prefill (chunk default 8; 512 measured best, above 1024 regresses) |
+| `DENNO_PREFILL_BATCH=1`, `DENNO_PREFILL_BATCH_CHUNK=512` | batched GPU GEMM for prefill (chunk default 512, or 1024 on the streaming path; 512 measured best, above 1024 regresses) |
 | `DENNO_GPU_WEIGHT_MB`, `DENNO_EXPERT_VRAM_MB` | VRAM budget for dense weights and for the expert cache; if the dense weights fill the first budget, the experts stay on the CPU and decode roughly halves in speed |
 | `DENNO_EXPERT_IQ_GPU=1`, `DENNO_EXPERT_GPU_MIN_HIT=0` | keep IQ-type experts in VRAM and compute them on the GPU / send all of them to the GPU, with no hit-rate floor |
 | `DENNO_EXPERT_GPU=1`, `DENNO_EXPERT_BATCH=1` | place the selected experts on the GPU (older path) / batch them |
