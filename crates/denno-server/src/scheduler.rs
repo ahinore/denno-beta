@@ -1397,6 +1397,15 @@ fn finish_run(mut run: Run, send_timeout: Duration) {
 fn send_error(run: &mut Run, e: anyhow::Error, send_timeout: Duration) {
     let detail = format!("{e:#}");
     let client_msg = format!("{e}");
+    // task 2616: Anthropic SSE の `error` イベントの `error.type` は、非ストリーム
+    // 経路 (`ApiError::from_anyhow` → `AdmitFailure::kind().error_type()`) と
+    // 同じ規則で決める。旧実装は常に `api_error` を書いていたため、スロット枯渇
+    // (非ストリームでは 429 `rate_limit_error`) でも SSE だけ `api_error` になり、
+    // 同じ失敗がプロトコル内で別種別として見えていた。
+    let kind = e
+        .downcast_ref::<AdmitFailure>()
+        .map(|f| f.kind().error_type())
+        .unwrap_or("api_error");
     tracing::error!("chat failed: {detail}");
     // s151 (B12): 失敗で終わるリクエストも壁時計を 1 本だけ閉じる
     // (`request_end` は `take()` 済みなら no-op。完了経路と二重計上しない)。
@@ -1409,7 +1418,7 @@ fn send_error(run: &mut Run, e: anyhow::Error, send_timeout: Duration) {
             &events,
             to_event(&json!({
                 "type": "error",
-                "error": {"type": "api_error", "message": client_msg}
+                "error": {"type": kind, "message": client_msg}
             })),
             send_timeout,
         );
