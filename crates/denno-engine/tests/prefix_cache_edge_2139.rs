@@ -176,7 +176,7 @@ fn clear_via_zero_capacity_restores_empty_stats() {
 
     // 上限 0 への引き下げは全エントリを退避させ、統計が空に戻る
     store.set_max_tokens(0);
-    assert_eq!(store.max_tokens, 0);
+    assert_eq!(store.max_tokens(), 0);
     assert!(store.is_empty());
     assert_eq!(store.len(), 0);
     assert_eq!(store.total_weight(), 0);
@@ -222,7 +222,7 @@ fn bounded_capacity_never_exceeds_budget_and_keeps_newest() {
     for p in 0..10u32 {
         store.insert(vec![p], &cache_with(3), 3);
         assert!(
-            store.total_weight() <= store.max_tokens,
+            store.total_weight() <= store.max_tokens(),
             "合計重みが上限を超えてはならない"
         );
         assert!(store.len() <= 4);

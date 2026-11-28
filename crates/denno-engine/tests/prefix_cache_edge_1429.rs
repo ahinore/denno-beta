@@ -313,7 +313,7 @@ fn restore_into_rejects_boundary_n_values() {
 #[test]
 fn zero_capacity_stores_nothing() {
     let mut store = pc(0);
-    assert_eq!(store.max_tokens, 0);
+    assert_eq!(store.max_tokens(), 0);
 
     store.insert(vec![1], &cache_with(1), 1);
     store.insert(vec![1, 2], &cache_with(2), 2);
@@ -339,7 +339,7 @@ fn set_max_tokens_zero_evicts_everything() {
     assert_eq!(store.len(), 2);
 
     store.set_max_tokens(0);
-    assert_eq!(store.max_tokens, 0);
+    assert_eq!(store.max_tokens(), 0);
     assert!(store.is_empty(), "上限 0 への引き下げで全エントリ退避");
     assert_eq!(store.total_weight(), 0);
     assert!(store.best_match(&[1]).is_none());

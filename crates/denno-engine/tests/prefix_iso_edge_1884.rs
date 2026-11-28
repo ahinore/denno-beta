@@ -84,7 +84,7 @@ fn assert_gdn_original(cache: &KvCache) {
 #[test]
 fn budget_zero_accepts_no_entry_and_set_zero_evicts_all() {
     let mut store = pc(0);
-    assert_eq!(store.max_tokens, 0);
+    assert_eq!(store.max_tokens(), 0);
 
     // KV のみ・1 トークンでも保持しない
     store.insert(vec![1], &cache_with(1), 1);
