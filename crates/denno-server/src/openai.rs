@@ -1761,6 +1761,12 @@ pub struct CompletionRequest {
     /// 受理して無視する (P2149 / legacy_models_1044 の固定)。
     #[serde(default, deserialize_with = "de_legacy_logprobs")]
     pub logprobs: Option<LegacyLogprobs>,
+    /// task 3016: 旧 Completions も chat と同じ `seed` を受ける。未宣言だったため
+    /// `seed` は黙って無視され、`{"seed": "x"}` のような型違いも 200 で通っていた
+    /// (chat は `param: "seed"` の 400)。型違いは [`de_opt_seed`] で弾き、
+    /// 値は chat と同じく engine のサンプラへ渡す。
+    #[serde(default, deserialize_with = "de_opt_seed")]
+    pub seed: Option<i64>,
 }
 
 /// P2781: `echo` は bool のみ (null / 未指定は false 扱い)。型違いは
@@ -1960,7 +1966,7 @@ pub async fn completions(
         top_p,
         top_k: None,
         stop_sequences: req.stop.clone(),
-        seed: None,
+        seed: req.seed.map(|s| s as u64),
         repetition_penalty: state.default_repetition_penalty,
         frequency_penalty: None,
         presence_penalty: None,
