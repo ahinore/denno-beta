@@ -3,7 +3,7 @@
 //!
 //! - 上流: `VIEW_UPSTREAM` (既定 ws://127.0.0.1:8080/v1/telemetry/ws)
 //! - 待受: `VIEW_PORT` (既定 8093)。GET / = ダッシュボード、GET /ws = フレーム中継
-//! - 記録: `VIEW_RECORD=/path/to/file` でフレームを [u32 len][bytes] で追記
+//! - 記録: `VIEW_RECORD=/path/to/file` でフレームを `[u32 len][bytes]` で追記
 //! - 再生: `VIEW_REPLAY=/path/to/file` で記録ファイルを読み込み `GET /replay`
 //!   で生フレーム列を配信 (P16 のリプレイスクラバーがブラウザ側で解析・再生)
 //! - キャプチャ: `VIEW_CAPTURE=/path/to/file` の連結フレーム列を `GET /capture.bin`
@@ -136,7 +136,7 @@ async fn healthz() -> axum::response::Response {
 /// `VIEW_TOKENIZER` でパス指定があった場合のみ読み込む (無ければ 404 → UI は id 表示)。
 static TOKENIZER: std::sync::OnceLock<Option<axum::body::Bytes>> = std::sync::OnceLock::new();
 
-/// リプレイ記録ファイル ([u32 len][bytes] の連結)。`VIEW_REPLAY` でパスを指定し、
+/// リプレイ記録ファイル (`[u32 len][bytes]` の連結)。`VIEW_REPLAY` でパスを指定し、
 /// リクエスト毎に読み込む (記録を続けながら再生できる。強制終了で末尾が途切れた
 /// 記録はブラウザ側パーサが途中まで読む)。
 static REPLAY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -365,7 +365,7 @@ async fn trace_list() -> axum::response::Response {
         .unwrap()
 }
 
-/// GET /traces/<name> — NDJSON トレースをそのまま返す (再生用)。
+/// `GET /traces/<name>` — NDJSON トレースをそのまま返す (再生用)。
 async fn trace_item(axum::extract::Path(name): axum::extract::Path<String>) -> axum::response::Response {
     let dir = TRACE_DIR.get().and_then(|o| o.as_deref());
     let (status, ctype, body) = trace_read(dir, &name);

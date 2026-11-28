@@ -75,9 +75,9 @@ pub fn pull(repo: &str, dir: &Path) -> Result<()> {
     // 重み: model.safetensors.index.json があれば分割 checkpoint(weight_map が
     // 指す全 shard を DL)、無ければ単一 model.safetensors にフォールバック。
     let index_path = dir.join("model.safetensors.index.json");
-    let sharded = if index_path.exists() {
-        true
-    } else if download(&agent, repo, "model.safetensors.index.json", dir)? {
+    let sharded = if index_path.exists()
+        || download(&agent, repo, "model.safetensors.index.json", dir)?
+    {
         true
     } else if download(&agent, repo, "model.safetensors", dir)? {
         false

@@ -614,7 +614,7 @@ impl Frame {
     ///
     /// 入力は信頼できない (ネットワーク / 壊れたファイル) 前提。切り詰め・
     /// 過大な count・範囲外の index は全て `Err` を返し、**panic しない**
-    /// (読み取りは [`Cursor`] 経由で境界検査する)。
+    /// (読み取りは `Cursor` 経由で境界検査する)。
     pub fn decode(buf: &[u8]) -> Result<Frame, String> {
         let (f, used) = Self::decode_prefix(buf)?;
         if used != buf.len() {
@@ -2498,6 +2498,8 @@ mod tests {
         }
     }
 
+    // 3.14159 は f16 丸めの確認用サンプル値 (PI の近似値が欲しいわけではない)。
+    #[allow(clippy::approx_constant)]
     #[test]
     fn f16_roundtrip_normal_values() {
         // 既知の期待値 (half クレート相当の RNE)

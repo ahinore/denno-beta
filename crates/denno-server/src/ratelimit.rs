@@ -12,7 +12,7 @@
 //! 呼び出し側から渡せるので、単体テストは実時間に依存しない。
 //!
 //! 制限の対象は推論エンドポイントだけ ([`is_inference_path`])。/health /
-//! /ready / /metrics は明示的に素通しする ([`RATE_LIMIT_BYPASS_PATHS`])。
+//! /ready / /metrics は明示的に素通しする (`RATE_LIMIT_BYPASS_PATHS`)。
 //! 消費するのは POST だけで、CORS プリフライト (OPTIONS) や HEAD / GET は
 //! 消費しない (推論ルートは全て POST。405 で終わるだけのリクエストで
 //! バケットを枯らせないため)。
