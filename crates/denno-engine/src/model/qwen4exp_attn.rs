@@ -98,6 +98,12 @@ pub fn rope_neox_partial(
     pos: usize,
     theta: f32,
 ) {
+    // 周波数底が不正 (0 以下・NaN) なら `theta.powf(負)` が inf になり
+    // `pos * inf` = NaN を生む。回転しない (恒等) に倒して有限性を守る。
+    // 実モデルの rope_theta は常に正なので production では発火しない。
+    if !(theta > 0.0) {
+        return;
+    }
     // half が表の上限を超える形だけ従来版に落とす (実形状の n_rot は 64 = half 32)。
     if rope_tab_on() && n_rot / 2 <= ROPE_TAB_MAX {
         rope_neox_partial_tab(x, heads, dh, n_rot, pos, theta);
@@ -209,6 +215,11 @@ pub fn rope_mrope_partial(
     pos_e: usize,
     theta: f32,
 ) {
+    // 周波数底が不正 (0 以下・NaN) なら `theta.powf(負)` が inf になり
+    // `pos * inf` = NaN を生む。回転しない (恒等) に倒して有限性を守る。
+    if !(theta > 0.0) {
+        return;
+    }
     let half = n_rot / 2;
     let s: [usize; 4] = [
         sections[0] as usize,
@@ -1364,7 +1375,9 @@ pub fn attend_gqa_par_calls() -> usize {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn rope_cs_table(nt: usize, base: usize, n_rot: usize, theta: f32) -> Option<Vec<f32>> {
     let half = n_rot / 2;
-    if nt == 0 || n_rot == 0 || n_rot % 2 != 0 || half > ROPE_TAB_MAX {
+    // 周波数底が不正 (0 以下・NaN) なら表を作らない (呼び出し側は GPU 経路を諦めて
+    // CPU 経路へ落ちる)。NaN の cos/sin をデバイスへ渡さないための門。
+    if !(theta > 0.0) || nt == 0 || n_rot == 0 || n_rot % 2 != 0 || half > ROPE_TAB_MAX {
         return None;
     }
     let mut out = vec![0f32; nt * n_rot];
@@ -3887,5 +3900,24 @@ mod p172 {
         let c = rope_cs_cached(3, 5, 64, 1e6).expect("表");
         assert_eq!(a, c, "同じ鍵で表が変わった");
         assert!(rope_cs_table(3, 0, 63, 1e6).is_none(), "奇数 n_rot は表を作らない");
+    }
+
+    /// task 2837: 不正な周波数底 (0 以下・NaN) は表を作らない (NaN を GPU へ渡さない)。
+    #[test]
+    fn pf2_rope_cs_table_rejects_invalid_theta() {
+        for &theta in &[0.0f32, -1.0, f32::NEG_INFINITY, f32::NAN] {
+            assert!(
+                rope_cs_table(3, 0, 64, theta).is_none(),
+                "theta={theta}: 不正な底で表を作った"
+            );
+            assert!(
+                rope_cs_cached(3, 0, 64, theta).is_none(),
+                "theta={theta}: キャッシュ経由で表を作った"
+            );
+        }
+        assert!(
+            rope_cs_table(3, 0, 64, 1e7).is_some(),
+            "正の底では表を作る (門が常時閉じていない)"
+        );
     }
 }

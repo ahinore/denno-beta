@@ -356,6 +356,11 @@ fn rope_partial_interleaved(
     pos: usize,
     theta: f32,
 ) {
+    // 周波数底が不正 (0 以下・NaN) なら `theta.powf(負)` が inf になり
+    // `pos * inf` = NaN を生む。回転しない (恒等) に倒して有限性を守る。
+    if !(theta > 0.0) {
+        return;
+    }
     let pos = pos as f32;
     for h in 0..heads {
         let base = h * dh;
@@ -3419,6 +3424,14 @@ fn lchk_argmax(stage: &str, logits: &[f32]) {
 fn q35_rope_pi_table(pos: usize, n_rot: usize, theta: f32) -> Vec<f32> {
     let half = n_rot / 2;
     let mut tab = vec![0.0f32; 2 * half];
+    // 周波数底が不正 (0 以下・NaN) なら恒等の表 (cos=1, sin=0) を返す。
+    // 表引き版の回転が NaN を撒かないための門 (on-the-fly 版と同じ縮退)。
+    if !(theta > 0.0) {
+        for d in 0..half {
+            tab[d] = 1.0;
+        }
+        return tab;
+    }
     let pos = pos as f32;
     for d in 0..half {
         let ang = pos * theta.powf(-2.0 * d as f32 / n_rot as f32);
@@ -5554,6 +5567,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// task 2837: 不正な周波数底 (0 以下・NaN) は qwen35 の RoPE を無回転へ縮退させ、
+    /// NaN を撒かない。on-the-fly 版 (`rope_partial_interleaved`) と表引き版
+    /// (`q35_rope_pi_table`) の両方が同じ縮退になることを固定する。
+    #[test]
+    fn q35_rope_invalid_theta_is_identity() {
+        let (heads, dh, n_rot) = (2usize, 16usize, 4usize);
+        let half = n_rot / 2;
+        let src: Vec<f32> = (0..heads * dh).map(|i| (i as f32) * 0.125 - 1.0).collect();
+        for &theta in &[0.0f32, -10_000.0, f32::NEG_INFINITY, f32::NAN] {
+            for &pos in &[0usize, 1, 1024, 131_072] {
+                // on-the-fly 版
+                let mut a = src.clone();
+                rope_partial_interleaved(&mut a, heads, dh, n_rot, pos, theta);
+                assert_eq!(
+                    bits(&a),
+                    bits(&src),
+                    "on-the-fly: theta={theta} pos={pos} が恒等でない"
+                );
+                // 表引き版 (恒等の表 → 無回転)
+                let tab = q35_rope_pi_table(pos, n_rot, theta);
+                let half = n_rot / 2;
+                assert!(
+                    tab[..half].iter().all(|v| *v == 1.0) && tab[half..].iter().all(|v| *v == 0.0),
+                    "表: theta={theta} pos={pos} が恒等の表でない (tab={tab:?})"
+                );
+                let mut b = src.clone();
+                for i in 0..heads {
+                    let row = &mut b[i * dh..(i + 1) * dh];
+                    rope_partial_interleaved_tab(row, 1, dh, n_rot, &tab);
+                }
+                assert_eq!(
+                    bits(&b),
+                    bits(&src),
+                    "表引き: theta={theta} pos={pos} が恒等でない"
+                );
+            }
+        }
+        // 正の底では表が恒等でない (門が常時閉じていない)。
+        let ok = q35_rope_pi_table(1, n_rot, 1.0e7);
+        assert!(
+            ok[..half].iter().any(|v| *v != 1.0),
+            "正の底で表が恒等のまま (門が常時発火している)"
+        );
     }
 
     /// C4: model_id (mid) がロード毎に一意に採番されること。cuda chain は fp32
