@@ -53,7 +53,12 @@ pub struct NgramIndex {
 
 impl Default for NgramIndex {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_SUFFIX, DEFAULT_MAX_ENTRIES, DEFAULT_CAND_KEEP, 4)
+        Self::new(
+            DEFAULT_MAX_SUFFIX,
+            DEFAULT_MAX_ENTRIES,
+            DEFAULT_CAND_KEEP,
+            4,
+        )
     }
 }
 
@@ -88,6 +93,35 @@ impl NgramIndex {
         self.fed
     }
 
+    /// 辞書が保持しているデータ量の推定 (バイト)。
+    ///
+    /// 数えるのはキー・継続候補のトークン列 (`u32` x 個) と `Box<[u32]>` の
+    /// ヒープヘッダ相当だけで、`HashMap` のバケット / `VecDeque` の余剰容量は
+    /// 含まない。上限の監査用 (P2462): エントリ数が `max_entries` 以下なら
+    /// この値は `max_entries` に比例した定数で頭打ちになる。
+    pub fn footprint_bytes(&self) -> usize {
+        /// `Box<[u32]>` 1 本あたりのヒープヘッダの推定値。
+        const BOX_OVERHEAD: usize = 16;
+        let mut bytes = 0usize;
+        for (key, cands) in &self.map {
+            bytes += key.len() * 4 + BOX_OVERHEAD;
+            bytes += cands.len() * BOX_OVERHEAD;
+            for c in cands {
+                bytes += c.len() * 4;
+            }
+        }
+        // `order` は map と同じキーをもう 1 部持つ (挿入順 FIFO 用)。
+        for key in &self.order {
+            bytes += key.len() * 4 + BOX_OVERHEAD;
+        }
+        bytes
+    }
+
+    /// 挿入順 FIFO のキュー長 (テスト・診断用)。`len()` と一致するのが不変条件。
+    pub fn order_len(&self) -> usize {
+        self.order.len()
+    }
+
     /// トークン列を登録する。
     ///
     /// 初回は全体を、以降は追加分だけを渡すのを想定する。`toks` が既に
@@ -101,8 +135,7 @@ impl NgramIndex {
         // なので「最新の候補が末尾」の不変条件を保つ。縮んだら全体を見直す
         // (fed は末尾へ進むだけ)。
         let start = if toks.len() >= self.fed {
-            self.fed
-                .saturating_sub(self.max_draft.saturating_sub(1))
+            self.fed.saturating_sub(self.max_draft.saturating_sub(1))
         } else {
             0
         };
@@ -111,7 +144,10 @@ impl NgramIndex {
             // suffix の長さが長い順に登録 (draft は最長一致から引くため)。
             for s in 1..=n {
                 let key = toks[i - s..i].to_vec().into_boxed_slice();
-                let cont = toks[i..(i + self.max_draft).min(toks.len())].to_vec().into_boxed_slice();
+                // `max_draft` は設定値なので、極端な値でも加算で溢れないようにする
+                // (P2462: `usize::MAX` 近傍の `max_draft` で debug build が panic した)。
+                let end = i.saturating_add(self.max_draft).min(toks.len());
+                let cont = toks[i..end].to_vec().into_boxed_slice();
                 self.insert(key, cont);
             }
         }
@@ -199,7 +235,10 @@ impl NgramIndex {
         }
         // 論理列 = confirmed ++ [q0]。長さは confirmed.len() + 1。
         let n = self.max_suffix.min(confirmed.len() + 1);
-        let mut key: Vec<u32> = Vec::with_capacity(self.max_suffix);
+        // 容量は実際に使う長さ `n` で取る (`max_suffix` は設定値なので、
+        // 極端な値で `with_capacity` が capacity overflow にならないようにする。
+        // P2462 の監査で `max_suffix = usize::MAX` の panic を検出した)。
+        let mut key: Vec<u32> = Vec::with_capacity(n);
         for s in (1..=n).rev() {
             key.clear();
             // 末尾 s 個のうち、最後の 1 個が q0、残り s-1 個が confirmed の末尾。
@@ -571,10 +610,18 @@ mod tests {
         let ctx: Vec<u32> = vec![1, 2, 3, 4, 1, 2, 3];
         let logits = [0.0f32; 8];
         let new = offer_draft(&d, &ctx, 4, 4, &logits, 0.0);
-        assert_eq!(new, vec![1, 2, 3], "draft[0] は q0 の次 (1) に揃う: {new:?}");
+        assert_eq!(
+            new,
+            vec![1, 2, 3],
+            "draft[0] は q0 の次 (1) に揃う: {new:?}"
+        );
         // 旧配線 (q0 を含めない) は継続の先頭 4 = q0 そのものを draft[0] にする。
         let old = d.draft(&ctx, 4);
-        assert_eq!(old, vec![4, 1, 2, 3], "旧配線は q0 スロットから始まる: {old:?}");
+        assert_eq!(
+            old,
+            vec![4, 1, 2, 3],
+            "旧配線は q0 スロットから始まる: {old:?}"
+        );
         assert_eq!(old[0], 4, "旧配線の draft[0] は q0 と同じスロット");
     }
 
