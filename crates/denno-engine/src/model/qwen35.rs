@@ -564,6 +564,17 @@ impl Qwen35 {
         // 壊れた config.json は GGUF を開く前に拒否する (0 除算・形状の潰れ・
         // RoPE の範囲外をロード後の panic や静かな誤読にしない)。
         validate_attn_config(e, heads, kv_heads, dh, vocab, ctx)?;
+        // Qwen3.5 は heads*dh != hidden が正 (27B: 6144→5120) なので
+        // hidden との一致は要求しないが、投影の幅 (heads*dh / kv_heads*dh) が
+        // usize を超える構成は下流の乗算が溢れるため拒否する。
+        if heads.checked_mul(dh).is_none() || kv_heads.checked_mul(dh).is_none() {
+            bail!(
+                "config.json の形状が不正: num_attention_heads({heads}) * head_dim({dh}) が usize を超える"
+            );
+        }
+        if ff == 0 {
+            bail!("config.json の形状が不正: intermediate_size が 0");
+        }
         // partial MRoPE は head の先頭 n_rot 要素だけを回す。head_dim を超えると
         // 隣の head の領域を書き換える (最後の head では範囲外)。
         if n_rot == 0 || n_rot > dh {

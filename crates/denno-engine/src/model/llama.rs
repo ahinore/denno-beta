@@ -72,6 +72,11 @@ impl LlamaQwen2 {
         // ロード後の panic にしない)。
         validate_attn_config(e, heads, kv_heads, dh, vocab, ctx)?;
         validate_hidden_matches_heads(e, heads, dh)?;
+        // ff=0 は MLP の幅が潰れる (gate/up が空・down の入力 0 次元) = 静かな
+        // ゼロ出力になるので、重みを開く前に拒否する。
+        if ff == 0 {
+            bail!("config.json の形状が不正: intermediate_size が 0");
+        }
         if n_layer == 0 {
             bail!("config.json の形状が不正: num_hidden_layers が 0");
         }
