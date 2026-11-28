@@ -4,9 +4,9 @@
 //! - 0 / 4 / 8 / 16 / 24 / 32 / 48 / 80 / 192 / 512 GiB を回して panic・
 //!   オーバーフローが無いこと、予算が負値・上限外にならないことを縛る。
 //! - VRAM 増加に対する dense 予算の単調非減少、および 8-80 GiB の expert の
-//!   単調非減少を縛る。4→8 GiB と 80→192 GiB の 2 か所は式の都合で
-//!   expert が減る (dense のワーキングセット床 / 12% 下限) ので、その境界を
-//!   明示的に表で縛る。
+//!   単調非減少を縛る。4→8 GiB の 1 か所は式の都合で expert が減る (dense の
+//!   ワーキングセット床) ので、その境界を明示的に表で縛る。180 GiB 以上の
+//!   expert は絶対上限で頭打ち (task 2482 で 12% 下限の誤爆を修正)。
 //! - `plan_env_pairs` はキー・値が空でないこと、1 計画内でキーが重複しない
 //!   ことを構造的に縛る (キー数・順序の完全一致には縛らない)。
 //! - 同じ入力で `GpuConfig` / env 列が決定的であることを縛る。
@@ -198,8 +198,10 @@ fn plan_expert_budget_monotone_above_dense_floor() {
     }
 }
 
-/// 4→8 GiB と 80→192 GiB の 2 か所は式の都合で expert が減る。
-/// 「単調」を素朴に全段へ広げると誤検出するので、境界の挙動を明示的に縛る。
+/// 4→8 GiB の 1 か所だけは式の都合で expert が減る (dense のワーキング
+/// セット床を優先するため)。「単調」を素朴に全段へ広げると誤検出するので、
+/// 境界の挙動を明示的に縛る。180 GiB 以上は task 2482 で修正済み: 絶対上限
+/// (22,000 MiB) が効くので expert は切らず、dense 側だけが頭打ちになる。
 #[test]
 fn plan_expert_step_boundaries_are_pinned() {
     for q in [ModelQuant::Q3, ModelQuant::Q4] {
@@ -218,16 +220,16 @@ fn plan_expert_step_boundaries_are_pinned() {
         // 80 GiB では expert は絶対上限に張り付く。
         let c80 = plan(80 * GIB, model_bytes(q), q);
         assert_eq!(c80.expert_vram_mb, EXPERT_CAP_MB, "{q:?} 80 GiB");
-        // 192 / 512 GiB は「使える VRAM の 12%」が絶対上限を超えるため
-        // expert を切る (公開挙動)。
+        // 192 / 512 GiB も絶対上限のまま (task 2482: 以前は「使える VRAM の
+        // 12% 未満」の下限が誤爆して expert=0 になっていた)。
         for gb in [192u64, 512] {
             let c = plan(gb * GIB, model_bytes(q), q);
             assert_eq!(
-                c.expert_vram_mb, 0,
-                "{q:?}: {gb} GiB の 12% 下限が効いていない"
+                c.expert_vram_mb, EXPERT_CAP_MB,
+                "{q:?}: {gb} GiB で expert が上限に張り付いていない"
             );
-            assert!(!c.experts_on_gpu(), "{q:?}: {gb} GiB");
-            assert_eq!(c.expert_gpu_min_hit, None, "{q:?}: {gb} GiB");
+            assert!(c.experts_on_gpu(), "{q:?}: {gb} GiB");
+            assert_eq!(c.expert_gpu_min_hit, Some(0.0), "{q:?}: {gb} GiB");
             // dense 側は絶対上限で頭打ち。
             assert_eq!(c.gpu_weight_mb, WEIGHT_CAP_MB, "{q:?}: {gb} GiB");
         }

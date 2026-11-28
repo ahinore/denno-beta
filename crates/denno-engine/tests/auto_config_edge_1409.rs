@@ -276,22 +276,22 @@ fn plan_extreme_model_size_and_huge_card() {
     assert_invariants(&c, 32 * GIB - PLAN_RESERVE_MB);
 
     // 1 TiB のカード: 割合の項は絶対上限を超えるので頭打ち。
-    // ただし expert の下限判定は「使える VRAM の 12%」を絶対上限と比べるため、
-    // 使える VRAM が約 183 GiB を超えると expert は 0 になる
-    // (22,000 / 0.12 = 183,333 MiB が境界)。ここは公開挙動として縛る。
+    // task 2482: 以前は「使える VRAM の 12% 未満」の下限が 22,000 を下回る
+    // 183 GiB 以上で expert を 0 にしていた (1 TiB で dense 12 GB だけ)。
+    // 12% の意図は 2 GB 級の断片化なので下限を削除し、絶対上限に張り付く。
     let huge = plan(1024 * GIB, model_bytes(ModelQuant::Q4), ModelQuant::Q4);
     assert_eq!(huge.gpu_weight_mb, WEIGHT_CAP_MB);
-    assert_eq!(huge.expert_vram_mb, 0, "12% 下限が絶対上限を超える段");
-    assert_eq!(huge.expert_gpu_min_hit, None);
+    assert_eq!(huge.expert_vram_mb, EXPERT_CAP_MB);
+    assert_eq!(huge.expert_gpu_min_hit, Some(0.0));
     assert_eq!((huge.pread_threads, huge.pf_chunk), (None, None));
     assert_eq!(huge.expert_ram, None);
     assert_invariants(&huge, 1024 * GIB - PLAN_RESERVE_MB);
 
-    // 12% 下限の切り替わりを 1 MiB で確かめる (usable 183,341 / 183,342)。
+    // 旧 12% 境界 (usable 183,341 / 183,342) の前後でも上限のまま。
     let on = plan(184_365, model_bytes(ModelQuant::Q4), ModelQuant::Q4);
     let off = plan(184_366, model_bytes(ModelQuant::Q4), ModelQuant::Q4);
     assert_eq!(on.expert_vram_mb, EXPERT_CAP_MB);
-    assert_eq!(off.expert_vram_mb, 0);
+    assert_eq!(off.expert_vram_mb, EXPERT_CAP_MB);
 }
 
 #[test]
