@@ -713,7 +713,12 @@ pub mod diag {
         }
         // 区切りが `_` でなく `-` でも伏せる (`x-api-key` のような設定キー)。
         let k = name.to_ascii_uppercase().replace('-', "_");
+        // `*_KEY` / `*_KEYS` は接尾辞だけでなく語としても見る。`FOO_KEY_FILE` の
+        // ように後ろに語が続く名前を `ends_with` だけで判定すると漏れる。
+        // `KEYRING` / `MONKEY` のような 1 語は語分割で一致しないので巻き込まない。
+        let key_segment = k.split('_').any(|s| s == "KEY" || s == "KEYS");
         k.contains("API_KEY")
+            || key_segment
             || k.contains("SECRET")
             || k.contains("TOKEN")
             || k.contains("PASSWORD")

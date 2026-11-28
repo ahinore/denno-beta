@@ -663,7 +663,7 @@ fn fd_limit_line(v: Option<u64>, unlimited: bool) -> String {
     }
 }
 
-/// テキスト出力用: 制御文字 (改行/タブ等) を空白にして 1 行 1 変数を保つ。
+/// テキスト出力用: key/値の制御文字 (改行/タブ等) を空白にして 1 行 1 変数を保つ。
 /// JSON 側は値をそのまま出すので、ここだけで加工する。
 fn sanitize_env_value(v: &str) -> String {
     v.chars()
@@ -803,9 +803,11 @@ fn render_text(r: &Report) -> String {
     }
     for e in &r.env.entries {
         let mark = if e.redacted { "  (値は非表示)" } else { "" };
+        // key も制御文字を潰す。値だけ潰すと key の改行で行が割れ、
+        // テキスト出力が 1 変数 1 行でなくなる (JSON は生のまま)。
         o.push_str(&format!(
             "  {}={}{}\n",
-            e.key,
+            sanitize_env_value(&e.key),
             sanitize_env_value(&e.value),
             mark
         ));
