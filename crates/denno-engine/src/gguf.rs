@@ -1119,7 +1119,11 @@ fn rd_value(b: &[u8], p: &mut usize) -> Result<GgufValue, GgufError> {
             if !is_scalar_value_ty(elem_ty) {
                 return err(format!("未知の配列要素型 {elem_ty}"));
             }
-            let count = rd_u64(b, p)? as usize;
+            // 2026-11-28 (task 2617): 要素数は u64。`as usize` は 32-bit ターゲットで
+            // 黙って切り捨てるので、収まらない値は EOF として落とす (x86_64 では
+            // 常に成功し挙動は変わらない。task 912 の「as usize で黙って切らない」方針)。
+            let count = usize::try_from(rd_u64(b, p)?)
+                .map_err(|_| GgufError("EOF (array) 要素数が usize に収まらない".into()))?;
             // 2026-11-26 (task 912): 宣言数は信頼しない。要素は最低 1 B を消費する
             // ので、バッファ長でも上限を切る (4 B の入力から数十 MB を確保しない)。
             let cap = count.min(1 << 20).min(b.len());
