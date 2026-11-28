@@ -7,6 +7,7 @@ mod config;
 mod doctor;
 mod flash_telemetry;
 mod inspect;
+mod output;
 mod pull;
 mod serve_flash;
 mod tokenize;
@@ -1055,9 +1056,9 @@ fn render_build_info(info: &BuildInfo) -> String {
 fn run_version(json: bool) -> Result<()> {
     let info = build_info();
     if json {
-        println!("{}", serde_json::to_string(&info)?);
+        output::write_stdout(&format!("{}\n", serde_json::to_string(&info)?))?;
     } else {
-        print!("{}", render_build_info(&info));
+        output::write_stdout(&render_build_info(&info))?;
     }
     Ok(())
 }

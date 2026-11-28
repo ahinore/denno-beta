@@ -359,9 +359,12 @@ pub fn run(path: &Path, json: bool, expert_cache_mib: u64) -> Result<()> {
     let header = read_header(path)?;
     let report = analyze(&header, path, expert_cache_mib);
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::output::write_stdout(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)?
+        ))?;
     } else {
-        print!("{}", render_text(&report));
+        crate::output::write_stdout(&render_text(&report))?;
     }
     Ok(())
 }
