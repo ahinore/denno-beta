@@ -957,13 +957,17 @@ pub fn frame_to_ndjson(frame: &Frame) -> String {
             s.push(']');
         }
         Frame::KvUsage { busy, t_lens } => {
+            // DNTL の encode は短い方に切り揃える。NDJSON だけ全長を書くと
+            // 同じフレームが形式によって別構造になるため、ここでも同じ
+            // 正規形 (短い方) を書く (task 2961)。
+            let n = busy.len().min(t_lens.len());
             s.push_str(",\"busy\":[");
-            for (i, b) in busy.iter().enumerate() {
+            for (i, b) in busy[..n].iter().enumerate() {
                 if i > 0 { s.push(','); }
                 s.push_str(if *b { "true" } else { "false" });
             }
             s.push_str("],\"t_lens\":[");
-            for (i, t) in t_lens.iter().enumerate() {
+            for (i, t) in t_lens[..n].iter().enumerate() {
                 if i > 0 { s.push(','); }
                 s.push_str(&t.to_string());
             }
@@ -1001,14 +1005,16 @@ pub fn frame_to_ndjson(frame: &Frame) -> String {
             s.push(']');
         }
         Frame::LayerAct { layer, idx, val } => {
+            // DNTL と同じく短い方に切り揃える (task 2961)。
+            let n = idx.len().min(val.len());
             s.push_str(",\"layer\":"); s.push_str(&layer.to_string());
             s.push_str(",\"idx\":[");
-            for (i, x) in idx.iter().enumerate() {
+            for (i, x) in idx[..n].iter().enumerate() {
                 if i > 0 { s.push(','); }
                 s.push_str(&x.to_string());
             }
             s.push_str("],\"val\":[");
-            for (i, x) in val.iter().enumerate() {
+            for (i, x) in val[..n].iter().enumerate() {
                 if i > 0 { s.push(','); }
                 s.push_str(&x.to_string());
             }
@@ -1038,14 +1044,16 @@ pub fn frame_to_ndjson(frame: &Frame) -> String {
             s.push_str(",\"ssd_reads\":"); s.push_str(&ssd_reads.to_string());
         }
         Frame::RouterTopK { layer, experts, weights } => {
+            // DNTL と同じく短い方に切り揃える (task 2961)。
+            let n = experts.len().min(weights.len());
             s.push_str(",\"layer\":"); s.push_str(&layer.to_string());
             s.push_str(",\"experts\":[");
-            for (i, e) in experts.iter().enumerate() {
+            for (i, e) in experts[..n].iter().enumerate() {
                 if i > 0 { s.push(','); }
                 s.push_str(&e.to_string());
             }
             s.push_str("],\"weights\":[");
-            for (i, w) in weights.iter().enumerate() {
+            for (i, w) in weights[..n].iter().enumerate() {
                 if i > 0 { s.push(','); }
                 s.push_str(&w.to_string());
             }
@@ -1466,6 +1474,36 @@ fn op_ns_list(j: &Json) -> Result<Vec<(u8, u64)>, String> {
     Ok(out)
 }
 
+/// 並列配列の長さを短い方に揃える (DNTL の encode / decode と同じ正規形)。
+///
+/// DNTL は `Frame::encode` が並列配列 (`busy`/`t_lens`、`idx`/`val`、
+/// `experts`/`weights`) を短い方に切り揃える。NDJSON 側だけが元の長さを保つと、
+/// 同じフレームが形式によって別構造になり cross-format の等価性が崩れる。
+/// 書き出しと読み戻しの両方でこの正規形を通す (task 2961)。
+fn normalize_parallel(f: Frame) -> Frame {
+    match f {
+        Frame::KvUsage { mut busy, mut t_lens } => {
+            let n = busy.len().min(t_lens.len());
+            busy.truncate(n);
+            t_lens.truncate(n);
+            Frame::KvUsage { busy, t_lens }
+        }
+        Frame::LayerAct { layer, mut idx, mut val } => {
+            let n = idx.len().min(val.len());
+            idx.truncate(n);
+            val.truncate(n);
+            Frame::LayerAct { layer, idx, val }
+        }
+        Frame::RouterTopK { layer, mut experts, mut weights } => {
+            let n = experts.len().min(weights.len());
+            experts.truncate(n);
+            weights.truncate(n);
+            Frame::RouterTopK { layer, experts, weights }
+        }
+        other => other,
+    }
+}
+
 /// NDJSON の 1 行を [`Frame`] にする。JSON として不正・フィールド欠落・
 /// 型違い・未知の kind・末尾の余分なバイトはすべて `Err` (panic しない)。
 pub fn parse_frame_line(line: &str) -> Result<Frame, String> {
@@ -1584,7 +1622,7 @@ pub fn parse_frame_line(line: &str) -> Result<Frame, String> {
         },
         other => return Err(format!("unknown kind byte: {other}")),
     };
-    Ok(f)
+    Ok(normalize_parallel(f))
 }
 
 /// NDJSON を 1 行ずつ読むイテレータ。壊れた行は `Err` として 1 個返し、
