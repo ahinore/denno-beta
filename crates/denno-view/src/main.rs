@@ -38,6 +38,9 @@ struct AppState {
     /// チャットプロキシ先 (VIEW_UPSTREAM から導出した http base、例 http://127.0.0.1:8090)
     api: Arc<String>,
     http: reqwest::Client,
+    /// 上流の応答を待つ上限 (None = 無期限)。VIEW_API_TIMEOUT_MS で設定する。
+    /// 上流が接続だけして黙り込んだときに 504 を返すためのもの (task 2651)。
+    api_timeout: Option<std::time::Duration>,
 }
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -269,12 +272,21 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     tracing::info!("chat proxy target: {}/v1/messages", api);
+    // task 2651: 上流が黙り込んだときのヘッダ・本文待ち上限。既定 10 秒、
+    // VIEW_API_TIMEOUT_MS=0 で無期限 (旧挙動に戻せる)。
+    let api_timeout_ms: u64 = std::env::var("VIEW_API_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10_000);
+    let api_timeout =
+        (api_timeout_ms > 0).then(|| std::time::Duration::from_millis(api_timeout_ms));
     let app = AppState {
         bcast: bcast.clone(),
         srv: Arc::new(std::sync::RwLock::new(None)),
         kv: Arc::new(std::sync::RwLock::new(None)),
         api: Arc::new(api),
-        http: reqwest::Client::new(),
+        http: proxy_client(),
+        api_timeout,
     };
 
     // 上流接続 (再試行付き) → broadcast へ流す pump
@@ -424,6 +436,28 @@ fn bad_request(message: &str) -> axum::response::Response {
         .unwrap()
 }
 
+/// 504 の JSON (task 2651)。上流の宛先・待ち時間などの内部情報を含めない。
+fn gateway_timeout() -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(504)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(
+            "{\"error\":{\"message\":\"upstream timeout\",\"type\":\"api_error\"}}",
+        ))
+        .unwrap()
+}
+
+/// 上流プロキシ用の HTTP クライアント (task 2651)。上流のリダイレクトは
+/// 追わない — 302 は status だけ中継し、Location は落とす。上流の応答に
+/// 従ってプロキシが別ホストへリクエストを出す経路を作らない。
+fn proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build reqwest client")
+}
+
 /// ANY /api/* — 上流 (8098) の REST API をそのまま中継する。
 /// `/api/v1/model/shape` → `{api}/v1/model/shape`。GET / POST / DELETE の
 /// ステータスと本文を素通しする (ビューワは 404 を見てモックに落ちる)。
@@ -451,12 +485,41 @@ async fn api_proxy(
     if !body.is_empty() {
         req = req.body(body);
     }
-    let resp = match req.send().await {
-        Ok(r) => r,
+    // task 2651: 上流のヘッダと本文を待つ上限。上流が接続だけして黙り込んだ
+    // 場合に 504 を返し、ブラウザを無限待ちにしない。VIEW_API_TIMEOUT_MS=0 で
+    // 無期限 (旧挙動)。
+    let exchange = async {
+        let resp = req.send().await?;
+        let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
+            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let bytes = resp.bytes().await?;
+        Ok::<_, reqwest::Error>((status, ctype, bytes))
+    };
+    let outcome = match app.api_timeout {
+        Some(limit) => match tokio::time::timeout(limit, exchange).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!("api proxy upstream timed out after {:?}", limit);
+                return gateway_timeout();
+            }
+        },
+        None => exchange.await,
+    };
+    let (status, ctype, bytes) = match outcome {
+        Ok(v) => v,
         Err(e) => {
             // task 2111: reqwest の Display は宛先 URL (内部ホスト名:ポート) を
             // 含む。ログにだけ残し、クライアントへは宛先を出さない。
             tracing::warn!("api proxy upstream request failed: {e}");
+            if e.is_timeout() {
+                return gateway_timeout();
+            }
             return axum::response::Response::builder()
                 .status(502)
                 .header("content-type", "application/json")
@@ -467,15 +530,6 @@ async fn api_proxy(
                 .unwrap();
         }
     };
-    let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
-        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-    let ctype = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-    let bytes = resp.bytes().await.unwrap_or_default();
     axum::response::Response::builder()
         .status(status)
         .header("content-type", ctype)
@@ -685,13 +739,24 @@ async fn limits_proxy(
     let url = format!("{}/v1/limits", app.api);
     let fallback =
         "{\"max_tokens_default\":4096,\"max_tokens_limit\":4096,\"max_context_tokens\":65536}";
-    let body = match app.http.get(&url).send().await {
-        Ok(r) if r.status().is_success() => match r.text().await {
-            Ok(t) => t,
-            Err(_) => fallback.to_string(),
-        },
-        _ => fallback.to_string(),
+    // task 2651: 上流が黙り込んでもフォールバックを返す (UI を無限待ちにしない)。
+    let fetch = async {
+        match app.http.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r.text().await.ok(),
+            _ => None,
+        }
     };
+    let fetched = match app.api_timeout {
+        Some(limit) => match tokio::time::timeout(limit, fetch).await {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::warn!("limits proxy upstream timed out after {:?}", limit);
+                None
+            }
+        },
+        None => fetch.await,
+    };
+    let body = fetched.unwrap_or_else(|| fallback.to_string());
     axum::response::Response::builder()
         .status(axum::http::StatusCode::OK)
         .header("content-type", "application/json")
@@ -920,7 +985,8 @@ mod tests {
             srv: Arc::new(std::sync::RwLock::new(None)),
             kv: Arc::new(std::sync::RwLock::new(None)),
             api: Arc::new(api.trim_end_matches('/').to_string()),
-            http: reqwest::Client::new(),
+            http: super::proxy_client(),
+            api_timeout: None,
         }
     }
 
