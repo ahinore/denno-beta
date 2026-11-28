@@ -616,11 +616,28 @@ tools + stream の場合、生成中の `<tool_call>` block は block 単位で�
 
 | type | status |
 | --- | --- |
-| invalid_request_error | 400 |
+| invalid_request_error | 400 / 413 (ボディ上限超過) |
 | authentication_error | 401 |
 | not_found_error | 404 |
+| rate_limit_error | 429 (全 KV スロットが実行中で空かないとき。Anthropic 経路) |
 | overloaded_error | 503 (P4 の `--max-queue-depth` 上限超過時。`Retry-After` 付き) |
-| api_error | 500 |
+| api_error | 500 / 408 (ボディ読み込み期限) / 504 (生成の期限) |
+
+この表の 6 種は Anthropic 封筒 (`{"type":"error","error":{...}}`) で返る。ただし
+**ルータに一致しない経路と未対応メソッドは、プロトコルを問わず OpenAI 封筒**
+(`{"error":{"message","type","param","code"}}`) になる:
+
+| code | status | 条件 |
+| --- | --- | --- |
+| `unknown_route` | 404 | どのルートにも一致しない (`type = invalid_request_error`) |
+| `method_not_allowed` | 405 | 既知ルートへの未対応メソッド。認証より手前で返る (`type = invalid_request_error`) |
+| `not_implemented` | 501 | `/v1/embeddings` / `/v1/responses` (`type = api_error`) |
+
+413 は経路を問わず Anthropic 封筒 (`invalid_request_error`) で返る。405 / 501 /
+413 も `x-content-type-options: nosniff` は付く。`cache-control: no-store` は
+パス依存で、推論 6 経路・`/metrics`・cache 管理の 405 には付き、それ以外の
+経路の 405 / 413 / 501 には付かない。
+
 
 - リクエスト本文が JSON として不正 / 必須フィールド欠落 (serde エラー) は 400 invalid_request_error
   (`invalid request body: ...`)。**未知のフィールドはエラーにしない** (無視する)
@@ -647,6 +664,44 @@ tools + stream の場合、生成中の `<tool_call>` block は block 単位で�
   フィールドも併記する (既存の `type` / `display_name` / `context_length` / `has_more` は
   そのまま — Anthropic 側クライアントも同じ応答で動く)
 - `GET /health`: `{"status": "ok"}`
+
+## レスポンスヘッダ (`denno serve` の全経路共通)
+
+`header_hygiene` (最外層) が全応答 — 404 / 405 / 501 / 413 / 429 / SSE を含む — に付ける。
+
+| ヘッダ | 値・条件 |
+| --- | --- |
+| `x-content-type-options` | 常に `nosniff` (MIME スニッフィング禁止) |
+| `x-request-id` | クライアント値が印字可能 ASCII ならエコー、無ければ生成。常に存在 |
+| `cache-control` | `no-store` — SSE、推論 6 経路 (`/v1/messages`, `/v1/messages/count_tokens`, `/v1/chat/completions`, `/v1/completions`, `/api/chat`, `/api/generate`)、`/metrics`、cache 管理 (`GET /v1/cache/stats`, `DELETE /v1/cache`) |
+| `x-accel-buffering` | `no` (SSE のみ) |
+| `retry-after` | 429 と過負荷 503 のみ (秒) |
+| `x-denno-ttft-ms` | 生成結果を含む**非ストリーミング JSON** のみ。受付から応答完成までの壁時計 (ms) |
+| `x-denno-decode-tps` | 同上。`output_tokens / 壁時計` の end-to-end スループット (prefill を含むので decode 速度の下限) |
+
+`content-type` の扱い:
+
+- 2xx/3xx の `application/json` / `text/*` は charset が無ければ `; charset=utf-8` を補う
+  (通常の JSON は `application/json; charset=utf-8`)。
+- エラー封筒は `application/json` のまま (charset 無し)。
+- SSE は `text/event-stream` のまま、Ollama のストリームは `application/x-ndjson`。
+- `/metrics` は `text/plain; version=0.0.4; charset=utf-8`。
+
+CORS: `Access-Control-Allow-Methods` は `GET, POST, OPTIONS`、
+`Access-Control-Expose-Headers` は `x-request-id, x-denno-ttft-ms, x-denno-decode-tps`。
+許可リクエストヘッダは `content-type, x-api-key, authorization, anthropic-version,
+x-request-id`。プリフライトはルーティング前に CORS 層が `204` で返す (未知パスでも 204)。
+
+`denno-view` (ビューア) は別系統で、全応答 (200 / 400 / 404 / 405 / 502) に
+`content-security-policy` (`default-src 'self'; base-uri 'none'; frame-ancestors 'none';
+object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';
+img-src 'self' data: blob:; font-src 'self'; form-action 'self'`) と
+`x-content-type-options: nosniff` を付ける。`cache-control` は `/status`, `/healthz`,
+`/capture.bin`, `/api/*`, `/replay` と `/tokenizer.json` の 404、`/chat` の 502、
+および全エラー本文が `no-store`、`/chat` の SSE 中継と同梱 JS が `no-cache`、
+`/vendor/*` は 200 のみ `public, max-age=3600` (404 は `no-store`)。HTML と
+`/replay` / `/tokenizer.json` / `/code/src` の 200 は明示的な指定なし。
+502 の本文は固定 JSON で上流 URL を含まない。
 
 ## GET /metrics (Prometheus)
 
