@@ -103,11 +103,33 @@ pub fn audit_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DENNO_Q4_PROFILE").is_some())
 }
 
+/// 合計に足す (飽和)。`fetch_add` は `usize` の上限で黙って回り込むので、
+/// 極端な値でも表が小さい数に化けないよう現在値を見てから足す。
+/// 戻り値は加算後の値 (ピークの判定に使う)。
+fn add_saturating(a: &AtomicUsize, bytes: usize) -> usize {
+    a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_add(bytes))
+    })
+    .map(|prev| prev.saturating_add(bytes))
+    .unwrap_or_else(|cur| cur)
+}
+
+/// 合計から引く (0 で止まる)。
+///
+/// 以前は「現在値を load -> `min` -> `fetch_sub`」だったので、複数スレッドが
+/// 同時に引きすぎると 0 を通り越して `usize::MAX` 付近へ回り込んだ
+/// (task 2502: 8 スレッドで再現)。CAS で現在値を読み直してから引く。
+fn sub_saturating(a: &AtomicUsize, bytes: usize) {
+    let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
+}
+
 /// 1 本ぶんの確保を記帳する。
 pub fn note_alloc(tag: &'static str, bytes: usize) {
-    let live = LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    let live = add_saturating(&LIVE_BYTES, bytes);
     if tag == TAG_EXPERTS {
-        LIVE_EXPERTS.fetch_add(bytes, Ordering::Relaxed);
+        add_saturating(&LIVE_EXPERTS, bytes);
     }
     if !audit_on() {
         return;
@@ -124,12 +146,9 @@ pub fn note_alloc(tag: &'static str, bytes: usize) {
 
 /// 1 本ぶんの解放を記帳する (`note_alloc` と対)。
 pub fn note_free(tag: &'static str, bytes: usize) {
-    LIVE_BYTES.fetch_sub(bytes.min(LIVE_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+    sub_saturating(&LIVE_BYTES, bytes);
     if tag == TAG_EXPERTS {
-        LIVE_EXPERTS.fetch_sub(
-            bytes.min(LIVE_EXPERTS.load(Ordering::Relaxed)),
-            Ordering::Relaxed,
-        );
+        sub_saturating(&LIVE_EXPERTS, bytes);
     }
     if !audit_on() {
         return;
@@ -240,9 +259,16 @@ pub fn table_lines(
         }
     }
     for (tag, c, b) in rows {
-        out.push(format!("[mem-audit]   {tag:<16} {c:>6} 本 {b:>8} MiB", b = mib(*b)));
+        out.push(format!(
+            "[mem-audit]   {tag:<16} {c:>6} 本 {b:>8} MiB",
+            b = mib(*b)
+        ));
     }
-    out.push(format!("[mem-audit]   {:<16} {n:>6} 本 {t:>8} MiB", "sum", t = mib(total)));
+    out.push(format!(
+        "[mem-audit]   {:<16} {n:>6} 本 {t:>8} MiB",
+        "sum",
+        t = mib(total)
+    ));
     out
 }
 
@@ -250,11 +276,7 @@ pub fn table_lines(
 ///
 /// task 2222: リクエスト終端の表 (現在値) と prefill のピーク表 (控えた内訳) が
 /// 同じ整形を通るように切り出した。呼び出し側は**出す行**を選ぶ。
-fn print_rows(
-    reason: &str,
-    dev: Option<(usize, usize)>,
-    rows: &[(&'static str, usize, usize)],
-) {
+fn print_rows(reason: &str, dev: Option<(usize, usize)>, rows: &[(&'static str, usize, usize)]) {
     for line in table_lines(reason, dev, rows) {
         tracing::info!("{line}");
     }
@@ -355,6 +377,14 @@ fn peak_note(live: usize) {
     // ステージングのバイト数は台帳の `pf staging` 行が出す。
     let rows = ledger_rows();
     let sum: usize = rows.iter().map(|(_, _, b)| *b).sum();
+    // 控える合計は**内訳の合計**にする (atomic の合計は別スレッドの確保を
+    // 先に含むので、内訳と食い違う)。食い違ったまま控えると、表の
+    // 「台帳 X MiB」と sum 行がずれる (task 2502)。
+    if let Some(p) = g.as_ref() {
+        if sum <= p.live {
+            return;
+        }
+    }
     let arena = arena_now();
     let (free_mb, total_mb) = dev_now().unwrap_or((0, 0));
     *g = Some(PeakSnap {
@@ -403,6 +433,15 @@ fn peak_test_live() -> Option<usize> {
 #[cfg(test)]
 fn peak_test_rows() -> Option<Vec<(&'static str, usize, usize)>> {
     PEAK.lock().ok()?.as_ref().map(|p| p.rows.clone())
+}
+
+/// task 2502: 窓が開いている間のピークの 1 枚 `(合計バイト, タグ別内訳)`。
+///
+/// 控えた合計と内訳の合計は常に一致する (並行更新でも食い違わない) ことを
+/// 外から確かめるための読み出し口。窓を開いていなければ `None`。
+pub fn peak_snapshot() -> Option<(usize, Vec<(&'static str, usize, usize)>)> {
+    let g = PEAK.lock().ok()?;
+    g.as_ref().map(|p| (p.live, p.rows.clone()))
 }
 
 impl Drop for PeakWindow {
@@ -792,13 +831,41 @@ mod tests {
     /// 表を出すタイミングは「1 本目の後」と「長い文脈の段ごとに 1 回」。
     #[test]
     fn table_prints_at_first_and_each_context_stage_once() {
-        assert_eq!(print_decision(1, 20, false, false), Some(false), "1 本目は必ず");
-        assert_eq!(print_decision(2, 20, false, false), None, "短い 2 本目は出さない");
-        assert_eq!(print_decision(3, 3826, false, false), Some(false), "3.8k で 1 回");
-        assert_eq!(print_decision(4, 3900, true, false), None, "同じ段は出さない");
-        assert_eq!(print_decision(5, 14018, true, false), Some(true), "14k で 1 回");
-        assert_eq!(print_decision(7, 3072, true, true), None, "段 1 も 1 回だけ");
-        assert_eq!(print_decision(6, 14018, true, true), None, "2 回目以降は出さない");
+        assert_eq!(
+            print_decision(1, 20, false, false),
+            Some(false),
+            "1 本目は必ず"
+        );
+        assert_eq!(
+            print_decision(2, 20, false, false),
+            None,
+            "短い 2 本目は出さない"
+        );
+        assert_eq!(
+            print_decision(3, 3826, false, false),
+            Some(false),
+            "3.8k で 1 回"
+        );
+        assert_eq!(
+            print_decision(4, 3900, true, false),
+            None,
+            "同じ段は出さない"
+        );
+        assert_eq!(
+            print_decision(5, 14018, true, false),
+            Some(true),
+            "14k で 1 回"
+        );
+        assert_eq!(
+            print_decision(7, 3072, true, true),
+            None,
+            "段 1 も 1 回だけ"
+        );
+        assert_eq!(
+            print_decision(6, 14018, true, true),
+            None,
+            "2 回目以降は出さない"
+        );
         // 14k に一気に飛んでも段 2 だけ 1 回。
         assert_eq!(print_decision(2, 14018, false, false), Some(true));
     }
