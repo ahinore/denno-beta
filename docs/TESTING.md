@@ -55,8 +55,8 @@ Always run the gate with `--release`:
   `.cargo/config.toml` adds `-C target-cpu=native`. Engine tests are slow enough
   in debug that people stop running them.
 - The first `--release` build after a clean checkout compiles every test binary
-  (274 test binaries plus 3 doc-test harnesses) with thin LTO. That is the slow
-  part; subsequent runs only rebuild what changed.
+  (442 test binaries plus 3 doc-test harnesses on this tree) with thin LTO. That
+  is the slow part; subsequent runs only rebuild what changed.
 
 `CARGO_TARGET_DIR` is honoured. In a bind-mounted checkout, `target/` can be
 owned by another user and produce `EACCES`; point the build elsewhere:
@@ -70,8 +70,8 @@ CARGO_TARGET_DIR=/tmp/denno-test-target cargo test --release -p denno-engine --l
 The gate runs with one test thread on purpose. This is not a workaround for a
 flaky test; it is required by how several tests observe process-global state.
 
-- **Environment variables.** Engine tests set and remove process environment
-  variables (`std::env::set_var` / `remove_var`) to exercise config resolution:
+- **Environment variables.** Engine and server tests set and remove process
+  environment variables (`std::env::set_var` / `remove_var`) to exercise config resolution:
   `DENNO_EXPERT_VRAM_MB`, `DENNO_GPU_WEIGHT_MB`, `DENNO_STEER_DIR`,
   `DENNO_CUDA_GEMM_MIN_M`, and others in `auto_config.rs`, `model/steer.rs`,
   `model/expert_vram.rs`, `body_limit_946.rs`, `drain_timeout_1006.rs`. Environment is
@@ -79,8 +79,7 @@ flaky test; it is required by how several tests observe process-global state.
   values another test installed.
 - **Once-per-process decisions.** Some behaviour is latched in a `OnceLock` or
   a `static` the first time it is observed (profiling enablement in
-  `failure_release_log.rs`, forced flags in `mem_audit.rs` and
-  `model/pf_pool.rs`).
+  `prof.rs`, forced flags in `mem_audit.rs` and `model/pf_pool.rs`).
   A second test cannot change it, and parallel scheduling makes which test wins
   nondeterministic.
 - **Process-wide counters.** Tests that assert "one counter increment per
@@ -117,7 +116,7 @@ node --test 'crates/denno-view/tests/*.test.mjs'
 cd crates/denno-view && node --test
 ```
 
-Both forms run all 32 test files (629 tests as of the snapshot below).
+Both forms run all 33 test files (639 tests as of this writing).
 
 Pitfall: on Node.js 22, passing the directory itself
 (`node --test crates/denno-view/tests/`) treats it as a module path and exits
@@ -195,8 +194,9 @@ cargo test --release -p denno-engine --test exactness -- --ignored --test-thread
 
 ## 7. Ignored benches and GPU tests
 
-There are 100 ignored tests in the workspace. `exactness.rs` is only one
-group; the rest are kernel microbenchmarks and GPU comparisons. Three rules:
+There are roughly a hundred ignored tests in the workspace (the exact count
+moves with every task). `exactness.rs` is only one group; the rest are kernel
+microbenchmarks and GPU comparisons. Three rules:
 
 - `#[ignore]` is not "dead code". Keep them compiling: `cargo test --release`
   builds every test binary even when the tests are filtered out, so a broken
@@ -262,10 +262,14 @@ Locally, leave `.cargo/config.toml` alone unless you are reproducing CI.
 
 ## 10. Measured snapshot
 
-Taken on a CPU-only host with rustc 1.99.0 and Node.js 22.22.1, after a full
+The last full pass/fail measurement was taken on a CPU-only host with rustc
+1.99.0 and Node.js 22.22.1, after a full
 `cargo test --release --workspace -- --test-threads=1 --no-fail-fast` and the
 Node run. Counts grow with every task; treat them as an order-of-magnitude
-check, not a contract.
+check, not a contract. `cargo metadata --no-deps` on the current tree reports
+437 integration-test targets plus 3 library and 2 binary unit-test targets
+(442 test binaries) and 3 doc-test harnesses, so the table below is a historical
+measurement rather than a count of today's binaries.
 
 | Crate | Passed | Failed | Ignored |
 |---|---:|---:|---:|
@@ -274,16 +278,18 @@ check, not a contract.
 | `denno-server` | 1263 | 5 | 0 |
 | `denno-telemetry` | 103 | 0 | 0 |
 | `denno-view` (Rust) | 89 | 0 | 0 |
-| **Total (277 targets: 274 binaries + 3 doc-tests)** | **4548** | **7** | **100** |
+| **Total (at that measurement: 277 targets)** | **4548** | **7** | **100** |
 
-The 7 failures are in 3 pre-existing targets on this branch and are unrelated to
+In that run the 7 failures were in 3 pre-existing targets and were unrelated to
 the docs: `auto_config_edge_1409` (1), `chat_template_edge_1554` (1), and
 `stream_asm_edge_1004` (5). They are listed here so the Failed column is a
-measurement, not a claim that the whole workspace is green.
+measurement, not a claim that the whole workspace is green; later tasks may have
+fixed them.
 
-`node --test` on `crates/denno-view/tests/*.test.mjs`: 32 files, 629 passed,
-0 failed. The ignored count includes the 7 exactness tests; none of them ran in
-this snapshot because no model directories were configured.
+`node --test` on `crates/denno-view/tests/*.test.mjs`: 33 files, 639 passed,
+0 failed (measured on this tree). The ignored count in the table includes the 7
+exactness tests; none of them ran in that run because no model directories were
+configured.
 
 ## 11. Before opening a pull request
 
@@ -307,6 +313,6 @@ this snapshot because no model directories were configured.
 | `EACCES` writing `target/` | bind-mounted checkout owned by another user | set `CARGO_TARGET_DIR` |
 | A test passes alone, fails in the suite | shared env var or `OnceLock` | run with `--test-threads=1`; if it still fails, the test leaks global state, fix the test |
 | Exactness "passes" instantly | model not cached, test skipped | set the directory variable and rerun with `--nocapture` |
-| First release build takes many minutes | thin LTO over 277 test targets | expected; use a persistent `CARGO_TARGET_DIR` |
+| First release build takes many minutes | thin LTO over 445 test targets | expected; use a persistent `CARGO_TARGET_DIR` |
 | Harness flag ignored | arguments on the wrong side of `--` | cargo flags first, then `--`, then test-harness flags (`--test-threads`, `--ignored`, `--nocapture`) |
 | CUDA check fails without a GPU | it should not; only `cargo check` is run | `cargo check`, not `cargo test --features cuda` |

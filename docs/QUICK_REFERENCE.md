@@ -11,11 +11,16 @@ code. Examples bind to loopback only.
 
 | Guide | Read it for |
 |---|---|
-| [ARCHITECTURE.en.md](ARCHITECTURE.en.md) / [ARCHITECTURE.ja.md](ARCHITECTURE.ja.md) | Model internals, tensor layout, per-stage dataflow |
+| [ARCHITECTURE.md](ARCHITECTURE.md) / [ARCHITECTURE.en.md](ARCHITECTURE.en.md) / [ARCHITECTURE.ja.md](ARCHITECTURE.ja.md) | Crates, model internals, tensor layout, per-stage dataflow |
 | [DETAILS.en.md](DETAILS.en.md) / [DETAILS.ja.md](DETAILS.ja.md) | Model dimensions, environment variables, other model families |
+| [ENV_VARS.md](ENV_VARS.md) | Every user-facing `DENNO_*` / `VIEW_*` variable and its default |
+| [FEATURES.md](FEATURES.md) | One-page feature matrix: protocols, subcommands, viewer pages |
 | [API_COOKBOOK.md](API_COOKBOOK.md) | Copy-pasteable examples for the Anthropic, OpenAI, and Ollama wire protocols |
+| [CLIENTS.md](CLIENTS.md) | Client integration examples for the three wire protocols |
+| [API_COMPAT.md](API_COMPAT.md) | Protocol-by-protocol compatibility matrix and divergences |
 | [api.md](api.md) | API reference notes (request/response shapes, error envelope) |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Running the two HTTP front ends, auth, CORS, body limits, shutdown, health probes |
+| [SECURITY.md](SECURITY.md) | Security model, redaction policy, threat surface |
 | [PERFORMANCE_TUNING.md](PERFORMANCE_TUNING.md) | VRAM budgets, expert cache, prefill/decode knobs, auto-config |
 | [BENCHMARKING.md](BENCHMARKING.md) | Reproducible `denno bench` runs and regression gating |
 | [OBSERVABILITY.md](OBSERVABILITY.md) | `/metrics`, JSON access logs, `denno doctor`, telemetry traces |
@@ -59,9 +64,10 @@ against either.
 | `serve` | `--host` | `127.0.0.1` | Bind address |
 | `serve` | `--port` | `8080` | Bind port |
 | `serve` | `--name` | repo id | Advertised model id; clients send this as `model` |
-| `serve` | `--api-key` | unset | Require `x-api-key` / `Authorization: Bearer` |
+| `serve` | `--api-key` | unset | Require `x-api-key` or an `Authorization` bearer header |
 | `serve` | `--api-keys` | unset | Comma-separated keys; union with `--api-key` and `DENNO_API_KEYS` |
 | `serve` | `--max-tokens` | `256` (accepted, unused) | Parsed for CLI compatibility only; the server uses its own default of `1024` (explicit request values clamp at `4096`) |
+| `serve` | `--seed` | unset | Default seed; fixing it makes generation deterministic |
 | `serve` | `--quant` | `fp32` | Weight quantization mode (`fp32` or `int8`) |
 | `serve` | `--repetition-penalty` | unset | Default `repetition_penalty` applied only when a request omits it |
 | `serve` | `--temperature-cap` | unset | Upper bound applied to the effective request temperature |
@@ -82,6 +88,7 @@ against either.
 | `serve-flash` | `--vram-budget` | `DENNO_AUTO_CONFIG` | `auto` or MiB override; fills only unset `DENNO_*` values |
 | `serve-flash` | `--config` | unset | TOML config file |
 | `serve-flash` | `--print-config` | off | Print the resolved config and exit |
+| `serve-flash` | `--strict-env` | off | Refuse to start when the startup `DENNO_*` diagnostics find any warning (also `DENNO_FLASH_STRICT_ENV=1`) |
 
 ### Client flags
 
@@ -91,39 +98,65 @@ against either.
 | `chat` | `--api` | `anthropic` | `anthropic` (`/v1/messages`) or `openai` (`/v1/chat/completions`) |
 | `chat` | `--max-tokens` | `512` | Per-turn cap |
 | `chat` | `--temperature` | `0.7` | Sampling temperature |
+| `chat` | `--system` | unset | System prompt |
+| `chat` | `--model` | unset | Model id; the first `/v1/models` entry when unset |
 | `chat` | `--api-key` | unset | Credential forwarded to the server |
+| `chat` | `--timeout` | `600` | HTTP read timeout in seconds |
 | `bench` | `--url` | `http://127.0.0.1:8098` | Server base URL |
+| `bench` | `--api` | `anthropic` | `anthropic` (`/v1/messages`) or `openai` (`/v1/chat/completions`) |
 | `bench` | `--pp` | `512,2048,8192` | Prompt-processing token counts |
 | `bench` | `--tg` | `128` | Generation token count |
 | `bench` | `--depths` | `0,2048,8192` | Context depths |
 | `bench` | `--rounds` | `3` | Repetitions; median is reported |
 | `bench` | `--json <path>` | unset | Write a JSON report |
+| `bench` | `--markdown` | on | Print the Markdown summary |
+| `bench` | `--no-flush` | off | Do not flush KV/prefix cache between rounds |
+| `bench` | `--flush-tokens` | `0` (auto) | Flush prompt token count; auto is context length minus 64 |
+| `bench` | `--seed` | `801` | Prompt generation and calibration seed |
+| `bench` | `--det-tokens` | `16` | Generation tokens for the determinism check |
+| `bench` | `--reuse-depth` | `2048` | Context length for the turn-2 KV reuse measurement |
+| `bench` | `--timeout` | `600` | HTTP read timeout in seconds |
 | `bench` | `--compare <base> <new>` | unset | Compare two JSON reports without running |
 | `bench` | `--fail-on-regress-pct` | unset | Exit non-zero when a metric regresses beyond this percentage |
+| `bench` | `--compare-json <path>` | unset | Write the `--compare` summary as JSON (`-` is stdout) |
+| `abliterate` | `--url` | `http://127.0.0.1:8098` | Server base URL |
 | `abliterate` | `--pos-file` / `--neg-file` | required | One prompt per line; `#` starts a comment |
-| `abliterate` | `--alpha` | `1.0` | Steering strength |
+| `abliterate` | `--eval-file` | unset | Prompt set for the OFF/ON evaluation; no evaluation when omitted |
 | `abliterate` | `--capture-mode` | `all` | `all` or `last_prompt_token` |
+| `abliterate` | `--alpha` | `1.0` | Steering strength |
+| `abliterate` | `--out-dir` | `.` | `.dns` output directory |
 | `abliterate` | `--out-recipe` | unset | Write a portable recipe JSON |
+| `abliterate` | `--tag` | `ablit` | Snapshot-name prefix (`<tag>_pos` / `<tag>_neg`) |
+| `abliterate` | `--model` | unset | Model id; the first `/v1/models` entry when unset |
+| `abliterate` | `--eval-max-tokens` | `32` | Generation cap for the OFF/ON evaluation |
+| `abliterate` | `--embed-snapshots` | off | Embed `.dns` snapshots into the recipe |
+| `abliterate` | `--timeout` | `600` | HTTP read timeout in seconds |
+| `abliterate` | `--dry-run` | off | Validate arguments and input files without contacting the server |
 | `inspect` | `--json` | off | Machine-readable output |
 | `inspect` | `--expert-cache-mib` | `4096` | Expert-cache allowance for the VRAM estimate |
+| `tokenize` | `--dir` | required | Single GGUF or a directory of split GGUF parts |
 | `tokenize` | `--text` / `--stdin` | one required | Input text |
+| `tokenize` | `--system` / `--user` | unset | Chat-template preview (use together) |
+| `tokenize` | `--messages-json` | unset | Chat-template preview from a messages JSON file |
 | `tokenize` | `--json` | off | Machine-readable output |
 | `doctor` | `--dir` | unset | Also check a split-GGUF directory |
 | `doctor` | `--json` | off | Machine-readable output |
+| `version` | `--json` | off | Machine-readable output |
 
 ## HTTP routes
 
 `serve` implements the OpenAI, Anthropic, Ollama, and operations/admin groups
 below. `serve-flash` implements the Anthropic routes, `/v1/models`,
-`/v1/telemetry/ws`, health/metrics, the model-control routes, and the
-steering/admin routes — it returns `404` for the OpenAI chat
-completions/completions routes and all Ollama routes.
+`/v1/telemetry/ws`, liveness/readiness (`/health`, `/healthz`, `/ready`),
+`/metrics`, the model-control routes, and the steering/admin routes — it
+returns `404` for the OpenAI chat completions/completions routes and all Ollama
+routes.
 
 ### OpenAI
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/v1/models` | Model list; `model_dir` and weight mtime are included (both servers) |
+| `GET` | `/v1/models` | Model list; `serve` includes `model_dir` and weight mtime, `serve-flash` returns the advertised id and capability flags |
 | `GET` | `/v1/models/{id}` | Single model object (`serve` only) |
 | `POST` | `/v1/chat/completions` | Chat completions, streaming and non-streaming |
 | `POST` | `/v1/completions` | Legacy text completions |
@@ -152,7 +185,8 @@ completions/completions routes and all Ollama routes.
 |---|---|---|
 | `GET` | `/health` | Liveness; no auth |
 | `GET` | `/ready` | Readiness; `503` while draining |
-| `GET` | `/metrics` | Prometheus text; absent when metrics are disabled |
+| `GET` | `/healthz` | Liveness alias (`serve-flash` only) |
+| `GET` | `/metrics` | Prometheus text; `serve` keeps the route but freezes counters with `DENNO_SERVER_METRICS=0`; `serve-flash` removes the route with `DENNO_METRICS=0` |
 | `GET` | `/v1/telemetry/ws` | Binary telemetry WebSocket |
 | `GET` | `/v1/cache/stats` | Prefix-cache hit/miss/entry stats (both servers) |
 | `GET` | `/v1/cache` | Cache stats (`serve-flash`) |
@@ -168,7 +202,8 @@ completions/completions routes and all Ollama routes.
 | `POST` | `/v1/steer/record`, `/v1/steer/record/stop` | Start/stop activation recording (`serve-flash`) |
 | `POST` | `/v1/steer/apply` | Apply a direction (`serve-flash`); `DELETE` clears it |
 | `POST` | `/v1/steer/analyze` | Fit a direction from recorded snapshots (`serve-flash`) |
-| `GET`/`POST` | `/v1/steer/export`, `/v1/steer/import` | Move directions between processes (`serve-flash`) |
+| `GET` | `/v1/steer/export` | Export steering state (`serve-flash`) |
+| `POST` | `/v1/steer/import` | Import steering state (`serve-flash`) |
 | `POST` | `/v1/steer/recipe/export`, `/v1/steer/recipe/import` | Move recipes (`serve-flash`) |
 | `DELETE` | `/v1/steer/snapshots/{name}` | Delete one snapshot (`serve-flash`) |
 
@@ -182,9 +217,13 @@ completions/completions routes and all Ollama routes.
 | `GET` | `/ws` | Viewer WebSocket proxying upstream telemetry |
 | `GET` | `/status` | Relay status JSON (upstream state, frame count, last frame time) |
 | `GET` | `/healthz` | Minimal liveness probe for the viewer process |
-| `GET` | `/chat` / `POST` | Chat page and relay to upstream `/v1/messages` |
-| `GET` | `ANY /api/*` | REST proxy to the upstream server |
-| `GET` | `/frames.mjs`, `/dash.mjs`, `/view2d.mjs`, `/nodes2d.mjs`, `/hud2d.mjs`, `/keys3d.mjs` | JS modules |
+| `GET`/`POST` | `/chat` | Chat page and relay to upstream `/v1/messages` |
+| any | `/api/*` | REST proxy to the upstream server |
+| `GET` | `/frames.mjs`, `/dash.mjs`, `/view2d.mjs`, `/arch2d.mjs`, `/nodes2d.mjs`, `/hud2d.mjs`, `/keys3d.mjs`, `/chat.mjs`, `/reconnect.mjs` | JS modules |
+| `GET` | `/vendor/*path` | Vendored Three.js modules (whitelisted paths only) |
+| `GET` | `/tokenizer.json` | Tokenizer metadata when `VIEW_TOKENIZER` is set |
+| `GET` | `/v1/limits` | Proxy of the upstream `/v1/limits` with a built-in fallback |
+| `GET` | `/code/src` | JSON bundle of `scheduler.rs`, `engine.rs`, `llama.rs` for the source viewer |
 | `GET` | `/replay`, `/capture.bin` | Recorded frame stream (`VIEW_REPLAY`, `VIEW_CAPTURE`) |
 
 ## Environment variables
@@ -204,7 +243,8 @@ built-in default. Empty or whitespace-only values count as unset.
 | `DENNO_PREFIX_CACHE_MAX_TOKENS` | context length | Prefix-cache token budget (`serve`) |
 | `DENNO_MODEL_ALIASES` | unset | Extra `model` aliases, `alias` or `alias=target`, comma-separated |
 | `DENNO_DRAIN_TIMEOUT_MS` | `10000` | How long shutdown waits for in-flight generation |
-| `DENNO_SERVER_METRICS` | on | `0`/`false`/`no` removes `/metrics` (`serve`) |
+| `DENNO_DRAIN_TIMEOUT_SECS` | unset | Same limit in seconds; takes precedence over the ms variable |
+| `DENNO_SERVER_METRICS` | on | `0`/`false`/`no` stops recording metrics (`serve`); the route stays |
 | `DENNO_METRICS` | on | `0`/`false`/`no` removes `/metrics` (`serve-flash`) |
 | `DENNO_PROFILE` | off | `1` emits one-line slot-release/profile logs (`serve`) |
 
@@ -217,6 +257,7 @@ built-in default. Empty or whitespace-only values count as unset.
 | `DENNO_FLASH_PORT` | `8098` | Bind port |
 | `DENNO_FLASH_MAX_CTX` | `4096` | Context capacity |
 | `DENNO_FLASH_NAME` | `qwen3.8-flash-next` | Advertised model id |
+| `DENNO_FLASH_STRICT_ENV` | off | `1` refuses to start when startup `DENNO_*` diagnostics find any warning |
 | `DENNO_FLASH_MAX_TOKENS` | `512` | Per-request generation cap |
 | `DENNO_KV_SLOTS` | `2` | Context slots; `>= 3` enables the prefix cache |
 | `DENNO_MTP_PATH` | unset | MTP/nextn head safetensors; unset means no MTP |
@@ -230,7 +271,7 @@ built-in default. Empty or whitespace-only values count as unset.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `DENNO_TELEMETRY` | on | `0` disables the telemetry channel and thread |
+| `DENNO_TELEMETRY` | on (`serve-flash`); off (`serve`) | `0` disables the telemetry channel and thread |
 | `DENNO_TELEMETRY_ACT` | off | `1` sends per-layer neuron activations; `DENNO_TELEMETRY_ACT_TOPK` sets K (default 64) |
 | `DENNO_TELEMETRY_TOPK` | off | `1` sends sampler top-8 and entropy |
 | `DENNO_TELEMETRY_ARCH` | off | `1` sends role activations and router top-k |
@@ -287,7 +328,7 @@ denno doctor --dir /path/to/qwen38-flash-next-gguf
 - `serve` binds `127.0.0.1:8080` by default; `serve-flash` binds
   `127.0.0.1:8098`; `denno-view` binds port `8093`.
 - Authentication is off unless a key is configured. When configured,
-  `serve` accepts `x-api-key` and `Authorization: Bearer`.
+  `serve` accepts `x-api-key` and an `Authorization` bearer header.
 - `/health` and `/ready` never require auth. `/metrics` does not either, because
   scrapers carry no key.
 - `serve-flash` answers only the Anthropic route set plus the model/steering
