@@ -206,7 +206,7 @@ pub enum Job {
         events: tokio_mpsc::Sender<Result<Event, Infallible>>,
     },
     /// P793: OpenAI 互換ストリーミング生成。Anthropic SSE ではなく
-    /// [`RawEvent`] (生の text delta と使用量) を流し、HTTP 側 (openai.rs) が
+    /// `RawEvent` (生の text delta と使用量) を流し、HTTP 側 (openai.rs) が
     /// `chat.completion.chunk` へ組み直す。エンジン・セッション・KV 経路は
     /// `Stream` と完全に同一 (アセンブラだけ持たない)。
     OpenaiStream {
@@ -276,7 +276,7 @@ pub struct RunStats {
     aborted_error: AtomicUsize,
 }
 
-/// [`RunStats`] のコピー (読み出し用)。
+/// `RunStats` のコピー (読み出し用)。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunStatsSnapshot {
     /// 正常完了したリクエスト数
@@ -578,7 +578,7 @@ impl Scheduler {
 
     /// P793: OpenAI 互換ストリーミング生成をキューに入れる。
     /// セッション・KV・上限の扱いは [`Scheduler::submit_stream`] と同一で、
-    /// 流すイベントだけが [`RawEvent`] (生 delta) になる。
+    /// 流すイベントだけが `RawEvent` (生 delta) になる。
     pub fn submit_openai_stream(
         &self,
         system: Option<String>,
@@ -602,7 +602,7 @@ impl Scheduler {
     }
 
     /// P869: [`Scheduler::submit_openai_stream`] の logprobs 指定版。
-    /// `logprobs = Some(top_n)` のときだけ [`RawEvent::Logprob`] を流す。
+    /// `logprobs = Some(top_n)` のときだけ `RawEvent::Logprob` を流す。
     #[allow(clippy::too_many_arguments)]
     pub fn submit_openai_stream_ext(
         &self,
@@ -629,7 +629,7 @@ impl Scheduler {
     }
 
     /// P837: raw prompt の OpenAI 互換ストリーミング (`POST /v1/completions`, stream)。
-    /// 流すのは [`RawEvent`] なので、HTTP 側 (openai.rs) が `text_completion`
+    /// 流すのは `RawEvent` なので、HTTP 側 (openai.rs) が `text_completion`
     /// chunk へ組み直す。
     pub fn submit_completion_stream(
         &self,
@@ -1109,7 +1109,7 @@ impl AdmitKind {
 /// `source` = エンジン側の元エラー (tracing の原因連鎖で保持する)。
 ///
 /// `anyhow::Error` として `send_error` まで運ばれるが、ハンドラは
-/// [`ApiError::from_anyhow`] で `downcast_ref` して HTTP ステータスと
+/// `ApiError::from_anyhow` で `downcast_ref` して HTTP ステータスと
 /// `error.type` を決める — 文字列マッチでステータスを決めない。
 #[derive(Debug)]
 pub struct AdmitFailure {

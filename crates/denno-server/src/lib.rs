@@ -494,7 +494,7 @@ pub fn protocol_error_body(
 /// `Retry-After` ヘッダを付ける。
 ///
 /// `kind` は Anthropic の `error.type` を渡す。OpenAI では既存の変換規則
-/// ([`openai::`] の `From<ApiError>`) と同じく `api_error` / `overloaded_error`
+/// (`openai` モジュールの `From<ApiError>`) と同じく `api_error` / `overloaded_error`
 /// → `server_error`、`not_found_error` → `invalid_request_error` に寄せる。
 pub fn protocol_error_response(
     proto: Protocol,

@@ -214,7 +214,7 @@ pub fn is_sensitive_query_name(name: &str) -> bool {
 }
 
 /// クエリ文字列 (`?` の後ろ) のうち、秘匿対象パラメータの値だけを
-/// [`REDACTED`] に置き換える。名前・順序・区切り (`&`) はそのまま保つ。
+/// `REDACTED` に置き換える。名前・順序・区切り (`&`) はそのまま保つ。
 /// 秘匿対象が無ければ入力と同一の文字列を返す。
 pub fn redact_query(query: &str) -> String {
     query
