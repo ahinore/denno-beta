@@ -230,10 +230,21 @@ fn near(a: &str, b: &str) -> bool {
     diff <= 1
 }
 
+/// 設定キー `key` を秘密判定に掛けるときの名前。
+///
+/// 判定は env 名で行う。設定キー `max_tokens` は `*TOKEN*` に当たって伏せ扱いに
+/// なってしまうが、同じ設定の env 名 `DENNO_FLASH_MAX_TOKENS` は
+/// `diag::NON_SECRET_VALUE_NAMES` で「公開してよい数値」と明示されている。
+/// 同じ値を env 経由なら出して設定ファイル経由なら伏せる、という食い違いを
+/// 避けるため、既知キーは env 名に寄せる (未知キーはキー名のまま = fail-closed)。
+fn secret_name_for_key(key: &str) -> &str {
+    env_var(key).unwrap_or(key)
+}
+
 /// エラー文に載せてよい値。秘密名のキーなら常に伏せる (`diag::is_secret_name`
 /// と同じ規約。名前だけで判定し、値は見ない)。
 fn show_config_value(key: &str, text: &str) -> String {
-    if diag::is_secret_name(key) {
+    if diag::is_secret_name(secret_name_for_key(key)) {
         "<redacted>".to_string()
     } else {
         format!("`{text}`")
@@ -246,7 +257,9 @@ fn show_config_value(key: &str, text: &str) -> String {
 fn show_config_line(line: &str) -> String {
     let looks_secret = line
         .split(|c: char| c.is_whitespace() || c == ':' || c == '=')
-        .any(|token| !token.is_empty() && diag::is_secret_name(token));
+        .any(|token| {
+            !token.is_empty() && diag::is_secret_name(secret_name_for_key(token))
+        });
     if looks_secret {
         "<redacted>".to_string()
     } else {
