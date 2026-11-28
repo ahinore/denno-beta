@@ -16956,3 +16956,456 @@ fn kv_bf16_mirror_wiring() {
         "変換の起動より先に f32 を手放している (失敗時に戻れない)"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// task 2155: 既定 off ゲートの全数監査 / 死んだ PTX / 局所メモリ (レジスタ退避)
+// ---------------------------------------------------------------------------
+//
+// 3 つの「静かに壊れる」形を固定する:
+//   1. 新しい実験ゲート (`DENNO_CUDA_*` / `DENNO_MTP_*`) を足して、既定 off の
+//      台帳 (`src/gate_audit.rs`) へ入れ忘れる。台帳に無いゲートは未設定の解釈を
+//      誰も検査しないので、既定 on へ書き換えても気づけない。
+//   2. commit 済み PTX の中で、ホスト (Rust) が名前で引かない entry / PTX ファイル。
+//      動的に名前を組む 2 系統 (`_v3` / `_lut`) だけを例外として許す。
+//   3. PTX の局所メモリ (`.local` の depot)。レジスタから溢れた配列は L1 ではなく
+//      local (DRAM) に落ちるので、再生成で増えると decode が静かに遅くなる。
+//
+// 数値は GPU 無しでは測れないので、ここでは「ホスト側の契約」だけを固定する。
+
+/// `src/` 配下の `.rs` を再帰的に連結する (ゲート名の全数調査用)。
+fn src_tree_text(root: &std::path::Path) -> String {
+    fn walk(dir: &std::path::Path, out: &mut String) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<std::path::PathBuf> =
+            rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().map_or(false, |x| x == "rs") {
+                out.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+                out.push('\n');
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(root, &mut out);
+    out
+}
+
+/// `DENNO_CUDA_*` / `DENNO_MTP_*` の名前を全部拾う (コメント中の言及も含む)。
+fn gate_env_names(text: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let b = text.as_bytes();
+    for prefix in ["DENNO_CUDA_", "DENNO_MTP_"] {
+        let mut from = 0usize;
+        while let Some(i) = text[from..].find(prefix) {
+            let at = from + i;
+            let mut end = at + prefix.len();
+            while end < b.len()
+                && (b[end].is_ascii_uppercase() || b[end].is_ascii_digit() || b[end] == b'_')
+            {
+                end += 1;
+            }
+            // `DENNO_CUDA_*` のような文の区切りは名前でない。
+            let name = text[at..end].trim_end_matches('_');
+            if name.len() > prefix.len() {
+                out.insert(name.to_string());
+            }
+            from = end.max(at + 1);
+        }
+    }
+    out
+}
+
+/// `key` の定義 (`= &[ ... ]`) にある文字列リテラルを全部返す (素朴なパーサ)。
+fn quoted_list_after(src: &str, key: &str) -> Vec<String> {
+    let at = src
+        .find(key)
+        .unwrap_or_else(|| panic!("{key} が gate_audit.rs に無い"));
+    let rest = &src[at..];
+    // 型の `&[&str]` の `[` ではなく、初期化子の `= &[` を探す。
+    let eq = rest.find("= &[").expect("`= &[` が無い") + 3;
+    let open = eq;
+    let close = rest[open..].find(']').expect("`]` が無い") + open;
+    let mut out = Vec::new();
+    let mut body = &rest[open + 1..close];
+    while let Some(q0) = body.find('"') {
+        let after = &body[q0 + 1..];
+        let Some(q1) = after.find('"') else { break };
+        out.push(after[..q1].to_string());
+        body = &after[q1 + 1..];
+    }
+    out
+}
+
+/// `OffGate { env: "...", parse: ... }` の並びから (env, 解釈関数のパス) を取り出す。
+fn gate_audit_off_rows() -> Vec<(String, String)> {
+    let start = GATE_AUDIT_SRC
+        .find("pub const DEFAULT_OFF_GATES")
+        .expect("DEFAULT_OFF_GATES が無い");
+    let table = &GATE_AUDIT_SRC[start..];
+    let end = table.find("\n];").map(|e| e + 3).unwrap_or(table.len());
+    let table = &table[..end];
+    let mut rows = Vec::new();
+    let mut rest = table;
+    while let Some(i) = rest.find("OffGate {") {
+        let after = &rest[i + "OffGate {".len()..];
+        let block_end = after.find('}').expect("OffGate の閉じ括弧が無い");
+        let block = &after[..block_end];
+        let e0 = block.find("env:").expect("env が無い") + 4;
+        let q0 = block[e0..].find('"').expect("env の値が無い") + e0;
+        let q1 = block[q0 + 1..].find('"').expect("env の閉じが無い") + q0 + 1;
+        let env = block[q0 + 1..q1].to_string();
+        let p0 = block.find("parse:").expect("parse が無い") + "parse:".len();
+        let p1 = block[p0..].find(',').map(|x| x + p0).unwrap_or(block.len());
+        let path = block[p0..p1].trim().to_string();
+        rows.push((env, path));
+        rest = &after[block_end..];
+    }
+    rows
+}
+
+/// 全 `DENNO_CUDA_*` / `DENNO_MTP_*` が台帳のどれかに分類されている。
+/// 台帳に無い名前を足したら落ちる (既定 off の検査対象から外れない)。
+#[test]
+fn t2155_every_cuda_mtp_env_is_classified() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut text = src_tree_text(&manifest.join("src"));
+    text.push_str(&src_tree_text(&manifest.join("../denno-cli/src")));
+    let found = gate_env_names(&text);
+    assert!(
+        found.len() >= 16,
+        "ゲート名を拾えていない ({} 件) — 走査が壊れた",
+        found.len()
+    );
+
+    let off: std::collections::BTreeSet<String> =
+        gate_audit_off_rows().into_iter().map(|(e, _)| e).collect();
+    let on_switches: std::collections::BTreeSet<String> =
+        quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES")
+            .into_iter()
+            .collect();
+    let values: std::collections::BTreeSet<String> =
+        quoted_list_after(GATE_AUDIT_SRC, "pub const VALUE_ENVS")
+            .into_iter()
+            .collect();
+
+    assert!(off.len() >= 7, "既定 off の台帳が {} 本", off.len());
+    let unclassified: Vec<&String> = found
+        .iter()
+        .filter(|n| !off.contains(*n) && !on_switches.contains(*n) && !values.contains(*n))
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "台帳に無い DENNO_CUDA_*/DENNO_MTP_* がある (既定 off の検査対象外になる): {unclassified:?}"
+    );
+    let stale: Vec<&String> = off
+        .iter()
+        .chain(on_switches.iter())
+        .chain(values.iter())
+        .filter(|n| !found.contains(*n))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "ソースに無い env が台帳に残っている: {stale:?}"
+    );
+}
+
+/// 既定 off の台帳の解釈関数は「未設定 = off」の形をしている (静的な裏取り)。
+///
+/// 実行時の検査は `gate_audit` の単体テスト (`default_off_gates_are_off_when_unset`)
+/// が cuda feature 付きで行う。ここは cuda 無しでも走るようにソースの形だけを見る。
+#[test]
+fn t2155_default_off_gates_parse_off_on_unset() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cuda_text = cuda_rs();
+    let exp_iq = std::fs::read_to_string(manifest.join("src/model/exp_iq.rs"))
+        .expect("exp_iq.rs が読めない");
+    for (env, path) in gate_audit_off_rows() {
+        // `crate::cuda::<mod>::f` は `src/cuda/<mod>.rs`、`crate::model::<mod>::f` は
+        // `src/model/<mod>.rs`、2 段 (`crate::cuda::f` = glob 再輸出) は cuda 全体。
+        let segs: Vec<&str> = path.split("::").collect();
+        let fname = *segs.last().expect("parse のパスが空");
+        let owned;
+        let hay: &str = if segs.len() >= 4 && segs[1] == "cuda" {
+            owned = std::fs::read_to_string(manifest.join(format!("src/cuda/{}.rs", segs[2])))
+                .unwrap_or_else(|_| panic!("{env}: src/cuda/{}.rs が読めない", segs[2]));
+            &owned
+        } else if segs.len() >= 4 && segs[1] == "model" {
+            if segs[2] == "exp_iq" {
+                &exp_iq
+            } else {
+                owned = std::fs::read_to_string(manifest.join(format!("src/model/{}.rs", segs[2])))
+                    .unwrap_or_else(|_| panic!("{env}: src/model/{}.rs が読めない", segs[2]));
+                &owned
+            }
+        } else {
+            cuda_text
+        };
+        let at = hay
+            .find(&format!("fn {fname}("))
+            .unwrap_or_else(|| panic!("{env}: 解釈関数 {path} がソースに無い"));
+        let body: String = hay[at..].chars().take(400).collect();
+        // 別の解釈関数へ委譲している場合 (`flag_on` など) はその本体を見る。
+        let body = if let Some(d) = body.find("::flag_on(") {
+            let _ = d;
+            let ev = std::fs::read_to_string(manifest.join("src/model/expert_vram.rs"))
+                .expect("expert_vram.rs が読めない");
+            let f0 = ev.find("fn flag_on(").expect("flag_on が無い");
+            ev[f0..].chars().take(400).collect::<String>()
+        } else {
+            body
+        };
+        // 既定 on の書き方 (`!= Some("0")` / `unwrap_or(true)`) を禁止する。
+        for bad in ["unwrap_or(true)", "map_or(true", "!= Some(\"0\")"] {
+            assert!(
+                !body.contains(bad),
+                "{env}: {fname} が既定 on の書き方 ({bad}) になっている: {body}"
+            );
+        }
+        // 明示的な真値だけを受ける (`1`/`on`/`true`/`yes` のどれか) ことを固定する。
+        assert!(
+            body.contains("\"1\"") && body.contains("\"on\""),
+            "{env}: {fname} が明示的な真値だけを受けていない: {body}"
+        );
+    }
+}
+
+/// `DENNO_CUDA_GEMM` だけは既定 on の切り替え (CUDA オフロード自体の入切)。
+/// 既定 off の台帳と混ざると「未設定で off」の検査が嘘になる。
+#[test]
+fn t2155_cuda_gemm_switch_is_the_only_default_on_switch() {
+    let switches = quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES");
+    assert_eq!(switches, vec!["DENNO_CUDA_GEMM".to_string()]);
+    assert!(
+        cuda_rs().contains("std::env::var(\"DENNO_CUDA_GEMM\").ok().as_deref() != Some(\"0\")"),
+        "DENNO_CUDA_GEMM の解釈 (0 だけ off) が変わった"
+    );
+    // 既定 off の台帳には居ない。
+    assert!(
+        !gate_audit_off_rows()
+            .iter()
+            .any(|(e, _)| e == "DENNO_CUDA_GEMM"),
+        "DENNO_CUDA_GEMM が既定 off の台帳に入っている"
+    );
+}
+
+/// `DENNO_MTP_*` はパス / 値だけで、真偽ゲートを持たない。
+/// 未設定なら `MtpModel::open_from_env` が `Ok(None)` = 既定起動は MTP を読まない。
+#[test]
+fn t2155_mtp_envs_never_enable_by_default() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mtp =
+        std::fs::read_to_string(manifest.join("src/model/mtp.rs")).expect("mtp.rs が読めない");
+    let names = gate_env_names(&mtp);
+    let mtp_names: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with("DENNO_MTP_"))
+        .collect();
+    assert_eq!(mtp_names.len(), 3, "DENNO_MTP_* が増えた: {mtp_names:?}");
+    // 真偽ゲートの台帳には 1 本も入っていない。
+    for (env, _) in gate_audit_off_rows() {
+        assert!(
+            !env.starts_with("DENNO_MTP_"),
+            "{env} が既定 off の真偽台帳にある"
+        );
+    }
+    for s in [
+        "pub const MTP_PATH_ENV: &str = \"DENNO_MTP_PATH\";",
+        "Some(v) if !v.is_empty() => Some(PathBuf::from(v)),",
+        "None => Ok(None),",
+    ] {
+        assert!(
+            mtp.contains(s),
+            "mtp.rs に {s:?} が無い (既定起動が MTP を読む)"
+        );
+    }
+}
+
+/// commit 済み PTX の局所メモリ (`.local` depot) の台帳。
+///
+/// 値は entry 名 -> その entry が持つ depot の合計バイト数。PTX を再生成して
+/// レジスタから溢れる (局所メモリが増える) と落ちる。増えたら中身を確認して
+/// この表を直し、REPORT に「増えた理由」を書く。
+const PTX_LOCAL_BYTES: &[(&str, &str, usize)] = &[
+    ("kernels_gdn.ptx", "dno_gdn_scan", 1120),
+    ("kernels_gdn.ptx", "dno_gdn_scan_sig", 1120),
+    // 旧 pass 1。共有メモリ版 (`_sm` / `_l4`) が既定で、こちらは dk>128 の退避。
+    ("kernels_gdn.ptx", "dno_gdn_chunk_pre", 2080),
+    ("kernels_gdn.ptx", "dno_gdn_chunk_pre_sm", 24),
+    ("kernels_gdn.ptx", "dno_gdn_chunk_pre_l4", 24),
+    ("kernels_gdn.ptx", "dno_gdn_chunk_state", 2048),
+    ("kernels_gdn.ptx", "dno_gdn_chunk_scan", 1072),
+    ("kernels_gdn.ptx", "dno_gdn_chunk_scan_hoist", 36),
+    ("kernels_gemm.ptx", "dno_gemm_q8_0_w", 32),
+    ("kernels_gemm.ptx", "dno_gemm_q5_1_w", 32),
+    ("kernels_gemm.ptx", "dno_gemm_q4k_w", 32),
+    ("kernels_gemm.ptx", "dno_gemm_q5k_w", 32),
+    ("kernels_int8.ptx", "dno_gemv_q4_0mr", 32),
+    ("kernels_pf_ple.ptx", "dno_pf_ple_conv", 160),
+    ("kernels_router225.ptx", "dno_router_softmax_topk", 512),
+];
+
+/// 1 本の PTX の entry ごとの `.local` depot 合計バイト。
+fn ptx_local_bytes(src: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    let parts: Vec<&str> = src.split(".visible .entry ").collect();
+    for p in parts.iter().skip(1) {
+        let name: String = p
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        let mut total = 0usize;
+        let mut rest: &str = p;
+        while let Some(i) = rest.find("__local_depot") {
+            let line_start = rest[..i].rfind('\n').map(|x| x + 1).unwrap_or(0);
+            let line_end = rest[i..].find(';').map(|x| x + i).unwrap_or(rest.len());
+            let line = &rest[line_start..line_end];
+            if let Some(o) = line.find('[') {
+                if let Some(c) = line[o..].find(']') {
+                    if let Ok(n) = line[o + 1..o + c].trim().parse::<usize>() {
+                        total += n;
+                    }
+                }
+            }
+            rest = &rest[i + "__local_depot".len()..];
+        }
+        if total > 0 {
+            out.insert(name, total);
+        }
+    }
+    out
+}
+
+/// 局所メモリの台帳と commit 済み PTX が一致する。
+#[test]
+fn t2155_ptx_local_memory_ledger_matches() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let mut want = std::collections::BTreeMap::new();
+    for (f, e, n) in PTX_LOCAL_BYTES {
+        *want
+            .entry(f.to_string())
+            .or_insert_with(std::collections::BTreeMap::new)
+            .entry(e.to_string())
+            .or_insert(0usize) += *n;
+    }
+    let mut got = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&dir).expect("kernels が読めない") {
+        let p = entry.ok().map(|e| e.path()).unwrap_or_default();
+        if p.extension().map_or(true, |x| x != "ptx") {
+            continue;
+        }
+        let f = p.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let m = ptx_local_bytes(&text);
+        if !m.is_empty() {
+            got.insert(f, m);
+        }
+    }
+    assert_eq!(
+        got, want,
+        "PTX の局所メモリが台帳と違う (再生成でレジスタ退避が増減した)。中身を確認して台帳と REPORT を直す"
+    );
+}
+
+/// ホストが名前で引かない PTX ファイルは `_legacy` (lab の A/B 専用) だけ。
+#[test]
+fn t2155_unreferenced_ptx_files_are_legacy_only() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut text = src_tree_text(&manifest.join("src"));
+    text.push_str(&src_tree_text(&manifest.join("../denno-cli/src")));
+    let dir = manifest.join("kernels");
+    let mut orphans = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("kernels が読めない") {
+        let p = entry.ok().map(|e| e.path()).unwrap_or_default();
+        let f = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if !f.ends_with(".ptx") {
+            continue;
+        }
+        if !text.contains(&f) {
+            orphans.push(f);
+        }
+    }
+    for f in &orphans {
+        assert!(
+            f.contains("_legacy"),
+            "ホストが名前で引かない PTX がある (死んだカーネル): {f}"
+        );
+    }
+    // 例外の本数も固定する (増えたら「消し忘れ」)。
+    assert_eq!(
+        orphans.len(),
+        3,
+        "未参照の PTX が {} 本 (legacy は 3 本の契約): {orphans:?}",
+        orphans.len()
+    );
+}
+
+/// ホストが名前で引かない PTX entry は、名前を実行時に組む 2 系統だけ。
+///
+/// `_v3` (`IQ_V3_SLOTS`) と `_lut` (`IQ_LUT_SLOTS`) は `format!` で
+/// `<カーネル名><接尾辞>` を作るので、ソースに完全名が現れない。
+#[test]
+fn t2155_unreferenced_ptx_entries_are_suffix_composed() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut text = src_tree_text(&manifest.join("src"));
+    text.push_str(&src_tree_text(&manifest.join("../denno-cli/src")));
+    let dir = manifest.join("kernels");
+    let mut dead = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("kernels が読めない") {
+        let p = entry.ok().map(|e| e.path()).unwrap_or_default();
+        if p.extension().map_or(true, |x| x != "ptx") {
+            continue;
+        }
+        let f = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        // `_legacy` は lab の A/B 専用 (既定のローダは読まない)。ファイル側の検査で見る。
+        if f.contains("_legacy") {
+            continue;
+        }
+        let body = std::fs::read_to_string(&p).unwrap_or_default();
+        for name in ptx_kernels(&body).keys() {
+            if !text.contains(&format!("\"{name}")) {
+                dead.push((f.clone(), name.clone()));
+            }
+        }
+    }
+    let suffixes = ["_v3", "_lut"];
+    for (f, name) in &dead {
+        let suffix = suffixes
+            .iter()
+            .find(|s| name.ends_with(*s))
+            .unwrap_or_else(|| {
+                panic!("{f}: ホストが引かない entry {name} がある (死んだカーネル)")
+            });
+        let stem = name.trim_end_matches(suffix);
+        assert!(
+            text.contains(&format!("\"{stem}")),
+            "{f}: {name} の元名 {stem} がソースに無い (接尾辞で組む前提が崩れた)"
+        );
+        assert!(
+            text.contains(&format!("\"{suffix}\"")) || text.contains(&format!("{suffix}\"")),
+            "{f}: 接尾辞 {suffix} のリテラルがソースに無い"
+        );
+    }
+    assert_eq!(
+        dead.len(),
+        4,
+        "ホストが引かない entry が {} 本 (接尾辞で組む 4 本の契約): {dead:?}",
+        dead.len()
+    );
+}

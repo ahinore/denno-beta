@@ -55,7 +55,7 @@ mod gdn;
 mod gemm;
 pub(crate) mod h2d;
 // task 1577: task 1372 の L2 persisting cache (br1372 から移植)。既定 off。
-mod l2;
+pub(crate) mod l2;
 mod mix;
 mod moe_dec;
 pub(crate) mod moe_pf;
@@ -76,6 +76,12 @@ pub use self::pf_chain::*;
 // task 860: 融合 qkv_post の行と積算のリセットだけを名前付きで出す
 // (ゲートと起動は attn 側が `qkv_post::` で直接引く)。
 pub(crate) use self::qkv_post::{fused_qkv_post_line, fused_qkv_post_reset};
+// task 2155: 既定 off のゲートの解釈関数を crate 内の台帳 (`gate_audit`) から
+// 呼べるようにする (`l2` / `pdl` は `pub(crate) mod` なので直接引く)。
+pub(crate) use self::attn::parse_kv_bf16;
+pub(crate) use self::gdn::parse_gdn_pool;
+pub(crate) use self::gemm::mma_i8_from_value;
+pub(crate) use self::qkv_post::fused_qkv_post_from_value;
 #[cfg(test)] pub use self::tests::*;
 
 

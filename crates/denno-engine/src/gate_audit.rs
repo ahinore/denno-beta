@@ -365,6 +365,98 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
     },
 ];
 
+// ---------------------------------------------------------------------------
+// task 2155: 既定 off の実験ゲートの台帳
+// ---------------------------------------------------------------------------
+//
+// 既定 off のゲートは `DEFAULT_ON_GATES` に載らない (PTX が無くても既定の挙動は
+// 変わらない)。その代わり「未設定なら必ず off」を 1 箇所に固定する。台帳は
+// (env 名, 解釈関数) の組で、[`default_off_gate_probe`] が `None` (未設定) を
+// 与えて実際に呼ぶ (env は読まないので、テスト実行時の環境に左右されない)。
+//
+// kernel_invariants はこの台帳のテキストと、ソース中の `DENNO_CUDA_*` /
+// `DENNO_MTP_*` の集合を突き合わせる。新しい実験ゲートを足して台帳へ入れ忘れると
+// 落ちる (= 既定 off の監査対象から静かに外れることがない)。
+
+/// 既定 off の実験ゲート 1 本。
+#[cfg(feature = "cuda")]
+pub struct OffGate {
+    /// ゲートの env 名。
+    pub env: &'static str,
+    /// 値の解釈関数。`None` は未設定。
+    pub parse: fn(Option<&str>) -> bool,
+}
+
+/// 既定 off の実験ゲートの台帳 (`DENNO_CUDA_*` / `DENNO_MTP_*`)。
+///
+/// 並びは decode → prefill → その他の順。ここに載るゲートは
+/// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
+#[cfg(feature = "cuda")]
+pub const DEFAULT_OFF_GATES: &[OffGate] = &[
+    OffGate {
+        env: "DENNO_CUDA_KV_BF16",
+        parse: crate::cuda::parse_kv_bf16,
+    },
+    OffGate {
+        env: "DENNO_CUDA_FUSED_QKV_POST",
+        parse: crate::cuda::fused_qkv_post_from_value,
+    },
+    OffGate {
+        env: "DENNO_CUDA_MMA_I8",
+        parse: crate::cuda::mma_i8_from_value,
+    },
+    OffGate {
+        env: "DENNO_CUDA_IQ3_LUT_OPT",
+        parse: crate::model::exp_iq::iq_lut_from_value,
+    },
+    OffGate {
+        env: "DENNO_CUDA_GDN_POOL",
+        parse: crate::cuda::parse_gdn_pool,
+    },
+    OffGate {
+        env: "DENNO_CUDA_L2_PERSIST",
+        parse: crate::cuda::l2::parse_enabled,
+    },
+    OffGate {
+        env: "DENNO_CUDA_PDL",
+        parse: crate::cuda::pdl::parse_enabled,
+    },
+];
+
+/// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。
+#[cfg(feature = "cuda")]
+pub fn default_off_gate_probe() -> Vec<(&'static str, bool)> {
+    DEFAULT_OFF_GATES
+        .iter()
+        .map(|g| (g.env, (g.parse)(None)))
+        .collect()
+}
+
+/// cuda feature 無しではゲート関数が無いので、空を返す。
+#[cfg(not(feature = "cuda"))]
+pub fn default_off_gate_probe() -> Vec<(&'static str, bool)> {
+    Vec::new()
+}
+
+/// `DENNO_CUDA_*` 名前空間にあるが実験ゲートではない既定 on の切り替え。
+///
+/// `DENNO_CUDA_GEMM` は CUDA オフロード自体の入切 (`0` だけが off)。既定 off の
+/// 台帳には入れないが、kernel_invariants の「全 `DENNO_CUDA_*` が分類済み」の
+/// 検査のためにここへ明示する。
+pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &["DENNO_CUDA_GEMM"];
+
+/// 真偽ではなく値を持つ env (台帳の分類用。既定 off の判定対象外)。
+pub const VALUE_ENVS: &[&str] = &[
+    "DENNO_CUDA_DEVICE",
+    "DENNO_CUDA_GEMM_MIN_M",
+    "DENNO_CUDA_MAX_M",
+    "DENNO_CUDA_L2_PERSIST_MB",
+    "DENNO_CUDA_MMA_I8_PTX",
+    "DENNO_MTP_PATH",
+    "DENNO_MTP_KV_MAX_POS",
+    "DENNO_MTP_KV_MB",
+];
+
 /// `kernels/` の場所 (ビルド時の manifest から)。`DENNO_*_PTX` の差し替えも見る。
 #[cfg(feature = "cuda")]
 fn ptx_path(g: &GatePtx) -> std::path::PathBuf {
@@ -553,5 +645,49 @@ mod tests {
         );
         assert!(line.contains("no_such_kernels_file.ptx"), "{line}");
         assert!(line.contains("従来経路へ落ちる"), "{line}");
+    }
+
+    /// task 2155: 既定 off の台帳は空でなく、未設定で全部 false。
+    /// ここが赤くなったら「実験ゲートが既定 on になった」= 既定の数値経路が変わる。
+    #[test]
+    fn default_off_gates_are_off_when_unset() {
+        assert!(
+            DEFAULT_OFF_GATES.len() >= 7,
+            "台帳が {} 本しかない",
+            DEFAULT_OFF_GATES.len()
+        );
+        let probe = default_off_gate_probe();
+        assert_eq!(probe.len(), DEFAULT_OFF_GATES.len());
+        for (env, on) in probe {
+            assert!(!on, "{env} が未設定で on になる (既定 off でない)");
+        }
+    }
+
+    /// 台帳の env は重複しない。既定 on の台帳 (`DEFAULT_ON_GATES`) とも交差しない
+    /// (同じゲートが両方に載ると既定の解釈が矛盾する)。
+    #[test]
+    fn default_off_gates_are_disjoint_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for g in DEFAULT_OFF_GATES {
+            assert!(seen.insert(g.env), "{} が重複", g.env);
+            assert!(
+                !DEFAULT_ON_GATES.iter().any(|o| o.env == g.env),
+                "{} が既定 on の台帳にも載っている",
+                g.env
+            );
+            assert!(
+                !DEFAULT_ON_CUDA_SWITCHES.contains(&g.env),
+                "{} が既定 on の切り替えと重複している",
+                g.env
+            );
+            assert!(
+                !VALUE_ENVS.contains(&g.env),
+                "{} が値の env と重複している",
+                g.env
+            );
+        }
+        for v in VALUE_ENVS {
+            assert!(!DEFAULT_ON_CUDA_SWITCHES.contains(v), "{v} が重複");
+        }
     }
 }
