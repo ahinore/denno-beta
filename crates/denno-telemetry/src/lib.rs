@@ -62,6 +62,18 @@ pub mod kind {
 pub const MAGIC: [u8; 4] = *b"DNTL";
 pub const VERSION: u8 = 1;
 
+/// 1 フレームの最大バイト数 (P2769)。
+///
+/// ワイヤにはフレーム全長のプレフィクスが無いため、宣言された長さ
+/// (文字列長・要素数) をそのまま信じると、壊れた 1 本で巨大な確保を
+/// 試みて落ちる。`decode_prefix` は **8 MiB を超える長さ宣言を本体を読む前に
+/// 拒否**し、パース後の消費バイト数もこの上限で検査する。
+///
+/// 現実の最大は prefill の token 列 (コンテキスト 32k × 最大 5 B ≈ 160 KiB) で、
+/// 8 MiB は十分に余裕がある。上限は「壊れた入力で確保しない」ための歯止めで
+/// あり、正常なフレームを弾くためのものではない。
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 /// [`Frame::ExpertResidency`] の `in_vram` の上限 (本)。
 ///
 /// 1 層の expert は最大 256 本だが、ビューア側の配列を固定長で持てるように
@@ -393,6 +405,21 @@ impl<'a> Cursor<'a> {
         Ok(v as u16)
     }
 
+    /// 長さプレフィクス (文字列長 / 要素数) を読む。
+    ///
+    /// 本体を読む前に [`MAX_FRAME_BYTES`] で上限を掛ける (P2769)。壊れた入力が
+    /// `u32::MAX` を宣言しても、ここで即座に `Err` になり、本体の読み取りや
+    /// 確保には進まない。
+    fn len_prefix(&mut self) -> Result<usize, String> {
+        let n = self.u32()? as usize;
+        if n > MAX_FRAME_BYTES {
+            return Err(format!(
+                "frame too large: declared length {n} > MAX_FRAME_BYTES {MAX_FRAME_BYTES}"
+            ));
+        }
+        Ok(n)
+    }
+
     /// 要素数を読む。1 要素が最低 `min_elem` バイトなので、残りバイト数から
     /// 上限を決めて**過大な count を先に弾く** (`Vec::with_capacity(huge)` の
     /// 確保で落ちないため)。`min_elem == 0` は上限無し (呼び出し側の責務)。
@@ -405,6 +432,12 @@ impl<'a> Cursor<'a> {
                     self.remaining()
                 ));
             }
+        }
+        // 残りバイト数で弾けない巨大ストリームでも、1 フレーム上限で抑える。
+        if n > MAX_FRAME_BYTES {
+            return Err(format!(
+                "count {n} が 1 フレーム上限 {MAX_FRAME_BYTES} より大きすぎる (frame too large)"
+            ));
         }
         Ok(n)
     }
@@ -610,11 +643,11 @@ impl Frame {
         let mut c = Cursor::new(&buf[6..]);
         let f = match k {
             kind::SERVER_INFO => {
-                let n = c.u32()? as usize;
+                let n = c.len_prefix()?;
                 let model = String::from_utf8(c.take(n)?.to_vec()).map_err(|e| e.to_string())?;
-                let nid = c.u32()? as usize;
+                let nid = c.len_prefix()?;
                 let model_id = String::from_utf8(c.take(nid)?.to_vec()).map_err(|e| e.to_string())?;
-                let n2 = c.u32()? as usize;
+                let n2 = c.len_prefix()?;
                 let quant = String::from_utf8(c.take(n2)?.to_vec()).map_err(|e| e.to_string())?;
                 let slots = c.u32()?;
                 let context = c.u32()?;
@@ -796,7 +829,13 @@ impl Frame {
             }
             other => return Err(format!("unknown kind: {other}")),
         };
-        Ok((f, 6 + c.pos()))
+        let used = 6 + c.pos();
+        if used > MAX_FRAME_BYTES {
+            return Err(format!(
+                "frame too large: {used} B > MAX_FRAME_BYTES {MAX_FRAME_BYTES}"
+            ));
+        }
+        Ok((f, used))
     }
 }
 
