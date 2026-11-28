@@ -23,6 +23,9 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+/// キャプチャ (ファイル) シンク (P2821)。DNTL / NDJSON を原子的に書き出す。
+pub mod capture;
+
 /// フレーム種別 (kind バイト)
 pub mod kind {
     pub const SERVER_INFO: u8 = 1;
@@ -326,10 +329,6 @@ impl<'a> Cursor<'a> {
         self.i
     }
 
-    fn len(&self) -> usize {
-        self.p.len()
-    }
-
     fn remaining(&self) -> usize {
         self.p.len().saturating_sub(self.i)
     }
@@ -584,6 +583,23 @@ impl Frame {
     /// 過大な count・範囲外の index は全て `Err` を返し、**panic しない**
     /// (読み取りは [`Cursor`] 経由で境界検査する)。
     pub fn decode(buf: &[u8]) -> Result<Frame, String> {
+        let (f, used) = Self::decode_prefix(buf)?;
+        if used != buf.len() {
+            return Err(format!(
+                "trailing bytes: {} / {}",
+                used - 6,
+                buf.len() - 6
+            ));
+        }
+        Ok(f)
+    }
+
+    /// 連結されたフレーム列の先頭 1 個をデコードし、消費したバイト数も返す
+    /// (P2821: キャプチャファイルの読み戻し用)。
+    ///
+    /// 戻り値は `(frame, consumed)`。`consumed` は magic 4B + version 1B +
+    /// kind 1B を含む。壊れた入力は [`Frame::decode`] と同じ規則で `Err`。
+    pub fn decode_prefix(buf: &[u8]) -> Result<(Frame, usize), String> {
         if buf.len() < 6 || buf[..4] != MAGIC {
             return Err("bad magic".into());
         }
@@ -780,10 +796,7 @@ impl Frame {
             }
             other => return Err(format!("unknown kind: {other}")),
         };
-        if c.pos() != c.len() {
-            return Err(format!("trailing bytes: {} / {}", c.pos(), c.len()));
-        }
-        Ok(f)
+        Ok((f, 6 + c.pos()))
     }
 }
 
