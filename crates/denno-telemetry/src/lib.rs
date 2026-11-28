@@ -1317,9 +1317,60 @@ impl<'a> JsonParser<'a> {
         }
         let raw = std::str::from_utf8(&self.b[start..self.i])
             .map_err(|_| "invalid number bytes".to_string())?;
+        // RFC 8259 の数値文法だけを通す。`01` / `007` / `1.` / `+1` のような
+        // 非 JSON の表記を黙って整数として受理しない (先頭ゼロは従来
+        // `"01".parse::<u64>()` が 1 になってしまっていた)。
+        if !valid_json_number(raw) {
+            return Err(format!("invalid number: {raw}"));
+        }
         raw.parse::<f64>().map_err(|_| format!("invalid number: {raw}"))?;
         Ok(Json::Num(raw.to_string()))
     }
+}
+
+/// RFC 8259 の数値トークン文法 (`-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`) を
+/// 満たすか。NDJSON の読み戻しは `01` / `007` のような先頭ゼロを整数として
+/// 受理してしまっていた (`"01".parse::<u64>()` が 1 になる)。
+fn valid_json_number(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match b.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while matches!(b.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while matches!(b.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    if matches!(b.get(i), Some(b'e') | Some(b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+') | Some(b'-')) {
+            i += 1;
+        }
+        let start = i;
+        while matches!(b.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    i == b.len()
 }
 
 fn field<'a>(obj: &'a [(String, Json)], key: &str) -> Result<&'a Json, String> {
