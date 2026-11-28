@@ -264,6 +264,18 @@ impl KvCache {
     /// 層ごとに [n * kv_dim] のベクタを返す。
     pub fn snapshot(&self, n: usize) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         assert!(n <= self.len, "KV cache snapshot: {n} > {}", self.len);
+        // P2447: len は確保済み容量の範囲内にあるのが不変条件 (kv_bufs/k_buf/
+        // v_buf が先に ensure する)。advance を単独で呼んだ等で容量が足りない
+        // 場合は slice 境界 panic ではなく明示的に落とす。KV 層が 1 つも無い
+        // (全層 GDN) キャッシュは cap が 0 のまま len だけ進むのが正常なので
+        // 対象外。
+        if self.k.iter().zip(self.gdn.iter()).any(|(_, g)| g.is_none()) {
+            assert!(
+                n <= self.cap,
+                "KV cache snapshot: capacity {} < {n}",
+                self.cap
+            );
+        }
         let take = n * self.kv_dim;
         // GDN スロット層は空ベクタ (KV 非保持)。restore 側も空なら skip する。
         let k = self
@@ -297,39 +309,80 @@ impl KvCache {
     /// prefix cache のエントリから共通接頭辞分だけ KV を戻すのに使う。
     /// 復元分の容量が無ければ成長させる (P17e)。
     pub fn restore(&mut self, k: &[Vec<f32>], v: &[Vec<f32>], n: usize) {
-        assert!(n <= self.max_len, "KV cache restore: {n} > {}", self.max_len);
-        assert_eq!(k.len(), self.k.len(), "KV cache restore: layer count mismatch");
-        assert_eq!(v.len(), self.v.len(), "KV cache restore: layer count mismatch");
+        assert!(
+            n <= self.max_len,
+            "KV cache restore: {n} > {}",
+            self.max_len
+        );
+        assert_eq!(
+            k.len(),
+            self.k.len(),
+            "KV cache restore: layer count mismatch"
+        );
+        assert_eq!(
+            v.len(),
+            self.v.len(),
+            "KV cache restore: layer count mismatch"
+        );
+        let take = n * self.kv_dim;
+        // P2447: 検証を**全層ぶん先に**済ませる。旧実装は層ループの中で
+        // 長さ・マスクを検査しながらコピーしていたため、途中の層で不正な
+        // スナップショットに当たると、先行層のコピー・容量成長・epoch 加算が
+        // 済んだ「部分復元」状態が残った。prefix cache は snapshot が作った
+        // エントリしか渡さない前提だが、壊れたエントリ 1 本でスロットの
+        // 行内容が半端に置き換わるのは避ける (失敗時は状態不変)。
+        self.validate_restore_side(k, take, "K");
+        self.validate_restore_side(v, take, "V");
         self.ensure(n);
         self.bump_epoch();
         // s90 (P1-1): prefix cache の復元でホスト側が正になる (GPU 常駐の
         // GDN 正本は前の会話のもの) → 捨てる。
         #[cfg(feature = "cuda")]
         crate::cuda::gdn_scan_state_invalidate();
-        let take = n * self.kv_dim;
-        for (i, (dst, src)) in self.k.iter_mut().zip(k.iter()).enumerate() {
+        for (dst, src) in self.k.iter_mut().zip(k.iter()) {
             if src.is_empty() {
-                assert!(
-                    self.gdn[i].is_some(),
-                    "KV cache restore: 空スナップショット層は GDN 層のみ (layer {i})"
-                );
-                continue;
+                continue; // GDN 層 (validate_restore_side で確認済み)
             }
-            assert!(src.len() >= take, "KV cache restore: snapshot too short");
             dst[..take].copy_from_slice(&src[..take]);
         }
-        for (i, (dst, src)) in self.v.iter_mut().zip(v.iter()).enumerate() {
+        for (dst, src) in self.v.iter_mut().zip(v.iter()) {
             if src.is_empty() {
-                assert!(
-                    self.gdn[i].is_some(),
-                    "KV cache restore: 空スナップショット層は GDN 層のみ (layer {i})"
-                );
                 continue;
             }
-            assert!(src.len() >= take, "KV cache restore: snapshot too short");
             dst[..take].copy_from_slice(&src[..take]);
         }
         self.len = n;
+    }
+
+    /// P2447: `restore` のスナップショット片側 (K または V) を、状態を一切
+    /// 変えずに検証する。層数は呼び出し側で一致済み。
+    /// - 空ベクタは GDN スロット層に限る (full attention 層は必ず `take` 要素以上)
+    /// - 非空ベクタは KV 層に限る (GDN 層は KV を書かないのでスナップショットも空)
+    /// - 非空ベクタは `take` 要素以上 (足りなければコピーできない)
+    ///
+    /// 旧実装はこの検査をコピーしながら行っていたため、(a) GDN 層に非空
+    /// データが来ると `dst[..take]` の slice 境界 panic になり、(b) 手前の層が
+    /// 既に書き換わっていた。マスク (full attention / SSM) の食い違いを
+    /// 明示メッセージで弾き、失敗時にキャッシュを無変更に保つ。
+    fn validate_restore_side(&self, srcs: &[Vec<f32>], take: usize, which: &str) {
+        for (i, src) in srcs.iter().enumerate() {
+            if src.is_empty() {
+                assert!(
+                    self.gdn[i].is_some(),
+                    "KV cache restore: 空スナップショット層は GDN 層のみ ({which} layer {i})"
+                );
+            } else {
+                assert!(
+                    self.gdn[i].is_none(),
+                    "KV cache restore: GDN 層 {i} のスナップショットは空でなければならない ({which})"
+                );
+                assert!(
+                    src.len() >= take,
+                    "KV cache restore: snapshot too short ({which} layer {i}: {} < {take})",
+                    src.len()
+                );
+            }
+        }
     }
 
     /// GDN スロット状態のスナップショット (A4・層 index 順)。
@@ -513,7 +566,11 @@ mod tests {
             v[..16].copy_from_slice(&[2.0; 16]);
         }
         c.advance(4);
-        assert_eq!(c.epoch(), e0, "append (kv_bufs/advance) は epoch を進めない");
+        assert_eq!(
+            c.epoch(),
+            e0,
+            "append (kv_bufs/advance) は epoch を進めない"
+        );
         c.truncate(2);
         assert_eq!(c.epoch(), e0, "truncate は先頭行を保存するため進めない");
         c.reset();
@@ -521,7 +578,11 @@ mod tests {
         let k = vec![vec![0.0f32; 8]];
         let v = vec![vec![0.0f32; 8]];
         c.restore(&k, &v, 2);
-        assert_eq!(c.epoch(), e0 + 2, "restore は行 [0..n) を上書きするため進む");
+        assert_eq!(
+            c.epoch(),
+            e0 + 2,
+            "restore は行 [0..n) を上書きするため進む"
+        );
     }
 
     #[test]
