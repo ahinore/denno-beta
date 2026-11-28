@@ -1800,6 +1800,11 @@ fn front_end_all(
 /// chunked scan 本体 (投影済み行入力)。`st` は入出力 (最終 conv + SSM 状態)。
 /// 戻り値: y [n × value_dim] (gated RMS norm 済み・out_w 投影前)。
 /// `n_chunks`/`chunk_len` は [`chunk_plan`] の出力を渡す。
+///
+/// 作業域は `n_chunks × n_v_heads × head_k_dim × (head_v_dim + head_k_dim)` の
+/// f32 (P2637 監査)。実形状 (nv=48 / dk=dv=128) では 1 chunk あたり約 6.3 MB
+/// なので、`n_chunks` は必ず [`chunk_plan`] (上限 `max_chunks`) 経由で決める。
+/// `chunk_len = 1` のように chunk 数をトークン数まで増やすと GiB 単位の確保になる。
 #[allow(clippy::too_many_arguments)]
 pub fn scan_chunked_core(
     p: &GdnParams,
