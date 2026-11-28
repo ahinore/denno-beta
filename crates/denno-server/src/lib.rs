@@ -1648,6 +1648,14 @@ impl CorsConfig {
             return true;
         }
         let o = normalize_origin(origin);
+        // task 2496: `Origin: null` はサンドボックス iframe / `data:` / `file:`
+        // から誰でも名乗れる不透明オリジンなので、明示一覧に `null` が入って
+        // いても echo しない (`Access-Control-Allow-Origin: null` は事実上の
+        // ワイルドカードになる)。`*` は従来どおり `*` を返し、資格情報を
+        // 許可しないので影響しない。
+        if o == "null" {
+            return false;
+        }
         if self.origins.iter().any(|x| x == &o) {
             return true;
         }
@@ -1738,11 +1746,18 @@ async fn cors_middleware(
     use axum::http::header;
     use axum::http::Method;
 
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    // task 2496: ブラウザは `Origin` を 1 本しか送らない。同名ヘッダが複数ある
+    // リクエストは、プロキシやヘッダ密輸で「許可される値」と「許可されない値」
+    // を混在させられる (どちらを読むかで判定が変わる) ため、どれも許可判定に
+    // 使わない。許可一覧では CORS ヘッダを出さない (`*` は値に依らず `*` を
+    // 返し、資格情報を許可しないので曖昧さの影響を受けない)。
+    let origin = {
+        let mut values = req.headers().get_all(header::ORIGIN).iter();
+        match (values.next(), values.next()) {
+            (Some(v), None) => v.to_str().ok().map(|s| s.to_string()),
+            _ => None,
+        }
+    };
     let allowed_origin = match &origin {
         Some(o) if cfg.allows(o) => Some(o.clone()),
         _ => None,
