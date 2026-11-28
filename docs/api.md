@@ -294,6 +294,7 @@ scheduler・KV prefix cache・サンプラ・usage の数え方は chat 経路�
 | `prompt` (必須) | 文字列 or 1 要素の文字列配列。空文字は 400。2 要素以上 (batch) は 400 (`param = prompt`)、トークン ID 配列は 400 (`param = prompt` / `prompt[0]`) |
 | `max_tokens` / `max_completion_tokens` | `max_tokens` 優先。未指定は 1024、上限 4096 で clamp (chat と同じ) |
 | `temperature` / `top_p` | 対応 (`--temperature-cap` のクランプも同一) |
+| `seed` | task 3016: chat と同じ整数 seed (負値も可)。同一 seed + 同一入力 + 同一 temperature で系列が一致。型違いは 400 (`param = seed`) |
 | `stop` | 文字列 or 文字列配列 (空文字は無視)。打ち切った stop 列は `text` に含めない |
 | `stream` | true で SSE |
 | `stream_options.include_usage` | true で最終 usage chunk (choices が空) を追加 |
