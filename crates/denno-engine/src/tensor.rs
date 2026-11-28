@@ -1126,7 +1126,16 @@ pub fn rmsnorm_into(x: &[f32], w: &[f32], cols: usize, eps: f32, out: &mut [f32]
     assert_eq!(out.len(), x.len(), "rmsnorm_into: out の長さが x と違う");
     for (row_in, row_out) in x.chunks(cols).zip(out.chunks_mut(cols)) {
         let ss = row_in.iter().map(|v| v * v).sum::<f32>() / cols as f32;
-        let inv = 1.0 / (ss + eps).sqrt();
+        // task 2842: |x| が ~1.8e19 を超えると f32 の 2 乗和が inf になり、
+        // `inv = 1/sqrt(inf) = 0` で出力が全 0 に潰れていた。溢れた行だけ
+        // f64 で 2 乗和を取り直す (通常行は同じ f32 経路 = ビット一致)。
+        let inv = if ss.is_finite() {
+            1.0 / (ss + eps).sqrt()
+        } else {
+            let ss64 = row_in.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
+                / cols as f64;
+            (1.0 / (ss64 + eps as f64).sqrt()) as f32
+        };
         for i in 0..cols {
             row_out[i] = row_in[i] * inv * w[i];
         }
@@ -1144,7 +1153,15 @@ pub fn qknorm_rows_inplace(x: &mut [f32], rows: usize, heads: usize, dh: usize, 
         for h in 0..heads {
             let seg = &mut x[r * heads * dh + h * dh..][..dh];
             let ss = seg.iter().map(|v| v * v).sum::<f32>() / dh as f32;
-            let inv = 1.0 / (ss + eps).sqrt();
+            // task 2842: `rmsnorm_into` と同じ溢れ対策 (f32 の 2 乗和が inf に
+            // なった区間だけ f64 で取り直す)。
+            let inv = if ss.is_finite() {
+                1.0 / (ss + eps).sqrt()
+            } else {
+                let ss64 = seg.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
+                    / dh as f64;
+                (1.0 / (ss64 + eps as f64).sqrt()) as f32
+            };
             for (i, v) in seg.iter_mut().enumerate() {
                 *v = *v * inv * w[i];
             }
@@ -1168,8 +1185,28 @@ pub fn silu_inplace(x: &mut [f32]) {
 }
 
 /// 1行分のsoftmax
+///
+/// task 2842: 全要素が `-inf` (全マスクの行) のとき、旧実装は
+/// `-inf - (-inf) = NaN` で全要素 NaN になっていた。そこだけ分岐して
+/// 一様分布・合計 1 に倒す。有限 logits の経路は 1 命令も変えない
+/// (ビット一致)。`+inf` を含む行は従来どおり (ルータの
+/// `sanitize_router_logits` が `+inf → f32::MAX` で先に潰す契約なので触らない)。
 pub fn softmax(x: &mut [f32]) {
     let max = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    if max == f32::NEG_INFINITY {
+        // 全要素 -inf (空スライスもここに来る): 一様分布。合計 1、NaN 無し。
+        if x.is_empty() {
+            return;
+        }
+        if x.iter().all(|v| *v == f32::NEG_INFINITY) {
+            let u = 1.0 / x.len() as f32;
+            for v in x.iter_mut() {
+                *v = u;
+            }
+            return;
+        }
+        // -inf と NaN の混在: 従来どおり (NaN を含む) に任せる。
+    }
     let mut sum = 0.0f32;
     for v in x.iter_mut() {
         *v = (*v - max).exp();
