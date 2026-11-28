@@ -502,8 +502,13 @@ fn build_params(
 }
 
 /// モデル名の照合。空 (未指定) は既定モデルとして受理する。
+///
+/// task 2461: canonical 名だけでなく登録別名 (`model_id` / 最終セグメント /
+/// `model_dir` / `DENNO_MODEL_ALIASES`) も受ける。`/v1/models` が `aliases`
+/// として公表している名前を Ollama 経路だけ 404 にしていた不一致を揃えた
+/// (照合規則は OpenAI / Anthropic と同じ `crate::openai::model_matches`)。
 fn check_model(state: &AppState, model: &str) -> Result<(), OllamaError> {
-    if !model.is_empty() && model != state.model_name {
+    if !model.is_empty() && !crate::openai::model_matches(state, model) {
         return Err(OllamaError::not_found(format!(
             "model '{}' not found, try pulling it first",
             crate::redact_credential_tokens(model)
