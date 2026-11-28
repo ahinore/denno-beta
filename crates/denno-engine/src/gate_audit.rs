@@ -441,6 +441,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_PDL",
         parse: crate::cuda::pdl::parse_enabled,
     },
+    // task 2490: prefill の形 (チャンク / タイル) の自動選択を expert 経路に
+    // 合わせる (dev MoE が落ちるモデルではタイルを上げない)。
+    OffGate {
+        env: "DENNO_CUDA_PF_CHUNK_AUTO",
+        parse: crate::model::exp_pf::chunk_auto_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

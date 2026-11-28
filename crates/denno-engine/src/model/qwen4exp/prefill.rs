@@ -5637,6 +5637,19 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         if !crate::model::pf_pool::pf_pool_big_on() && !onepass {
             return (base, cap, false, reserve);
         }
+        // task 2490: `DENNO_CUDA_PF_CHUNK_AUTO` は、dev MoE (GPU の expert
+        // カーネル) が回らないモデルでタイルを上げない。ホスト MoE の 1 パスは
+        // ページフォールトで遅く、VRAM も重い (lab t2490a: 14k cold が
+        // 1 パス 205.70 s / 11,461 MiB 対 3 パス 142.96 s / 9,159 MiB)。
+        // `DENNO_PF_ONEPASS=1` の明示指定は従来どおり優先する。
+        if !onepass
+            && !crate::model::exp_pf::pf_pool_big_allowed(
+                crate::model::exp_pf::chunk_auto(),
+                self.pf_pool_dev_moe_ok(nt_all),
+            )
+        {
+            return (base, cap, false, reserve);
+        }
         // task 878: free-only 計画では上限を実空きだけから決め、expert の LRU は
         // 追い出し候補に数えない (既定 off)。
         let free_only = crate::model::pf_pool::pf_pool_big_free_on();
@@ -5721,17 +5734,27 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
     /// 余白を広く取ってパス数を増やす (lab t286c の 14k は約 2.3 GB 足りなかった)。
     #[cfg(feature = "cuda")]
     pub(crate) fn pf_pool_reserve_for(&self, nt_all: usize) -> usize {
+        if self.pf_pool_dev_moe_ok(nt_all) {
+            crate::model::pf_pool::pf_pool_reserve_bytes()
+        } else {
+            crate::model::pf_pool::pf_pool_reserve_cpu_bytes()
+        }
+    }
+
+    /// 層優先の dev MoE (GPU の expert カーネル) がこの長さで回るか。
+    ///
+    /// task 420: 前提は `pf_expert_mode` (IQ or K) で、`pool_k_plan_on` のときは
+    /// K 系も dev MoE の対象になる。task 2490: 余白の決定と、`CHUNK_AUTO` の
+    /// 「大きい形を採ってよいか」の両方で同じ判定を使う (2 か所で食い違わせない)。
+    #[cfg(feature = "cuda")]
+    pub(crate) fn pf_pool_dev_moe_ok(&self, nt_all: usize) -> bool {
         let lw0 = &self.layers[0];
-        // task 420: task 318 で層優先の dev MoE の前提は `pf_expert_mode` (IQ or K)
-        // になったが、ここは `iq_expert_mode` のままだった。UD-Q4_K_XL は dev MoE を
-        // 使うのに「使えない」と判定され、余白が CPU 経路の 3,072 MiB になっていた
-        // (dev 経路は 1,024 MiB)。余白 2,048 MiB の差が、14k の 1 パスを潰していた。
         let expert_mode = if crate::model::exp_pf::pool_k_plan_on() {
             pf_expert_mode(lw0)
         } else {
             iq_expert_mode(lw0)
         };
-        let dev_ok = lm_dev_moe_ok(
+        lm_dev_moe_ok(
             nt_all,
             crate::model::exp_pf::pf_enabled(),
             expert_mode,
@@ -5739,12 +5762,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             crate::model::exp_pf::stream_min_tok(),
             pf_router_gpu_on(),
             lw0.gate_inp.k() == self.p.n_embd,
-        );
-        if dev_ok {
-            crate::model::pf_pool::pf_pool_reserve_bytes()
-        } else {
-            crate::model::pf_pool::pf_pool_reserve_cpu_bytes()
-        }
+        )
     }
 
     /// task 227: 層優先の常駐 prefill (`DENNO_PF_LM_LAYER=1`)。
