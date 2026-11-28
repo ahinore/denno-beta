@@ -699,7 +699,7 @@ function logReq(method, path, body, status, res) {
   let extra = '';
   if (res && res.epoch !== undefined) extra = ' epoch ' + res.epoch;
   else if (res && res.error) extra = ' ' + (res.error.message || res.error);
-  row.innerHTML = '<span class="q">' + when + '</span> ' + method + ' ' + path +
+  row.innerHTML = '<span class="q">' + when + '</span> ' + esc(method) + ' ' + esc(path) +
     '<span class="q">' + esc(b) + '</span> <span class="' + cls + '">' + status + esc(extra) + '</span>';
   const log = $('reqlog');
   log.insertBefore(row, log.firstChild);
