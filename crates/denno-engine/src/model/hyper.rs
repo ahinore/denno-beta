@@ -46,6 +46,7 @@ use crate::tensor::rmsnorm;
 ///
 /// 実ファイル (GGUF メタデータ) の値: `hc = 4`、`low_rank = 320`、`n_embd = 2560`
 /// (`hc_dim = hc * n_embd = 10240`)。`eps` は `hparams.f_norm_rms_eps` をそのまま受ける。
+#[derive(Debug, Clone)]
 pub struct HyperParams {
     /// 並列 residual ストリーム本数 (`hyper_connection.count`)。
     pub hc: usize,
@@ -57,8 +58,64 @@ pub struct HyperParams {
     pub eps: f32,
 }
 
+/// 形状・パラメータの検証エラー ([`HyperParams::validate`] /
+/// [`HyperStreams::validate`])。
+///
+/// mixer の各関数は不正な形状で panic する (assert) ので、重みを読む前の門として
+/// ここで `Err` を得る。メッセージは panic 側と同じ語彙にしてある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyperShapeError(pub String);
+
+impl std::fmt::Display for HyperShapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HyperShapeError {}
+
+impl HyperParams {
+    /// `hc` / `n_embd` / `low_rank` が 1 以上、`eps` が有限で非負、
+    /// `hc * n_embd` と `low_rank * hc_dim` が `usize` で溢れないことを見る。
+    ///
+    /// 実ファイルの値 (4 / 2560 / 320 / 1e-6) は `Ok`。`hc = 0` は
+    /// `1/hc = inf` を生むので拒否する (旧実装では `hc_lo_apply` が
+    /// 黙って非有限値を返した)。
+    pub fn validate(&self) -> Result<(), HyperShapeError> {
+        if self.hc == 0 {
+            return Err(HyperShapeError("hc が 0".into()));
+        }
+        if self.n_embd == 0 {
+            return Err(HyperShapeError("n_embd が 0".into()));
+        }
+        if self.low_rank == 0 {
+            return Err(HyperShapeError("low_rank が 0".into()));
+        }
+        if !self.eps.is_finite() || self.eps < 0.0 {
+            return Err(HyperShapeError(format!(
+                "eps は有限で非負である必要がある (実際 {})",
+                self.eps
+            )));
+        }
+        let hc_dim = self.hc.checked_mul(self.n_embd).ok_or_else(|| {
+            HyperShapeError(format!(
+                "hc * n_embd が usize で溢れる (hc={}, n_embd={})",
+                self.hc, self.n_embd
+            ))
+        })?;
+        if self.low_rank.checked_mul(hc_dim).is_none() {
+            return Err(HyperShapeError(format!(
+                "low_rank * hc_dim が usize で溢れる (low_rank={}, hc_dim={hc_dim})",
+                self.low_rank
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// hc 本のストリーム。レイアウトは `[stream][dim]` を 1 トークン分 (row-major)。
 /// `streams[s*n_embd + d]`。
+#[derive(Clone)]
 pub struct HyperStreams {
     pub data: Vec<f32>,
     pub hc: usize,
@@ -103,6 +160,36 @@ impl HyperStreams {
         }
         acc
     }
+
+    /// `p` と本数・次元・バッファ長が一致するかを見る。
+    ///
+    /// mixer の各関数は不一致で panic する (assert) ので、重みを読む前の門として
+    /// ここで `Err` を得る。メッセージは panic 側と同じ語彙。
+    pub fn validate(&self, p: &HyperParams) -> Result<(), HyperShapeError> {
+        if self.hc != p.hc {
+            return Err(HyperShapeError(format!(
+                "ストリーム本数が hc と一致しない (streams={}, hc={})",
+                self.hc, p.hc
+            )));
+        }
+        if self.n_embd != p.n_embd {
+            return Err(HyperShapeError(format!(
+                "ストリーム次元が n_embd と一致しない (streams={}, n_embd={})",
+                self.n_embd, p.n_embd
+            )));
+        }
+        let want = self
+            .hc
+            .checked_mul(self.n_embd)
+            .ok_or_else(|| HyperShapeError("hc * n_embd が usize で溢れる".into()))?;
+        if self.data.len() != want {
+            return Err(HyperShapeError(format!(
+                "data.len() は hc*n_embd と一致する必要がある (実際 {}, 期待 {want})",
+                self.data.len()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// `sigmoid(x) = 1/(1+exp(-x))`。
@@ -144,6 +231,8 @@ fn dot_row(w: &[f32], x: &[f32]) -> f32 {
 fn normed_streams(x: &HyperStreams, w_norm: &[f32], p: &HyperParams) -> Vec<f32> {
     let e = p.n_embd;
     let hc = p.hc;
+    assert!(hc >= 1, "hc が 0");
+    assert!(e >= 1, "n_embd が 0");
     assert_eq!(x.hc, hc, "ストリーム本数が hc と一致しない");
     assert_eq!(x.n_embd, e, "ストリーム次元が n_embd と一致しない");
     assert_eq!(x.data.len(), hc * e, "data.len() は hc*n_embd と一致する必要がある");
@@ -233,6 +322,8 @@ pub fn grouped_rms_norm(x: &HyperStreams, w_norm: &[f32], p: &HyperParams) -> Ve
 pub fn grouped_rms_norm_into(x: &[f32], w_norm: &[f32], p: &HyperParams, out: &mut [f32]) {
     let e = p.n_embd;
     let hc = p.hc;
+    assert!(hc >= 1, "hc が 0");
+    assert!(e >= 1, "n_embd が 0");
     assert_eq!(x.len(), hc * e, "x は [hc][n_embd]");
     assert_eq!(w_norm.len(), hc * e, "w_norm は [hc][n_embd]");
     assert_eq!(out.len(), hc * e, "out は [hc][n_embd]");
@@ -253,6 +344,7 @@ pub fn grouped_rms_norm_into(x: &[f32], w_norm: &[f32], p: &HyperParams, out: &m
 /// 入力は `w_down @ xn` の**生の内積** (量子化重みの GEMV の出力をそのまま渡せる)。
 /// 1/hc は matmul の後に掛ける (掛ける位置が変わると最終ビットが変わる)。
 pub fn hc_lo_apply(lo: &mut [f32], p: &HyperParams) {
+    assert!(p.hc >= 1, "hc が 0");
     assert_eq!(lo.len(), p.low_rank, "lo は [low_rank]");
     let inv_hc = 1.0f32 / p.hc as f32;
     for v in lo.iter_mut() {
@@ -315,6 +407,7 @@ pub fn hc_mixed_into(xn: &[f32], gate: &[f32], out: &mut [f32], p: &HyperParams)
     let e = p.n_embd;
     let hc = p.hc;
     assert!(hc >= 1, "hc が 0");
+    assert!(e >= 1, "n_embd が 0");
     assert_eq!(xn.len(), hc * e, "xn は [hc][n_embd]");
     assert_eq!(gate.len(), xn.len(), "gate は xn と同じ長さ ([hc][n_embd])");
     assert_eq!(out.len(), e, "out は [n_embd]");
@@ -330,6 +423,7 @@ pub fn hc_mixed_into_par(xn: &[f32], gate: &[f32], out: &mut [f32], p: &HyperPar
     let e = p.n_embd;
     let hc = p.hc;
     assert!(hc >= 1, "hc が 0");
+    assert!(e >= 1, "n_embd が 0");
     assert_eq!(xn.len(), hc * e, "xn は [hc][n_embd]");
     assert_eq!(gate.len(), xn.len(), "gate は xn と同じ長さ ([hc][n_embd])");
     assert_eq!(out.len(), e, "out は [n_embd]");
@@ -352,6 +446,7 @@ pub fn hc_mixed_into_par(xn: &[f32], gate: &[f32], out: &mut [f32], p: &HyperPar
 
 /// `hc_mix` の inject の後処理: `inject[r] *= 1/hc` (silu は掛けない)。
 pub fn hc_inject_apply(inject: &mut [f32], p: &HyperParams) {
+    assert!(p.hc >= 1, "hc が 0");
     assert_eq!(inject.len(), p.hc, "inject は [hc]");
     let inv_hc = 1.0f32 / p.hc as f32;
     for v in inject.iter_mut() {
@@ -389,6 +484,8 @@ pub fn hc_combine(
 ) -> HyperStreams {
     let e = p.n_embd;
     let hc = p.hc;
+    assert!(hc >= 1, "hc が 0");
+    assert!(e >= 1, "n_embd が 0");
     assert_eq!(residual.hc, hc, "residual.hc が hc と一致しない");
     assert_eq!(residual.n_embd, e, "residual.n_embd が n_embd と一致しない");
     assert_eq!(residual.data.len(), hc * e, "residual.data.len() は hc*n_embd と一致する必要がある");
@@ -426,6 +523,9 @@ pub fn hc_combine_inplace(
 }
 
 /// 1..=32 本ぶんの全ビット。
+///
+/// `keep` は u32 なので 33 本目以降は表せない ([`hc_combine_inplace_masked`] /
+/// [`hc_combine_batch_masked`] は `s >= 32` を常に「足さない」に倒す)。
 #[inline]
 pub(crate) fn all_streams(hc: usize) -> u32 {
     if hc >= 32 {
@@ -451,6 +551,8 @@ pub fn hc_combine_inplace_masked(
 ) {
     let e = p.n_embd;
     let hc = p.hc;
+    assert!(hc >= 1, "hc が 0");
+    assert!(e >= 1, "n_embd が 0");
     assert_eq!(residual.hc, hc, "residual.hc が hc と一致しない");
     assert_eq!(residual.n_embd, e, "residual.n_embd が n_embd と一致しない");
     assert_eq!(
@@ -462,7 +564,10 @@ pub fn hc_combine_inplace_masked(
     assert_eq!(inject.len(), hc, "inject は [hc]");
 
     for s in 0..hc {
-        if keep & (1u32 << s) == 0 {
+        // `keep` は u32 なのでストリーム 32 以降は表せない。桁溢れを避けて
+        // 「足さない」に倒す (旧実装は release で `1u32 << 32` が 1 に化け、
+        // stream 32 だけ誤って更新していた)。
+        if s >= 32 || keep & (1u32 << s) == 0 {
             continue;
         }
         let ws = 2.0f32 * sigmoid(inject[s]);
@@ -693,6 +798,7 @@ pub fn grouped_rms_norm_batch(xs: &[HyperStreams], w_norm: &[f32], p: &HyperPara
 ///
 /// 行が小さい (実形 320 要素 = 1.25 KB) のでトークン並列はしない。
 pub fn hc_lo_apply_batch(lo: &mut [f32], nt: usize, p: &HyperParams) {
+    assert!(p.hc >= 1, "hc が 0");
     assert!(p.low_rank >= 1, "low_rank が 0");
     assert_eq!(lo.len(), nt * p.low_rank, "lo は [nt][low_rank]");
     let _sub = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_ELEM);
@@ -829,7 +935,9 @@ pub fn hc_combine_batch_masked(
     let _sub = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_ELEM);
     let fill = |r: &mut HyperStreams, bo: &[f32], inj: &[f32]| {
         for s in 0..hc {
-            if keep & (1u32 << s) == 0 {
+            // `keep` は u32。ストリーム 32 以降は表せないので足さない
+            // (逐次版と同じ規則・同じ桁溢れ回避)。
+            if s >= 32 || keep & (1u32 << s) == 0 {
                 continue;
             }
             // 逐次版と同じ式・同じ順序: out = residual + block_out * (2*sigmoid(inject))
