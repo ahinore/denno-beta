@@ -309,7 +309,21 @@ pub fn dequant_row_into(ty: GgmlType, blocks: &[u8], out: &mut [f32]) {
     let n = out.len();
     let bs = ty.blck_size();
     let ts = ty.type_size();
-    debug_assert_eq!(blocks.len(), (n / bs) * ts, "dequant_row: size mismatch");
+    // P2622: ここは元々 `debug_assert_eq!` だけで、release ビルドでは切り捨て・
+    // 端数入力が検査されなかった。`chunks_exact` は端数を黙って捨てるので、
+    // 短いブロック列を渡すと「残りが 0 の行」が成功扱いで返っていた
+    // (GGUF の切り詰めが静かに通る)。行あたり 1 回の比較なので常時検査する。
+    assert!(
+        n % bs == 0,
+        "dequant_row: 要素数 {n} がブロック長 {bs} の倍数でない"
+    );
+    assert_eq!(
+        blocks.len(),
+        (n / bs) * ts,
+        "dequant_row: バイト数 {} が期待 {} (n={n} / ブロック {bs} x {ts}) と違う",
+        blocks.len(),
+        (n / bs) * ts
+    );
     match ty {
         GgmlType::F32 => {
             for (o, c) in out.iter_mut().zip(blocks.chunks_exact(4)) {
@@ -343,8 +357,9 @@ pub fn dequant_row_into(ty: GgmlType, blocks: &[u8], out: &mut [f32]) {
 pub fn dequant_block_into(ty: GgmlType, block: &[u8], out: &mut [f32]) {
     let bs = ty.blck_size();
     let ts = ty.type_size();
-    debug_assert_eq!(block.len(), ts, "dequant_block_into: ブロック長");
-    debug_assert_eq!(out.len(), bs, "dequant_block_into: 出力長");
+    // P2622: 行 API と同じ理由で常時検査する (ブロック 1 個あたり 2 比較)。
+    assert_eq!(block.len(), ts, "dequant_block_into: ブロック長");
+    assert_eq!(out.len(), bs, "dequant_block_into: 出力長");
     match ty {
         GgmlType::F32 => out[0] = f32::from_le_bytes([block[0], block[1], block[2], block[3]]),
         GgmlType::F16 => out[0] = f16_to_f32(&block[0..2]),
