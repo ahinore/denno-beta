@@ -993,10 +993,73 @@ fn flush_kv(client: &Client, tokens: usize, idx: usize) -> Result<usize> {
     }
 }
 
-pub fn run(opts: &BenchOptions) -> Result<BenchReport> {
+/// task 2704: 1 ケースで扱うトークン数の上限。現実のモデルのコンテキスト
+/// (最大でも数十万) より十分大きく、かつ較正ループの確保でホストを落とさない
+/// 範囲。I/O の前にここで弾く。
+pub const MAX_BENCH_TOKENS: usize = 1 << 24;
+
+/// task 2704: 反復回数・プロンプト長・生成トークン数を、ネットワークにも
+/// 確保にも進む前に検証する。0 は「測るものが無い」、桁あふれは
+/// `pp + depth` の加算が巻き戻って別のケースを測ってしまうため拒否する。
+fn validate_counts(opts: &BenchOptions) -> Result<()> {
     if opts.rounds == 0 {
         bail!("--rounds must be >= 1");
     }
+    if opts.pp.is_empty() {
+        bail!("--pp must contain at least one token count");
+    }
+    for &pp in &opts.pp {
+        if pp == 0 {
+            bail!("--pp must be >= 1 (got 0)");
+        }
+        if pp > MAX_BENCH_TOKENS {
+            bail!("--pp must be <= {MAX_BENCH_TOKENS} (got {pp})");
+        }
+    }
+    if opts.tg == 0 {
+        bail!("--tg must be >= 1 (got 0)");
+    }
+    if opts.tg > MAX_BENCH_TOKENS {
+        bail!("--tg must be <= {MAX_BENCH_TOKENS} (got {})", opts.tg);
+    }
+    if opts.det_tokens == 0 {
+        bail!("--det-tokens must be >= 1 (got 0)");
+    }
+    if opts.det_tokens > MAX_BENCH_TOKENS {
+        bail!(
+            "--det-tokens must be <= {MAX_BENCH_TOKENS} (got {})",
+            opts.det_tokens
+        );
+    }
+    if opts.flush_tokens > MAX_BENCH_TOKENS {
+        bail!(
+            "--flush-tokens must be <= {MAX_BENCH_TOKENS} (got {})",
+            opts.flush_tokens
+        );
+    }
+    if opts.reuse_depth > MAX_BENCH_TOKENS {
+        bail!(
+            "--reuse-depth must be <= {MAX_BENCH_TOKENS} (got {})",
+            opts.reuse_depth
+        );
+    }
+    for &depth in &opts.depths {
+        for &pp in &opts.pp {
+            let Some(total) = pp.checked_add(depth) else {
+                bail!("--pp {pp} + --depths {depth} overflows the token counter");
+            };
+            if total > MAX_BENCH_TOKENS {
+                bail!(
+                    "--pp {pp} + --depths {depth} = {total} exceeds the {MAX_BENCH_TOKENS}-token limit"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run(opts: &BenchOptions) -> Result<BenchReport> {
+    validate_counts(opts)?;
     let client = Client::new(&opts.url, opts.api, opts.timeout_secs);
 
     // 事前疎通 (ここで落ちたらサーバー不達なので即エラー)
