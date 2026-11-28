@@ -43,8 +43,6 @@ const CMPL: &str = "/v1/completions";
 
 /// greedy 時の全文 (EOS の直前まで)。
 const GREEDY: &str = "t5 t6 t7 t8 t9 t10 t11";
-/// `/v1/completions` は chat template を通さないので 1 トークンずれる。
-const GREEDY_CMPL: &str = "t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11";
 
 /// 12 候補の一様分布モデル (EOS / 未定義語は -1e30)。seed の再現性検証用。
 struct UniformModel;

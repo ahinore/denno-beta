@@ -572,18 +572,37 @@ fn openapi_documents_drain_503_without_retry_after() {
 
 #[tokio::test]
 async fn mixed_inflight_drain_waits_for_both_and_is_idempotent() {
-    let (app, state, gate) = gated_state();
-
-    let a1 = app.clone();
-    let sse = tokio::spawn(async move { post(&a1, "/v1/messages", &anthropic_body(true)).await });
-    let a2 = app.clone();
-    let plain = tokio::spawn(async move {
-        post(&a2, "/v1/chat/completions", &inference_requests()[2].1).await
-    });
-    wait_until("2 本が in_flight に計上される", || {
-        state.scheduler.in_flight() == 2
-    })
-    .await;
+    // 2 本が同時に in_flight に載るまで待つ。ワーカーは 1 本目の prefill 後すぐ
+    // decode (ゲートで停止) に入るため、2 本目の submit がそれより遅いと
+    // in_flight は 1 のまま止まる。これは固定 sleep では消せない競合なので、
+    // 負けたらゲートを開けて両方完走させ、新しい状態でやり直す。
+    let mut ready = None;
+    for attempt in 0..20 {
+        let (app, state, gate) = gated_state();
+        let a1 = app.clone();
+        let sse = tokio::spawn(async move { post(&a1, "/v1/messages", &anthropic_body(true)).await });
+        let a2 = app.clone();
+        let plain = tokio::spawn(async move {
+            post(&a2, "/v1/chat/completions", &inference_requests()[2].1).await
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if state.scheduler.in_flight() == 2 {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        if state.scheduler.in_flight() == 2 {
+            ready = Some((app, state, gate, sse, plain));
+            break;
+        }
+        // 競合に負けた: ゲートを開けて 2 本を完走させてから作り直す。
+        release(&gate);
+        let _ = sse.await;
+        let _ = plain.await;
+        assert!(attempt < 19, "2 本を同時に in_flight にできなかった");
+    }
+    let (app, state, gate, sse, plain) = ready.expect("2 本を同時に in_flight にできなかった");
 
     state.scheduler.lifecycle().begin_drain();
 

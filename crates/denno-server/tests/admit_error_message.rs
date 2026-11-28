@@ -216,20 +216,6 @@ fn body_json(text: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("ボディが JSON でない ({e}): {body}"))
 }
 
-async fn wait_in_flight(state: &AppState, want: usize, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while Instant::now() < deadline {
-        if state.scheduler.in_flight() == want {
-            return;
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-    panic!(
-        "in_flight が {want} にならない (現在 {})",
-        state.scheduler.in_flight()
-    );
-}
-
 /// GatedModel 入りの AppState とゲートを作る。`slots` は単一スロット固定。
 struct Gated {
     state: Arc<AppState>,
@@ -518,7 +504,7 @@ async fn send_error_logs_engine_cause() {
 
     struct CaptureLayer {
         sink: MsgSink,
-        installed: Arc<AtomicUsize>,
+        _installed: Arc<AtomicUsize>,
     }
 
     impl<S: Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
@@ -543,7 +529,7 @@ async fn send_error_logs_engine_cause() {
     {
         // プロセス全体に 1 回だけ。既に何かが init 済みなら諦める
         // (その場合でもテストは tracer 無しで「パニックしない」ことだけ確認する)。
-        let layer = CaptureLayer { sink: sink.clone(), installed: installed.clone() };
+        let layer = CaptureLayer { sink: sink.clone(), _installed: installed.clone() };
         let sub = tracing_subscriber::registry().with(layer);
         if tracing::subscriber::set_global_default(sub).is_ok() {
             installed.store(1, Ordering::SeqCst);

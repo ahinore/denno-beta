@@ -22,7 +22,7 @@ use axum::Router;
 use denno_engine::kv_cache::KvCache;
 use denno_engine::model::Model;
 use denno_engine::testutil::{dummy_tokenizer, DUMMY_VOCAB};
-use denno_engine::{ChatMessage, Engine, GenParams};
+use denno_engine::Engine;
 use denno_server::{AppState, EngineInfo, NonBlockingStdout, Scheduler};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
