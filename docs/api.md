@@ -377,7 +377,9 @@ base URL を差し替えるだけで繋がる facade。`/v1/messages` / `/v1/cha
 | `options.num_predict` | 生成上限。正値のみ採用し、未指定と同じく既定 1024 / 上限 4096 で clamp。負値 (-1 / -2) と 0 は「未指定」扱い |
 | `options.stop` | 文字列 or 文字列配列 |
 | `options` 自体 | 省略可。`null` も未指定扱い |
-| その他 | 未知フィールド (`options.num_ctx` / `seed` / `images` 等) は無視 |
+| その他 | 未知フィールド (`options.num_ctx` / `options.top_k` / `options.repeat_penalty` / `options.seed` / `images` 等) は無視 |
+| `keep_alive` (任意) | 受理して無視する (モデルは常駐)。`"5m"` 等の duration 文字列・整数・null・object・配列・bool を型も文法も検証しない |
+| 非有限値 | JSON の `NaN` / `Infinity` / `-Infinity` トークンは JSON 仕様外なのでパース段階で 400。`1e40` は f32 で inf になり `temperature` / `top_p` の有限性検査で 400 |
 
 thinking の既定は `/v1/messages` と同じ (brief + `enable_thinking=false`) なので、
 同じ会話なら本文・トークン数が `/v1/messages` と一致する。
@@ -413,6 +415,7 @@ thinking の既定は `/v1/messages` と同じ (brief + `enable_thinking=false`)
 | `raw` (任意) | true なら chat template を通さない (`/v1/completions` と同じ raw 経路。`system` は無視) |
 | `stream` (任意) | 未指定は true。false で単一 JSON |
 | `options.*` | `/api/chat` と同じ |
+| `keep_alive` (任意) | `/api/chat` と同じ (受理して無視。型・文法は検証しない) |
 
 `raw: false` は `system` + user(= `prompt`) の chat 経路なので、同じ入力なら
 `/api/chat` と同じ本文になる。ストリーミング行は `message` の代わりに
