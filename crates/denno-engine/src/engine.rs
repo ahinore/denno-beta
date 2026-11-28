@@ -1831,7 +1831,17 @@ fn tail_is_line_end(s: &str, label: &str) -> Option<usize> {
 ///
 /// `s` は「行頭からの suffix」として渡す。マーカー候補の開始は行頭の空白を
 /// 読み飛ばした位置 (= 送出してよい手前) になる。
+///
+/// P2487: 判定は「最終行の先頭がマーカーの **真の接頭辞** か」で行う。以前は
+/// `partial_prefix_len(body, m) > 0` (= 先頭 1 文字が一致すれば真) だったため、
+/// "apple" のような行が "assistant" の 1 文字目と一致するだけで行全体を保持し、
+/// 改行が来るまで何も送出されなかった (応答の第 1 行が "a" で始まると丸ごと遅延)。
+/// 2 文字目で分岐した行はもうマーカーになり得ないので即座に送出してよい。
 fn partial_holdback(s: &str) -> Option<usize> {
+    /// `s` が空でない `needle` の真の接頭辞か (s 全体がまだマーカーの途中)。
+    fn is_marker_prefix(s: &str, needle: &str) -> bool {
+        !s.is_empty() && s.len() < needle.len() && needle.starts_with(s)
+    }
     let body_off = s.len() - s.trim_start_matches([' ', '\t']).len();
     let body = &s[body_off..];
     if body.is_empty() {
@@ -1839,13 +1849,13 @@ fn partial_holdback(s: &str) -> Option<usize> {
     }
     if STOP_SPECIAL_MARKERS
         .iter()
-        .any(|m| partial_prefix_len(body, m) > 0)
+        .any(|m| is_marker_prefix(body, m))
     {
         return Some(body_off);
     }
     for label in STOP_LINE_LABELS {
-        // ラベル名の途中まで一致
-        if partial_prefix_len(body, label) > 0 {
+        // ラベル名の途中まで一致 (行頭がラベルの真の接頭辞)
+        if is_marker_prefix(body, label) {
             return Some(body_off);
         }
         let Some(after) = body.strip_prefix(label) else {
@@ -3248,9 +3258,17 @@ mod tests {
         assert_eq!(overall_stop_status("<|im_end", true), StopStatus::Partial(0)); // 8 バイト
         // "zzz qqq" は特殊トークン文字列でもラベル prefix でもない → 保持しない
         assert_eq!(overall_stop_status("zzz qqq", true), StopStatus::Clear);
-        // 長さ 13 バイト以上でも「マーカー prefix で始まる最終行」なら保持される
-        assert_eq!(overall_stop_status("abc xyz <|im_", true), StopStatus::Partial(0));
+        // 保持の条件は「最終行の先頭がマーカーの **真の接頭辞**」だけ (P2487)。
+        // 行頭が "abc" のようにマーカーから分岐していれば、後ろに "<|im_" が
+        // 続いても保持しない (以前は行頭 1 文字の一致で行全体を保持していた)。
+        assert_eq!(
+            overall_stop_status("abc xyz <|im_", true),
+            StopStatus::Clear
+        );
         assert_eq!(overall_stop_status("abc\n<|im_en", true), StopStatus::Partial(4));
+        // 真の接頭辞は行頭から保持する ("a" は "assistant" の途中)。
+        assert_eq!(overall_stop_status("apple", true), StopStatus::Clear);
+        assert_eq!(overall_stop_status("assis", true), StopStatus::Partial(0));
         // prefix の判定は「行 (= 最終行) の先頭がマーカー開始か」で行う
         // (本文の途中から始まるマーカーは対象外・実際の停止判定は
         //  find_stop_marker / Matched 経路が行う)
