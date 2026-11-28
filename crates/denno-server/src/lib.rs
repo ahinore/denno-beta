@@ -987,6 +987,41 @@ pub fn validate_tools(tools: &[ToolDef]) -> Result<serde_json::Value, ApiError> 
     Ok(json!(out))
 }
 
+/// Anthropic `tools[].description` のバイト上限。巨大 description はプロンプトを
+/// 押し出し、リクエストごとに KV/トークン枠を浪費するため 400 で弾く
+/// (`json_schema::MAX_SCHEMA_BYTES` と同じ 16 KiB を上限の根拠にする)。
+pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 16 * 1024;
+
+/// Anthropic `/v1/messages*` 固有の tools 検証。
+///
+/// - `tools[].name` は会話内で一意 (Anthropic 実 API と同じ。重複は 400)
+/// - `tools[].description` は [`MAX_TOOL_DESCRIPTION_BYTES`] 以下
+///
+/// `validate_tools` は OpenAI / Ollama 経路と共有のため、重複名の拒否は
+/// ここでだけ課す (OpenAI 経路は重複名を受理する既存契約を維持する)。
+fn validate_anthropic_tools(tools: &[ToolDef]) -> Result<(), ApiError> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(tools.len());
+    for t in tools {
+        if !seen.insert(t.name.as_str()) {
+            return Err(ApiError::invalid_request(format!(
+                "tools[].name: duplicate tool name {:?}",
+                redact_credential_tokens(&t.name)
+            )));
+        }
+        if let Some(d) = &t.description {
+            if d.len() > MAX_TOOL_DESCRIPTION_BYTES {
+                return Err(ApiError::invalid_request(format!(
+                    "tools[{}].description is too large ({} bytes; max {})",
+                    redact_credential_tokens(&t.name),
+                    d.len(),
+                    MAX_TOOL_DESCRIPTION_BYTES
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct InMessage {
     pub role: String,
@@ -2795,6 +2830,7 @@ fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat,
     }
     let tool_choice = parse_tool_choice(&req.tool_choice)?;
     let tools_json = validate_tools(&tools)?;
+    validate_anthropic_tools(&tools)?;
     if let ToolChoice::Named(n) = &tool_choice {
         if !tools.iter().any(|t| &t.name == n) {
             return Err(ApiError::invalid_request(format!(
@@ -3361,6 +3397,40 @@ mod tool_tests {
         assert!(validate_tools(&bad).is_err());
     }
 
+    #[test]
+    fn validate_anthropic_tools_rejects_duplicates_and_oversized_descriptions() {
+        // 単一定義は通る
+        assert!(validate_anthropic_tools(&tool_defs()).is_ok());
+        // 空配列も通る
+        assert!(validate_anthropic_tools(&[]).is_ok());
+        // 重複名 (大文字小文字違いは別名)
+        let mut dup = tool_defs();
+        dup.push(tool_defs().remove(0));
+        let e = format!("{:?}", validate_anthropic_tools(&dup).unwrap_err());
+        assert!(e.contains("duplicate"), "{e}");
+        let mut case = tool_defs();
+        case.push(ToolDef {
+            name: "Get_Weather".into(),
+            description: None,
+            input_schema: json!({}),
+        });
+        assert!(validate_anthropic_tools(&case).is_ok(), "大文字小文字違いは一意");
+        // description 上限: ちょうど上限は通り、1 byte 超過は 400
+        let at_limit = vec![ToolDef {
+            name: "f".into(),
+            description: Some("x".repeat(MAX_TOOL_DESCRIPTION_BYTES)),
+            input_schema: json!({}),
+        }];
+        assert!(validate_anthropic_tools(&at_limit).is_ok());
+        let over = vec![ToolDef {
+            name: "f".into(),
+            description: Some("x".repeat(MAX_TOOL_DESCRIPTION_BYTES + 1)),
+            input_schema: json!({}),
+        }];
+        let e = format!("{:?}", validate_anthropic_tools(&over).unwrap_err());
+        assert!(e.contains("too large"), "{e}");
+    }
+
     // ---- tool_use (assistant 履歴) → XML 変換 ----
 
     #[test]
@@ -3384,6 +3454,57 @@ mod tool_tests {
              </function>\n</tool_call>"
         );
         assert!(ids.contains("toolu_01"));
+    }
+
+    #[test]
+    fn mixed_text_and_tool_blocks_keep_source_order() {
+        let m = InMessage {
+            role: "assistant".into(),
+            content: json!([
+                {"type": "text", "text": "first"},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather",
+                 "input": {"city": "Tokyo"}},
+                {"type": "text", "text": "last"}
+            ]),
+        };
+        let mut ids = HashSet::new();
+        let text = m.to_text(&mut ids).unwrap();
+        // text → tool_use は空行区切り、tool_use → text は区切り無し
+        // (task 1324 の実装済み契約)。順序はそのまま保たれる。
+        assert_eq!(
+            text,
+            format!(
+                "first\n\n{}last",
+                tool_use_to_xml("get_weather", &json!({"city": "Tokyo"}))
+            ),
+            "block の並び順が保たれていない"
+        );
+    }
+
+    #[test]
+    fn tool_results_keep_source_order_not_id_order() {
+        let a = InMessage {
+            role: "assistant".into(),
+            content: json!([
+                {"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}},
+                {"type": "tool_use", "id": "toolu_2", "name": "g", "input": {}}
+            ]),
+        };
+        let mut ids = HashSet::new();
+        a.to_text(&mut ids).unwrap();
+        let u = InMessage {
+            role: "user".into(),
+            content: json!([
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "second"},
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "first"}
+            ]),
+        };
+        assert_eq!(
+            u.to_text(&mut ids).unwrap(),
+            "<tool_response>\nsecond\n</tool_response>\n\
+             <tool_response>\nfirst\n</tool_response>",
+            "tool_result が id 順に並べ替えられた"
+        );
     }
 
     #[test]

@@ -457,7 +457,11 @@ Anthropic 形式の `tool_use` block として返す。
 }
 ```
 
-- `tools[].input_schema` は必須 (JSON Schema・object 以外は 400)。`type` フィールドは受け流す
+- `tools[].input_schema` は必須 (JSON Schema・object 以外は 400)。`type` フィールドは受け流す。
+  `properties` / `required` / `enum` / `anyOf` などの入れ子はそのまま受理し、`$ref` の解決はしない
+- `tools[].name` はリクエスト内で一意 (重複は 400。大文字小文字は区別する)
+- `tools[].description` は 16384 bytes まで (超過は 400)。`tools: []` は tools 未指定と同じ扱い
+  (ただし `tool_choice` を伴うと 400)
 - `tool_choice`: `auto`(既定)/ `none`(モデルへ非公開・抽出もしない)/ `any` / `{"type":"tool","name":...}`。
   **`any` / `tool` (強制) は拘束デコードが有効**: sample 直前に logits マスクを適用し、モデル生成を
   公式テンプレート形式の `<tool_call>` block へ強制する (`any` = 全定義ツール、`tool` = 指定ツールのみ許容)。
