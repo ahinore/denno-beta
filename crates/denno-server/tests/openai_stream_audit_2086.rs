@@ -540,11 +540,10 @@ async fn early_disconnect_mid_stream_releases_slot() {
         read_until(&mut stream, &mut buf, "\"delta\":{\"content\":\"", 10).await,
         "content delta が届かない: {buf}"
     );
-    assert_eq!(
-        state.scheduler.in_flight(),
-        1,
-        "生成中に in_flight が 1 でない"
-    );
+    // 先頭 chunk は scheduler が pull する前に HTTP 層が書くことがある
+    // (その瞬間は pending=1 / in_flight=0)。即時 assert は競合するため、
+    // 期限付きポーリングで in_flight=1 を待ってから切断する。
+    wait_in_flight(&state, 1, 5).await;
     drop(stream); // クライアント切断
 
     wait_in_flight(&state, 0, 5).await;
@@ -567,7 +566,9 @@ async fn early_disconnect_after_first_chunk_releases_slot() {
         read_until(&mut stream, &mut buf, "\"role\":\"assistant\"", 10).await,
         "先頭 chunk が届かない: {buf}"
     );
-    assert_eq!(state.scheduler.in_flight(), 1);
+    // 先頭 chunk (role) も scheduler の pull 前に書かれ得る。即時 assert は
+    // 競合するため、期限付きポーリングで in_flight=1 を待ってから切断する。
+    wait_in_flight(&state, 1, 5).await;
     drop(stream);
 
     wait_in_flight(&state, 0, 5).await;

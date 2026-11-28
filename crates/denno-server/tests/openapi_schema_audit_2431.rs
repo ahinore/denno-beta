@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -610,42 +610,57 @@ struct QueueFixture {
 
 fn queue_full_fixture() -> QueueFixture {
     let limits = Limits {
-        request: Duration::from_secs(5),
+        // シナリオ列は 5 秒を超えることがある (負荷で伸びる)。フィクスチャの
+        // 実行が期限切れで終わるとキューが空になり、429 期待が 200 に化ける。
+        // キューが埋まったままになるよう期限を十分長く取る (テスト終了時に
+        // 受信側の drop で打ち切られる)。
+        request: Duration::from_secs(120),
         ..Limits::default()
     };
     let state = state_with(Box::new(SlowModel), None, limits);
     let app = denno_server::router(state.clone());
 
-    let g1 = state
-        .scheduler
-        .submit_completion("t0".to_string(), GenParams::default())
-        .expect("1 本目は受付できる");
-    for _ in 0..2000 {
-        if state.scheduler.in_flight() == 1 {
-            break;
+    // 進行中スロットを **全部** 埋め、さらに 1 本を待ち行列へ積む。
+    // 「進行中 1 + 待ち 1」だけでは、ワーカーが 2 本目を pull して
+    // pending が 0 になりキューに空きができる (観測時だけ満杯に見える競合)。
+    // ワーカーは空きスロットがある限り pull するので、全スロットを塞げば
+    // 待ち行列は埋まったままになる。
+    let active = Scheduler::max_active_sessions();
+    let mut guards = Vec::new();
+    for i in 0..active {
+        guards.push(
+            state
+                .scheduler
+                .submit_completion("t0".to_string(), GenParams::default())
+                .expect("進行中スロットを埋める要求は受付できる"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.scheduler.in_flight() < i + 1 {
+            assert!(Instant::now() < deadline, "in_flight が {} にならない", i + 1);
+            std::thread::sleep(Duration::from_millis(2));
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
-    let g2 = state
-        .scheduler
-        .submit_completion("t0".to_string(), GenParams::default())
-        .expect("2 本目はキューに入る");
-    for _ in 0..2000 {
-        if state.scheduler.pending() == 1 {
-            break;
-        }
+    guards.push(
+        state
+            .scheduler
+            .submit_completion("t0".to_string(), GenParams::default())
+            .expect("待ち行列に積む要求は受付できる"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.scheduler.pending() < 1 {
+        assert!(Instant::now() < deadline, "pending が 1 にならない");
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(
         state.scheduler.in_flight(),
-        1,
-        "worker が 1 本目を実行していない"
+        active,
+        "進行中スロットが埋まっていない"
     );
     assert_eq!(state.scheduler.pending(), 1, "キューが埋まっていない");
     QueueFixture {
         app,
         _state: state,
-        _guards: vec![g1, g2],
+        _guards: guards,
     }
 }
 

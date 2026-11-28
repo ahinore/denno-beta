@@ -178,7 +178,7 @@ async fn disconnect_during_nonstream_generation_aborts_run() {
 
     // 非ストリームで長めの生成を開始させ、進行中に切断する
     // (200 token × 80ms ≒ 16 秒。打ち切られなければ 5 秒では完了しない)
-    let mut stream = post_raw(addr, &request_json(200, false)).await;
+    let stream = post_raw(addr, &request_json(200, false)).await;
     sleep(Duration::from_millis(300)).await; // admit + prefill/decode 進行を待つ
     assert_eq!(state.scheduler.in_flight(), 1);
     drop(stream); // クライアント切断 → hyper が handler future をキャンセル

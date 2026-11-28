@@ -380,7 +380,7 @@ async fn malformed_json_schema_is_400() {
     let mut body = chat_body(false);
     body["response_format"] =
         json!({"type": "json_schema", "json_schema": {"name": "", "schema": {"type": "string"}}});
-    let (status, v) = post(&app, "/v1/chat/completions", body).await;
+    let (status, _v) = post(&app, "/v1/chat/completions", body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // schema がオブジェクトでない

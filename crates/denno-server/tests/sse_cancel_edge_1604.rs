@@ -262,7 +262,10 @@ async fn openai_client_drop_mid_stream_aborts_and_recovers() {
         read_until(&mut s, &mut buf, "chat.completion.chunk", 10).await,
         "OpenAI chunk が届かない: {buf}"
     );
-    assert_eq!(state.scheduler.in_flight(), 1);
+    // 最初の chunk は scheduler が pull する前に HTTP 層が書くことがある
+    // (その瞬間は pending=1 / in_flight=0)。即時 assert は競合するため、
+    // 期限付きポーリングで in_flight=1 を待ってから切断する。
+    wait_in_flight(&state, 1, 10).await;
     drop(s); // クライアント切断
 
     wait_in_flight(&state, 0, 10).await;
@@ -288,7 +291,7 @@ async fn anthropic_client_drop_mid_stream_aborts_and_recovers() {
         read_until(&mut s, &mut buf, "content_block_delta", 10).await,
         "Anthropic delta が届かない: {buf}"
     );
-    assert_eq!(state.scheduler.in_flight(), 1);
+    wait_in_flight(&state, 1, 10).await;
     drop(s);
 
     wait_in_flight(&state, 0, 10).await;
@@ -320,7 +323,7 @@ async fn openai_partial_chunk_drop_aborts_and_recovers() {
         !after_data.contains("}\n\n") && !after_data.contains("}\r\n\r\n"),
         "chunk が閉じるまで読んでしまった (部分 chunk になっていない): {buf}"
     );
-    assert_eq!(state.scheduler.in_flight(), 1);
+    wait_in_flight(&state, 1, 10).await;
     drop(s);
 
     wait_in_flight(&state, 0, 10).await;
@@ -347,7 +350,7 @@ async fn anthropic_partial_event_drop_aborts_and_recovers() {
         !after_event.contains("\n\n") && !after_event.contains("\r\n\r\n"),
         "イベントが閉じるまで読んでしまった (部分フレームになっていない): {buf}"
     );
-    assert_eq!(state.scheduler.in_flight(), 1);
+    wait_in_flight(&state, 1, 10).await;
     drop(s);
 
     wait_in_flight(&state, 0, 10).await;
