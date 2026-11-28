@@ -24,6 +24,14 @@
 //!   有限 logits の値・演算順は不変
 //! - +inf は支配トークン (softmax 確率 1) として同値先頭を返す
 //! - RNG・seed の決定論は不変 (テスト: tests/sampler_determinism_942.rs)
+//!
+//! P2642 (2026-11-28): 同点タイブレークの監査。
+//! - top-k / top-p 部分集合の **選択** 比較器を「値降順 → 添字昇順」の全順序に
+//!   した。値だけで比較すると、同値が候補数 m を超える入力で quickselect が
+//!   同値のうちどの m 個を残すかを実装依存に決め、「同点は添字昇順」
+//!   (= 旧フル安定ソートとのビット一致) が壊れていた
+//!   (テスト: tests/sampler_penalties_audit_2642.rs)。
+//! - penalty の負 logits / 空文脈 / 巨大文脈 / ±inf 飽和での挙動を監査し固定。
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -432,11 +440,15 @@ impl Sampler {
             self.scratch
                 .extend(logits.iter().enumerate().map(|(i, &x)| (x / t, i)));
             // 上位 m を O(n) で選択 (降順基準)
+            // P2642: 選択の比較器も添字で全順序にする。値だけで比較すると
+            // 同値が m 個を超えるとき、quickselect が **同値の中からどの m 個を
+            // 残すか** を実装依存に決めてしまい、「同点は添字昇順」の契約
+            // (= 旧フル安定ソートとのビット一致) が壊れる。
             let s = &mut self.scratch;
-            s.select_nth_unstable_by(m - 1, |a, b| cmp_desc(a, b));
+            s.select_nth_unstable_by(m - 1, cmp_desc_idx);
             // 旧実装の安定ソート(値降順、同点は元順=インデックス昇順)を再現
             let head = &mut s[..m];
-            head.sort_by(|a, b| cmp_desc(a, b).then(a.1.cmp(&b.1)));
+            head.sort_by(cmp_desc_idx);
             // task 2452: `x / t` が +inf に飽和したトークンがあれば、softmax の
             // 極限は生 logits の argmax。降順ソートの先頭が +inf かで O(1) 判定。
             if s[0].0 == f32::INFINITY {
@@ -466,9 +478,12 @@ impl Sampler {
                 self.scratch
                     .extend(logits.iter().enumerate().map(|(i, &x)| (x / t, i)));
                 let s = &mut self.scratch;
-                s.select_nth_unstable_by(m - 1, |a, b| cmp_desc(a, b));
+                // P2642: top_k と同じく、選択の比較器も添字で全順序にする
+                // (同値が部分集合の境界 2048 を跨ぐと、どの同値要素が残るかが
+                //  quickselect 任せになり、旧フルソートの「添字昇順」と食い違う)。
+                s.select_nth_unstable_by(m - 1, cmp_desc_idx);
                 let head = &mut s[..m];
-                head.sort_by(|a, b| cmp_desc(a, b).then(a.1.cmp(&b.1)));
+                head.sort_by(cmp_desc_idx);
                 // 部分集合上で softmax + top-p
                 let sub = &s[..m];
                 let mut probs: Vec<f32> = sub.iter().map(|(x, _)| (x - max).exp()).collect();
@@ -605,6 +620,18 @@ fn cmp_desc(a: &(f32, usize), b: &(f32, usize)) -> std::cmp::Ordering {
     let ka = if a.0.is_nan() { f32::NEG_INFINITY } else { a.0 };
     let kb = if b.0.is_nan() { f32::NEG_INFINITY } else { b.0 };
     kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// 値降順 → 添字昇順の**全順序** (P2642)。top-k / top-p の選択と整列に使う。
+///
+/// `cmp_desc` は同値を Equal のまま返すため、同値が m 個を超える入力で
+/// `select_nth_unstable_by` に渡すと「上位 m 個のうちどれを残すか」が
+/// quickselect の内部実装任せになる (実測: 全同値 64 語彙・k=4 で
+/// 添字 {2,3,4,36} が残り、旧フル安定ソートの {0,1,2,3} と食い違った)。
+/// 添字まで含めた全順序にすると残る集合が一意になり、旧実装の
+/// 「同点は添字昇順」と一致する。値が異なる要素間の順序は `cmp_desc` と同一。
+fn cmp_desc_idx(a: &(f32, usize), b: &(f32, usize)) -> std::cmp::Ordering {
+    cmp_desc(a, b).then(a.1.cmp(&b.1))
 }
 
 /// softmax の 1 項。NaN の logit は **-inf と同じ** (確率 0) として扱う。
