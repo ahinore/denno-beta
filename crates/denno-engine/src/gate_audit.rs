@@ -408,6 +408,15 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_KV_BF16",
         parse: crate::cuda::parse_kv_bf16,
     },
+    // task 2470: decode full attention の KV を Q8_0 で持つ原型 (f32 の 26.6 %)。
+    OffGate {
+        env: "DENNO_CUDA_KV_Q8",
+        parse: crate::cuda::kv_q8::parse_gate,
+    },
+    OffGate {
+        env: "DENNO_CUDA_KV_Q8_KEEP_F32",
+        parse: crate::cuda::kv_q8::parse_gate,
+    },
     OffGate {
         env: "DENNO_CUDA_FUSED_QKV_POST",
         parse: crate::cuda::fused_qkv_post_from_value,
@@ -463,6 +472,8 @@ pub const VALUE_ENVS: &[&str] = &[
     "DENNO_CUDA_MAX_M",
     "DENNO_CUDA_L2_PERSIST_MB",
     "DENNO_CUDA_MMA_I8_PTX",
+    "DENNO_CUDA_KV_Q8_MB",
+    "DENNO_CUDA_KV_Q8_PTX",
     "DENNO_MTP_PATH",
     "DENNO_MTP_KV_MAX_POS",
     "DENNO_MTP_KV_MB",
