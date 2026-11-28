@@ -349,6 +349,17 @@ pub fn encode(
         }
         payload_len += 4;
         if layer_has_kv(cache, layer, kv_elems) {
+            // P2627: `advance` を単独で呼ぶ等で KV 行が未確保のキャッシュを
+            // 渡されても、2 パス目の `&k[..kv_elems]` で slice 境界 panic せず
+            // 形状不一致として返す (`KvCache::snapshot` の容量 assert と同じ穴)。
+            let (k, v) = cache.kv_bufs_ref(layer);
+            if k.len() < kv_elems || v.len() < kv_elems {
+                return Err(SnapshotError::ShapeMismatch(format!(
+                    "layer {layer} の KV バッファ長 {} / {} < {kv_elems} (行が未確保)",
+                    k.len(),
+                    v.len()
+                )));
+            }
             payload_len += 8 * kv_elems;
         }
         if let Some((cl, sl)) = cache.gdn_slot_len(layer) {
@@ -786,6 +797,16 @@ pub fn load(
                 }
             }
             (None, None) => {
+                // P2627: n_tokens 0 のスナップショットは GDN 状態だけを持てる
+                // (`encode` は n_tokens 0 を拒否し、0-token で通るのは GDN のみ)。
+                // tag 0 の層を KV 層へ復元しようとすると、`restore` の
+                // 「空スナップショット層は GDN 層のみ」assert で panic する。
+                // ここで形状不一致として弾く (復元先は無変更)。
+                if d.n_tokens == 0 {
+                    return Err(SnapshotError::ShapeMismatch(format!(
+                        "layer {layer} が n_tokens 0 のスナップショットで KV 層に復元される"
+                    )));
+                }
                 if d.k[layer].len() != d.n_tokens * d.kv_dim {
                     return Err(SnapshotError::ShapeMismatch(format!(
                         "layer {layer} の KV 長 {} != {}",
