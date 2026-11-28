@@ -25,7 +25,7 @@
 //! - +inf は支配トークン (softmax 確率 1) として同値先頭を返す
 //! - RNG・seed の決定論は不変 (テスト: tests/sampler_determinism_942.rs)
 
-use rand::{rngs::StdRng, SeedableRng, Rng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 
 /// top_p 単独モードで部分集合計算に使う上位要素数。
 /// cutoff がこのサイズに達したらフルソートにフォールバックする。
@@ -49,7 +49,11 @@ const TOP_P_SUBSET: usize = 2048;
 /// `context` は適用対象のトークン列 (prompt_ids + generated)。語彙外の id は
 /// 無視する。同一 id の重複は 1 回だけ適用する (HF の set セマンティクス)。
 pub fn apply_repetition_penalty(logits: &mut [f32], context: &[u32], penalty: f32) {
-    if penalty == 1.0 {
+    // task 2452: 非正 / 非有限の係数は no-op。penalty = 0.0 は正の logit を +inf に、
+    // NaN は logits 全体を NaN に汚染し、サンプラが「末尾の添字」を返す原因になる。
+    // (server は有限値を検証するが、engine API 直呼びの防御。penalty < 1.0 の
+    //  「既出トークンの強調」は従来どおり有効。)
+    if penalty == 1.0 || !(penalty > 0.0) || !penalty.is_finite() {
         return;
     }
     let mut seen = vec![false; logits.len()];
@@ -106,17 +110,32 @@ pub fn apply_freq_presence_penalty(logits: &mut [f32], counts: &[u32], p: &FreqP
     if p.is_noop() {
         return;
     }
+    // task 2452: 非有限係数 (NaN/inf) は logits を NaN/inf に汚染するので 0 として
+    // 落とす。server は 400 で拒否するが、engine API 直呼びの防御。
+    let f = if p.frequency.is_finite() {
+        p.frequency
+    } else {
+        0.0
+    };
+    let pr = if p.presence.is_finite() {
+        p.presence
+    } else {
+        0.0
+    };
+    if f == 0.0 && pr == 0.0 {
+        return;
+    }
     let n = logits.len().min(counts.len());
     for (l, &c) in logits.iter_mut().zip(counts.iter()).take(n) {
         if c == 0 {
             continue;
         }
         let mut sub = 0.0f32;
-        if p.frequency != 0.0 {
-            sub += p.frequency * c as f32;
+        if f != 0.0 {
+            sub += f * c as f32;
         }
-        if p.presence != 0.0 {
-            sub += p.presence;
+        if pr != 0.0 {
+            sub += pr;
         }
         *l -= sub;
     }
@@ -293,14 +312,29 @@ pub fn argmax_fast_enabled() -> bool {
 }
 
 /// テスト用: 8 本経路に入った回数 (「緑 = 発動」ではないので数える)。
+///
+/// task 2452: プロセス共有の Atomic だと、同じテストバイナリで並列に走る他の
+/// テストの greedy がカウントを汚し、「ゲート off で 0 回」の検証が
+/// `--test-threads` 既定 (並列) のときだけ落ちる。スレッドローカルにする。
 #[cfg(test)]
-pub(crate) static ARGMAX_FAST_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static ARGMAX_FAST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn argmax_fast_calls() -> usize {
+    ARGMAX_FAST_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn argmax_fast_calls_reset() {
+    ARGMAX_FAST_CALLS.with(|c| c.set(0));
+}
 
 #[inline]
 fn bump_argmax_fast_calls() {
     #[cfg(test)]
-    ARGMAX_FAST_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ARGMAX_FAST_CALLS.with(|c| c.set(c.get() + 1));
 }
 
 /// 最初の最大値の添字 (greedy の argmax)。
@@ -340,7 +374,12 @@ pub fn argmax_first(v: &[f32]) -> usize {
 }
 
 impl Sampler {
-    pub fn new(temperature: Option<f32>, top_k: Option<usize>, top_p: Option<f32>, seed: Option<u64>) -> Self {
+    pub fn new(
+        temperature: Option<f32>,
+        top_k: Option<usize>,
+        top_p: Option<f32>,
+        seed: Option<u64>,
+    ) -> Self {
         Self {
             temperature: temperature.unwrap_or(1.0),
             top_k,
@@ -355,8 +394,15 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> usize {
-        // greedy (P8 でも不変)
-        if self.temperature <= 0.0 {
+        // task 2452: 語彙長 0 は `Sampler` の契約外だが、plain 経路の `n - 1` は
+        // usize::MAX になり、top_k / top_p 経路は添字でパニックする。
+        // greedy と同じ 0 を返して範囲外の添字を出さない。
+        if logits.is_empty() {
+            return 0;
+        }
+        // greedy (P8 でも不変)。task 2452: NaN temperature も greedy に倒す
+        // (`<= 0.0` は NaN で偽になり、全確率が NaN 化して末尾添字が返っていた)。
+        if !(self.temperature > 0.0) {
             // task 368: `DENNO_ARGMAX_FAST` (既定 on)。8 本の部分最大に分ける。
             // 語彙 248320 で素直な比較鎖は実測 0.11 ms/token (`[q4prof] sample`)。
             // **返す添字は従来と同一** (同じ最大値の最初の添字)。
@@ -383,13 +429,19 @@ impl Sampler {
             let m = k.max(1).min(n);
             // 温度適用した (値, インデックス) を構築
             self.scratch.clear();
-            self.scratch.extend(logits.iter().enumerate().map(|(i, &x)| (x / t, i)));
+            self.scratch
+                .extend(logits.iter().enumerate().map(|(i, &x)| (x / t, i)));
             // 上位 m を O(n) で選択 (降順基準)
             let s = &mut self.scratch;
             s.select_nth_unstable_by(m - 1, |a, b| cmp_desc(a, b));
             // 旧実装の安定ソート(値降順、同点は元順=インデックス昇順)を再現
             let head = &mut s[..m];
             head.sort_by(|a, b| cmp_desc(a, b).then(a.1.cmp(&b.1)));
+            // task 2452: `x / t` が +inf に飽和したトークンがあれば、softmax の
+            // 極限は生 logits の argmax。降順ソートの先頭が +inf かで O(1) 判定。
+            if s[0].0 == f32::INFINITY {
+                return saturated_argmax(logits, t);
+            }
             return sample_sorted(&mut self.rng, self.top_p, &s[..m]);
         }
 
@@ -398,20 +450,21 @@ impl Sampler {
             if n > TOP_P_SUBSET {
                 let m = TOP_P_SUBSET;
                 let mut max = f32::NEG_INFINITY;
-                let mut max_i = 0usize;
-                for (i, &x) in logits.iter().enumerate() {
+                for &x in logits.iter() {
                     let v = x / t;
                     if v > max {
                         max = v;
-                        max_i = i;
                     }
                 }
                 // task 942: +inf は支配的 (softmax 確率 1)。NaN 化を避けて即決。
+                // task 2452: 飽和 (x/t の桁あふれ) で複数が +inf になる場合は
+                // scaled 値では区別できないので生 logits の argmax を返す。
                 if max == f32::INFINITY {
-                    return max_i;
+                    return saturated_argmax(logits, t);
                 }
                 self.scratch.clear();
-                self.scratch.extend(logits.iter().enumerate().map(|(i, &x)| (x / t, i)));
+                self.scratch
+                    .extend(logits.iter().enumerate().map(|(i, &x)| (x / t, i)));
                 let s = &mut self.scratch;
                 s.select_nth_unstable_by(m - 1, |a, b| cmp_desc(a, b));
                 let head = &mut s[..m];
@@ -457,18 +510,18 @@ impl Sampler {
         // 分布は旧実装と数学的に同一 (softmax 全体からのカテゴリカル)。
         // RNG→トークンの対応が旧実装と変わる (仕様、モジュール先頭のコメント参照)。
         let mut max = f32::NEG_INFINITY;
-        let mut max_i = 0usize;
-        for (i, &x) in logits.iter().enumerate() {
+        for &x in logits.iter() {
             let v = x / t;
             if v > max {
                 max = v;
-                max_i = i;
             }
         }
         // task 942: +inf は支配的 (softmax 確率 1)。`inf - inf = NaN` で全確率が
         // 潰れて末尾添字が返るのを避ける。有限 logits では分岐しない。
+        // task 2452: 飽和で複数が +inf になる場合は生 logits の argmax を返す
+        // (temperature -> 0 の極限 = greedy と一致させる)。
         if max == f32::INFINITY {
-            return max_i;
+            return saturated_argmax(logits, t);
         }
         self.exps.clear();
         self.exps.resize(n, 0.0);
@@ -512,8 +565,31 @@ impl Sampler {
             .collect();
         // task 942: NaN を含んでも全順序 (パニックしない)。非 NaN では旧順序と同一。
         v.sort_by(cmp_desc);
+        // task 2452: `x / t` が +inf に飽和したトークンがあれば softmax の極限は
+        // 生 logits の argmax (scaled 値では飽和同士を区別できない)。
+        if v[0].0 == f32::INFINITY {
+            return saturated_argmax(logits, self.temperature);
+        }
         sample_sorted(&mut self.rng, self.top_p, &v)
     }
+}
+
+/// task 2452: `x / t` が +inf に飽和した (= 温度極限で確率 1 を持つ) トークンの
+/// うち、生 logits が最大のものの添字。同値は添字昇順。
+///
+/// 飽和した値同士は scaled 値では区別できない (どれも +inf) ため、そのまま
+/// 先頭を返すと temperature -> 0 の極限 (= greedy) と食い違う。飽和が起きた
+/// ときだけ呼ぶので、通常経路のコストは増えない。
+fn saturated_argmax(logits: &[f32], t: f32) -> usize {
+    let mut best = 0usize;
+    let mut best_raw = f32::NEG_INFINITY;
+    for (i, &x) in logits.iter().enumerate() {
+        if x / t == f32::INFINITY && x > best_raw {
+            best_raw = x;
+            best = i;
+        }
+    }
+    best
 }
 
 /// 値の降順比較 (同値は Equal)。
@@ -591,7 +667,12 @@ fn sample_sorted(rng: &mut StdRng, top_p: Option<f32>, sorted: &[(f32, usize)]) 
 mod tests {
     use super::*;
 
-    fn sampler(temp: Option<f32>, top_k: Option<usize>, top_p: Option<f32>, seed: Option<u64>) -> Sampler {
+    fn sampler(
+        temp: Option<f32>,
+        top_k: Option<usize>,
+        top_p: Option<f32>,
+        seed: Option<u64>,
+    ) -> Sampler {
         Sampler::new(temp, top_k, top_p, seed)
     }
 
@@ -698,7 +779,9 @@ mod tests {
         // P8: select_nth 高速パスが旧フルソート参照実装とビット一致すること
         let mut lcg: u64 = 0x1234_5678_9abc_def0;
         let mut next_f32 = || {
-            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((lcg >> 33) as f32 / (u32::MAX >> 1) as f32 - 1.0) * 8.0
         };
         let n = 300;
@@ -744,7 +827,9 @@ mod tests {
         // 経路 (sample_from_sorted) を通り、選択はビット一致する
         let mut lcg: u64 = 0xdead_beef_cafe_1111;
         let mut next_f32 = || {
-            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((lcg >> 33) as f32 / (u32::MAX >> 1) as f32 - 1.0) * 6.0
         };
         let logits: Vec<f32> = (0..50).map(|_| next_f32()).collect();
@@ -915,23 +1000,46 @@ mod tests {
         let dis_rep = |p: Option<f32>| p.map_or(true, |v| v == 1.0);
         // 全 2^4 通りの「無効値」組み合わせで no-op と判定されること
         for bits in 0u32..16 {
-            let pick = |b: u32, on: Option<f32>, off: Option<f32>| if bits & b != 0 { on } else { off };
+            let pick =
+                |b: u32, on: Option<f32>, off: Option<f32>| if bits & b != 0 { on } else { off };
             let a = AntiRepetition {
                 repetition_penalty: pick(1, Some(1.0), None),
                 frequency_penalty: pick(2, Some(0.0), None),
                 presence_penalty: pick(4, Some(-0.0), None),
                 no_repeat_ngram_size: if bits & 8 != 0 { Some(1) } else { None },
             };
-            assert!(a.is_noop(), "無効値の組み合わせが no-op でない: bits={bits} {a:?}");
-            assert!(dis(a.frequency_penalty) && dis(a.presence_penalty) && dis_rep(a.repetition_penalty));
+            assert!(
+                a.is_noop(),
+                "無効値の組み合わせが no-op でない: bits={bits} {a:?}"
+            );
+            assert!(
+                dis(a.frequency_penalty)
+                    && dis(a.presence_penalty)
+                    && dis_rep(a.repetition_penalty)
+            );
         }
         // どれか 1 つでも有効値なら no-op ではない
         for a in [
-            AntiRepetition { repetition_penalty: Some(1.1), ..Default::default() },
-            AntiRepetition { frequency_penalty: Some(0.01), ..Default::default() },
-            AntiRepetition { frequency_penalty: Some(-0.01), ..Default::default() },
-            AntiRepetition { presence_penalty: Some(0.01), ..Default::default() },
-            AntiRepetition { no_repeat_ngram_size: Some(2), ..Default::default() },
+            AntiRepetition {
+                repetition_penalty: Some(1.1),
+                ..Default::default()
+            },
+            AntiRepetition {
+                frequency_penalty: Some(0.01),
+                ..Default::default()
+            },
+            AntiRepetition {
+                frequency_penalty: Some(-0.01),
+                ..Default::default()
+            },
+            AntiRepetition {
+                presence_penalty: Some(0.01),
+                ..Default::default()
+            },
+            AntiRepetition {
+                no_repeat_ngram_size: Some(2),
+                ..Default::default()
+            },
         ] {
             assert!(!a.is_noop(), "有効値なのに no-op 扱い: {a:?}");
         }
@@ -949,7 +1057,11 @@ mod tests {
         assert!(a.is_noop(), "既定は no-op と認識されること");
         let mut x = base.clone();
         a.apply(&mut x, &ctx);
-        assert_eq!(bits_of(&x), bits_of(&base), "既定で logits のビットが変わった");
+        assert_eq!(
+            bits_of(&x),
+            bits_of(&base),
+            "既定で logits のビットが変わった"
+        );
     }
 
     /// 明示的な 0.0 / 1.0 / n<=1 も「無効」= ビット完全 no-op (既定と同じ)。
@@ -958,14 +1070,33 @@ mod tests {
         let base = tricky_logits(64);
         let ctx: Vec<u32> = (0..64u32).chain(0..64).collect(); // 重複あり
         for a in [
-            AntiRepetition { repetition_penalty: Some(1.0), frequency_penalty: Some(0.0), presence_penalty: Some(-0.0), no_repeat_ngram_size: None },
-            AntiRepetition { repetition_penalty: None, frequency_penalty: Some(0.0), presence_penalty: Some(0.0), no_repeat_ngram_size: Some(1) },
-            AntiRepetition { repetition_penalty: Some(1.0), frequency_penalty: None, presence_penalty: None, no_repeat_ngram_size: Some(0) },
+            AntiRepetition {
+                repetition_penalty: Some(1.0),
+                frequency_penalty: Some(0.0),
+                presence_penalty: Some(-0.0),
+                no_repeat_ngram_size: None,
+            },
+            AntiRepetition {
+                repetition_penalty: None,
+                frequency_penalty: Some(0.0),
+                presence_penalty: Some(0.0),
+                no_repeat_ngram_size: Some(1),
+            },
+            AntiRepetition {
+                repetition_penalty: Some(1.0),
+                frequency_penalty: None,
+                presence_penalty: None,
+                no_repeat_ngram_size: Some(0),
+            },
         ] {
             assert!(a.is_noop(), "無効値の組が no-op と認識されない: {a:?}");
             let mut x = base.clone();
             a.apply(&mut x, &ctx);
-            assert_eq!(bits_of(&x), bits_of(&base), "無効値でビットが変わった: {a:?}");
+            assert_eq!(
+                bits_of(&x),
+                bits_of(&base),
+                "無効値でビットが変わった: {a:?}"
+            );
         }
     }
 
@@ -973,13 +1104,15 @@ mod tests {
     /// (greedy / temperature / top-k / top-p の全経路)。
     #[test]
     fn anti_repetition_default_keeps_sampling_sequence() {
-        let logits: Vec<f32> = (0..300).map(|i| ((i * 37) % 101) as f32 * 0.03 - 1.0).collect();
+        let logits: Vec<f32> = (0..300)
+            .map(|i| ((i * 37) % 101) as f32 * 0.03 - 1.0)
+            .collect();
         for (t, k, p) in [
-            (Some(0.0), None, None),           // greedy
-            (Some(1.0), None, None),           // plain
-            (Some(0.7), Some(20), None),       // top-k
-            (Some(0.9), None, Some(0.95)),     // top-p
-            (Some(0.8), Some(50), Some(0.9)),  // top-k + top-p
+            (Some(0.0), None, None),          // greedy
+            (Some(1.0), None, None),          // plain
+            (Some(0.7), Some(20), None),      // top-k
+            (Some(0.9), None, Some(0.95)),    // top-p
+            (Some(0.8), Some(50), Some(0.9)), // top-k + top-p
         ] {
             let mut a = sampler(t, k, p, Some(42));
             let mut b = sampler(t, k, p, Some(42));
@@ -992,7 +1125,10 @@ mod tests {
                     b.sample(&l)
                 })
                 .collect();
-            assert_eq!(seq_a, seq_b, "既定 no-op で系列が変わった: t={t:?} k={k:?} p={p:?}");
+            assert_eq!(
+                seq_a, seq_b,
+                "既定 no-op で系列が変わった: t={t:?} k={k:?} p={p:?}"
+            );
         }
     }
 
@@ -1007,9 +1143,16 @@ mod tests {
         apply_freq_presence_penalty(
             &mut logits,
             &counts,
-            &FreqPresencePenalty { frequency: 0.5, presence: 0.0 },
+            &FreqPresencePenalty {
+                frequency: 0.5,
+                presence: 0.0,
+            },
         );
-        assert_eq!(logits, vec![1.0 - 1.5, 2.0, 3.0 - 0.5, 4.0], "3回×0.5 / 1回×0.5");
+        assert_eq!(
+            logits,
+            vec![1.0 - 1.5, 2.0, 3.0 - 0.5, 4.0],
+            "3回×0.5 / 1回×0.5"
+        );
     }
 
     /// presence: 出現有無につき 1 回だけ減算 (回数に依存しない)。
@@ -1021,7 +1164,10 @@ mod tests {
         apply_freq_presence_penalty(
             &mut logits,
             &counts,
-            &FreqPresencePenalty { frequency: 0.0, presence: 0.25 },
+            &FreqPresencePenalty {
+                frequency: 0.0,
+                presence: 0.25,
+            },
         );
         assert_eq!(logits, vec![0.75, 2.0, 3.0], "5 回でも減算は 1 回だけ");
     }
@@ -1035,14 +1181,24 @@ mod tests {
         apply_freq_presence_penalty(
             &mut logits,
             &counts,
-            &FreqPresencePenalty { frequency: 0.1, presence: 0.3 },
+            &FreqPresencePenalty {
+                frequency: 0.1,
+                presence: 0.3,
+            },
         );
         // -(0.1*3 + 0.3) = -0.6。0.1*3.0 = 0.30000001192... の f32 加算後の減算値。
         let expect = 0.0f32 - (0.1f32 * 3.0f32 + 0.3f32);
         assert_eq!(logits[1].to_bits(), expect.to_bits(), "0.0-(0.1*3+0.3)");
         assert_eq!(logits[0], 0.0, "未出トークンは不変");
         let mut l2 = vec![0.0f32];
-        apply_freq_presence_penalty(&mut l2, &counts[1..2], &FreqPresencePenalty { frequency: 0.0, presence: -0.5 });
+        apply_freq_presence_penalty(
+            &mut l2,
+            &counts[1..2],
+            &FreqPresencePenalty {
+                frequency: 0.0,
+                presence: -0.5,
+            },
+        );
         assert_eq!(l2[0], 0.5, "負の presence は加算");
     }
 
@@ -1052,7 +1208,14 @@ mod tests {
         let mut logits = vec![5.0f32, 6.0];
         let counts = context_counts(&[7u32, u32::MAX], 2);
         assert_eq!(counts, vec![0, 0]);
-        apply_freq_presence_penalty(&mut logits, &counts, &FreqPresencePenalty { frequency: 1.0, presence: 1.0 });
+        apply_freq_presence_penalty(
+            &mut logits,
+            &counts,
+            &FreqPresencePenalty {
+                frequency: 1.0,
+                presence: 1.0,
+            },
+        );
         assert_eq!(logits, vec![5.0, 6.0]);
     }
 
@@ -1171,11 +1334,17 @@ mod tests {
         apply_freq_presence_penalty(
             &mut swapped,
             &context_counts(&ctx, 4),
-            &FreqPresencePenalty { frequency: 0.5, presence: 0.25 },
+            &FreqPresencePenalty {
+                frequency: 0.5,
+                presence: 0.25,
+            },
         );
         apply_repetition_penalty(&mut swapped, &ctx, 2.0);
         assert_eq!(swapped[1], (4.0f32 - 1.25) / 2.0);
-        assert_ne!(swapped[1], logits[1], "順序を変えても同じ値 = テストが順序を検証していない");
+        assert_ne!(
+            swapped[1], logits[1],
+            "順序を変えても同じ値 = テストが順序を検証していない"
+        );
     }
 
     /// 適用順 (② frequency → ③ presence) を固定する。f32 では減算の順序が
@@ -1193,7 +1362,10 @@ mod tests {
         apply_freq_presence_penalty(
             &mut x,
             &counts,
-            &FreqPresencePenalty { frequency: 0.01, presence: 0.05 },
+            &FreqPresencePenalty {
+                frequency: 0.01,
+                presence: 0.05,
+            },
         );
         let freq_then_presence = (0.3f32 - 0.01f32) - 0.05f32;
         let presence_then_freq = (0.3f32 - 0.05f32) - 0.01f32;
@@ -1203,8 +1375,16 @@ mod tests {
         assert_ne!(one_subtraction.to_bits(), freq_then_presence.to_bits());
         assert_ne!(one_subtraction.to_bits(), presence_then_freq.to_bits());
         // 実装は合計 1 回減算 (② の減算 → ③ の減算を別々にやらない)
-        assert_eq!(x[0].to_bits(), one_subtraction.to_bits(), "合計 1 回の減算になっていない");
-        assert_ne!(x[0].to_bits(), presence_then_freq.to_bits(), "presence が先に適用されている");
+        assert_eq!(
+            x[0].to_bits(),
+            one_subtraction.to_bits(),
+            "合計 1 回の減算になっていない"
+        );
+        assert_ne!(
+            x[0].to_bits(),
+            presence_then_freq.to_bits(),
+            "presence が先に適用されている"
+        );
     }
 
     /// no_repeat_ngram は前段の減算結果を上書きする (-inf は最後)。
@@ -1221,7 +1401,10 @@ mod tests {
         };
         anti.apply(&mut logits, &ctx);
         assert_eq!(logits[3], f32::NEG_INFINITY, "penalty 適用後に -inf で確定");
-        assert!(logits[1] < 0.0, "t1 は repetition で 0/1.5=0 → freq/presence で負");
+        assert!(
+            logits[1] < 0.0,
+            "t1 は repetition で 0/1.5=0 → freq/presence で負"
+        );
     }
 
     /// 決定論: 同一入力 2 回で同一ビット・RNG 不関与 (呼んでもサンプラ列が変わらない)。
@@ -1302,12 +1485,19 @@ mod tests {
     /// 入ること (off では 0 回)。
     #[test]
     fn argmax_fast_gate_switches_the_greedy_path() {
-        assert_eq!(argmax_fast_from_value(None), ARGMAX_FAST_DEFAULT, "未設定は既定");
+        assert_eq!(
+            argmax_fast_from_value(None),
+            ARGMAX_FAST_DEFAULT,
+            "未設定は既定"
+        );
         for v in ["1", "on", "ON", " true ", "yes"] {
             assert!(argmax_fast_from_value(Some(v)), "{v} を on と読んでいない");
         }
         for v in ["0", "off", "False", "no"] {
-            assert!(!argmax_fast_from_value(Some(v)), "{v} を off と読んでいない");
+            assert!(
+                !argmax_fast_from_value(Some(v)),
+                "{v} を off と読んでいない"
+            );
         }
         for v in ["", "2"] {
             assert_eq!(
@@ -1316,7 +1506,9 @@ mod tests {
                 "{v} が既定へ倒れていない"
             );
         }
-        let logits: Vec<f32> = (0..64).map(|i| ((i * 11) % 17) as f32 * 0.25 - 2.0).collect();
+        let logits: Vec<f32> = (0..64)
+            .map(|i| ((i * 11) % 17) as f32 * 0.25 - 2.0)
+            .collect();
         let want = {
             let mut best = 0usize;
             let mut bv = f32::NEG_INFINITY;
@@ -1328,20 +1520,16 @@ mod tests {
             }
             best
         };
-        ARGMAX_FAST_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        argmax_fast_calls_reset();
         argmax_fast_set_for_test(Some(false));
         let mut s_off = sampler(Some(0.0), None, None, Some(7));
         assert_eq!(s_off.sample(&logits), want);
-        assert_eq!(
-            ARGMAX_FAST_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "ゲート off で 8 本経路に入った"
-        );
+        assert_eq!(argmax_fast_calls(), 0, "ゲート off で 8 本経路に入った");
         argmax_fast_set_for_test(Some(true));
         let mut s_on = sampler(Some(0.0), None, None, Some(7));
         assert_eq!(s_on.sample(&logits), want, "8 本経路で選ぶトークンが違う");
         assert_eq!(
-            ARGMAX_FAST_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            argmax_fast_calls(),
             1,
             "ゲート on で 8 本経路に入っていない"
         );
@@ -1351,10 +1539,16 @@ mod tests {
     #[test]
     fn anti_repetition_normalized_drops_small_n() {
         for n in [0usize, 1] {
-            let a = AntiRepetition { no_repeat_ngram_size: Some(n), ..Default::default() };
+            let a = AntiRepetition {
+                no_repeat_ngram_size: Some(n),
+                ..Default::default()
+            };
             assert_eq!(a.normalized().no_repeat_ngram_size, None);
         }
-        let a = AntiRepetition { no_repeat_ngram_size: Some(2), ..Default::default() };
+        let a = AntiRepetition {
+            no_repeat_ngram_size: Some(2),
+            ..Default::default()
+        };
         assert_eq!(a.normalized().no_repeat_ngram_size, Some(2));
         assert!(!a.is_noop());
     }
