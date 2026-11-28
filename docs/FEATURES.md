@@ -89,6 +89,7 @@ relays the upstream telemetry stream from `VIEW_UPSTREAM`. All pages share
 | `/status` | Viewer health plus upstream telemetry freshness as JSON (`upstream.connected`, `last_frame_age_ms`, `stale`, `frames`, `bytes`) | — |
 | `/healthz` | Minimal liveness JSON (`service`, `status`, `ok`); does not look at the upstream | — |
 | `/ws` | Telemetry WebSocket, proxied from upstream `/v1/telemetry/ws` | `DENNO_TELEMETRY` on the server |
+| `/events` | Telemetry as Server-Sent Events (`text/event-stream`): `event: frame` with a one-line JSON `data` (`seq`, `kind`, `len`, escaped `payload`), `event: gap` with `{"lost":N}` when a slow client lags, and `: keepalive` comments (`VIEW_SSE_KEEPALIVE_MS`, default 15000) | `DENNO_TELEMETRY` on the server for frames |
 | `/api/*` | REST proxy to the upstream server | upstream server |
 | `/v1/limits` | Proxy of the upstream `/v1/limits`; fixed fallback defaults when the upstream is down | upstream server (fallback without it) |
 | `/replay` | Recorded frame stream (`VIEW_REPLAY`) | a recording file |
@@ -114,7 +115,8 @@ Every viewer response, including `404`, `405`, `400`, and `502`, carries:
 - `no-store`: `/status`, `/healthz`, `/capture.bin` (both `200` and `404`),
   `/api/*`, the `404` of `/replay` and `/tokenizer.json`, the `502` of `/chat`,
   and every error body.
-- `no-cache`: the `/chat` SSE relay on `200` and the bundled JS modules.
+- `no-cache`: the `/chat` SSE relay on `200`, `GET /events`, and the bundled
+  JS modules.
 - `public, max-age=3600` on `200`, `no-store` on `404`: `/vendor/*`.
 - No explicit directive: HTML pages, the `200` of `/replay`,
   `/tokenizer.json`, and `/code/src`.
