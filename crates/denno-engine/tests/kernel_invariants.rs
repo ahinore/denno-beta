@@ -8898,7 +8898,7 @@ fn gdn_scan3_kernel_is_wired() {
         .find(|l| l.starts_with("targets_all="))
         .unwrap_or("");
     assert!(
-        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6)"),
+        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾に gdn_scan3 が無い: {targets}"
     );
 }
@@ -11286,7 +11286,7 @@ fn task397_gdn_pf_wy5_kernel_is_wired() {
     assert!(targets.contains("gdn_pf_wy5"), "targets_all に gdn_pf_wy5 が無い");
     // task 407: 末尾は wy6 / wy6p (自分の分を足すときは必ず末尾に足す)。
     assert!(
-        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾に無い (merge で衝突する)"
     );
     // 書き戻しの非同期化 (`DENNO_PF_GDN_WB_ASYNC`)。
@@ -12831,7 +12831,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
         "build_ptx.sh に wy6p の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
     // kprof: 未完了の段を捨てない (捨てると段の合計が小さく出る)。
@@ -12948,7 +12948,7 @@ fn task407_gdn_pf_wy7_kernel_is_wired() {
         "build_ptx.sh に wy7q の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
 }
@@ -13143,7 +13143,7 @@ fn task418_mix_dn5_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13237,7 +13237,7 @@ fn task422_mix_dn6_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13311,7 +13311,7 @@ fn task496_mix_dn8_lane_packed_gemv_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾に足していない"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13716,7 +13716,7 @@ fn task431_dn7_down_four_lanes_per_pair_is_wired() {
 fn task437_up4_four_lanes_per_pair_up_is_wired() {
     // 新しい .cu と target を足した (PTX は lab が生成して commit する)。
     assert!(
-        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "build_ptx.sh の targets_all に mix_up4 が無い"
     );
     assert!(
@@ -15430,8 +15430,8 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
     let la = fn_body(cuda_rs(), "fn attn_launch(");
     assert!(la.contains("fdt2_kernels()"), "attn_launch が第 3 版を選ばない");
     assert!(
-        la.contains("let tile_arg = t2_k.is_some() || tile_k.is_some();"),
-        "attn_launch の tile 引数の条件が 2 版を見ていない"
+        la.contains("let tile_arg = q8 || t2_k.is_some() || tile_k.is_some();"),
+        "attn_launch の tile 引数の条件が 2 版 (と task 945 の q8) を見ていない"
     );
     let fd = fn_body(cuda_rs(), "fn q4_attn_decode_fdec(");
     assert!(fd.contains("used_t2"), "q4_attn_decode_fdec が第 3 版を数えない");
@@ -15452,7 +15452,7 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
         "build_ptx.sh に attn_dec5 の spec が無い"
     );
     assert!(
-        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)"),
+        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all に attn_dec5 が無い"
     );
     let ptx = root.join("kernels_attn_dec5.ptx");
@@ -15615,6 +15615,153 @@ fn exp_iq_lut_gate_is_wired() {
         cuda_rs().contains("match crate::cuda::ptx_entry_params(&text, &full) {"),
         "PTX の引数検査が無い"
     );
+}
+
+// ===========================================================================
+// task 945 / 2470: Q8_0 の KV ミラー (decode full attention・opt-in)
+// ===========================================================================
+
+/// `DENNO_CUDA_KV_Q8` の配線 (静的検査) と、PTX があるときの ABI (11 引数)。
+///
+/// 緑は発火の証拠ではない。lab では
+/// `[attn-kvq8] on: row_bytes=...` / `[attn-kvq8] PTX ok` /
+/// `[q4attn] ... kvq8 layers=N fallback=M ...` を数える。
+#[test]
+fn t945_cuda_kv_q8_is_wired() {
+    const CU: &str = include_str!("../kernels/kernels_attn_kvq8.cu");
+    const KQ: &str = include_str!("../src/cuda/kv_q8.rs");
+
+    // 1. .cu: entry は extern "C" (mangle されると ABI 検査が静かに落ちる)。
+    assert!(
+        CU.contains("extern \"C\" __global__ void dno_attn_kvq8_decode("),
+        "kernels_attn_kvq8.cu の entry が extern \"C\" でない"
+    );
+    // Q8_0 のブロック定義 (32 値 / 34 B) と行の長さの式。
+    assert!(CU.contains("#define DNO_KVQ8_BLK 32"));
+    assert!(CU.contains("#define DNO_KVQ8_BLOCK_BYTES 34"));
+    assert!(
+        CU.contains("const int row_bytes = (kv_dim >> 5) * DNO_KVQ8_BLOCK_BYTES;"),
+        "行の長さが kv_dim/32*34 でない"
+    );
+    assert!(
+        CU.contains("const int inb = e & 31;"),
+        "ブロック内位置を e & 31 で出していない"
+    );
+    // 引数は 11 個 (Rust 側の KVQ8_NARGS と一致)。
+    for p in [
+        "*__restrict__ q,",
+        "*__restrict__ kc,",
+        "*__restrict__ vc,",
+        "*__restrict__ part,",
+        "int kv_dim,",
+        "int t_total,",
+        "int group,",
+        "int dh,",
+        "float scale,",
+        "int n_split,",
+        "int tile) {",
+    ] {
+        assert!(CU.contains(p), "dno_attn_kvq8_decode の引数に {p} が無い");
+    }
+    assert!(
+        CU.contains("int tile) {") && !CU.contains("int tile2"),
+        "引数は tile で終わる (KVQ8_NARGS = 11)"
+    );
+
+    // 2. Rust: ゲート / レイアウト / ABI の定数。
+    for s in [
+        "\"DENNO_CUDA_KV_Q8\"",
+        "pub(crate) fn parse_gate(v: Option<&str>) -> bool {",
+        "pub(crate) fn pack_row(src: &[f32], dst: &mut [u8]) {",
+        "pub(crate) fn row_bytes(kv_dim: usize) -> Option<usize> {",
+        "pub(crate) const KVQ8_NARGS: usize = 11;",
+        "pub(crate) const KVQ8_PACK_NARGS: usize = 5;",
+        "dno_attn_kvq8_decode",
+        "dno_kvq8_pack_row",
+        "\"DENNO_CUDA_KV_Q8_KEEP_F32\"",
+    ] {
+        assert!(KQ.contains(s), "kv_q8.rs に {s} が無い");
+    }
+    // ゲートの既定は off (未知の値も off)。
+    assert!(KQ.contains("None => false,"), "ゲートの既定が off でない");
+
+    // 3. attn.rs: decode の入口で Q8 を先に試し、失敗したら f32 へ落ちる。
+    for s in [
+        "fn q4_attn_decode_kvq8(a: &Q4AttnCall<'_>) -> Option<Vec<f32>> {",
+        "kv_q8::gate_on()",
+        "kv_q8::note_fallback();",
+        "kvq8_mirror_prepare(",
+        "kvq8_mirror_stats()",
+        "kvq8_gate_log(",
+        "drop_f32_mirror_layer(cache_id, layer);",
+        // decode の実サーバ経路 (デバイス連鎖) も Q8 を使う。
+        "let kv_q8 = kv_q8::gate_on()",
+        "Some((k, v)) => (k, v, KvStore::Q8),",
+        "Q8 の attention は flashdec の門の外",
+        "let tile_arg = q8 || t2_k.is_some() || tile_k.is_some();",
+        // bf16 の門が開いている回は bf16 を優先する (混在させない)。
+        "&& !kv_bf16",
+    ] {
+        assert!(cuda_rs().contains(s), "cuda.rs に {s} が無い");
+    }
+    // ミラーは f32 の登録簿と別 (prefill が f32 を要求するため)。
+    assert!(
+        cuda_rs().contains("pub(crate) static KVQ8_ATTN_MIRRORS"),
+        "Q8 のミラー登録簿が無い"
+    );
+    // 融合カーネル (`DENNO_CUDA_FUSED_QKV_POST`) は Q8 の回に使わない
+    // (ミラーへ f32 の行を直接書くため)。
+    assert!(
+        cuda_rs().contains("if qkv_post::fused_qkv_post_on() && !kv_bf16 && !kv_q8 {"),
+        "Q8 の回に融合 qkv_post を止めていない"
+    );
+
+    // 3b. 1 行の量子化カーネル (decode のデバイス連鎖用)。ホストの pack と
+    //     同じ丸め (f16 は round-to-nearest、量子化は roundf) であること。
+    for s in [
+        "extern \"C\" __global__ void dno_kvq8_pack_row(",
+        "__float2half_rn(dk)",
+        "roundf(xk * ik)",
+        "fminf(fmaxf(roundf(xk * ik), -127.0f), 127.0f)",
+    ] {
+        assert!(CU.contains(s), "kernels_attn_kvq8.cu に {s} が無い");
+    }
+
+    // 4. build_ptx.sh: spec と targets_all (末尾)。-fmad=false は attention と揃える。
+    let sh = include_str!("../kernels/build_ptx.sh");
+    assert!(
+        sh.contains("attn_kvq8)    echo \"kernels_attn_kvq8.cu|nofmad\""),
+        "build_ptx.sh に attn_kvq8 の spec が無い"
+    );
+    let targets = sh
+        .split_once("targets_all=(")
+        .and_then(|x| x.1.split_once(')'))
+        .map(|x| x.0)
+        .expect("targets_all");
+    assert!(
+        targets.trim_end().ends_with("attn_dec6 attn_kvq8"),
+        "targets_all の末尾に attn_kvq8 が無い: {targets}"
+    );
+
+    // 5. 収録済み PTX があれば ABI を数える (未生成ならスキップ = 再生成が要る)。
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ptx = root.join("kernels_attn_kvq8.ptx");
+    if let Ok(text) = std::fs::read_to_string(&ptx) {
+        let n = text
+            .lines()
+            .skip_while(|l| !l.contains(".visible .entry dno_attn_kvq8_decode("))
+            .take_while(|l| !l.contains(')'))
+            .filter(|l| l.trim_start().starts_with(".param"))
+            .count();
+        assert_eq!(n, 11, "PTX の dno_attn_kvq8_decode が 11 引数でない");
+        let np = text
+            .lines()
+            .skip_while(|l| !l.contains(".visible .entry dno_kvq8_pack_row("))
+            .take_while(|l| !l.contains(')'))
+            .filter(|l| l.trim_start().starts_with(".param"))
+            .count();
+        assert_eq!(np, 5, "PTX の dno_kvq8_pack_row が 5 引数でない");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16607,6 +16754,8 @@ fn host_nargs_consts_match_committed_ptx() {
     // 残る 3 本は名前がリテラルで書かれた検査サイト
     // (host_ptx_entry_params_checks_match_committed_ptx) が見る。
     // ここが増えたら「どのテストも見ていない NARGS」が生まれたということ。
+    // task 2470: KVQ8_NARGS / KVQ8_PACK_NARGS も kv_q8.rs のリテラル名
+    // (`ptx_entry_params(&text, "dno_attn_kvq8_decode")`) の検査サイトが見る。
     assert_eq!(
         unpaired,
         vec![
@@ -16614,6 +16763,8 @@ fn host_nargs_consts_match_committed_ptx() {
             "FCBG_NARGS".to_string(),
             "FDT2_NARGS".to_string(),
             "FDT_NARGS".to_string(),
+            "KVQ8_NARGS".to_string(),
+            "KVQ8_PACK_NARGS".to_string(),
             "QKV_POST_NARGS".to_string()
         ],
         "名前 const も (名前, NARGS) 表も持たない NARGS が増えた: {unpaired:?}          — リテラル名の ptx_entry_params 検査か表を足すこと"
@@ -16865,7 +17016,7 @@ fn qkv_post_kernel_wiring() {
         "build_ptx.sh の qkv_post が nofmad でない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾に qkv_post が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・ABI の本数。
@@ -16922,7 +17073,7 @@ fn kv_bf16_mirror_wiring() {
         "build_ptx.sh の attn_dec6 の spec が違う"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
         "targets_all の末尾に attn_dec6 が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・変換の呼び出し・

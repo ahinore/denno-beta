@@ -25,7 +25,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ARCH="${DENNO_PTX_ARCH:-compute_75}"
-targets_all=(int8 elem gdn gdn_pf moe moe_batch moe_v2 gemm gemm_grouped moe_v3 moe_v4 moe_fp16 exp_iq exp_iq_v2 exp_iq_pf pf attn_dec gemm_tc gemm_tc2 gemm_tc3 dec_dev pf2 pf3 gemm_sn gemm_sn2 gemm_sn3 attn_pf2 attn_pf3 moe_v5 mix_dev gdn_scan2 dec_epi mix_pf gdn_pf2 mix_inj mix_split mix_inj2 moe_v5_q5k mix_dev2 mix_up mix_down mix_upmix steer gemm_ba225 router225 gdn_pf3 gdn_pf_wy gdn_pf_wy4 exp_iq_tc exp_iq_v3 exp_iq_lut mix_dev3 seg_k exp_k_pf exp_k_tc mix_inj3 mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5 gdn_pf_wy6 gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6)
+targets_all=(int8 elem gdn gdn_pf moe moe_batch moe_v2 gemm gemm_grouped moe_v3 moe_v4 moe_fp16 exp_iq exp_iq_v2 exp_iq_pf pf attn_dec gemm_tc gemm_tc2 gemm_tc3 dec_dev pf2 pf3 gemm_sn gemm_sn2 gemm_sn3 attn_pf2 attn_pf3 moe_v5 mix_dev gdn_scan2 dec_epi mix_pf gdn_pf2 mix_inj mix_split mix_inj2 moe_v5_q5k mix_dev2 mix_up mix_down mix_upmix steer gemm_ba225 router225 gdn_pf3 gdn_pf_wy gdn_pf_wy4 exp_iq_tc exp_iq_v3 exp_iq_lut mix_dev3 seg_k exp_k_pf exp_k_tc mix_inj3 mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5 gdn_pf_wy6 gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
 # arch を書いたときはその target だけ $ARCH を上書きする)。未知は 1。
@@ -106,6 +106,10 @@ spec() {
         # 演算列が同一で、値はビット一致 (-fmad=false が必須。乗算の省略が
         # 「1.0 を掛ける」と厳密に同じ値になるのは FMA 融合が無いときだけ)。
         attn_dec5)    echo "kernels_attn_dec5.cu|nofmad" ;;
+        # task 945: decode full attention の KV を Q8_0 で読む原型。
+        # 値は「K/V を Q8_0 に量子化した f32」で計算する (演算列は attn_dec2 の
+        # dno_attn_flashdec_t と同一) ので -fmad=false を揃える。
+        attn_kvq8)    echo "kernels_attn_kvq8.cu|nofmad" ;;
         # task 461: prefill の PLE 注入 (gate / conv+silu) をデバイスで回す 2 本。
         # 1 演算 1 丸め (明示 __*_rn) なので -fmad=false。
         pf_ple)       echo "kernels_pf_ple.cu|nofmad" ;;
