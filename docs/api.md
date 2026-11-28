@@ -78,7 +78,7 @@ chat template・KV prefix cache・engine を通る (違うのはワイヤ形式�
 | --- | --- |
 | `model` (任意) | serve 時の `--name`。不一致は 404 (`error.type = invalid_request_error`)。空/未指定は受理 |
 | `messages` (必須) | role は `system` / `developer` / `user` / `assistant` / `tool` / `function`。`system`・`developer` は system プロンプトへ、`tool`・`function` は `<tool_response>...</tool_response>` を包んだ user 発話として履歴へ織り込む。assistant の `tool_calls[]` は本文の後ろへ `<tool_call>` XML として連結 (`/v1/messages` の tool_use block と同一テキスト)。未知の role は 400 (`param = messages[i].role`)。空配列は 400 |
-| `content` | 文字列 or content parts 配列 (`{"type":"text","text":...}` / `"input_text"`)。text 以外 (image_url 等) は無視。null は空文字 |
+| `content` | 文字列 or content parts 配列 (`{"type":"text","text":...}` / `"input_text"`)。text 以外 (image_url 等) は無視。null は空文字。P2921: `DENNO_OPENAI_STRICT_CONTENT=1` のときは text 以外の part と空 parts 配列を 400 (`param = messages[i].content[j]`) で拒否する (既定 off) |
 | `max_tokens` / `max_completion_tokens` | `max_tokens` 優先。未指定は 1024、明示は上限 4096 で clamp (どちらも `/v1/messages` と同一) |
 | `temperature` / `top_p` | 対応 (`--temperature-cap` のクランプも同一) |
 | `stop` | 文字列 or 文字列配列 (空文字は無視) |
