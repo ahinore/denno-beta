@@ -85,6 +85,8 @@ paths:
                   value: {"status": "ok"}
                 flash:
                   value: {"ok": true, "model": "denno-test"}
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /ready:
     get:
       tags: [ops]
@@ -108,6 +110,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ReadyStatus'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /metrics:
     get:
       tags: [ops]
@@ -126,6 +130,8 @@ paths:
             text/plain:
               schema:
                 type: string
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/models:
     get:
       tags: [openai, anthropic]
@@ -145,6 +151,8 @@ paths:
                 $ref: '#/components/schemas/ModelList'
         '401':
           $ref: '#/components/responses/AnthropicUnauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/models/{id}:
     get:
       tags: [openai, anthropic]
@@ -174,6 +182,8 @@ paths:
           $ref: '#/components/responses/OpenAIUnauthorized'
         '404':
           $ref: '#/components/responses/OpenAINotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/messages:
     post:
       tags: [anthropic]
@@ -212,6 +222,10 @@ paths:
           $ref: '#/components/responses/AnthropicServerError'
         '503':
           $ref: '#/components/responses/AnthropicOverloaded'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /v1/messages/count_tokens:
     post:
       tags: [anthropic]
@@ -249,6 +263,10 @@ paths:
           $ref: '#/components/responses/AnthropicNotFound'
         '503':
           $ref: '#/components/responses/AnthropicOverloaded'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /v1/chat/completions:
     post:
       tags: [openai]
@@ -288,6 +306,10 @@ paths:
           $ref: '#/components/responses/OpenAIServerError'
         '503':
           $ref: '#/components/responses/OpenAIOverloaded'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /v1/completions:
     post:
       tags: [openai]
@@ -322,6 +344,10 @@ paths:
           $ref: '#/components/responses/OpenAIServerError'
         '503':
           $ref: '#/components/responses/OpenAIOverloaded'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /v1/cache/stats:
     get:
       tags: [ops]
@@ -346,6 +372,8 @@ paths:
                 $ref: '#/components/schemas/CacheStats'
         '401':
           $ref: '#/components/responses/AnthropicUnauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/cache:
     delete:
       tags: [ops]
@@ -366,6 +394,8 @@ paths:
                 $ref: '#/components/schemas/CacheFlushResult'
         '401':
           $ref: '#/components/responses/AnthropicUnauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /api/tags:
     get:
       tags: [ollama]
@@ -383,6 +413,8 @@ paths:
                 $ref: '#/components/schemas/OllamaTags'
         '401':
           $ref: '#/components/responses/OllamaUnauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /api/version:
     get:
       tags: [ollama]
@@ -403,6 +435,8 @@ paths:
                     examples: ["0.1.0-denno"]
         '401':
           $ref: '#/components/responses/OllamaUnauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /api/chat:
     post:
       tags: [ollama]
@@ -438,6 +472,10 @@ paths:
           $ref: '#/components/responses/OllamaNotFound'
         '503':
           $ref: '#/components/responses/OllamaOverloaded'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /api/generate:
     post:
       tags: [ollama]
@@ -472,6 +510,10 @@ paths:
           $ref: '#/components/responses/OllamaNotFound'
         '503':
           $ref: '#/components/responses/OllamaOverloaded'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /api/show:
     post:
       tags: [ollama]
@@ -504,6 +546,10 @@ paths:
           $ref: '#/components/responses/OllamaUnauthorized'
         '404':
           $ref: '#/components/responses/OllamaNotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /api/ps:
     get:
       tags: [ollama]
@@ -524,6 +570,8 @@ paths:
                 $ref: '#/components/schemas/OllamaPs'
         '401':
           $ref: '#/components/responses/OllamaUnauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/telemetry/ws:
     get:
       tags: [ops]
@@ -543,6 +591,8 @@ paths:
             text/plain:
               schema:
                 type: string
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/steer:
     get:
       tags: [steer]
@@ -1901,3 +1951,15 @@ components:
             properties:
               error:
                 type: string
+    MethodNotAllowed:
+      description: Method not allowed on a registered path; the body is an OpenAI-style envelope regardless of the route family (same shape as `OpenAIError`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIError'
+    PayloadTooLarge:
+      description: Request body exceeds the configured limit (default 16 MiB); the body is a protocol-agnostic envelope with the same shape as `AnthropicError`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AnthropicError'
