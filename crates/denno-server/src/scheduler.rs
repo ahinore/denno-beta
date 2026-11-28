@@ -78,6 +78,14 @@
 //!   キュー容量と KV スロットを解放する — 切断済みジョブが pull までキュー容量を
 //!   占有するのは既知の限界 (漏れではない)。検証は
 //!   `crates/denno-server/tests/client_disconnect_audit_2401.rs`。
+//!
+//! - task 2451: 遅い読み手 (slow consumer) の配信監査 (実装は変えず、不変条件を
+//!   テストで固定)。応答イベントのバッファは 3 経路とも有界 (64 本) で、読み手が
+//!   完全に止まると worker は容量を超えて積まず [`send_bounded`] /
+//!   [`send_raw_bounded`] の期限で諦め、次のステップ境界で [`expired`] が
+//!   `aborted_timeout` として打ち切る (KV スロットとキュー許可は解放)。送信期限は
+//!   イベント 1 本ごとに評価するので、遅くても前進する読み手は打ち切られない。
+//!   検証は `crates/denno-server/tests/sse_backpressure_audit_2451.rs`。
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
