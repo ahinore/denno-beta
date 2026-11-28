@@ -589,7 +589,7 @@ impl Engine {
     }
 
     pub fn prefix_cache_max_tokens(&self) -> usize {
-        self.prefix_cache.max_tokens
+        self.prefix_cache.max_tokens()
     }
 
     /// 現在保持している prefix cache エントリ数

@@ -67,7 +67,7 @@ fn gdn_snapshot_parts(kv_len: usize) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, GdnStateS
 #[test]
 fn zero_capacity_rejects_all_payloads_and_keeps_accounting_zero() {
     let mut store = pc(0);
-    assert_eq!(store.max_tokens, 0);
+    assert_eq!(store.max_tokens(), 0);
 
     // KV のみ
     store.insert(vec![1], &cache_with(4), 4);
@@ -102,10 +102,10 @@ fn tight_budget_never_exceeds_cap_under_mixed_weights() {
         store.insert(prompt.clone(), &cache_with(kv_len), kv_len);
 
         assert!(
-            store.total_weight() <= store.max_tokens,
+            store.total_weight() <= store.max_tokens(),
             "step {step}: 重み {} が上限 {} を超過",
             store.total_weight(),
-            store.max_tokens
+            store.max_tokens()
         );
         assert_eq!(store.contains_prompt(&prompt), kv_len <= 7);
         // 単体で上限を超えるエントリは決して残らない
@@ -427,10 +427,10 @@ fn churn_keeps_invariants_and_leaves_no_residue() {
 
         // 不変条件: 重みは常に上限以下、空でない限り index は復元可能
         assert!(
-            store.total_weight() <= store.max_tokens,
+            store.total_weight() <= store.max_tokens(),
             "iteration {i}: 重み {} > 上限 {}",
             store.total_weight(),
-            store.max_tokens
+            store.max_tokens()
         );
         assert_eq!(store.is_empty(), store.len() == 0);
         if store.len() > 0 {

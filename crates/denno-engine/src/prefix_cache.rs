@@ -69,7 +69,12 @@ pub struct PrefixCache {
     entries: Vec<PrefixEntry>,
     /// 全エントリの重み合計の上限 (LRU eviction の閾値)。
     /// 重み = KV トークン数 + GDN 状態のトークン換算 (A4)
-    pub max_tokens: usize,
+    ///
+    /// P2632: 以前は `pub` だったため、外から直接書き換えると
+    /// `total_weight() <= max_tokens` の不変条件を eviction 無しに破れた。
+    /// 読み取りは [`PrefixCache::max_tokens`]、変更は
+    /// [`PrefixCache::set_max_tokens`] (必ず eviction する) だけにした。
+    max_tokens: usize,
     /// KV 1 トークンあたりのバイト数 (GDN 状態をトークン換算するためのスケール)。
     /// `KvCache::bytes_per_token()` と同じ値 (GDN 層の KV は除外済み) を渡す
     bytes_per_token: usize,
@@ -96,6 +101,17 @@ impl PrefixCache {
         self.entries.is_empty()
     }
 
+    /// 保持上限 (`max_tokens`)。変更は [`PrefixCache::set_max_tokens`] を使う。
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    /// 現在のエントリ列 (挿入順・読み取り専用)。監査用 (P2632)。
+    /// エントリの並びは挿入順で、LRU は各エントリの `last_used` だけが持つ。
+    pub fn entries(&self) -> &[PrefixEntry] {
+        &self.entries
+    }
+
     /// 全エントリの重み合計 (KV トークン数 + GDN 状態のトークン換算)
     pub fn total_weight(&self) -> usize {
         self.entries.iter().map(|e| self.weight_of(e)).sum()
@@ -110,16 +126,18 @@ impl PrefixCache {
     }
 
     /// kv_len と GDN 状態から重みを計算する (挿入前の上限判定にも使う)。
+    ///
+    /// P2632: 加算は飽和演算。`kv_len` が極端に大きい (壊れた/外部由来の)
+    /// スナップショットで `usize` がラップすると、重みが小さく見えて
+    /// 予算超過のエントリが受理されてしまう。飽和なら必ず上限を超える。
     fn weight_of_parts(&self, kv_len: usize, gdn: &Option<GdnStateSnapshot>) -> usize {
         let gdn_bytes = match gdn {
             None => 0,
-            Some(states) => states
-                .iter()
-                .flatten()
-                .map(|(c, s)| (c.len() + s.len()) * std::mem::size_of::<f32>())
-                .sum::<usize>(),
+            Some(states) => states.iter().flatten().fold(0usize, |acc, (c, s)| {
+                acc.saturating_add((c.len() + s.len()) * std::mem::size_of::<f32>())
+            }),
         };
-        kv_len + (gdn_bytes + self.bytes_per_token - 1) / self.bytes_per_token
+        kv_len.saturating_add((gdn_bytes + self.bytes_per_token - 1) / self.bytes_per_token)
     }
 
     /// prompt との LCP が最大のエントリを返す (同点は先に見つかった方 =
@@ -215,7 +233,8 @@ impl PrefixCache {
         kv_len: usize,
         gdn: Option<GdnStateSnapshot>,
     ) {
-        if prompt.is_empty() || kv_len == 0 || self.weight_of_parts(kv_len, &gdn) > self.max_tokens {
+        if prompt.is_empty() || kv_len == 0 || self.weight_of_parts(kv_len, &gdn) > self.max_tokens
+        {
             return;
         }
         self.clock += 1;
@@ -271,6 +290,12 @@ impl PrefixCache {
     /// **KV + GDN 状態をペアで**復元する。それ以外の n では再帰状態を正しく
     /// 用意できないため、KV のみの復元も行わず `false` を返す
     /// (片方だけ復元した場合の静かな出力変化を構造的に防ぐ)。
+    ///
+    /// P2632: 復元先に合わないスナップショット (層数・GDN マスク・行長・
+    /// スロット形状) は **復元先を一切変更せずに** `false` を返す。以前は
+    /// `cache.gdn_restore(gdn)` を先に適用してから `cache.restore` の assert で
+    /// 落ちる順序だったため、panic した時点で GDN 状態だけが新しいエントリの
+    /// ものに置き換わり、KV と状態が食い違う中途半端なキャッシュが残った。
     pub fn restore_into(&self, index: usize, n: usize, cache: &mut KvCache) -> bool {
         let Some(e) = self.entries.get(index) else {
             return false;
@@ -283,9 +308,68 @@ impl PrefixCache {
                 // 状態を持てない位置での部分復元は拒否 (full prefill にフォールバック)
                 return false;
             }
+            if !Self::snapshot_fits(e, Some(gdn), n, cache) {
+                return false;
+            }
             cache.gdn_restore(gdn);
+        } else if !Self::snapshot_fits(e, None, n, cache) {
+            return false;
         }
         cache.restore(&e.k, &e.v, n);
+        true
+    }
+
+    /// エントリのスナップショットが `cache` に n 行ぶん復元できる形かを、
+    /// **復元先を変更せずに**判定する (P2632)。`KvCache::restore` /
+    /// `gdn_restore` の assert と同じ条件を先に検査する。
+    fn snapshot_fits(
+        e: &PrefixEntry,
+        gdn: Option<&[Option<(Vec<f32>, Vec<f32>)>]>,
+        n: usize,
+        cache: &KvCache,
+    ) -> bool {
+        let layers = cache.n_layers();
+        if e.k.len() != layers || e.v.len() != layers {
+            return false;
+        }
+        if let Some(g) = gdn {
+            if g.len() != layers {
+                return false;
+            }
+        }
+        if n > cache.max_len() {
+            return false;
+        }
+        let Some(take) = n.checked_mul(cache.kv_dim()) else {
+            return false;
+        };
+        for i in 0..layers {
+            let has_slot = cache.has_gdn_slot(i);
+            let state = match gdn {
+                None => None,
+                Some(g) => match g.get(i) {
+                    Some(s) => s.as_ref(),
+                    None => return false,
+                },
+            };
+            if has_slot != state.is_some() {
+                return false;
+            }
+            if let Some((conv, ssm)) = state {
+                if cache.gdn_slot_len(i) != Some((conv.len(), ssm.len())) {
+                    return false;
+                }
+            }
+            for src in [&e.k[i], &e.v[i]] {
+                if has_slot {
+                    if !src.is_empty() {
+                        return false;
+                    }
+                } else if src.len() < take {
+                    return false;
+                }
+            }
+        }
         true
     }
 }
@@ -434,7 +518,13 @@ mod tests {
         // conv 2 + ssm 4 = 6 f32 = 24B → 24/16 = 切り上げ 2 トークン換算
         let gdn = cache.gdn_snapshot();
         assert!(gdn[0].is_some());
-        store.insert_snapshot(vec![1], cache.snapshot(4).0, cache.snapshot(4).1, 4, Some(gdn));
+        store.insert_snapshot(
+            vec![1],
+            cache.snapshot(4).0,
+            cache.snapshot(4).1,
+            4,
+            Some(gdn),
+        );
         // KV 4 + 状態換算 2 = 6
         assert_eq!(store.total_weight(), 6);
 
@@ -542,7 +632,13 @@ mod tests {
             s[0] = 1.0;
         }
         c1.advance(2);
-        pc.insert_snapshot(vec![1, 2], c1.snapshot(2).0, c1.snapshot(2).1, 2, Some(c1.gdn_snapshot()));
+        pc.insert_snapshot(
+            vec![1, 2],
+            c1.snapshot(2).0,
+            c1.snapshot(2).1,
+            2,
+            Some(c1.gdn_snapshot()),
+        );
 
         let mut c2 = KvCache::new(1, 2, 64);
         c2.attach_gdn_slot(0, 1, 1);
@@ -551,13 +647,23 @@ mod tests {
             s[0] = -3.5;
         }
         c2.advance(3);
-        pc.insert_snapshot(vec![1, 2], c2.snapshot(3).0, c2.snapshot(3).1, 3, Some(c2.gdn_snapshot()));
+        pc.insert_snapshot(
+            vec![1, 2],
+            c2.snapshot(3).0,
+            c2.snapshot(3).1,
+            3,
+            Some(c2.gdn_snapshot()),
+        );
         assert_eq!(pc.len(), 1);
 
         let mut dst = KvCache::new(1, 2, 64);
         dst.attach_gdn_slot(0, 1, 1);
         assert!(pc.restore_into(0, 2, &mut dst));
-        assert_eq!(dst.len(), 2, "kv_len は置き換え後の値 (3) だが復元 n は prompt.len でクランプ");
+        assert_eq!(
+            dst.len(),
+            2,
+            "kv_len は置き換え後の値 (3) だが復元 n は prompt.len でクランプ"
+        );
         let (_, s) = dst.gdn_state_mut(0).unwrap();
         assert_eq!(s[0], -3.5, "GDN 状態も置き換え後のもの");
     }
