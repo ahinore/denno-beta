@@ -13,13 +13,24 @@
 //! モデル名は `--model` で上書きできる。未指定なら `GET /v1/models` の先頭 id を
 //! 使う (Anthropic 経路は model 名の一致を要求するため)。解決に失敗しても
 //! 空文字で送る (OpenAI 経路は空を許す)。
+//!
+//! task 2811: パイプ入力の監査で次を直した。
+//! - `GET /v1/models` は最初のターンまで遅延する (空 stdin で即 EOF のとき
+//!   HTTP を 1 本も出さずに終わる)。
+//! - 1 行の上限 (`DENNO_CHAT_MAX_LINE_BYTES`、既定 1 MiB) を超えた行は
+//!   読み捨てて続行する (改行までをバッファに溜めない)。
+//! - `EINTR` は読み直す。stdout の `EPIPE` (`| head` 等) はエラー表示せず
+//!   セッション終了として扱う。
+//! - `/save` `/load` は `..` を含むパス (env で解除可) と、通常ファイルでない
+//!   パス (FIFO / ディレクトリ / デバイス) を拒否する。FIFO を読むと
+//!   書き手が来るまで REPL が固まるため。
 
 use crate::bench::{Api, SseEvent, SseParser};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 /// `denno chat` の設定。
@@ -92,6 +103,123 @@ pub struct ConversationFile {
 
 fn default_version() -> u32 {
     1
+}
+
+/// 1 行の既定上限 (バイト)。`DENNO_CHAT_MAX_LINE_BYTES` で上書きできる。
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1 << 20;
+
+/// 1 行の上限。0 や壊れた値は既定に落とす。
+pub fn max_line_bytes() -> usize {
+    std::env::var("DENNO_CHAT_MAX_LINE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_LINE_BYTES)
+}
+
+/// `read_line_capped` の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineRead {
+    /// これ以上読むものは無い (EOF)。
+    Eof,
+    /// 1 行 (改行は含まない)。
+    Line(Vec<u8>),
+    /// 上限を超えた行。改行までは読み捨てたので次の行から続く。
+    TooLong,
+}
+
+/// 改行までを上限付きで読む。
+///
+/// `BufRead::read_until` は改行までを無条件にバッファへ積むので、改行の無い
+/// 巨大入力 (壊れたパイプ) でメモリを食い潰す。ここでは `fill_buf` を回して
+/// 上限を超えたら溜めるのをやめ、改行までを捨てる。`EINTR` は読み直す。
+pub fn read_line_capped<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<LineRead> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut overlong = false;
+    let mut saw_any = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            if !saw_any {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(if overlong {
+                LineRead::TooLong
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+        saw_any = true;
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(p) => (p + 1, true),
+            None => (chunk.len(), false),
+        };
+        let payload = take - usize::from(done);
+        if !overlong {
+            if buf.len() + payload > max {
+                overlong = true;
+                buf = Vec::new();
+            } else {
+                buf.extend_from_slice(&chunk[..payload]);
+            }
+        }
+        reader.consume(take);
+        if done {
+            return Ok(if overlong {
+                LineRead::TooLong
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+    }
+}
+
+/// スラッシュコマンドのパス引数を検査する。
+///
+/// `..` を含むパスは既定で拒否する (`DENNO_CHAT_ALLOW_PARENT_PATHS=1` で解除)。
+/// NUL バイトはパスとして不正なので、OS のエラーに落とす前に弾く。
+fn user_path(arg: &str) -> Result<&Path> {
+    if arg.contains('\0') {
+        bail!("invalid path (NUL byte)");
+    }
+    let allow_parent = std::env::var("DENNO_CHAT_ALLOW_PARENT_PATHS")
+        .ok()
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if !allow_parent
+        && Path::new(arg)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!("refusing path with '..' (set DENNO_CHAT_ALLOW_PARENT_PATHS=1 to allow): {arg}");
+    }
+    Ok(Path::new(arg))
+}
+
+/// 通常ファイルでないパス (FIFO / ディレクトリ / デバイス) を弾く。
+///
+/// FIFO を `/load` すると書き手が来るまで `read_to_string` が返らず REPL が
+/// 固まる。`/save` も同じ理由で書き込みがブロックする。
+fn require_regular_file(path: &Path, what: &str) -> Result<()> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(()),
+        Ok(_) => bail!("{what} {} is not a regular file", path.display()),
+        // 存在しないパスは呼び出し側の open/write に任せる (エラー文言が具体的)。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+/// anyhow の鎖に `BrokenPipe` が含まれるか。
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
 }
 
 /// 対話 1 セッション。HTTP クライアントと履歴を持つ。
@@ -391,6 +519,7 @@ impl Session {
             Some(name) => name,
             None => bail!("invalid save path {}", path.display()),
         };
+        require_regular_file(path, "save target")?;
         let mut tmp_name = std::ffi::OsString::from(".");
         tmp_name.push(name);
         tmp_name.push(format!(".tmp-{}", std::process::id()));
@@ -405,6 +534,7 @@ impl Session {
     }
 
     pub fn load(&mut self, path: &Path) -> Result<usize> {
+        require_regular_file(path, "load target")?;
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let file: ConversationFile = serde_json::from_str(&text)
@@ -472,7 +602,8 @@ impl Session {
                 if arg.is_empty() {
                     writeln!(ui, "usage: /save <file.json>")?;
                 } else {
-                    self.save(Path::new(arg))?;
+                    let path = user_path(arg)?;
+                    self.save(path)?;
                     writeln!(ui, "saved {} messages to {}", self.history.len(), arg)?;
                 }
             }
@@ -480,7 +611,8 @@ impl Session {
                 if arg.is_empty() {
                     writeln!(ui, "usage: /load <file.json>")?;
                 } else {
-                    let n = self.load(Path::new(arg))?;
+                    let path = user_path(arg)?;
+                    let n = self.load(path)?;
                     writeln!(ui, "loaded {n} messages from {arg}")?;
                 }
             }
@@ -602,9 +734,10 @@ fn handle_event(
 /// `denno chat` の本体。stdin から 1 行ずつ読み、対話する。
 pub fn run(opts: ChatOptions) -> Result<()> {
     let mut session = Session::new(opts);
-    if session.model().is_empty() {
-        let _ = session.resolve_model();
-    }
+    // task 2811: model の解決は最初のターンまで遅らせる。空 stdin (即 EOF) や
+    // スラッシュコマンドだけの入力で `GET /v1/models` を出さない。
+    let mut model_resolved = !session.model().is_empty();
+    let max_line = max_line_bytes();
     let stdin = std::io::stdin();
     let mut stdin = stdin.lock();
     let stdout = std::io::stdout();
@@ -612,18 +745,25 @@ pub fn run(opts: ChatOptions) -> Result<()> {
     // 非 TTY (パイプ) の stdin は UTF-8 とは限らない。1 行に 1 バイトでも
     // 不正なバイトが混じると `read_line` は Err を返し、REPL 全体が終了して
     // しまう。行単位でバイトを読み、デコードできない行だけ捨てて続行する。
-    let mut buf: Vec<u8> = Vec::new();
     loop {
         {
             let mut err = std::io::stderr();
             write!(err, "you> ")?;
             err.flush()?;
         }
-        buf.clear();
-        let n = stdin.read_until(b'\n', &mut buf).context("read stdin")?;
-        if n == 0 {
-            break;
-        }
+        let buf = match read_line_capped(&mut stdin, max_line).context("read stdin")? {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                // 上限超えの行は改行まで捨てた。次の行から続ける。
+                let mut err = std::io::stderr();
+                writeln!(
+                    err,
+                    "error: skipped input line: longer than {max_line} bytes (DENNO_CHAT_MAX_LINE_BYTES)"
+                )?;
+                continue;
+            }
+            LineRead::Line(b) => b,
+        };
         let line = match std::str::from_utf8(&buf) {
             Ok(s) => s,
             Err(_) => {
@@ -647,12 +787,25 @@ pub fn run(opts: ChatOptions) -> Result<()> {
                 }
             }
         }
+        if !model_resolved {
+            let _ = session.resolve_model();
+            model_resolved = true;
+        }
         match session.stream_turn(line, &mut out) {
             Ok(_) => {
-                writeln!(out)?;
-                out.flush()?;
+                if let Err(e) = writeln!(out).and_then(|()| out.flush()) {
+                    // `denno chat ... | head` のように読み手が先に閉じた場合は
+                    // セッション終了として静かに抜ける (診断は出さない)。
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        break;
+                    }
+                    return Err(anyhow::Error::new(e)).context("write stdout");
+                }
             }
             Err(e) => {
+                if is_broken_pipe(&e) {
+                    break;
+                }
                 let mut err = std::io::stderr();
                 writeln!(err, "error: {e:#}")?;
             }
@@ -749,6 +902,116 @@ mod tests {
         let mut s = Session::new(opts());
         assert!(s.load(&path).is_err());
         std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    /// `fill_buf` が 1 回だけ `Interrupted` を返すリーダ。
+    struct InterruptOnce {
+        data: std::io::Cursor<Vec<u8>>,
+        interrupted: bool,
+    }
+
+    impl Read for InterruptOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.data.read(buf)
+        }
+    }
+
+    impl BufRead for InterruptOnce {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "signal",
+                ));
+            }
+            self.data.fill_buf()
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.data.consume(amt);
+        }
+    }
+
+    fn reader(bytes: &[u8]) -> std::io::BufReader<std::io::Cursor<Vec<u8>>> {
+        std::io::BufReader::new(std::io::Cursor::new(bytes.to_vec()))
+    }
+
+    #[test]
+    fn read_line_capped_splits_lines_and_reports_eof() {
+        let mut r = reader(b"a\nbc\n\nlast");
+        assert_eq!(
+            read_line_capped(&mut r, 64).unwrap(),
+            LineRead::Line(b"a".to_vec())
+        );
+        assert_eq!(
+            read_line_capped(&mut r, 64).unwrap(),
+            LineRead::Line(b"bc".to_vec())
+        );
+        assert_eq!(
+            read_line_capped(&mut r, 64).unwrap(),
+            LineRead::Line(Vec::new())
+        );
+        // 末尾に改行が無くても 1 行として返す。
+        assert_eq!(
+            read_line_capped(&mut r, 64).unwrap(),
+            LineRead::Line(b"last".to_vec())
+        );
+        assert_eq!(read_line_capped(&mut r, 64).unwrap(), LineRead::Eof);
+        assert_eq!(read_line_capped(&mut r, 64).unwrap(), LineRead::Eof);
+    }
+
+    #[test]
+    fn read_line_capped_skips_overlong_line_and_keeps_going() {
+        let mut r = reader(b"abcdefgh\nok\n");
+        assert_eq!(read_line_capped(&mut r, 4).unwrap(), LineRead::TooLong);
+        assert_eq!(
+            read_line_capped(&mut r, 4).unwrap(),
+            LineRead::Line(b"ok".to_vec())
+        );
+        assert_eq!(read_line_capped(&mut r, 4).unwrap(), LineRead::Eof);
+        // 上限ちょうどは通す。
+        let mut r = reader(b"abcd\n");
+        assert_eq!(
+            read_line_capped(&mut r, 4).unwrap(),
+            LineRead::Line(b"abcd".to_vec())
+        );
+    }
+
+    #[test]
+    fn read_line_capped_retries_on_interrupted() {
+        let mut r = InterruptOnce {
+            data: std::io::Cursor::new(b"hi\n".to_vec()),
+            interrupted: false,
+        };
+        assert_eq!(
+            read_line_capped(&mut r, 16).unwrap(),
+            LineRead::Line(b"hi".to_vec())
+        );
+        assert_eq!(read_line_capped(&mut r, 16).unwrap(), LineRead::Eof);
+    }
+
+    #[test]
+    fn user_path_rejects_parent_dir_and_nul() {
+        let e = user_path("../escape.json").unwrap_err().to_string();
+        assert!(e.contains("'..'"), "{e}");
+        let e = user_path("a/../../b").unwrap_err().to_string();
+        assert!(e.contains("'..'"), "{e}");
+        let e = user_path("ok\0bad").unwrap_err().to_string();
+        assert!(e.contains("NUL"), "{e}");
+        // 通常の絶対パスと、名前に ".." を含むだけのパスは通す。
+        assert!(user_path("/tmp/conv.json").is_ok());
+        assert!(user_path("/tmp/a..b.json").is_ok());
+    }
+
+    #[test]
+    fn save_refuses_directory_target() {
+        let dir = std::env::temp_dir().join(format!("denno-chat-dirtarget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Session::new(opts());
+        let e = s.save(&dir).unwrap_err().to_string();
+        assert!(e.contains("not a regular file"), "{e}");
         std::fs::remove_dir(&dir).ok();
     }
 }
