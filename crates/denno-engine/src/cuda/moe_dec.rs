@@ -2531,7 +2531,9 @@ pub fn sh_gu_loaded() -> bool {
 
 
 /// 融合経路を使うか (`DENNO_DEC_SH_GU`、既定 **on**。切り戻しは `=0`)。
-fn sh_gu_on() -> bool {
+///
+/// 既定 on なので `gate_audit::DEFAULT_ON_GATES` の台帳から引く (crate 内に公開)。
+pub(crate) fn sh_gu_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_sh_gu(std::env::var("DENNO_DEC_SH_GU").ok().as_deref()))
 }

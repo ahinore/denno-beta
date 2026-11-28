@@ -6447,7 +6447,13 @@ pub(crate) fn dec_sh_v5_mode() -> u8 {
 ///
 /// 数値: `dno_dec_silu_mul` は CUDA の `__expf` を使うので、ホストの
 /// `silu_inplace` (f32::exp) とは **ビット一致しない** (丸めの差だけ)。
-/// 既定 off のゲート `DENNO_DEC_SHARED_DEV` で切り替える。
+/// ゲート `DENNO_DEC_SHARED_DEV` (**既定 on**、明示的な偽値だけ off) で切り替える。
+///
+/// task 2465 (監査): 既定の decode 1 層あたりの発行は **2 本**。
+/// `DENNO_DEC_SH_GU` (既定 on、task 576) が gate + up + silu*mul を
+/// `dno_dec_sh_gateup_silu` 1 発に畳むので、`x H2D → sh_gu → down → D2H` になる。
+/// 門番 (両方 Q8_0 / 同じ k,n / 同じ v5 計画 / PTX が 9 引数) を外れると
+/// gate / up / silu / down の 4 発に戻る (96 -> 192 起動/token)。
 ///
 /// `Ok` 以外の経路 (型・PTX・確保・形) は空のハンドルを返す = 呼び出し側は
 /// 従来の 2 段経路へ落ちる (fail closed)。
