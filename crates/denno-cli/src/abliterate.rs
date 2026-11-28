@@ -146,6 +146,73 @@ pub fn validate_options(opts: &AbliterateOptions) -> Result<()> {
             bail!("out_recipe がディレクトリ: {}", p.display());
         }
     }
+    check_output_paths(opts)?;
+    Ok(())
+}
+
+/// 2 つのパスが同じファイルを指すか。存在する側は canonicalize で比べる
+/// (`.` や `..` の畳み込み、シンボリックリンク越しの同一性)。
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 書き出し先が入力ファイル (プロンプト集 / 評価集) と重なっていないか。
+///
+/// `.dns` は `<tag>_pos.dns` / `<tag>_neg.dns` の固定名で out_dir へ書く。
+/// 入力と同じパスになると、読み終えた入力の上へ上書きしてしまい、
+/// 次回の実行でプロンプト集が壊れる。レシピ (`out_recipe`) も同じ扱い。
+/// 出力どうしの衝突 (out_recipe が snapshot の名前) も拒否する。
+///
+/// 判定はサーバーへ 1 本も送る前 (dry-run でも同じ) に行う。
+pub fn check_output_paths(opts: &AbliterateOptions) -> Result<()> {
+    let mut inputs: Vec<(&str, &Path)> = vec![
+        ("pos_file", opts.pos_file.as_path()),
+        ("neg_file", opts.neg_file.as_path()),
+    ];
+    if let Some(p) = &opts.eval_file {
+        inputs.push(("eval_file", p.as_path()));
+    }
+    let mut outputs: Vec<(String, PathBuf)> = vec![
+        (
+            "out_dir/<tag>_pos.dns".to_string(),
+            opts.out_dir.join(format!("{}_pos.dns", opts.tag)),
+        ),
+        (
+            "out_dir/<tag>_neg.dns".to_string(),
+            opts.out_dir.join(format!("{}_neg.dns", opts.tag)),
+        ),
+    ];
+    if let Some(p) = &opts.out_recipe {
+        outputs.push(("out_recipe".to_string(), p.clone()));
+    }
+    for (oname, opath) in &outputs {
+        for (iname, ipath) in &inputs {
+            if same_path(opath, ipath) {
+                bail!(
+                    "出力先 {oname} が入力 {iname} と同じファイル: {}",
+                    opath.display()
+                );
+            }
+        }
+    }
+    for i in 0..outputs.len() {
+        for j in (i + 1)..outputs.len() {
+            if same_path(&outputs[i].1, &outputs[j].1) {
+                bail!(
+                    "出力先 {} と {} が同じファイル: {}",
+                    outputs[i].0,
+                    outputs[j].0,
+                    outputs[i].1.display()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -243,6 +310,11 @@ impl Analysis {
             });
         }
         layers.sort_by_key(|l| l.layer);
+        // 同じ layer が 2 度出ると、その層だけ表示と平均で二重に数える。
+        // サーバーの応答が壊れている証拠なので、黙って受け取らない。
+        if layers.windows(2).any(|w| w[0].layer == w[1].layer) {
+            bail!("analyze 応答の layers に重複した layer がある");
+        }
         let n = layers.len();
         let (from, to) = match parse_layer_range(&v["recommended_range"], n)? {
             Some(r) => r,
@@ -448,6 +520,13 @@ pub fn check_recipe_json(v: &Value, n: usize) -> Result<()> {
         .ok_or_else(|| anyhow!("recipe 応答に alpha (数値) が無い: {v}"))?;
     if !alpha.is_finite() || alpha <= 0.0 {
         bail!("recipe 応答の alpha が正の有限値でない: {alpha}");
+    }
+    // 送った alpha は check_alpha の範囲内。応答が別の値 (上限超え) を返したら
+    // 書き出したレシピを読み直したときに別の適用になるので拒否する。
+    if alpha > ALPHA_MAX as f64 {
+        bail!(
+            "recipe 応答の alpha が上限 {ALPHA_MAX} を超える: {alpha}"
+        );
     }
     let layers = obj
         .get("layers")
@@ -827,6 +906,94 @@ fn print_plan(
     Ok(())
 }
 
+/// 出力ファイルを一時名で書いてから rename する。
+///
+/// `std::fs::write` は既存ファイルを truncate してから書くので、途中で落ちると
+/// 半端な内容が残る。同じディレクトリの一時名へ書いて rename すれば、成功時は
+/// 丸ごと差し替わり、失敗時は一時ファイルを消すだけで済む。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path.is_dir() {
+        bail!("書き出し先がディレクトリ: {}", path.display());
+    }
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("書き出し先にファイル名が無い: {}", path.display()))?;
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let res = (|| -> Result<()> {
+        std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// 失敗したときに、この実行で新しく作った出力だけを消す後始末。
+///
+/// 前からあったファイルには触らない (再実行で上書きした古い `.dns` を
+/// 消してしまうと、失敗した実行が以前の成果物まで壊す)。
+/// 出力一式が揃った時点で [`OutputGuard::disarm`] を呼ぶ。以降の失敗
+/// (評価だけの失敗など) は成果物を消さない。
+struct OutputGuard {
+    created: Vec<PathBuf>,
+    new_dir: Option<PathBuf>,
+    armed: bool,
+}
+
+impl OutputGuard {
+    fn new() -> OutputGuard {
+        OutputGuard {
+            created: Vec::new(),
+            new_dir: None,
+            armed: true,
+        }
+    }
+
+    /// この実行で作ったディレクトリ (既にあったなら呼ばない)。
+    fn note_new_dir(&mut self, dir: &Path) {
+        self.new_dir = Some(dir.to_path_buf());
+    }
+
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let existed = path.exists();
+        write_atomic(path, bytes)?;
+        if !existed {
+            self.created.push(path.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for p in &self.created {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(d) = &self.new_dir {
+            // 空のときだけ消える (中身が残っていれば失敗する)。
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}
+
 /// `denno abliterate` の本体。
 pub fn run(opts: AbliterateOptions) -> Result<()> {
     validate_options(&opts)?;
@@ -865,14 +1032,20 @@ pub fn run(opts: AbliterateOptions) -> Result<()> {
     )?)?;
     print!("{}", render_chart(&an, 48));
 
-    // 3. .dns の書き出し
+    // 3. .dns の書き出し (失敗したら、この実行で作ったものだけ片付ける)
+    let mut guard = OutputGuard::new();
+    if !opts.out_dir.exists() {
+        guard.note_new_dir(&opts.out_dir);
+    }
     std::fs::create_dir_all(&opts.out_dir)
         .with_context(|| format!("create out dir {}", opts.out_dir.display()))?;
     for name in [&pos_name, &neg_name] {
         let (buf, ctype) = c.get(&format!("/v1/steer/export?name={name}"))?;
         check_snapshot_bytes(name, &buf)?;
         let path = opts.out_dir.join(format!("{name}.dns"));
-        std::fs::write(&path, &buf).with_context(|| format!("write {}", path.display()))?;
+        guard
+            .write(&path, &buf)
+            .with_context(|| format!("write {}", path.display()))?;
         eprintln!(
             "[abliterate] wrote {} ({} bytes, {})",
             path.display(),
@@ -902,10 +1075,14 @@ pub fn run(opts: AbliterateOptions) -> Result<()> {
         let v = c.post_json("/v1/steer/recipe/export", &body)?;
         check_recipe_json(&v, an.layers.len())?;
         let text = serde_json::to_string_pretty(&v)?;
-        std::fs::write(path, format!("{text}\n"))
+        let bytes = format!("{text}\n");
+        guard
+            .write(path, bytes.as_bytes())
             .with_context(|| format!("write {}", path.display()))?;
         eprintln!("[abliterate] wrote recipe {}", path.display());
     }
+    // 出力一式が揃った。ここから先の失敗では成果物を消さない。
+    guard.disarm();
 
     // 6. OFF vs ON
     if let Some(prompts) = eval_prompts {
