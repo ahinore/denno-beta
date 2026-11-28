@@ -6183,9 +6183,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// task 1632: interleaved partial RoPE (Qwen3.5/Qwen3.8 経路) を f64 参照と
-    /// 位置 0 / 2048 / 8192 / 32768 / 131072 で突き合わせる。角度の f32 丸めが
-    /// 位置に比例して増えるので、許容値は位置に線形 (実測の約 2 倍)。
+    /// task 1632 / 2457: interleaved partial RoPE (Qwen3.5/Qwen3.8 経路) を f64 参照と
+    /// 位置 0 / 2048 / 8192 / 32768 / 131072 / 262144 / 1048576 で突き合わせる。
+    /// 角度の f32 丸めが位置に比例して増えるので、許容値は位置に線形 (実測の約 2 倍)。
     #[test]
     fn rope_partial_interleaved_matches_f64_reference_at_long_positions() {
         let (heads, dh, n_rot) = (24usize, 256usize, 64usize);
@@ -6200,7 +6200,7 @@ mod tests {
             .collect();
         let tol = |pos: usize| 2.0e-6 + 8.0e-8 * pos as f64;
         for &theta in &[10_000.0f32, 5.0e6, 1.0e7] {
-            for &pos in &[0usize, 2048, 8192, 32_768, 131_072] {
+            for &pos in &[0usize, 2048, 8192, 32_768, 131_072, 262_144, 1_048_576] {
                 let mut x = src.clone();
                 rope_partial_interleaved(&mut x, heads, dh, n_rot, pos, theta);
                 let mut max_err = 0.0f64;
