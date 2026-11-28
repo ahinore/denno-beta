@@ -922,6 +922,18 @@ fn check_n(n: Option<i64>) -> Result<(), OaError> {
     }
 }
 
+/// P2781: 旧 API の `best_of` は 1 のみ対応 (複数候補から最良を選ぶ機能は無い)。
+/// 0 / 負値 / 2 以上は 400 (未宣言のまま黙って無視されていた)。
+fn check_best_of(best_of: Option<i64>) -> Result<(), OaError> {
+    match best_of {
+        None | Some(1) => Ok(()),
+        Some(v) => Err(OaError::invalid(format!(
+            "best_of: only best_of=1 is supported (got {v})"
+        ))
+        .with_param("best_of")),
+    }
+}
+
 /// `max_tokens` / `max_completion_tokens` の負値は 400 (param 名付き)。
 /// 上限超過は従来どおり [`resolve_max_tokens`] が clamp する。
 fn check_max_tokens(
@@ -970,6 +982,12 @@ fn oa_body_error(e: serde_json::Error) -> OaError {
     } else if rest.starts_with("seed ") {
         // P986: seed の型違い
         err.with_param("seed")
+    } else if rest.starts_with("best_of ") {
+        // P2781: 旧 Completions の best_of の型違い
+        err.with_param("best_of")
+    } else if rest.starts_with("echo ") {
+        // P2781: echo の型違い (chat / completions 共通)
+        err.with_param("echo")
     } else {
         err
     }
@@ -1636,8 +1654,98 @@ pub struct CompletionRequest {
     #[serde(default, deserialize_with = "de_stream_options")]
     pub stream_options: Option<StreamOptions>,
     /// true なら `text` の先頭にプロンプト自身を付ける (OpenAI と同じ)。
-    #[serde(default)]
+    /// P2781: 型違いは `param: "echo"` の 400 ([`de_opt_echo`])。
+    #[serde(default, deserialize_with = "de_opt_echo")]
     pub echo: Option<bool>,
+    /// P2781: 旧 API の候補数。OpenAI 既定は 1。このサーバーは 1 のみ対応
+    /// (`best_of != 1` は 400)。未宣言だと黙って無視され、`best_of: 0` のような
+    /// 不正値も 200 で通っていた。型違いは `param: "best_of"` の 400。
+    #[serde(default, deserialize_with = "de_opt_best_of")]
+    pub best_of: Option<i64>,
+    /// P2781: 旧 API の `logprobs` は **整数 0..=5** (chat の bool とは型が違う)。
+    /// このサーバーは旧経路で logprobs を返さない (`choices[].logprobs` は null の
+    /// まま) が、範囲外・型違いは黙って無視せず 400 にする。bool は従来互換で
+    /// 受理して無視する (P2149 / legacy_models_1044 の固定)。
+    #[serde(default, deserialize_with = "de_legacy_logprobs")]
+    pub logprobs: Option<LegacyLogprobs>,
+}
+
+/// P2781: `echo` は bool のみ (null / 未指定は false 扱い)。型違いは
+/// `param: "echo"` の 400 になるよう、フィールド名入りのメッセージで弾く
+/// ([`oa_body_error`])。
+fn de_opt_echo<'de, D>(d: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b)),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "echo must be a boolean (got {})",
+            json_type_name(&other)
+        ))),
+    }
+}
+
+/// P2781: `best_of` は整数のみ (1 以外の値は [`check_best_of`] が 400)。
+fn de_opt_best_of<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_i64().map(Some).ok_or_else(|| {
+            serde::de::Error::custom("best_of must be an integer (got a non-integer number)")
+        }),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "best_of must be an integer (got {})",
+            json_type_name(&other)
+        ))),
+    }
+}
+
+/// P2781: 旧 Completions の `logprobs` (整数 0..=5) の受理結果。
+///
+/// 値そのものは未使用 (旧経路は logprobs を返さない) が、型と範囲の検証だけは
+/// ここで済ませる。`Disabled` は bool (`false` / 従来互換の `true`) と null。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyLogprobs {
+    /// bool / null — 従来どおり受理して無視する
+    Disabled,
+    /// 整数 n (0..=5) — 受理するが、旧経路では値を作らない
+    Top(usize),
+}
+
+/// P2781: `logprobs` を旧 API の型 (整数 0..=5) で受ける。
+/// bool は既存クライアント互換で受理し ([`LegacyLogprobs::Disabled`])、
+/// 整数の範囲外・非整数・文字列などは `param: "logprobs"` の 400 になる
+/// メッセージで弾く ([`oa_body_error`])。
+fn de_legacy_logprobs<'de, D>(d: D) -> Result<Option<LegacyLogprobs>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(match v {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(_)) => Some(LegacyLogprobs::Disabled),
+        Some(Value::Number(n)) => {
+            let i = n.as_i64().ok_or_else(|| {
+                serde::de::Error::custom("logprobs must be an integer in 0..=5")
+            })?;
+            if !(0..=5).contains(&i) {
+                return Err(serde::de::Error::custom(format!(
+                    "logprobs must be in 0..=5 (got {i})"
+                )));
+            }
+            Some(LegacyLogprobs::Top(i as usize))
+        }
+        Some(other) => {
+            return Err(serde::de::Error::custom(format!(
+                "logprobs must be an integer in 0..=5 (got {})",
+                json_type_name(&other)
+            )))
+        }
+    })
 }
 
 /// `prompt` を 1 本の文字列へ正規化する。空文字は生成不能なので 400。
@@ -1742,6 +1850,9 @@ pub async fn completions(
 
     // P966: chat 経路と同じサンプリングパラメータ検証 (順序固定)
     check_n(req.n)?;
+    // P2781: 旧 API の候補数 (1 のみ対応) と logprobs の範囲は
+    // deserializer / ここで 400 にする (以前は未宣言で黙って無視されていた)。
+    check_best_of(req.best_of)?;
     check_max_tokens(req.max_tokens, req.max_completion_tokens)?;
     let temperature = check_temperature(req.temperature, state.temperature_cap)?;
     let top_p = check_top_p(req.top_p)?;
