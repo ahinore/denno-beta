@@ -1784,19 +1784,39 @@ pub fn next_session_id() -> u32 {
     SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-// task 155: 送出先 (WS) の購読者数。ビューワが 1 つも繋がっていないときは、
+/// task 155: 送出先 (WS) の購読者数。ビューワが 1 つも繋がっていないときは、
 // フレームを作る側 (層の役割 RMS / top-8) が組み立てごと飛ばせる。
 // 値は serve 側が接続/切断のたびに更新する。
 static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+// task 2994: `ClientsGuard` の上書き層。
+//
+// 旧実装は new() で「現在値を保存して n を設定」し、Drop で保存値を書き戻して
+// いた。単一スレッドでは正しいが、複数スレッドが guard を重ねると
+//   A: old=0, set 1 / B: old=1, set 1 / A drop -> 0 / B drop -> 1
+// のように **最後に drop した guard が他人の上書き値を書き戻す** ため、
+// 全員が離脱しても clients() が 0 に戻らない競合があった (P2994)。
+//
+// 上書きは「アクティブな guard の数 (GUARD_DEPTH)」と「そのときの値
+// (GUARD_VALUE)」の 2 本の atomic だけで持つ。guard が 1 つでも生きている間は
+// GUARD_VALUE を返し、全部 drop したら基底の CLIENTS に戻る。保存値の
+// 書き戻しをしないので、drop 順がどう交錯しても最終値は基底に戻る。
+static GUARD_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static GUARD_VALUE: AtomicUsize = AtomicUsize::new(0);
 
 /// task 155: テレメトリの購読者 (WS クライアント) 数を記録する。
 pub fn set_clients(n: usize) {
     CLIENTS.store(n, Ordering::Relaxed);
 }
 
-/// task 155: いまの購読者数。
+/// task 155: いまの購読者数。テスト用の [`ClientsGuard`] が生きていれば
+/// その上書き値、いなければ [`set_clients`] の値。
 pub fn clients() -> usize {
-    CLIENTS.load(Ordering::Relaxed)
+    if GUARD_DEPTH.load(Ordering::Acquire) > 0 {
+        GUARD_VALUE.load(Ordering::Relaxed)
+    } else {
+        CLIENTS.load(Ordering::Relaxed)
+    }
 }
 
 /// task 155: `DENNO_TELEM_LAZY` の値解釈 (純関数・テスト用)。
@@ -1821,25 +1841,38 @@ pub fn lazy_enabled() -> bool {
 /// arch 0.46 → 0、tap 0.44 → 0、roles 0.16 → 0 ms/tok (**-2.06 ms/tok**)。
 /// ビューワが繋がっている間の出力は従来と同一。
 pub fn has_clients() -> bool {
-    CLIENTS.load(Ordering::Relaxed) > 0 || !lazy_enabled()
+    clients() > 0 || !lazy_enabled()
 }
 
-/// テスト専用: 購読者数を一時的に変え、Drop で元に戻す (panic でも戻る)。
+/// テスト専用: 購読者数を一時的に上書きし、Drop で元に戻す (panic でも戻る)。
+///
+/// 上書きはプロセス全体で共有する層 ([`GUARD_DEPTH`] / [`GUARD_VALUE`]) に置く。
+/// 複数スレッドが同時に guard を持っても、**全部 drop した時点で基底の
+/// [`CLIENTS`] に戻る** (P2994 で保存値の書き戻し競合を修正)。
 #[doc(hidden)]
-pub struct ClientsGuard(usize);
+pub struct ClientsGuard {
+    /// 取得時点の実効値。入れ子のときに何を復元すべきか分かるよう保持する
+    /// (復元は「深度が 0 に戻ったら基底へ」で行うので、値そのものは使わない)。
+    _prev: usize,
+}
 
 #[doc(hidden)]
 impl ClientsGuard {
     pub fn new(n: usize) -> Self {
-        let old = clients();
-        set_clients(n);
-        Self(old)
+        let prev = clients();
+        // 値を先に公開してから深度を上げる。読む側は Acquire で深度を見るので、
+        // 深度 > 0 を見たときには GUARD_VALUE は確定している。
+        GUARD_VALUE.store(n, Ordering::Relaxed);
+        GUARD_DEPTH.fetch_add(1, Ordering::AcqRel);
+        Self { _prev: prev }
     }
 }
 
 impl Drop for ClientsGuard {
     fn drop(&mut self) {
-        set_clients(self.0);
+        // 深度が 0 に戻れば clients() は自動的に CLIENTS を返す。保存値の
+        // 書き戻しはしない (他スレッドの guard を踏まないため)。
+        GUARD_DEPTH.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
