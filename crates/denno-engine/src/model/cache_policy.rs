@@ -54,6 +54,10 @@ pub const SKETCH_SAMPLE_MULTIPLIER: u64 = 10;
 pub const SKETCH_MAX_COUNT: u8 = 15;
 
 /// 載せ替えの方針。
+///
+/// `Default` は [`CachePolicy::Lru`] (テストが env に左右されないようにするため。
+/// `VramLru::new` も常に LRU で作る)。実経路の既定は env を見る
+/// [`policy_from_value`] が決める [`CachePolicy::TinyLfu`]。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CachePolicy {
     /// 従来の LRU (切り戻し用)。頻度は見ない。
@@ -87,7 +91,7 @@ pub fn policy_from_value(v: Option<&str>) -> CachePolicy {
     }
 }
 
-/// プロセスのポリシーを env から読む (未初期化なら `Lru`)。
+/// プロセスのポリシーを env から読む (未設定・空・知らない値は `TinyLfu` = 既定)。
 pub fn policy_from_env() -> CachePolicy {
     policy_from_value(std::env::var(EXPERT_CACHE_POLICY_ENV).ok().as_deref())
 }
