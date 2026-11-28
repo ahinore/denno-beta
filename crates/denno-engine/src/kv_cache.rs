@@ -98,6 +98,16 @@ impl KvCache {
         }
     }
 
+    /// GDN 状態スロットへの読み取り専用参照 (P2150: スロット分離の監査用)。
+    /// クローンしないので、バッファの同一性 (別スロットとの非エイリアス) を
+    /// ポインタで検査できる。状態スロットが無い層は `None`。
+    pub fn gdn_state_ref(&self, layer: usize) -> Option<(&[f32], &[f32])> {
+        match &self.gdn[layer] {
+            Some((c, s)) => Some((c.as_slice(), s.as_slice())),
+            None => None,
+        }
+    }
+
     /// 層 `layer` が GDN 状態スロットを持つか (task 870: ディスクスナップ
     /// ショットのヘッダ検証用。確保・コピーをせずに判定する)。
     pub fn has_gdn_slot(&self, layer: usize) -> bool {
@@ -142,6 +152,15 @@ impl KvCache {
         // (`cuda` feature が無いときは常駐も無いので何もしない)。
         #[cfg(feature = "cuda")]
         crate::cuda::gdn_scan_state_invalidate();
+        // P2150: スロット再利用の監査。`DENNO_SLOT_AUDIT=1` のときだけ、reset が
+        // len と全 GDN 状態を零化し切ったことを検査する (既定 off では分岐 1 回)。
+        // 違反は会話をまたぐ状態リークの兆候なので WARN を出す (reset は止めない)。
+        if crate::kv_slot_audit::reset_audit_enabled() {
+            crate::kv_slot_audit::note_reset_audit();
+            if let Err(e) = crate::kv_slot_audit::audit_reset_complete(self) {
+                tracing::warn!("[slot-audit] reset 不完全: {e}");
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -482,6 +501,24 @@ mod tests {
         // reset 後も書き込みできる
         c.advance(2);
         assert_eq!(c.len(), 2);
+    }
+
+    /// P2150: `DENNO_SLOT_AUDIT` の分岐が実際に発火すること
+    /// (緑は分岐が走った証拠ではない — 回数を数える)。
+    #[test]
+    fn reset_runs_slot_audit_branch_when_enabled() {
+        use std::sync::atomic::Ordering;
+        crate::kv_slot_audit::TEST_FORCE.store(true, Ordering::Relaxed);
+        let before = crate::kv_slot_audit::AUDIT_CALLS.load(Ordering::Relaxed);
+        let mut c = KvCache::new(2, 4, 8);
+        c.attach_gdn_slot(0, 3, 5);
+        c.reset();
+        let after = crate::kv_slot_audit::AUDIT_CALLS.load(Ordering::Relaxed);
+        crate::kv_slot_audit::TEST_FORCE.store(false, Ordering::Relaxed);
+        assert!(
+            after > before,
+            "DENNO_SLOT_AUDIT=1 相当でも reset の監査分岐が発火していない"
+        );
     }
 
     #[test]

@@ -10222,3 +10222,68 @@ mod task448_tests {
         assert!(fb1 >= fb0, "fallback の計数が減った");
     }
 }
+
+
+/// P2150: 複数スロットの CUDA KV ミラー分離の監査。
+///
+/// ミラーは `kv_id` (= スロット) をキーにしたホスト側の台帳で、行位置 `len` と
+/// GDN 位置 `gdn_pos` をスロットごとに独立に持つ。ここは GPU を使わない
+/// (`alloc_kv = false` でバッファを確保せず、台帳の値だけを読み書きする) ので
+/// 決定的に走る。実カーネルのビット一致は GPU ラボの md5 が担保する。
+#[cfg(test)]
+mod p2150_slot_audit {
+    use super::*;
+
+    /// スロットごとに別エントリ・別状態で、片方の書き込みや世代更新が他方へ
+    /// 波及しないこと (共有バッファのエイリアスが無いこと)。
+    #[test]
+    fn mirror_entries_are_per_slot_and_epoch_scoped() {
+        // 実キャッシュの kv_id (1 からの連番) と衝突しない番兵キー。
+        let key_a = u64::MAX - 101;
+        let key_b = u64::MAX - 102;
+
+        // スロット A: epoch 0 で len / gdn_pos を立てる。
+        with_mirror_ext(key_a, 0, 2, 8, 0, 0, false, |m, _| {
+            m.len[0] = 8;
+            m.gdn_pos[0] = Some(7);
+            Some(())
+        })
+        .unwrap();
+
+        // スロット B: 別エントリ。A の状態が見えていないこと。
+        with_mirror_ext(key_b, 0, 2, 8, 0, 0, false, |m, _| {
+            assert_eq!(m.len[0], 0, "B のミラーが A と共有されている (len)");
+            assert!(
+                m.gdn_pos[0].is_none(),
+                "B のミラーが A と共有されている (gdn_pos)"
+            );
+            m.len[0] = 3;
+            Some(())
+        })
+        .unwrap();
+
+        // A を再訪: B の書き込みに汚染されていない。
+        with_mirror_ext(key_a, 0, 2, 8, 0, 0, false, |m, have| {
+            assert_eq!(have, 8, "A のミラー行が B に上書きされた");
+            assert_eq!(m.gdn_pos[0], Some(7));
+            Some(())
+        })
+        .unwrap();
+
+        // A の世代を進める (reset 相当) → A だけ無効化、B は不変。
+        with_mirror_ext(key_a, 0, 2, 8, 0, 1, false, |m, have| {
+            assert_eq!(have, 0, "epoch 変化で A の len が無効化されていない");
+            assert!(
+                m.gdn_pos[0].is_none(),
+                "epoch 変化で A の gdn_pos が無効化されていない"
+            );
+            Some(())
+        })
+        .unwrap();
+        with_mirror_ext(key_b, 0, 2, 8, 0, 0, false, |m, have| {
+            assert_eq!(have, 3, "A の世代更新が B のミラーへ波及した");
+            Some(())
+        })
+        .unwrap();
+    }
+}
