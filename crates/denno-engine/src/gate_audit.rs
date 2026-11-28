@@ -246,6 +246,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_DEC_EPI_PTX",
         on: crate::model::qwen4exp::dec_shared_dev_enabled,
     },
+    // task 2465: shared expert の gate + up + silu*mul を 1 発に畳む版 (task 576、
+    // 既定 on)。PTX が欠けると**静かに** gate/up の 2 発 + silu の 3 発経路へ落ち、
+    // shared 段の起動が 96 -> 192 本/token に戻る (lab t576c: 0.46 -> 0.58 ms/token)。
+    // `[sh-gu] ptx=none` の 1 行しか手掛かりが無いので台帳に載せる。
+    GatePtx {
+        env: "DENNO_DEC_SH_GU",
+        ptx: "kernels_sh_gu.ptx",
+        entries: &["dno_dec_sh_gateup_silu"],
+        path_env: "DENNO_SH_GU_PTX",
+        on: crate::cuda::sh_gu_on,
+    },
     GatePtx {
         env: "DENNO_GDN_SCAN2",
         ptx: "kernels_gdn_scan2.ptx",
@@ -562,6 +573,27 @@ mod tests {
             "台帳が {}",
             DEFAULT_ON_GATES.len()
         );
+    }
+
+    /// task 2465: shared expert の融合 (既定 on) が台帳に載っていること。
+    ///
+    /// 台帳から消すと、`kernels_sh_gu.ptx` が欠けた木で **WARN が出ない**まま
+    /// shared 段が 3 発経路 (96 -> 192 起動/token) に戻る。ここで 1 行に固定する。
+    #[test]
+    fn shared_expert_fusion_is_listed() {
+        let rows: Vec<&GatePtx> = DEFAULT_ON_GATES
+            .iter()
+            .filter(|g| g.env == "DENNO_DEC_SH_GU")
+            .collect();
+        assert_eq!(rows.len(), 1, "DENNO_DEC_SH_GU の行が台帳に無い/重複");
+        let g = rows[0];
+        assert_eq!(g.ptx, "kernels_sh_gu.ptx");
+        assert_eq!(g.entries, &["dno_dec_sh_gateup_silu"]);
+        assert_eq!(g.path_env, "DENNO_SH_GU_PTX");
+        assert!((g.on)(), "DENNO_DEC_SH_GU が既定 on でない");
+        // 起動ログの WARN が出ないこと (PTX が実在し、エントリ名も一致する)。
+        let warn = check_gate(g);
+        assert!(warn.is_none(), "{warn:?}");
     }
 
     /// すべてのゲート関数が「未設定 = 既定 on」を返すこと。
