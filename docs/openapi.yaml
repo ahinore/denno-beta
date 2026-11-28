@@ -31,6 +31,22 @@ info:
     registered route and checks the returned status, Content-Type and the
     `required` fields of the referenced schemas. Keep `x-denno-impl` accurate: it
     decides which implementation is checked.
+
+    Cross-cutting response contract (deliberately not repeated per operation):
+
+    * `cache-control: no-store` is set on **every** response of the inference
+      endpoints (`/v1/messages`, `/v1/messages/count_tokens`,
+      `/v1/chat/completions`, `/v1/completions`, `/api/chat`, `/api/generate`),
+      on `/metrics` and on the prefix-cache admin routes (`/v1/cache/stats`,
+      `/v1/cache`). No other route sets it.
+    * `Retry-After` (seconds) is set on a token-bucket `429` and on the
+      queue-full `503`. The drain `503` and the slot-exhaustion `429` carry no
+      `Retry-After`.
+    * `--request-timeout-secs` (disabled by default) adds two deadline layers
+      that answer with the protocol envelope: a request body that is not
+      received in time is `408 Request Timeout`, and a handler that does not
+      answer in time is `504 Gateway Timeout`. Both can occur on any documented
+      route of the matching protocol, so they are not repeated per operation.
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -218,6 +234,8 @@ paths:
           $ref: '#/components/responses/AnthropicUnauthorized'
         '404':
           $ref: '#/components/responses/AnthropicNotFound'
+        '429':
+          $ref: '#/components/responses/AnthropicRateLimited'
         '500':
           $ref: '#/components/responses/AnthropicServerError'
         '503':
@@ -261,6 +279,8 @@ paths:
           $ref: '#/components/responses/AnthropicUnauthorized'
         '404':
           $ref: '#/components/responses/AnthropicNotFound'
+        '429':
+          $ref: '#/components/responses/AnthropicRateLimited'
         '503':
           $ref: '#/components/responses/AnthropicOverloaded'
         '405':
@@ -470,6 +490,8 @@ paths:
           $ref: '#/components/responses/OllamaUnauthorized'
         '404':
           $ref: '#/components/responses/OllamaNotFound'
+        '429':
+          $ref: '#/components/responses/OllamaRateLimited'
         '503':
           $ref: '#/components/responses/OllamaOverloaded'
         '405':
@@ -508,6 +530,8 @@ paths:
           $ref: '#/components/responses/OllamaUnauthorized'
         '404':
           $ref: '#/components/responses/OllamaNotFound'
+        '429':
+          $ref: '#/components/responses/OllamaRateLimited'
         '503':
           $ref: '#/components/responses/OllamaOverloaded'
         '405':
@@ -1243,7 +1267,7 @@ components:
           properties:
             type:
               type: string
-              enum: [invalid_request_error, authentication_error, not_found_error, overloaded_error, api_error]
+              enum: [invalid_request_error, authentication_error, not_found_error, overloaded_error, rate_limit_error, api_error]
             message:
               type: string
     OllamaError:
@@ -1876,6 +1900,15 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AnthropicError'
+    AnthropicRateLimited:
+      description: |-
+        All KV slots are busy (`error.type: rate_limit_error`) or the token
+        bucket rejected the request. A token-bucket rejection carries
+        `Retry-After` (seconds); slot exhaustion carries no `Retry-After`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AnthropicError'
     OpenAIBadRequest:
       description: Invalid request body or parameters
       content:
@@ -1937,6 +1970,15 @@ components:
       description: |-
         Queue full or draining. Queue-full responses carry `Retry-After: 1`;
         drain responses (server is shutting down) do not.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OllamaError'
+    OllamaRateLimited:
+      description: |-
+        All KV slots are busy, or the token bucket rejected the request. A
+        token-bucket rejection carries `Retry-After` (seconds); slot
+        exhaustion carries no `Retry-After`.
       content:
         application/json:
           schema:

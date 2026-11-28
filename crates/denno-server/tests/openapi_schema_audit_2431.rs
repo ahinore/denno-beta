@@ -454,12 +454,12 @@ const PINNED: &[(&str, &str, &[u16])] = &[
     (
         "POST",
         "/v1/messages",
-        &[200, 400, 401, 404, 405, 413, 500, 503],
+        &[200, 400, 401, 404, 405, 413, 429, 500, 503],
     ),
     (
         "POST",
         "/v1/messages/count_tokens",
-        &[200, 400, 401, 404, 405, 413, 503],
+        &[200, 400, 401, 404, 405, 413, 429, 503],
     ),
     (
         "POST",
@@ -475,11 +475,15 @@ const PINNED: &[(&str, &str, &[u16])] = &[
     ("DELETE", "/v1/cache", &[200, 401, 405]),
     ("GET", "/api/tags", &[200, 401, 405]),
     ("GET", "/api/version", &[200, 401, 405]),
-    ("POST", "/api/chat", &[200, 400, 401, 404, 405, 413, 503]),
+    (
+        "POST",
+        "/api/chat",
+        &[200, 400, 401, 404, 405, 413, 429, 503],
+    ),
     (
         "POST",
         "/api/generate",
-        &[200, 400, 401, 404, 405, 413, 503],
+        &[200, 400, 401, 404, 405, 413, 429, 503],
     ),
     ("POST", "/api/show", &[200, 400, 401, 404, 405, 413]),
     ("GET", "/api/ps", &[200, 401, 405]),
@@ -582,6 +586,20 @@ fn body_limit_app(state: Arc<AppState>) -> Router {
     )
 }
 
+/// トークンバケットを空にしたルータ。バケットは 1 トークンだけ持ち、構築時に
+/// 1 回消費して空にする (推論パスならどのパスでも同じバケット)。429 は
+/// `Retry-After` 付きで、封筒はプロトコル別。
+fn rate_limited_app() -> Router {
+    let limiter =
+        RateLimiter::from_config(denno_server::ratelimit::RateLimitConfig::new(1, Some(1)));
+    // 空にする。1 回目は通るので、その 1 トークンをここで使い切る。
+    assert!(matches!(
+        limiter.check("/v1/messages"),
+        denno_server::ratelimit::Decision::Allow
+    ));
+    denno_server::router_with_body_limit(plain_state(), CorsConfig::default(), limiter, BODY_LIMIT)
+}
+
 /// キューを決定的に満杯にする (in_flight 1 + pending 1)。
 struct QueueFixture {
     app: Router,
@@ -659,6 +677,8 @@ enum Fixture {
     Draining,
     QueueFull,
     Failing,
+    /// トークンバケットを空にしたルータ (429 + `Retry-After`)。
+    RateLimited,
 }
 
 struct Scenario {
@@ -973,6 +993,22 @@ fn scenarios() -> Vec<Scenario> {
         Some(COMPLETION),
         429,
     ));
+    // ---- 429: トークンバケット拒否 (Anthropic / Ollama も 429 を返す) ----
+    for (path, body) in [
+        ("/v1/messages", MSG),
+        ("/v1/messages/count_tokens", COUNT),
+        ("/api/chat", OLLAMA_CHAT),
+        ("/api/generate", OLLAMA_GEN),
+    ] {
+        v.push(scenario(
+            Fixture::RateLimited,
+            "POST",
+            path,
+            path,
+            Some(body),
+            429,
+        ));
+    }
     for (path, uri, body) in [
         ("/v1/messages", "/v1/messages", MSG),
         ("/api/chat", "/api/chat", OLLAMA_CHAT),
@@ -1215,6 +1251,7 @@ async fn live_responses_match_documented_schema() {
     let draining = denno_server::router(draining_state);
     let failing = denno_server::router(failing_state());
     let queue = queue_full_fixture();
+    let rate_limited = rate_limited_app();
 
     let mut checked = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -1227,6 +1264,7 @@ async fn live_responses_match_documented_schema() {
             Fixture::Draining => &draining,
             Fixture::QueueFull => &queue.app,
             Fixture::Failing => &failing,
+            Fixture::RateLimited => &rate_limited,
         };
         let label = format!("{} {} ({})", sc.method, sc.path, sc.expect);
         let reply = send(app, &sc).await;
@@ -1307,6 +1345,7 @@ async fn retry_after_presence_matches_spec_description() {
     let drain_state = plain_state();
     drain_state.scheduler.lifecycle().begin_drain();
     let draining = denno_server::router(drain_state);
+    let rate_limited = rate_limited_app();
 
     // キュー満杯: 429 / 503 とも Retry-After 付き。
     for sc in scenarios()
@@ -1321,6 +1360,21 @@ async fn retry_after_presence_matches_spec_description() {
             sc.method,
             sc.path,
             sc.expect
+        );
+    }
+
+    // トークンバケット拒否: 429 に Retry-After が付く。
+    for sc in scenarios()
+        .into_iter()
+        .filter(|s| s.fixture == Fixture::RateLimited && s.expect == 429)
+    {
+        let reply = send(&rate_limited, &sc).await;
+        assert_eq!(reply.status.as_u16(), sc.expect, "{}", reply.text());
+        assert!(
+            reply.headers.contains_key(header::RETRY_AFTER),
+            "{} {}: レート制限の 429 に Retry-After が無い",
+            sc.method,
+            sc.path
         );
     }
 
