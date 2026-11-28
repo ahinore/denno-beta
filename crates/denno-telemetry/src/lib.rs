@@ -381,6 +381,19 @@ impl<'a> Cursor<'a> {
         Ok(v)
     }
 
+    /// 層番号 (u16 範囲) を読む。
+    ///
+    /// ワイヤ上は varint u32 で運ぶが [`Frame`] 側は u16。範囲外を `as u16` で
+    /// 黙って切り捨てると、壊れた入力が別の層として通ってしまう (NDJSON 側の
+    /// `as_u16` は元から拒否する)。両ワイヤで同じ境界にする (task 2426)。
+    fn layer(&mut self) -> Result<u16, String> {
+        let v = self.u32()?;
+        if v > u16::MAX as u32 {
+            return Err(format!("layer {v} が u16 を超える"));
+        }
+        Ok(v as u16)
+    }
+
     /// 要素数を読む。1 要素が最低 `min_elem` バイトなので、残りバイト数から
     /// 上限を決めて**過大な count を先に弾く** (`Vec::with_capacity(huge)` の
     /// 確保で落ちないため)。`min_elem == 0` は上限無し (呼び出し側の責務)。
@@ -670,7 +683,7 @@ impl Frame {
                 Frame::TopK { session, chosen, entropy_f16, entries }
             }
             kind::LAYER_RUN => {
-                let layer = c.u32()? as u16;
+                let layer = c.layer()?;
                 // 1 要素 = op (1B) + ns varint (最低 1B)
                 let n = c.count(2)?;
                 let mut ops = Vec::with_capacity(n);
@@ -682,7 +695,7 @@ impl Frame {
                 Frame::LayerRun { layer, ops }
             }
             kind::LAYER_ACT => {
-                let layer = c.u32()? as u16;
+                let layer = c.layer()?;
                 // 1 要素 = idx varint (最低 1B) + val f16 (2B)
                 let n = c.count(3)?;
                 let mut idx = Vec::with_capacity(n);
@@ -696,7 +709,7 @@ impl Frame {
                 Frame::LayerAct { layer, idx, val }
             }
             kind::ROLE_ACT => {
-                let layer = c.u32()? as u16;
+                let layer = c.layer()?;
                 let mut v = [0u16; 5];
                 for slot in v.iter_mut() {
                     *slot = c.u16le()?;
@@ -711,7 +724,7 @@ impl Frame {
                 }
             }
             kind::EXPERT_RESIDENCY => {
-                let layer = c.u32()? as u16;
+                let layer = c.layer()?;
                 let n = c.count(1)?;
                 let mut in_vram = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -731,7 +744,7 @@ impl Frame {
                 Frame::TierStats { vram_used_mb, vram_total_mb, ram_experts, ssd_reads }
             }
             kind::ROUTER_TOPK => {
-                let layer = c.u32()? as u16;
+                let layer = c.layer()?;
                 // 1 要素 = expert varint (最低 1B) + 重み (2B)
                 let n = c.count(3)?;
                 let mut experts = Vec::with_capacity(n);
@@ -753,7 +766,7 @@ impl Frame {
                 Frame::RouterTopK { layer, experts, weights }
             }
             kind::EXPERT_SKIP => {
-                let layer = c.u32()? as u16;
+                let layer = c.layer()?;
                 let n = c.count(1)?;
                 let mut experts = Vec::with_capacity(n);
                 for _ in 0..n {
