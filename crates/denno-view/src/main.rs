@@ -8,6 +8,8 @@
 //!   で生フレーム列を配信 (P16 のリプレイスクラバーがブラウザ側で解析・再生)
 //! - キャプチャ: `VIEW_CAPTURE=/path/to/file` の連結フレーム列を `GET /capture.bin`
 //!   で配信 (3D ビューワの `?replay=1` が fetch する。WS を開かずに実データを描く)
+//! - トレース: `VIEW_TRACE_DIR=/path/to/dir` の `*.jsonl` を `GET /traces` で一覧し、
+//!   `GET /traces/<name>` で NDJSON のまま配信する (名前は厳格に検証する)
 //!
 //! P13 の位置づけ: パイプライン全体 (denno 捕捉 → WS → 中継 → ブラウザ) の
 //! 疎通確認が目的。WASM ビューアは P14。
@@ -194,6 +196,173 @@ async fn capture_bin() -> axum::response::Response {
         .unwrap()
 }
 
+/// トレース配信ディレクトリ (`GET /traces`, `GET /traces/<name>`)。
+/// `VIEW_TRACE_DIR` で指定したディレクトリ直下の `*.jsonl` だけを配信する。
+static TRACE_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// トレース 1 行の上限 (バイト)。壊れた/悪意ある入力でメモリを食わないための
+/// ガード。1 MiB を超える行を含むファイルは配信しない。
+const TRACE_MAX_LINE: usize = 1 << 20;
+
+/// トレース名の上限 (バイト)。
+const TRACE_NAME_MAX: usize = 128;
+
+/// 配信してよいトレース名か。`Path<String>` はパーセントデコード済みなので、
+/// `%2e%2e%2f` は `../` になってここに来る。許可するのは英数字と `_ - .` だけ
+/// なので、`/` `\` NUL `%` 空白、絶対パス、`.`/`..`、ドットファイルはすべて落ちる。
+fn valid_trace_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > TRACE_NAME_MAX {
+        return false;
+    }
+    if name.starts_with('.') || name.contains("..") {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// JSON エラー本文 (内部パスや OS のエラー文字列は載せない)。
+fn trace_error(message: &str, kind: &str) -> Vec<u8> {
+    format!("{{\"error\":{{\"message\":\"{message}\",\"type\":\"{kind}\"}}}}").into_bytes()
+}
+
+/// `GET /traces` の実体。ディレクトリ未設定は 404、空/不在は空一覧を返す
+/// (空ディレクトリは正常系。列挙は `*.jsonl` の通常ファイルだけを名前順に)。
+fn trace_listing(dir: Option<&std::path::Path>) -> (u16, serde_json::Value) {
+    let Some(dir) = dir else {
+        return (
+            404,
+            serde_json::json!({
+                "error": {
+                    "message": "trace directory not configured (set VIEW_TRACE_DIR)",
+                    "type": "not_found_error"
+                }
+            }),
+        );
+    };
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            for ent in rd.flatten() {
+                let is_file = ent.file_type().map(|t| t.is_file()).unwrap_or(false);
+                if !is_file {
+                    continue;
+                }
+                let name = match ent.file_name().to_str() {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                if !name.ends_with(".jsonl") || !valid_trace_name(&name) {
+                    continue;
+                }
+                let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                entries.push((name, size));
+            }
+        }
+        Err(_) => {
+            return (
+                404,
+                serde_json::json!({
+                    "error": {
+                        "message": "trace directory not available",
+                        "type": "not_found_error"
+                    }
+                }),
+            )
+        }
+    }
+    entries.sort();
+    let traces: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(name, size)| serde_json::json!({ "name": name, "size": size }))
+        .collect();
+    (200, serde_json::json!({ "traces": traces }))
+}
+
+/// `GET /traces/<name>` の実体。返り値は (status, content-type, body)。
+///
+/// 検証の順序: 名前 → 存在 → 実体がディレクトリ直下か → UTF-8 → 行長。
+/// 名前は [`valid_trace_name`] で区切り文字を一切許さないうえ、canonicalize で
+/// 親が配信ディレクトリと一致することを確かめる (シンボリックリンク経由の脱出も
+/// 400 で断る)。壊れた末尾 (改行なし) はそのまま返し、ブラウザ側のパーサに委ねる。
+fn trace_read(
+    dir: Option<&std::path::Path>,
+    name: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    const NDJSON: &str = "application/x-ndjson; charset=utf-8";
+    let Some(dir) = dir else {
+        return (
+            404,
+            JSON,
+            trace_error(
+                "trace directory not configured (set VIEW_TRACE_DIR)",
+                "not_found_error",
+            ),
+        );
+    };
+    if !valid_trace_name(name) {
+        return (400, JSON, trace_error("invalid trace name", "invalid_request_error"));
+    }
+    let Ok(dir_canon) = std::fs::canonicalize(dir) else {
+        return (404, JSON, trace_error("trace not found", "not_found_error"));
+    };
+    let path = dir_canon.join(name);
+    let Ok(file_canon) = std::fs::canonicalize(&path) else {
+        return (404, JSON, trace_error("trace not found", "not_found_error"));
+    };
+    if file_canon.parent() != Some(dir_canon.as_path()) {
+        return (400, JSON, trace_error("invalid trace name", "invalid_request_error"));
+    }
+    match std::fs::metadata(&file_canon) {
+        Ok(m) if m.is_file() => {}
+        _ => return (404, JSON, trace_error("trace not found", "not_found_error")),
+    }
+    let bytes = match std::fs::read(&file_canon) {
+        Ok(b) => b,
+        Err(_) => return (404, JSON, trace_error("trace not found", "not_found_error")),
+    };
+    if std::str::from_utf8(&bytes).is_err() {
+        return (
+            400,
+            JSON,
+            trace_error("trace is not valid UTF-8", "invalid_request_error"),
+        );
+    }
+    if bytes.split(|b| *b == b'\n').any(|line| line.len() > TRACE_MAX_LINE) {
+        return (
+            413,
+            JSON,
+            trace_error("trace line exceeds 1 MiB limit", "invalid_request_error"),
+        );
+    }
+    (200, NDJSON, bytes)
+}
+
+/// GET /traces — 配信ディレクトリの `*.jsonl` 一覧 (名前とサイズ)。
+async fn trace_list() -> axum::response::Response {
+    let dir = TRACE_DIR.get().and_then(|o| o.as_deref());
+    let (status, body) = trace_listing(dir);
+    axum::response::Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// GET /traces/<name> — NDJSON トレースをそのまま返す (再生用)。
+async fn trace_item(axum::extract::Path(name): axum::extract::Path<String>) -> axum::response::Response {
+    let dir = TRACE_DIR.get().and_then(|o| o.as_deref());
+    let (status, ctype, body) = trace_read(dir, &name);
+    axum::response::Response::builder()
+        .status(status)
+        .header("content-type", ctype)
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
 async fn tokenizer_json() -> axum::response::Response {
     match TOKENIZER.get().and_then(|o| o.as_ref()) {
         Some(bytes) => axum::response::Response::builder()
@@ -255,6 +424,15 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("capture file path: {p}");
     }
     let _ = CAPTURE.set(capture_path);
+
+    // トレース配信ディレクトリ (一覧 / 再生)。未設定なら /traces は 404。
+    let trace_dir = std::env::var("VIEW_TRACE_DIR")
+        .ok()
+        .map(std::path::PathBuf::from);
+    if let Some(p) = &trace_dir {
+        tracing::info!("trace directory: {}", p.display());
+    }
+    let _ = TRACE_DIR.set(trace_dir);
 
     let (tx, _) = broadcast::channel::<Vec<u8>>(1024);
     let bcast: Bcast = Arc::new(tx);
@@ -361,6 +539,9 @@ fn build_router(app: AppState) -> Router {
         .route("/tokenizer.json", get(tokenizer_json))
         .route("/replay", get(replay_bin))
         .route("/capture.bin", get(capture_bin))
+        // task 2709: VIEW_TRACE_DIR 配下の NDJSON トレースの一覧と再生
+        .route("/traces", get(trace_list))
+        .route("/traces/*path", get(trace_item))
         .route("/code/src", get(code_src))
         .route("/chat", get(chat_page).post(chat_proxy))
         .route("/chat.mjs", get(chat_mjs))
