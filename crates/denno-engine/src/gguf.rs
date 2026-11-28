@@ -992,6 +992,12 @@ fn parse_fields(b: &[u8]) -> Result<ParsedFields, GgufError> {
             return err(format!("テンソル名が重複: {name}"));
         }
         let n_dims = rd_u32(b, &mut p)? as usize;
+        // 2026-11-29 (task 2827): 0 次元 (rank-0) テンソルは GGUF 仕様で不正
+        // (llama.cpp も n_dims >= 1 を要求する)。従来は dims を読まずに
+        // ne=1 として受理していたので、明示的に破損として落とす。
+        if n_dims == 0 {
+            return err(format!("{name}: n_dims=0 (最低 1 次元が必要)"));
+        }
         if n_dims > 4 {
             return err(format!("{name}: n_dims={n_dims} > 4"));
         }
