@@ -1283,8 +1283,10 @@ fn queue_full(state: &AppState) -> OaError {
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limit_exceeded",
         format!(
-            "server busy: request queue is full (max_queue = {}, in_flight = 1); retry later",
-            state.scheduler.max_queue()
+            // task 2796: in_flight は実測値を載せる (旧: 固定値 1)。
+            "server busy: request queue is full (max_queue = {}, in_flight = {}); retry later",
+            state.scheduler.max_queue(),
+            state.scheduler.in_flight()
         ),
     )
     .with_retry_after(crate::QUEUE_RETRY_AFTER_SECS)

@@ -3098,8 +3098,11 @@ fn queue_full_error(state: &AppState) -> impl Fn(QueueFull) -> ApiError + '_ {
     move |e: QueueFull| {
         ApiError::overloaded_retry_after(
             format!(
-                "server busy: request queue is full (max_queue = {}, in_flight = 1); retry later",
-                state.scheduler.max_queue()
+                // task 2796: in_flight は実測値を載せる (旧: 常に 1 の固定値で、
+                // 飽和時の実態 — 例: スロット 4 本 + キュー満杯 — と食い違った)。
+                "server busy: request queue is full (max_queue = {}, in_flight = {}); retry later",
+                state.scheduler.max_queue(),
+                state.scheduler.in_flight()
             ),
             e.retry_after_secs(),
         )
