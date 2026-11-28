@@ -504,6 +504,11 @@ async fn pump_upstream(
     // Gap ログの間引き (洪水時にログが爆発しないよう 1 秒に 1 回にまとめる)
     let mut gap_pending: u32 = 0;
     let mut last_gap_log = std::time::Instant::now();
+    // task 2421: 壊れた上流フレーム (magic 不一致・未知 kind・切り詰め) は
+    // broadcast / 記録へ流さない。1 秒に 1 回へ間引いて件数だけログる
+    // (壊れたフレームの洪水でログとブラウザのデコーダを叩かない)。
+    let mut bad_pending: u32 = 0;
+    let mut last_bad_log = std::time::Instant::now();
     loop {
         tracing::info!("connecting upstream: {} ...", url);
         match tokio_tungstenite::connect_async(&url).await {
@@ -518,45 +523,68 @@ async fn pump_upstream(
                             BYTES.fetch_add(bin.len() as u64, Ordering::Relaxed);
                             LAST_FRAME_UNIX_MS.store(now_unix_ms(), Ordering::Relaxed);
                             // ServerInfo / SessionAdmit / SessionDone / Gap はログにも出す
-                            if let Ok(f) = Frame::decode(&bin) {
-                                match &f {
-                                    Frame::ServerInfo { model, quant, slots, context, layers, .. } => {
-                                        *srv_snap.write().unwrap() = Some(bin.clone());
-                                        tracing::info!(
-                                            "server: {} (quant={}, slots={}, ctx={}, layers={})",
-                                            model, quant, slots, context, layers
-                                        );
-                                    }
-                                    Frame::SessionAdmit { session, slot, prompt_tokens } => {
-                                        tracing::info!(
-                                            "session {} admit (slot {}, prompt {} tok)",
-                                            session, slot, prompt_tokens
-                                        );
-                                    }
-                                    Frame::SessionDone { session, reason, output_tokens } => {
-                                        tracing::info!(
-                                            "session {} done (reason {}, {} tok)",
-                                            session, reason, output_tokens
-                                        );
-                                    }
-                                    Frame::KvUsage { .. } => {
-                                        *kv_snap.write().unwrap() = Some(bin.clone());
-                                    }
-                                    Frame::Gap { lost } => {
-                                        gap_pending += lost;
-                                        if last_gap_log.elapsed() >= std::time::Duration::from_secs(1)
-                                        {
-                                            tracing::warn!(
-                                                "gap: {} frames lost in last {}s",
-                                                gap_pending,
-                                                last_gap_log.elapsed().as_secs().max(1)
+                            let valid = match Frame::decode(&bin) {
+                                Ok(f) => {
+                                    match &f {
+                                        Frame::ServerInfo { model, quant, slots, context, layers, .. } => {
+                                            *srv_snap.write().unwrap() = Some(bin.clone());
+                                            tracing::info!(
+                                                "server: {} (quant={}, slots={}, ctx={}, layers={})",
+                                                model, quant, slots, context, layers
                                             );
-                                            gap_pending = 0;
-                                            last_gap_log = std::time::Instant::now();
                                         }
+                                        Frame::SessionAdmit { session, slot, prompt_tokens } => {
+                                            tracing::info!(
+                                                "session {} admit (slot {}, prompt {} tok)",
+                                                session, slot, prompt_tokens
+                                            );
+                                        }
+                                        Frame::SessionDone { session, reason, output_tokens } => {
+                                            tracing::info!(
+                                                "session {} done (reason {}, {} tok)",
+                                                session, reason, output_tokens
+                                            );
+                                        }
+                                        Frame::KvUsage { .. } => {
+                                            *kv_snap.write().unwrap() = Some(bin.clone());
+                                        }
+                                        Frame::Gap { lost } => {
+                                            gap_pending += *lost;
+                                            if last_gap_log.elapsed()
+                                                >= std::time::Duration::from_secs(1)
+                                            {
+                                                tracing::warn!(
+                                                    "gap: {} frames lost in last {}s",
+                                                    gap_pending,
+                                                    last_gap_log.elapsed().as_secs().max(1)
+                                                );
+                                                gap_pending = 0;
+                                                last_gap_log = std::time::Instant::now();
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
+                                    true
                                 }
+                                Err(_) => {
+                                    // task 2421: 壊れたフレームは broadcast / 記録へ
+                                    // 流さない (ブラウザのデコーダと記録の整合を守る)。
+                                    // 洪水時もログは 1 秒 1 回に間引く。
+                                    bad_pending += 1;
+                                    if last_bad_log.elapsed() >= std::time::Duration::from_secs(1) {
+                                        tracing::warn!(
+                                            "dropped {} malformed upstream frames in last {}s",
+                                            bad_pending,
+                                            last_bad_log.elapsed().as_secs().max(1)
+                                        );
+                                        bad_pending = 0;
+                                        last_bad_log = std::time::Instant::now();
+                                    }
+                                    false
+                                }
+                            };
+                            if !valid {
+                                continue;
                             }
                             if let Some(f) = record_file.as_mut() {
                                 use std::io::Write;
