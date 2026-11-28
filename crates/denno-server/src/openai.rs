@@ -583,13 +583,91 @@ fn content_to_text(v: &Option<Value>) -> String {
     }
 }
 
+/// P2921: OpenAI content parts の厳格モード (既定 off)。
+///
+/// 既定では従来どおり text / input_text 以外の part を無視する
+/// (`docs/api.md` と `openai_messages_edge_1614.rs` が固定する契約)。
+/// `DENNO_OPENAI_STRICT_CONTENT=1` のとき、テキスト化できない part
+/// (`image_url` / `input_audio` / 未知 `type` / 非オブジェクト要素) と
+/// 空の parts 配列を 400 で拒否する。Anthropic 経路 (task 991 / 1706) と
+/// 同じ「プロンプトから静かに内容を落とさない」方針への opt-in。
+pub const STRICT_CONTENT_ENV: &str = "DENNO_OPENAI_STRICT_CONTENT";
+
+/// env はリクエストごとに読む (テストが同一プロセスで切り替えるため)。
+fn strict_content_enabled() -> bool {
+    matches!(
+        std::env::var(STRICT_CONTENT_ENV).ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+/// 厳格モードでの content parts 検証。`content_to_text` が黙って捨てる形を
+/// すべて 400 にする。エラーは `param` 付きの OpenAI 封筒。
+fn validate_content_strict(content: &Option<Value>, i: usize) -> Result<(), OaError> {
+    let Some(v) = content else { return Ok(()) };
+    match v {
+        Value::Null | Value::String(_) => Ok(()),
+        Value::Array(parts) => {
+            if parts.is_empty() {
+                return Err(OaError::invalid(
+                    "messages[].content: at least one content part is required",
+                )
+                .with_param(format!("messages[{i}].content")));
+            }
+            for (j, p) in parts.iter().enumerate() {
+                let param = format!("messages[{i}].content[{j}]");
+                match p {
+                    // 生文字列要素は従来どおりテキストとして連結する。
+                    Value::String(_) => {}
+                    Value::Object(_) => match p.get("type").and_then(|t| t.as_str()) {
+                        Some("text") | Some("input_text") => {
+                            if !matches!(p.get("text"), Some(Value::String(_))) {
+                                return Err(OaError::invalid(format!(
+                                    "{param}.text: text parts require a string \"text\" field"
+                                ))
+                                .with_param(param));
+                            }
+                        }
+                        Some(other) => {
+                            return Err(OaError::invalid(format!(
+                                "{param}.type: unsupported content part {:?} \
+                                 (text/input_text parts only)",
+                                crate::redact_credential_tokens(other)
+                            ))
+                            .with_param(param))
+                        }
+                        None => {
+                            return Err(OaError::invalid(format!(
+                                "{param}.type: content parts require a string \"type\" field"
+                            ))
+                            .with_param(param))
+                        }
+                    },
+                    _ => {
+                        return Err(OaError::invalid(format!(
+                            "{param}: content parts must be objects or strings"
+                        ))
+                        .with_param(param))
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(OaError::invalid(
+            "messages[].content must be a string or an array of content parts",
+        )
+        .with_param(format!("messages[{i}].content"))),
+    }
+}
+
 /// assistant の `tool_calls[]` 1 件を `<tool_call>` XML テキストへ写す。
 /// (`/v1/messages` の tool_use block と同一形式 — モデルが見る履歴を揃える)
 fn tool_call_to_xml(c: &OaToolCall) -> Result<String, OaError> {
     if let Some(kind) = &c.kind {
         if kind != "function" {
             return Err(OaError::invalid(format!(
-                "tool_calls[].type: unsupported value {kind:?} (function)"
+                "tool_calls[].type: unsupported value {:?} (function)",
+                crate::redact_credential_tokens(kind)
             )));
         }
     }
@@ -660,9 +738,12 @@ fn split_messages(msgs: &[OaMessage]) -> Result<(Option<String>, Vec<ChatMessage
                 });
             }
             other => {
+                // P2921: role は任意文字列なので、資格情報の形をした値を
+                // error.message へ反射しない (canary 漏れの監査で検出)。
                 return Err(OaError::invalid(format!(
-                    "messages[{i}].role: unsupported role {other:?} \
-                     (expected system, developer, user, assistant, tool or function)"
+                    "messages[{i}].role: unsupported role {:?} \
+                     (expected system, developer, user, assistant, tool or function)",
+                    crate::redact_credential_tokens(other)
                 ))
                 .with_param(format!("messages[{i}].role")))
             }
@@ -1123,6 +1204,13 @@ pub async fn chat_completions(
     check_max_tokens(req.max_tokens, req.max_completion_tokens)?;
     let temperature = check_temperature(req.temperature, state.temperature_cap)?;
     let top_p = check_top_p(req.top_p)?;
+    // P2921: opt-in の厳格モードだけ content parts を事前検証する。
+    // 既定 off では従来どおり split_messages が text 以外を無視する。
+    if strict_content_enabled() {
+        for (i, m) in req.messages.iter().enumerate() {
+            validate_content_strict(&m.content, i)?;
+        }
+    }
     let (system, chat_messages) = split_messages(&req.messages)?;
     if chat_messages.is_empty() {
         return Err(
