@@ -57,6 +57,17 @@ static LAST_FRAME_UNIX_MS: AtomicU64 = AtomicU64::new(0);
 const STALE_AFTER_MS: u64 = 5000;
 const STATUS_SCHEMA: u32 = 1;
 
+/// task 2764: `GET /events` (SSE) の keepalive コメント間隔 (ms)。
+/// `VIEW_SSE_KEEPALIVE_MS` で上書きできる (テストは短くして決定的に待つ)。
+/// 0 以下 / 解析不能は既定 15000 ms、下限は 10 ms。
+const SSE_KEEPALIVE_DEFAULT_MS: u64 = 15_000;
+static SSE_KEEPALIVE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn sse_keepalive_interval() -> std::time::Duration {
+    let ms = *SSE_KEEPALIVE_MS.get().unwrap_or(&SSE_KEEPALIVE_DEFAULT_MS);
+    std::time::Duration::from_millis(ms.max(10))
+}
+
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -400,6 +411,13 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(8093);
     let record = std::env::var("VIEW_RECORD").ok();
 
+    // task 2764: SSE の keepalive 間隔 (ms)。不正値は既定値のまま。
+    let sse_keepalive_ms: u64 = std::env::var("VIEW_SSE_KEEPALIVE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(SSE_KEEPALIVE_DEFAULT_MS);
+    let _ = SSE_KEEPALIVE_MS.set(sse_keepalive_ms);
+
     // tokenizer.json を起動時に一読 (数 MB 程度。無指定/読込失敗時は配信しない)
     let tok_path = std::env::var("VIEW_TOKENIZER").ok();
     let tok_bytes = tok_path.and_then(|p| match std::fs::read(&p) {
@@ -548,6 +566,8 @@ fn build_router(app: AppState) -> Router {
         .route("/keys3d.mjs", get(keys3d_mjs))
         .route("/vendor/*path", get(vendor))
         .route("/ws", get(view_ws))
+        // task 2764: SSE でテレメトリを配信 (WS を使えないクライアント向け)
+        .route("/events", get(sse_events))
         .route("/tokenizer.json", get(tokenizer_json))
         .route("/replay", get(replay_bin))
         .route("/capture.bin", get(capture_bin))
@@ -1097,6 +1117,115 @@ async fn code_src() -> axum::response::Response {
         .unwrap()
 }
 
+// ---------------------------------------------------------------------------
+// task 2764: `GET /events` — テレメトリを SSE (text/event-stream) で配信する
+// ---------------------------------------------------------------------------
+//
+// 設計:
+//   - 中継 (broadcast) の購読をレスポンス本文のストリームとして直接 poll する。
+//     クライアント毎のタスクも無界キューも作らない。遅い購読者は broadcast の
+//     ring (1024 本) から `Lagged(n)` を受け取り、`event: gap` として lost 数を
+//     明示する (黙って落とさない)。切断されれば本文ストリームが drop され、
+//     購読もその場で解除される (fd / タスクのリーク無し)。
+//   - フレームは `event: frame` + `data: {json}` の 1 イベント。data は
+//     1 行でなければならないため、生バイト列をエスケープした文字列に入れる。
+//     改行 (CR/LF)・制御文字・非 ASCII はすべて `\u00XX` に、`"` と `\` は
+//     `\"` / `\\` にする。したがってフレーム内の改行でイベント境界を
+//     偽装することはできない。
+//   - 無フレーム時は `: keepalive` コメントを一定間隔で流す (プロキシの
+//     アイドル切断対策)。
+
+/// SSE の data 行に入れるペイロードのエスケープ。
+///
+/// 出力は ASCII のみ。`0x20..=0x7e` の印刷可能 ASCII はそのまま、`"` と `\`
+/// はバックスラッシュで逃がし、それ以外 (CR/LF/NUL/ESC/0x7f/非 ASCII) は
+/// 1 バイトずつ `\u00xx` (小文字 hex) にする。これにより data 行に生の改行や
+/// 制御文字が現れず、フレーム境界を spoof できない。
+fn sse_escape_payload(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(b as char),
+            _ => {
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// 1 フレーム分の SSE data 行の中身 (JSON オブジェクト)。
+fn sse_frame_data(seq: u64, kind: u8, bytes: &[u8]) -> String {
+    format!(
+        r#"{{"seq":{seq},"kind":{kind},"len":{},"payload":"{}"}}"#,
+        bytes.len(),
+        sse_escape_payload(bytes)
+    )
+}
+
+/// 切断時に購読を解除するため、ストリームの状態はここに閉じ込める。
+struct SseState {
+    rx: broadcast::Receiver<Vec<u8>>,
+    keepalive: std::time::Duration,
+    seq: u64,
+    sent_hello: bool,
+}
+
+/// `GET /events` — テレメトリフレームの SSE 配信。
+async fn sse_events(
+    axum::extract::State(app): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    let state = SseState {
+        rx: app.bcast.subscribe(),
+        keepalive: sse_keepalive_interval(),
+        seq: 0,
+        sent_hello: true,
+    };
+    let stream = futures_util::stream::unfold(state, |mut st| async move {
+        if st.sent_hello {
+            st.sent_hello = false;
+            // SSE の再接続待ち (retry) と接続確認コメントを最初に 1 回だけ送る。
+            return Some((
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(
+                    b"retry: 1000\n: connected\n\n",
+                )),
+                st,
+            ));
+        }
+        match tokio::time::timeout(st.keepalive, st.rx.recv()).await {
+            Ok(Ok(bin)) => {
+                st.seq += 1;
+                let kind = Frame::decode(&bin).map(|f| f.kind()).unwrap_or(0);
+                let data = sse_frame_data(st.seq, kind, &bin);
+                let event = format!("event: frame\ndata: {data}\n\n");
+                Some((Ok(axum::body::Bytes::from(event.into_bytes())), st))
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(lost))) => {
+                let event = format!("event: gap\ndata: {{\"lost\":{lost}}}\n\n");
+                Some((Ok(axum::body::Bytes::from(event.into_bytes())), st))
+            }
+            // 送信側が全滅した (通常は起きない) — 静かに終了する。
+            Ok(Err(broadcast::error::RecvError::Closed)) => None,
+            Err(_) => Some((Ok(axum::body::Bytes::from_static(b": keepalive\n\n")), st)),
+        }
+    });
+
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        // nginx 等が SSE をバッファしないようにする (既存の chat 中継と同じ)。
+        .header("x-accel-buffering", "no")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap()
+}
+
 /// GET /ws — ブラウザへのフレーム中継 (複数クライアント可)。
 async fn view_ws(
     axum::extract::State(app): axum::extract::State<AppState>,
@@ -1167,7 +1296,9 @@ async fn view_socket(mut socket: WebSocket, app: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{api_url, build_router, capture_body, AppState};
+    use super::{
+        api_url, build_router, capture_body, sse_escape_payload, sse_frame_data, AppState,
+    };
     use axum::body::Bytes;
     use axum::response::Response;
     use axum::Router;
@@ -1604,5 +1735,70 @@ mod tests {
         assert_eq!(ctype, "application/octet-stream");
         assert_eq!(body, want);
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ---- task 2764: SSE フレーミング ----
+
+    /// 改行・制御文字・引用符・バックスラッシュ・非 ASCII がすべて
+    /// 1 行の ASCII にエスケープされ、生の CR/LF が残らないこと。
+    #[test]
+    fn sse_escape_payload_neutralizes_control_and_newlines() {
+        let raw: &[u8] = b"a\r\n\r\nevent: injected\ndata: pwned\t\0\x1b\x7f\"\\\xe3\x81\x82";
+        let esc = sse_escape_payload(raw);
+        assert!(
+            esc.bytes().all(|b| (0x20..=0x7e).contains(&b)),
+            "エスケープ後は印刷可能 ASCII のみ: {esc:?}"
+        );
+        assert!(
+            !esc.contains('\r') && !esc.contains('\n'),
+            "生の改行が残る: {esc:?}"
+        );
+        assert!(
+            esc.contains("\\u000d\\u000a"),
+            "CR/LF がエスケープされない: {esc:?}"
+        );
+        assert!(esc.contains("\\u0000"), "NUL がエスケープされない: {esc:?}");
+        assert!(esc.contains("\\u001b"), "ESC がエスケープされない: {esc:?}");
+        assert!(esc.contains("\\u007f"), "DEL がエスケープされない: {esc:?}");
+        assert!(
+            esc.contains("\\u00e3"),
+            "非 ASCII バイトがエスケープされない: {esc:?}"
+        );
+        assert!(
+            esc.contains("\\\"") && esc.contains("\\\\"),
+            "quote/backslash: {esc:?}"
+        );
+        // 印刷可能 ASCII はそのまま (エスケープで潰さない)。
+        assert!(
+            esc.starts_with("a\\u000d\\u000a"),
+            "先頭の可視文字: {esc:?}"
+        );
+    }
+
+    /// data 行は JSON として妥当で、payload に生の改行が無いこと。
+    #[test]
+    fn sse_frame_data_is_single_line_json() {
+        let payload = b"evil\r\n\r\nevent: hijack\ndata: x";
+        let data = sse_frame_data(7, 1, payload);
+        assert!(
+            !data.contains('\r') && !data.contains('\n'),
+            "data に生改行: {data:?}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&data)
+            .unwrap_or_else(|e| panic!("data が JSON でない: {e}: {data:?}"));
+        assert_eq!(v["seq"], 7);
+        assert_eq!(v["kind"], 1);
+        assert_eq!(v["len"], payload.len());
+        let s = v["payload"].as_str().expect("payload が文字列でない");
+        // ワイヤ (data 文字列) 上では制御文字は \u00XX のまま。JSON を
+        // デコードすると元の CR/LF に戻るので、ここでは文字列自体を見る。
+        assert!(
+            s.contains("event: hijack"),
+            "payload が元の文字列を含まない: {s:?}"
+        );
+        assert!(
+            data.contains("\\u000d\\u000a"),
+            "data に CR/LF のエスケープが無い: {data:?}"
+        );
     }
 }
