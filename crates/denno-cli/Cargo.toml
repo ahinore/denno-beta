@@ -32,3 +32,11 @@ rayon = "1"
 # WebSocket 相互運用テスト用。どちらも workspace の Cargo.lock に既にある。
 tokio-tungstenite = "0.23"
 futures-util = "0.3"
+# P2759: モデル別名 (`DENNO_MODEL_ALIASES`) の解決は denno-server の
+# `/v1/models` が公開している。CLI は denno-server をリンクしているので、
+# ルータを直接叩いて別名の解析・解決を黒箱で固定する。
+axum = { version = "0.7", features = ["json"] }
+tower = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"
+# P2759: ダミートークナイザ (`testutil::TOKENIZER_JSON`) を使う。
+denno-engine = { path = "../denno-engine", features = ["test-utils"] }
