@@ -155,7 +155,10 @@ pub fn parse_str(text: &str, origin: &str) -> Result<FileConfig, String> {
             ));
         }
         let eq = line.find('=').ok_or_else(|| {
-            format!("{origin}:{n}: `key = value` の形になっていない: `{line}`")
+            format!(
+                "{origin}:{n}: `key = value` の形になっていない: {}",
+                show_config_line(line)
+            )
         })?;
         let key = line[..eq].trim();
         let rest = line[eq + 1..].trim();
@@ -234,6 +237,20 @@ fn show_config_value(key: &str, text: &str) -> String {
         "<redacted>".to_string()
     } else {
         format!("`{text}`")
+    }
+}
+
+/// エラー文に載せてよい行。`=` の無い行はキーと値の境目が分からないため、
+/// 秘密名らしい語を 1 つでも含むなら行ごと伏せる (fail-closed)。含まなければ
+/// 誤字の手掛かりとしてそのまま出す。
+fn show_config_line(line: &str) -> String {
+    let looks_secret = line
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '=')
+        .any(|token| !token.is_empty() && diag::is_secret_name(token));
+    if looks_secret {
+        "<redacted>".to_string()
+    } else {
+        format!("`{line}`")
     }
 }
 
