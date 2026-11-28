@@ -318,6 +318,11 @@ fn trace_read(
     if !valid_trace_name(name) {
         return (400, JSON, trace_error("invalid trace name", "invalid_request_error"));
     }
+    // 一覧 (`trace_listing`) が `*.jsonl` だけを出すのに合わせ、読み出しも同じ
+    // 拡張子に限定する。非 jsonl は存在を探らせず「無い」として扱う (404)。
+    if !name.ends_with(".jsonl") {
+        return (404, JSON, trace_error("trace not found", "not_found_error"));
+    }
     let Ok(dir_canon) = std::fs::canonicalize(dir) else {
         return (404, JSON, trace_error("trace not found", "not_found_error"));
     };
