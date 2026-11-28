@@ -5015,6 +5015,7 @@ mod flash_tests {
             concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n",
                 "Access-Control-Allow-Origin: *\r\nConnection: close\r\n",
+                "X-Content-Type-Options: nosniff\r\n",
                 "Cache-Control: no-store\r\n",
                 "Content-Length: 23\r\n\r\n",
                 "{\"model\":\"m\",\"ok\":true}"

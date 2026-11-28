@@ -17,6 +17,8 @@
 //!    (半端な認証を足して迂回可能な経路を作らない)。
 //! 5. 管理応答 (JSON / text / metrics) は `Cache-Control: no-store`。状態や
 //!    内部のパスを共有キャッシュに残さない。SSE は従来どおり `no-cache`。
+//! 6. 全応答に `X-Content-Type-Options: nosniff` を付ける (MIME スニッフィング
+//!    禁止。denno-server の応答ヘッダ衛生と同じ)。
 //!
 //! 数値経路 (decode / prefill) には触れない。
 
@@ -24,6 +26,8 @@ use serde_json::{json, Value};
 
 /// 管理応答に必ず付けるキャッシュ指示。
 pub const NO_STORE: &str = "Cache-Control: no-store\r\n";
+/// 全応答に付ける MIME スニッフィング禁止 (denno-server と同じ)。
+pub const NOSNIFF: &str = "X-Content-Type-Options: nosniff\r\n";
 
 pub const STATUS_404: &str = "404 Not Found";
 pub const STATUS_405: &str = "405 Method Not Allowed";
@@ -113,10 +117,10 @@ pub fn reject(method: &str, raw_path: &str) -> (&'static str, Value) {
     }
 }
 
-/// 応答のヘッダ (管理応答以外もこの形)。
+/// 応答のヘッダ (管理応答以外もこの形)。`nosniff` を必ず付ける。
 pub fn response_head(status: &str, ctype: &str, extra: &str) -> String {
     format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n{extra}\r\n"
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n{NOSNIFF}{extra}\r\n"
     )
 }
 
