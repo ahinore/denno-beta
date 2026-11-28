@@ -811,7 +811,8 @@ fn oa_tool_choice_value(v: &Option<Value>) -> Result<Option<Value>, OaError> {
             "required" => json!("any"),
             other => {
                 return Err(OaError::invalid(format!(
-                    "tool_choice: unsupported value {other:?} (auto/none/required)"
+                    "tool_choice: unsupported value {:?} (auto/none/required)",
+                    crate::redact_credential_tokens(other)
                 ))
                 .with_param("tool_choice"))
             }
@@ -848,7 +849,8 @@ fn oa_tool_choice_value(v: &Option<Value>) -> Result<Option<Value>, OaError> {
                 }
                 other => {
                     return Err(OaError::invalid(format!(
-                        "tool_choice.type: unsupported value {other:?} (auto/none/required/function)"
+                        "tool_choice.type: unsupported value {:?} (auto/none/required/function)",
+                        crate::redact_credential_tokens(other)
                     ))
                     .with_param("tool_choice"))
                 }
@@ -1233,7 +1235,8 @@ pub async fn chat_completions(
     if let ToolChoice::Named(n) = &tool_choice {
         if !tool_defs.iter().any(|t| &t.name == n) {
             return Err(OaError::invalid(format!(
-                "tool_choice: tool {n:?} is not defined in tools"
+                "tool_choice: tool {:?} is not defined in tools",
+                crate::redact_credential_tokens(n)
             ))
             .with_param("tool_choice"));
         }
