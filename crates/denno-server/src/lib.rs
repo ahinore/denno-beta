@@ -1056,9 +1056,24 @@ impl InMessage {
                         Some("text") => {
                             // 従来経路: text block は無条件で連結 (tools 無しリクエストで
                             // 結果が変わらないように区切り挿入はしない)
-                            out.push_str(
-                                b.get("text").and_then(|v| v.as_str()).unwrap_or_default(),
-                            );
+                            // task 2734: `text` は文字列必須。旧実装は欠落 / null /
+                            // 非文字列を `unwrap_or_default()` で空文字に潰しており、
+                            // 内容がプロンプトから静かに消えていた (system block の
+                            // task 991 と同じ理由で 400 にする)。空文字列は受理する。
+                            let text = match b.get("text") {
+                                Some(serde_json::Value::String(t)) => t.as_str(),
+                                None | Some(serde_json::Value::Null) => {
+                                    return Err(ApiError::invalid_request(
+                                        "messages[].content[].text: text blocks require a string \"text\" field",
+                                    ))
+                                }
+                                Some(_) => {
+                                    return Err(ApiError::invalid_request(
+                                        "messages[].content[].text: must be a string",
+                                    ))
+                                }
+                            };
+                            out.push_str(text);
                         }
                         Some("tool_use") => {
                             if self.role != "assistant" {
