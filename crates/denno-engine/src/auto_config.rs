@@ -224,7 +224,9 @@ pub fn plan_gpu_config(
 
     // dense: 割合の上限と、実際に必要な量の小さい方 (小さいモデルで
     // 「要らないのに 12 GB を上限として書く」のを避ける)。
-    let mut weight = (usable * WEIGHT_PCT / 100).min(WEIGHT_CAP_MB);
+    // 乗算は飽和させる (u64 全域の入力でも debug ビルドで overflow panic しない)。
+    let mut weight = usable.saturating_mul(WEIGHT_PCT) / 100;
+    weight = weight.min(WEIGHT_CAP_MB);
     if dense_est_mb > 0 {
         weight = weight.min(dense_est_mb);
     }
@@ -253,7 +255,8 @@ pub fn plan_gpu_config(
     // expert: 割合の上限と絶対上限の小さい方。expert 総量がそれ未満なら
     // 全部載るので、上限を expert 総量まで下げる (ログの見栄えのため)。
     let expert_total_mb = model_mb.saturating_sub(dense_est_mb);
-    let mut expert = (usable * EXPERT_PCT / 100).min(EXPERT_CAP_MB);
+    let mut expert = usable.saturating_mul(EXPERT_PCT) / 100;
+    expert = expert.min(EXPERT_CAP_MB);
     if expert_total_mb > 0 {
         expert = expert.min(expert_total_mb);
     }
@@ -263,9 +266,14 @@ pub fn plan_gpu_config(
     if tight_budget {
         expert = expert.min(usable.saturating_sub(weight));
     }
-    // 使える VRAM の 12% か 1 GiB を expert に回せないカードでは expert を切る
+    // 使える VRAM の 1 GiB も expert に回せないカードでは expert を切る
     // (2 GB 級。載せても 1 本も入らずに往復だけが増える)。
-    if expert < MIN_EXPERT_MB || expert < usable * 12 / 100 {
+    // task 2482: 以前は「使える VRAM の 12% 未満なら切る」を併記していたが、
+    // 絶対上限 (EXPERT_CAP_MB = 22,000) が効く 180 GiB 以上のカードでは
+    // 22,000 < 12% となって **大きいカードほど expert=0** に落ちていた
+    // (1 TiB で dense 12 GB しか使わない)。12% の意図は 2 GB 級の断片化
+    // だけで、それは下の MIN_EXPERT_MB が担う。
+    if expert < MIN_EXPERT_MB {
         expert = 0;
     }
 
@@ -695,7 +703,7 @@ mod tests {
 
     #[test]
     fn plan_tiny_card_disables_experts() {
-        // 2 GB のカード: 使える 1 GB の 12% も expert に回せない
+        // 2 GB のカード: 使える 1 GB では expert の下限 (1 GiB) も置けない
         let c = plan_gpu_config(2 * 1024, 16 * GB, 111_000_000_000, ModelQuant::Q4);
         assert_eq!(c.expert_vram_mb, 0);
         assert!(!c.experts_on_gpu());
