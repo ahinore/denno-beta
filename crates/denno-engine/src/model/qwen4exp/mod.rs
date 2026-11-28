@@ -75,6 +75,76 @@ pub use moe::*;
 pub use prefill::*;
 pub use prof::*;
 
+/// task 2852: ルータ top-k の監査用の公開面 (CPU のみ)。
+///
+/// 選択規則の参照実装 (`topk_scan`)・本番経路 (`topk` = nth 版 / `topk_fast` =
+/// decode の挿入法)・prefill の行処理 (`topk_rows`)・再正規化 (`renorm`) を
+/// 同じ入力で外から叩けるようにする。数値契約を固定する統合テスト
+/// (`tests/moe_router_audit_2852.rs`) のための入口で、推論経路からは使わない。
+/// 実装は各本体へそのまま委譲する (規則をここに写経しない)。
+pub mod router_audit {
+    use crate::model::moe;
+    use super::prefill;
+
+    /// `select_nth_unstable_by` 版 (値の降順・同値は小さい index・出力は index 昇順)。
+    pub fn topk(probs: &[f32], k: usize) -> Vec<usize> {
+        moe::select_topk(probs, k)
+    }
+
+    /// 走査版 (規則の参照実装)。NaN 入りの入力も本番でここへ落ちる。
+    pub fn topk_scan(probs: &[f32], k: usize) -> Vec<usize> {
+        let mut out = vec![0usize; k];
+        moe::select_topk_scan(probs, k, &mut out);
+        out
+    }
+
+    /// decode (1 行) の既定経路 (挿入法)。
+    pub fn topk_fast(probs: &[f32], k: usize) -> Vec<usize> {
+        let mut out = vec![0usize; k];
+        moe::select_topk_into_fast(probs, k, &mut out);
+        out
+    }
+
+    /// mask 付き (bit 1 = 無効 expert)。残りが k 未満なら mask 無しへ落ちる。
+    pub fn topk_mask(probs: &[f32], k: usize, mask: &[u64]) -> Vec<usize> {
+        moe::select_topk_mask(probs, k, mask)
+    }
+
+    /// prefill の行処理 (softmax は呼ばない。`probs` は行優先 `[nt][ne]`)。
+    ///
+    /// `block` / `fast` / `mask` の意味は `prefill::router_topk_rows` と同じ。
+    /// 戻り値は (選択 index 列 `[nt][k]`, 重み列 `[nt][k]`)。
+    pub fn topk_rows(
+        probs: &[f32],
+        ne: usize,
+        k: usize,
+        block: Option<usize>,
+        fast: bool,
+        mask: Option<&[u64]>,
+    ) -> (Vec<usize>, Vec<f32>) {
+        let nt = probs.len() / ne;
+        let mut sels = vec![0usize; nt * k];
+        let mut weights = vec![0f32; nt * k];
+        prefill::router_topk_rows(probs, ne, k, &mut sels, &mut weights, block, fast, mask);
+        (sels, weights)
+    }
+
+    /// 行ごとの softmax (`probs` を in-place で書き換える)。
+    pub fn softmax_rows(probs: &mut [f32], ne: usize, block: Option<usize>) {
+        prefill::router_softmax_rows(probs, ne, block);
+    }
+
+    /// 選択 index 昇順の逐次和で割る再正規化。戻り値は丸める前の和。
+    pub fn renorm(pr: &[f32], sel: &[usize], w: &mut [f32]) -> f32 {
+        prefill::router_renorm_sum(pr, sel, w)
+    }
+
+    /// 非有限 logits の置換 (`+inf -> f32::MAX`、`-inf/NaN -> f32::MIN`)。戻り値は置換数。
+    pub fn sanitize_logits(logits: &mut [f32]) -> usize {
+        super::moe::sanitize_router_logits(logits)
+    }
+}
+
 /// PLE の n-gram 索引に渡す窓を作る。
 ///
 /// `PleNgram::indices` は **新しい順** (`ctx[0]` = 現在のトークン) を要求する。
