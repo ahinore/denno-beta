@@ -1,7 +1,7 @@
 //! トークナイザ(HF tokenizers) + チャットテンプレート(minijinja)
 
 use crate::engine::ChatMessage;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tokenizers::Tokenizer;
 
 pub struct DennoTokenizer {
@@ -38,14 +38,33 @@ fn json_is_byte_level(v: &serde_json::Value) -> bool {
 
 impl DennoTokenizer {
     pub fn load(dir: &std::path::Path) -> Result<Self> {
-        let tok = Tokenizer::from_file(dir.join("tokenizer.json"))
+        // P2759: 読めない/UTF-8 でない tokenizer ファイルは、どのファイルが
+        // 原因か分かる文言で fail-closed にする (素の io/serde エラーだけだと
+        // 呼び出し側がパスを特定できない)。
+        let tok_path = dir.join("tokenizer.json");
+        let tok = Tokenizer::from_file(&tok_path)
             .map_err(|e| anyhow::anyhow!("tokenizer.json の読込に失敗: {}", e))?;
-        let tok_json: serde_json::Value =
-            serde_json::from_reader(std::fs::File::open(dir.join("tokenizer.json"))?)?;
+        let tok_json: serde_json::Value = serde_json::from_reader(
+            std::fs::File::open(&tok_path)
+                .with_context(|| format!("tokenizer.json を開けません: {}", tok_path.display()))?,
+        )
+        .with_context(|| {
+            format!(
+                "tokenizer.json を解釈できません (UTF-8 の JSON が必要): {}",
+                tok_path.display()
+            )
+        })?;
 
-        let cfg: serde_json::Value = serde_json::from_reader(std::fs::File::open(
-            dir.join("tokenizer_config.json"),
-        )?)?;
+        let cfg_path = dir.join("tokenizer_config.json");
+        let cfg_file = std::fs::File::open(&cfg_path).with_context(|| {
+            format!("tokenizer_config.json を開けません: {}", cfg_path.display())
+        })?;
+        let cfg: serde_json::Value = serde_json::from_reader(cfg_file).with_context(|| {
+            format!(
+                "tokenizer_config.json を解釈できません (UTF-8 の JSON が必要): {}",
+                cfg_path.display()
+            )
+        })?;
         let template = cfg["chat_template"].as_str().map(|s| s.to_string());
 
         Ok(Self {
