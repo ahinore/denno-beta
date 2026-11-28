@@ -422,7 +422,14 @@ fn rope_partial_interleaved_tab(x: &mut [f32], heads: usize, dh: usize, n_rot: u
 /// (テスト `p48_prepare_norm_into_bit_exact_vs_legacy` が旧実装との一致を固定)。
 fn rmsnorm_into(src: &[f32], w: &[f32], dst: &mut [f32], cols: usize, eps: f32) {
     let ss = src.iter().map(|v| v * v).sum::<f32>() / cols as f32;
-    let inv = 1.0 / (ss + eps).sqrt();
+    // task 2842: `tensor::rmsnorm_into` と同じ溢れ対策。2 乗和が f32 で inf に
+    // なる巨大入力だけ f64 で取り直す (通常行は従来とビット一致)。
+    let inv = if ss.is_finite() {
+        1.0 / (ss + eps).sqrt()
+    } else {
+        let ss64 = src.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / cols as f64;
+        (1.0 / (ss64 + eps as f64).sqrt()) as f32
+    };
     for i in 0..cols {
         dst[i] = src[i] * inv * w[i];
     }
