@@ -863,9 +863,12 @@ pub fn run(dir: Option<&Path>, json: bool) -> Result<()> {
     report.recommendations = recommend(&report);
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::output::write_stdout(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)?
+        ))?;
     } else {
-        print!("{}", render_text(&report));
+        crate::output::write_stdout(&render_text(&report))?;
     }
 
     if report.model.dir.is_some() && !report.model.ok {
