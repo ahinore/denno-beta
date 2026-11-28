@@ -1251,12 +1251,14 @@ async fn live_responses_match_documented_schema() {
     let draining = denno_server::router(draining_state);
     let failing = denno_server::router(failing_state());
     let queue = queue_full_fixture();
-    let rate_limited = rate_limited_app();
 
     let mut checked = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     for sc in scenarios() {
+        // レート制限フィクスチャはシナリオ毎に作り直す (バケットは 1 token/60s で
+        // 補充されるので、共有すると長時間のテストで 429 が 200 に化ける)。
+        let fresh;
         let app = match sc.fixture {
             Fixture::Plain => &plain,
             Fixture::Auth => &auth,
@@ -1264,7 +1266,10 @@ async fn live_responses_match_documented_schema() {
             Fixture::Draining => &draining,
             Fixture::QueueFull => &queue.app,
             Fixture::Failing => &failing,
-            Fixture::RateLimited => &rate_limited,
+            Fixture::RateLimited => {
+                fresh = rate_limited_app();
+                &fresh
+            }
         };
         let label = format!("{} {} ({})", sc.method, sc.path, sc.expect);
         let reply = send(app, &sc).await;
@@ -1345,7 +1350,6 @@ async fn retry_after_presence_matches_spec_description() {
     let drain_state = plain_state();
     drain_state.scheduler.lifecycle().begin_drain();
     let draining = denno_server::router(drain_state);
-    let rate_limited = rate_limited_app();
 
     // キュー満杯: 429 / 503 とも Retry-After 付き。
     for sc in scenarios()
@@ -1368,6 +1372,8 @@ async fn retry_after_presence_matches_spec_description() {
         .into_iter()
         .filter(|s| s.fixture == Fixture::RateLimited && s.expect == 429)
     {
+        // バケットは 1 token/60s で補充されるので、シナリオ毎に作り直す。
+        let rate_limited = rate_limited_app();
         let reply = send(&rate_limited, &sc).await;
         assert_eq!(reply.status.as_u16(), sc.expect, "{}", reply.text());
         assert!(

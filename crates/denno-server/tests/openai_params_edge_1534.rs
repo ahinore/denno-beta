@@ -585,7 +585,8 @@ async fn temperature_and_top_p_boundary_values_are_accepted() {
         assert_eq!(s, StatusCode::OK, "extra = {extra}; body = {v}");
         assert_eq!(chat_text(&v), GREEDY, "extra = {extra}");
     }
-    // OpenAI 上限ちょうどの temperature 2.0 は受理される (本文はサンプリング依存)。
+    // OpenAI 上限ちょうどの temperature 2.0 は受理される (本文はサンプリング依存で、
+    // 先頭が EOS だと空文字列になるので中身は見ない)。
     let (s, v) = post(
         &app,
         CHAT,
@@ -593,7 +594,6 @@ async fn temperature_and_top_p_boundary_values_are_accepted() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "body = {v}");
-    assert!(!chat_text(&v).is_empty(), "body = {v}");
 }
 
 #[tokio::test]
