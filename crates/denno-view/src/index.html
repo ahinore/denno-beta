@@ -537,6 +537,11 @@ loadTokenizer();
 
 // ---------- DOM ----------
 const $ = (id) => document.getElementById(id);
+/// innerHTML に文字列を埋め込む前の最小エスケープ。テキスト / 二重引用符属性用。
+/// トークン文字列 (tokenizer.json 由来) は `<script>` 等を含み得るので必ず通す。
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
 const srv = $("srvinfo"), sessEl = $("sess"), gapEl = $("gap"), statEl = $("stat");
 let nLayers = 0, ctxLen = 0;
 // アニメーション速度係数 (スライダー low 0.5 〜 high 8、既定=最速の 8)
@@ -1069,7 +1074,7 @@ function handleFrame(f) {
     }
     case "TopK": {
       $("val-logits").innerHTML = f.entries.map(([id, p]) =>
-        `<div class="bar-row" title="id ${id}"><span class="bar-label">${(tokText(id) || "?" ).slice(0, 8)}</span>
+        `<div class="bar-row" title="id ${id}"><span class="bar-label">${esc((tokText(id) || "?" ).slice(0, 8))}</span>
          <div class="bar-track"><div class="bar-fill" style="width:${(p * 100).toFixed(1)}%"></div></div>
          <span style="width:46px;text-align:right">${(p * 100).toFixed(1)}%</span></div>`).join("");
       $("val-entropy").textContent = f.entropy_f16.toFixed(3);
@@ -1306,7 +1311,7 @@ function ffwdFrame(f) {
     }
     case "TopK": {
       $("val-logits").innerHTML = f.entries.map(([id, p]) =>
-        `<div class="bar-row" title="id ${id}"><span class="bar-label">${(tokText(id) || "?").slice(0, 8)}</span>
+        `<div class="bar-row" title="id ${id}"><span class="bar-label">${esc((tokText(id) || "?").slice(0, 8))}</span>
          <div class="bar-track"><div class="bar-fill" style="width:${(p * 100).toFixed(1)}%"></div></div>
          <span style="width:46px;text-align:right">${(p * 100).toFixed(1)}%</span></div>`).join("");
       $("val-entropy").textContent = f.entropy_f16.toFixed(3);
