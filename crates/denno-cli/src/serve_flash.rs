@@ -64,6 +64,16 @@ mod kv_radix;
 // (`tests/kv_radix_edge_1601.rs`) から同じ関数を固定できるようにした。
 use kv_radix::kv_radix_enabled;
 
+// task 2806: `DENNO_FLASH_*` の解釈 (純関数) は `serve_flash_env.rs` に置く。
+// このファイルは engine / telemetry に依存していて `tests/` から `#[path]` で
+// 取り込めないが、向こうは std だけで閉じているので実物を直接試験できる。
+#[path = "serve_flash_env.rs"]
+mod flash_env;
+pub(crate) use flash_env::{
+    aux_ctx_enabled, aux_ctx_max_tok, aux_ctx_ratio, kv_slot_max_tok, kv_slots_from,
+    model_reuse_enabled, prefix_splice_enabled, KV_SLOTS_MAX,
+};
+
 // task 1606: 連続バッチングの受付キュー / スロットスケジューラ。既定
 // (`DENNO_FLASH_MAX_BATCH` 未設定 = 1) ではこのモジュールを駆動せず、従来の
 // 逐次経路がそのまま動く (バイト一致)。2 以上で起動したときだけ、次のタスクが
@@ -152,15 +162,8 @@ fn env_flag(k: &str) -> bool {
     matches!(std::env::var(k).as_deref(), Ok("1") | Ok("true") | Ok("yes"))
 }
 
-/// P118: `DENNO_FLASH_MODEL_REUSE` の値から「no-reuse 経路でモデルを使い回すか」
-/// を決める (純関数。真偽表テスト `model_reuse_truth_table` が規約を固定する)。
-///
-/// 既定は `true` (= 使い回す)。`0` / `false` / `no` のときだけ `false`
-/// (従来どおりリクエストごとに `build_model` する)。未設定・空・その他の値は
-/// 既定に従う (typo で黙って毎回 3.4 秒かかるより、既定の速い経路に落ちる)。
-fn model_reuse_enabled(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("false") | Some("no"))
-}
+// P118: `DENNO_FLASH_MODEL_REUSE` の読み方 (真偽表は `serve_flash_env.rs`。
+// 既定 `true`、`0` / `false` / `no` だけ `false`。task 2806 で分離)。
 
 /// P118: テスト専用の `build_model` 呼び出しカウンタ (firing test 用)。
 /// `cfg(test)` なので本番ビルドには存在しない。数値経路には触れない。
@@ -436,54 +439,10 @@ impl CtxPick {
     }
 }
 
-/// task 206: `DENNO_FLASH_AUX_CTX` (既定 on)。`0` / `false` / `no` で切る。
-fn aux_ctx_enabled(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("false") | Some("no"))
-}
-
-/// task 206: `DENNO_FLASH_AUX_TOK` — 脇の文脈が持てるトークン数の上限 (既定 2048)。
-///
-/// 実モデルでは 1 トークンあたり KV が 48 KiB (full attention 12 層 ×
-/// k/v 512 要素 × f32) なので、2048 トークンで約 96 MiB。GDN の状態
-/// (文脈長に依存しない 117 MiB) が別に乗る。
-fn aux_ctx_max_tok(v: Option<&str>) -> usize {
-    v.and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.max(8))
-        .unwrap_or(2048)
-}
-
-/// task 206: `DENNO_FLASH_AUX_RATIO` — 主の 1/N 以下の長さなら脇の文脈へ (既定 4)。
-/// 0 で「長さでは脇へ回さない」。
-fn aux_ctx_ratio(v: Option<&str>) -> usize {
-    v.and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(4)
-}
-
-/// P812: 文脈スロットの上限 (これ以上は端数を切る)。
-pub const KV_SLOTS_MAX: usize = 8;
-
-/// P812: `--kv-slots` / `DENNO_KV_SLOTS` の値からスロット数を決める
-/// (純関数。真偽表テスト `kv_slots_truth_table` が規約を固定する)。
-///
-/// 既定は 2 (従来の main + aux とメモリ量・挙動が同じ)。`1` で単一スロット、
-/// `3..=8` で N スロット LRU。0・typo・上限超えは既定 2 に落とす (黙って
-/// メモリを食わないため)。`DENNO_KV_SLOTS` より CLI 引数が優先。
-fn kv_slots_from(v: Option<&str>) -> usize {
-    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
-        Some(n) if (1..=KV_SLOTS_MAX).contains(&n) => n,
-        _ => 2,
-    }
-}
-
-/// P812: N スロット経路で 1 スロットが持てるトークン数の上限
-/// (`DENNO_KV_SLOT_TOK`。0 / 未設定 / typo は「コンテキスト長まで」)。
-///
-/// メモリの目安は 1 スロットあたり GDN 状態 117 MiB + KV 48 KiB/token。
-fn kv_slot_max_tok(v: Option<&str>, max_ctx: usize) -> usize {
-    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
-        Some(n) if n >= 8 => n.min(max_ctx),
-        _ => max_ctx,
-    }
-}
+// task 2806: `DENNO_FLASH_AUX_CTX` / `AUX_TOK` / `AUX_RATIO` / `DENNO_KV_SLOTS` /
+// `DENNO_KV_SLOT_TOK` の読み方は `serve_flash_env.rs` へ移した (上の `use`)。
+// 規約 (既定へ落とす条件) は `tests/serve_flash_startup_audit_2806.rs` が
+// 実物を `#[path]` で取り込んで固定する。
 
 /// P812: N スロット選択の入力 (1 スロットぶん)。
 ///
@@ -662,15 +621,9 @@ fn ctx_len_lcp(c: Option<&Cached>, lcp: Option<usize>) -> String {
     }
 }
 
-/// task 131: `DENNO_FLASH_PREFIX_SPLICE` の値から splice を試すかを決める
-/// (純関数。真偽表テスト `prefix_splice_truth_table` が規約を固定する)。
-///
-/// 既定は `true`。`0` / `false` / `no` のときだけ `false` (従来どおり
-/// 前置きが 1 トークンでもずれたら full prefill)。未設定・空・その他の値は
-/// 既定に従う ([`model_reuse_enabled`] と同じ規約)。
-fn prefix_splice_enabled(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("false") | Some("no"))
-}
+// task 131: `DENNO_FLASH_PREFIX_SPLICE` の読み方 (真偽表は `serve_flash_env.rs`。
+// 既定 `true`、`0` / `false` / `no` だけ `false`。task 2806 で分離)。
+// splice できないときは従来どおり full prefill に落ちる。
 
 /// 2 列の最初の不一致位置 (短い方の長さで頭打ち)。
 fn first_mismatch(a: &[u32], b: &[u32]) -> usize {
@@ -4376,6 +4329,17 @@ fn apply_auto_config(
 }
 
 pub fn run(cfg: FlashConfig) -> Result<()> {
+    // task 2806: 待ち受けを**最初に**取る。以前はモデルを読み終えてから bind
+    // していたため、ポート衝突や解決できない --host が「27B の読み込みと
+    // 起動時ロード (数十秒) の後」に分かっていた。ここで失敗させれば、
+    // 何も確保せずに非ゼロ終了し、原因 (host / port) がそのまま出る。
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = TcpListener::bind(&addr).with_context(|| {
+        format!(
+            "{addr} を listen できない (--host / --port を確認する: \
+             アドレスとして解釈できないか、そのポートは既に使用中)"
+        )
+    })?;
     // task 347: `/metrics` のゲート (既定 on) と、`model_name` ラベルの材料。
     metrics::init_from_env();
     metrics::set_model(&cfg.name, cfg.max_ctx);
@@ -4816,8 +4780,7 @@ pub fn run(cfg: FlashConfig) -> Result<()> {
         if metrics::enabled() { "既定" } else { "0" }
     );
 
-    let addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&addr).with_context(|| format!("{addr} を listen できない"))?;
+    // task 2806: listener は run() の先頭で取ってある (モデル読み込みより前)。
     eprintln!("[flash] listening on http://{addr} model={}", cfg.name);
     let rx = spawn_acceptor(listener);
     for s in rx {
