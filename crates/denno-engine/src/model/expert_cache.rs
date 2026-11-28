@@ -856,10 +856,12 @@ impl ExpertCache {
         // slots == 0: キャッシュしない。毎回 pread して返す。
         if self.slots == 0 {
             let mut buf = vec![0u8; len];
+            // task 2857: ミスは読みの成否に関わらず数える (slots>0 の経路と揃える。
+            // 以前は失敗した読みを数えず、容量 0 だけ hits+misses が呼び出し回数に
+            // ならなかった)。bytes_read は実際に読めたバイト数だけ。
+            lock_inner(&self.inner).stats.misses += 1;
             let n = read_into(src, off, &mut buf)?;
-            let mut g = lock_inner(&self.inner);
-            g.stats.misses += 1;
-            g.stats.bytes_read += n as u64;
+            lock_inner(&self.inner).stats.bytes_read += n as u64;
             return Ok(Region::new(Chunk::from_vec(buf), 0, len));
         }
 
