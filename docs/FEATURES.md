@@ -86,11 +86,41 @@ relays the upstream telemetry stream from `VIEW_UPSTREAM`. All pages share
 | `/2d` | Architecture map with interventions, steering, presets, selector DSL, abliteration workbench | `/api/*` REST proxy to upstream |
 | `/3d` | 3D topology built from the model: layers, experts, KV band, prediction head, chat | `DENNO_TELEMETRY_TOPK=1` for sampler top-8 |
 | `/chat` | Minimal chat page, `POST /chat` relays to upstream `/v1/messages` | upstream server |
+| `/status` | Viewer health plus upstream telemetry freshness as JSON (`upstream.connected`, `last_frame_age_ms`, `stale`, `frames`, `bytes`) | — |
+| `/healthz` | Minimal liveness JSON (`service`, `status`, `ok`); does not look at the upstream | — |
 | `/ws` | Telemetry WebSocket, proxied from upstream `/v1/telemetry/ws` | `DENNO_TELEMETRY` on the server |
 | `/api/*` | REST proxy to the upstream server | upstream server |
+| `/v1/limits` | Proxy of the upstream `/v1/limits`; fixed fallback defaults when the upstream is down | upstream server (fallback without it) |
 | `/replay` | Recorded frame stream (`VIEW_REPLAY`) | a recording file |
 | `/capture.bin` | Concatenated frame stream (`VIEW_CAPTURE`); `/3d?replay=1` uses it | a capture file |
-| `/frames.mjs`, `/dash.mjs`, `/view2d.mjs`, `/arch2d.mjs`, `/nodes2d.mjs`, `/hud2d.mjs`, `/keys3d.mjs`, `/chat.mjs` | Pure-logic JS modules served as static assets | — |
+| `/tokenizer.json` | Tokenizer for browser-side token-to-text decoding | `VIEW_TOKENIZER` (404 otherwise) |
+| `/code/src` | Bundled source snippets (scheduler, engine, llama) for the `/3d` code pane | — |
+| `/vendor/*path` | Bundled three.js modules from a fixed whitelist | — |
+| `/frames.mjs`, `/dash.mjs`, `/view2d.mjs`, `/arch2d.mjs`, `/nodes2d.mjs`, `/hud2d.mjs`, `/keys3d.mjs`, `/chat.mjs`, `/reconnect.mjs` | Pure-logic JS modules served as static assets | — |
+
+### Security headers (`denno-view`)
+
+Every viewer response, including `404`, `405`, `400`, and `502`, carries:
+
+- `content-security-policy: default-src 'self'; base-uri 'none';
+  frame-ancestors 'none'; object-src 'none'; script-src 'self'
+  'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:
+  blob:; font-src 'self'; form-action 'self'` — bundled assets only, no
+  external hosts and no wildcard.
+- `x-content-type-options: nosniff`.
+
+`cache-control` follows the route:
+
+- `no-store`: `/status`, `/healthz`, `/capture.bin` (both `200` and `404`),
+  `/api/*`, the `404` of `/replay` and `/tokenizer.json`, the `502` of `/chat`,
+  and every error body.
+- `no-cache`: the `/chat` SSE relay on `200` and the bundled JS modules.
+- `public, max-age=3600` on `200`, `no-store` on `404`: `/vendor/*`.
+- No explicit directive: HTML pages, the `200` of `/replay`,
+  `/tokenizer.json`, and `/code/src`.
+
+Upstream URLs never appear in a `502` body (it is the fixed
+`{"error":{"message":"upstream unreachable","type":"api_error"}}`).
 
 Offline use: `VIEW_RECORD` appends received frames to a file, `VIEW_REPLAY`
 serves them at `/replay`, and the `/2d` trace box can record and re-load up to
@@ -108,6 +138,7 @@ serves them at `/replay`, and the `/2d` trace box can record and re-load up to
 | NDJSON traces | `denno-telemetry` encode/decode API | n/a | Same frames as JSON lines for offline trace files |
 | Preflight | `denno doctor` | n/a | CPU SIMD, RAM, CUDA driver presence, Level Zero presence, split-GGUF gaps; does not run the GPU |
 | Health / readiness | `GET /health`, `GET /ready` | n/a | No auth; `/ready` returns `503` while draining |
+| Viewer status / liveness | `GET /status`, `GET /healthz` (viewer, port 8093) | n/a | JSON; `/status` reports upstream telemetry freshness, `/healthz` never contacts the upstream |
 | Graceful drain | SIGTERM / SIGINT | `DENNO_DRAIN_TIMEOUT_SECS` (default 10; `DENNO_DRAIN_TIMEOUT_MS` also honoured) | Waits for in-flight generation before exit |
 
 `serve` metrics series: `denno_model_info`, `denno_requests_in_flight`,
