@@ -252,10 +252,10 @@ async fn every_default_alias_resolves_to_the_same_model_object() {
 }
 
 #[tokio::test]
-async fn alias_lookup_is_case_sensitive_and_does_not_trim() {
+async fn alias_lookup_is_case_sensitive_and_trims_surrounding_space() {
     let app = app();
-    // 前後空白は URI 上は %20 で届き、ハンドラでは空白のまま比較される。
-    for id in ["DENNO-TEST", "Denno-Test", "%20denno-test", "denno-test%20"] {
+    // 大文字小文字はバイト一致 (task 2461 の規則を維持)。
+    for id in ["DENNO-TEST", "Denno-Test"] {
         let resp = get(&app, &format!("/v1/models/{id}")).await;
         assert_eq!(
             resp.status,
@@ -264,6 +264,17 @@ async fn alias_lookup_is_case_sensitive_and_does_not_trim() {
             resp.text()
         );
         assert_eq!(resp.json()["error"]["type"], "invalid_request_error");
+    }
+    // task 3004: 前後の空白は照合前に落とす (`%20` は空白に復号される)。
+    for id in ["%20denno-test", "denno-test%20"] {
+        let resp = get(&app, &format!("/v1/models/{id}")).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "id = {id:?}, body = {}",
+            resp.text()
+        );
+        assert_eq!(resp.json()["id"], CANONICAL, "id = {id:?}");
     }
 }
 
