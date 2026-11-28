@@ -25,17 +25,30 @@ pub fn get_f32_opt(st: &SafeTensors, name: &str) -> Result<Option<Vec<f32>>> {
 
 /// TensorView のデータを f32 に変換
 pub fn tensor_to_f32(view: &safetensors::tensor::TensorView) -> Result<Vec<f32>> {
-    let n: usize = view.shape().iter().product();
+    // shape の総積とバイト長は桁あふれしうるので checked で計算する
+    // (safetensors crate は検証済みだが、TensorView を直接組む経路も守る)。
+    let n: usize = view
+        .shape()
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow::anyhow!("tensor shape の要素数が桁あふれ: {:?}", view.shape()))?;
     let data = view.data();
+    let need = |size: usize| {
+        n.checked_mul(size)
+            .ok_or_else(|| anyhow::anyhow!("tensor のバイト長が桁あふれ: shape={:?}", view.shape()))
+    };
     match view.dtype() {
         Dtype::F32 => {
-            if data.len() != n * 4 {
+            if data.len() != need(4)? {
                 bail!("F32 tensor size mismatch");
             }
-            Ok(data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            Ok(data
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
         }
         Dtype::F16 => {
-            if data.len() != n * 2 {
+            if data.len() != need(2)? {
                 bail!("F16 tensor size mismatch");
             }
             Ok(data
@@ -44,7 +57,7 @@ pub fn tensor_to_f32(view: &safetensors::tensor::TensorView) -> Result<Vec<f32>>
                 .collect())
         }
         Dtype::BF16 => {
-            if data.len() != n * 2 {
+            if data.len() != need(2)? {
                 bail!("BF16 tensor size mismatch");
             }
             // bf16 は f32 の上位16bit。bitを左に16シフトすれば f32 になる。
@@ -55,6 +68,16 @@ pub fn tensor_to_f32(view: &safetensors::tensor::TensorView) -> Result<Vec<f32>>
         }
         other => bail!("unsupported dtype: {:?}", other),
     }
+}
+
+/// index.json の weight_map が指す shard 名として妥当か。
+/// ディレクトリ脱出(`..`)、絶対パス、サブディレクトリ指定を拒否する。
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.contains('\0')
 }
 
 /// safetensors の重みストア。単一 `model.safetensors` と、HF 形式の分割
@@ -81,16 +104,34 @@ impl WeightStore {
     pub fn open(dir: &Path) -> Result<Self> {
         let index_path = dir.join("model.safetensors.index.json");
         let files: Vec<String> = if index_path.exists() {
-            let index: serde_json::Value = serde_json::from_reader(
-                std::fs::File::open(&index_path)?,
-            )
-            .with_context(|| format!("{} の解析に失敗", index_path.display()))?;
+            let index: serde_json::Value =
+                serde_json::from_reader(std::fs::File::open(&index_path)?)
+                    .with_context(|| format!("{} の解析に失敗", index_path.display()))?;
             let weight_map = index
                 .get("weight_map")
                 .and_then(|v| v.as_object())
-                .ok_or_else(|| anyhow::anyhow!("{} に weight_map がありません", index_path.display()))?;
-            let mut files: Vec<String> =
-                weight_map.values().filter_map(|v| v.as_str().map(String::from)).collect();
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{} に weight_map がありません", index_path.display())
+                })?;
+            let mut files: Vec<String> = Vec::with_capacity(weight_map.len());
+            for (tensor, shard) in weight_map {
+                let shard = shard.as_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} の weight_map[{}] が文字列ではありません",
+                        index_path.display(),
+                        tensor
+                    )
+                })?;
+                if !is_plain_file_name(shard) {
+                    bail!(
+                        "{} の weight_map[{}] が不正な shard 名です: {:?}",
+                        index_path.display(),
+                        tensor,
+                        shard
+                    );
+                }
+                files.push(shard.to_string());
+            }
             files.sort();
             files.dedup();
             if files.is_empty() {
@@ -116,12 +157,23 @@ impl WeightStore {
                 )
             };
             for name in st.names() {
+                if map.contains_key(name) {
+                    bail!(
+                        "テンソル {:?} が複数の shard に存在します ({})",
+                        name,
+                        path.display()
+                    );
+                }
                 map.insert(name.to_string(), si);
             }
             mmaps.push(mmap);
             shards.push(st);
         }
-        Ok(Self { _mmaps: mmaps, shards, map })
+        Ok(Self {
+            _mmaps: mmaps,
+            shards,
+            map,
+        })
     }
 
     /// tensor 名から shard を解決して TensorView を返す
@@ -193,7 +245,11 @@ mod tests {
         write_st_file(
             &dir.join("model-00001-of-00002.safetensors"),
             &[
-                ("model.embed_tokens.weight", vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]),
+                (
+                    "model.embed_tokens.weight",
+                    vec![2, 2],
+                    vec![1.0, 2.0, 3.0, 4.0],
+                ),
                 ("model.layers.0.weight", vec![2], vec![10.0, 20.0]),
             ],
         );
@@ -220,11 +276,23 @@ mod tests {
         .unwrap();
 
         let ws = WeightStore::open(&dir).unwrap();
-        assert_eq!(ws.get_f32("model.embed_tokens.weight").unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(ws.get_f32("model.layers.0.weight").unwrap(), vec![10.0, 20.0]);
+        assert_eq!(
+            ws.get_f32("model.embed_tokens.weight").unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            ws.get_f32("model.layers.0.weight").unwrap(),
+            vec![10.0, 20.0]
+        );
         // 別 shard の tensor (untied lm_head) も透過的に読める
-        assert_eq!(ws.get_f32("lm_head.weight").unwrap(), vec![5.0, 6.0, 7.0, 8.0]);
-        assert_eq!(ws.get_f32("model.layers.1.weight").unwrap(), vec![30.0, 40.0]);
+        assert_eq!(
+            ws.get_f32("lm_head.weight").unwrap(),
+            vec![5.0, 6.0, 7.0, 8.0]
+        );
+        assert_eq!(
+            ws.get_f32("model.layers.1.weight").unwrap(),
+            vec![30.0, 40.0]
+        );
         // 存在しない tensor: required はエラー、opt は None
         assert!(ws.get_f32("model.norm.weight").is_err());
         assert_eq!(ws.get_f32_opt("model.norm.weight").unwrap(), None);
@@ -236,11 +304,18 @@ mod tests {
         let dir = temp_dir("single");
         write_st_file(
             &dir.join("model.safetensors"),
-            &[("model.embed_tokens.weight", vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])],
+            &[(
+                "model.embed_tokens.weight",
+                vec![2, 2],
+                vec![1.0, 2.0, 3.0, 4.0],
+            )],
         );
 
         let ws = WeightStore::open(&dir).unwrap();
-        assert_eq!(ws.get_f32("model.embed_tokens.weight").unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            ws.get_f32("model.embed_tokens.weight").unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
         assert_eq!(ws.get_f32_opt("lm_head.weight").unwrap(), None); // tied 前提
         assert!(ws.get_f32("lm_head.weight").is_err());
         std::fs::remove_dir_all(&dir).ok();
