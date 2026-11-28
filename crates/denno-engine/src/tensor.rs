@@ -1185,6 +1185,12 @@ pub fn softmax(x: &mut [f32]) {
 /// 1行分の RoPE (位置 pos)。`rope_rows` の行ごとの処理と完全に同一の演算列
 /// (バッチ decode で各セッションが異なる位置を持つときに使う、P6)。
 pub fn rope_row(x: &mut [f32], heads: usize, dh: usize, pos: usize, theta: f32) {
+    // 周波数底が不正 (0 以下・NaN) なら `theta.powf(負)` が inf になり
+    // `pos * inf` = NaN を生む。回転しない (恒等) に倒して有限性を守る。
+    // 実モデルの rope_theta は常に正なので production では発火しない。
+    if !(theta > 0.0) {
+        return;
+    }
     let half = dh / 2;
     let pos = pos as f32;
     for h in 0..heads {
