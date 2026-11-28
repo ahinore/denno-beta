@@ -856,18 +856,34 @@ async fn chat_proxy(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     let url = format!("{}/v1/messages", app.api);
-    let resp = match app
+    let send = app
         .http
         .post(&url)
         .header("content-type", "application/json")
         .body(body)
-        .send()
-        .await
-    {
+        .send();
+    // task 2816: 上流が接続だけして黙り込んだとき、応答ヘッダ待ちでブラウザを
+    // 無限に待たせない。ここで上限を掛けるのは「送信 + 応答ヘッダ受信」までで、
+    // 本文 (SSE) のストリームは対象外 — 長い生成を打ち切らない。
+    // VIEW_API_TIMEOUT_MS=0 で無期限 (旧挙動)。
+    let sent = match app.api_timeout {
+        Some(limit) => match tokio::time::timeout(limit, send).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!("chat proxy upstream timed out after {:?}", limit);
+                return gateway_timeout();
+            }
+        },
+        None => send.await,
+    };
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => {
             // task 2111: 宛先 URL はログだけに残し、502 本文には出さない。
             tracing::warn!("chat proxy upstream request failed: {e}");
+            if e.is_timeout() {
+                return gateway_timeout();
+            }
             return axum::response::Response::builder()
                 .status(502)
                 .header("content-type", "application/json")
