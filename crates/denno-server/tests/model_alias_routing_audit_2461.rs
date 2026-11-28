@@ -24,7 +24,8 @@
 //!   Ollama の show も必須という各仕様に合わせている。
 //! - パーセントデコードは URL パスにだけ効く。JSON ボディの `model` は
 //!   文字列そのままなので `%2F` は `/` にならない (パス経由だけが 200)。
-//! - `/api/show` は前後の空白を trim する。`/v1/models/:id` は trim しない。
+//! - 前後の空白は task 3004 で全経路 trim に統一した (`model_matches` が
+//!   照合前に trim する)。それまでは `/api/show` だけが trim していた。
 //!
 //! `DENNO_MODEL_ALIASES` はプロセス全体に効くため、環境変数を触るテストは
 //! このファイル内で [`ENV_LOCK`] を取って直列化し、終了時に必ず消す。
@@ -560,7 +561,7 @@ async fn empty_model_defaults_on_openai_and_ollama_chat_only() {
 }
 
 #[tokio::test]
-async fn show_trims_surrounding_space_but_model_by_id_does_not() {
+async fn surrounding_space_is_trimmed_on_every_protocol() {
     let app = app();
 
     // /api/show は前後の空白を落として照合する。
@@ -568,9 +569,14 @@ async fn show_trims_surrounding_space_but_model_by_id_does_not() {
     assert_eq!(show.status, StatusCode::OK, "body = {}", show.body);
     assert_eq!(show.body["model_info"]["general.name"], CANONICAL);
 
-    // /v1/models/:id は trim しない (空白込みの文字列は未知モデル)。
-    let by_id = get(&app, "/v1/models/%20denno-test").await;
-    assert_openai_not_found(&by_id, " denno-test");
+    // task 3004: `/v1/models/:id` も同じ規則で trim する (`%20` は空白に復号)。
+    let by_id = get(&app, "/v1/models/%20denno-test%20").await;
+    assert_eq!(by_id.status, StatusCode::OK, "body = {}", by_id.body);
+    assert_eq!(by_id.body["id"], CANONICAL);
+
+    // 名前の途中の空白は区別したまま (trim は前後だけ)。
+    let inner = get(&app, "/v1/models/denno%20-test").await;
+    assert_openai_not_found(&inner, "denno -test");
 }
 
 // ---------------------------------------------------------------------------

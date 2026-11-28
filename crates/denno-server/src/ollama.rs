@@ -508,10 +508,10 @@ fn build_params(
 /// として公表している名前を Ollama 経路だけ 404 にしていた不一致を揃えた
 /// (照合規則は OpenAI / Anthropic と同じ `crate::openai::model_matches`)。
 fn check_model(state: &AppState, model: &str) -> Result<(), OllamaError> {
-    if !model.is_empty() && !crate::openai::model_matches(state, model) {
+    if !model.trim().is_empty() && !crate::openai::model_matches(state, model) {
         return Err(OllamaError::not_found(format!(
             "model '{}' not found, try pulling it first",
-            crate::redact_credential_tokens(model)
+            crate::sanitize_model_label(model)
         )));
     }
     Ok(())

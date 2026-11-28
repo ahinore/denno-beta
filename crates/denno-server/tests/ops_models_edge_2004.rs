@@ -538,7 +538,8 @@ async fn unknown_encoded_ids_are_decoded_into_the_404_message() {
         ("%zz", "%zz"),
         (".", "."),
         ("..", ".."),
-        ("denno-test%00", "denno-test\u{0}"),
+        // task 3004: NUL は本文では可視表現 `\u{0}` に置き換わる。
+        ("denno-test%00", "denno-test\\u{0}"),
     ] {
         let resp = get(&app, &format!("/v1/models/{raw}")).await;
         assert_unknown_model(&resp, decoded);

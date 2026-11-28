@@ -156,10 +156,12 @@ async fn bare_encoded_slash_is_unknown() {
 }
 
 #[tokio::test]
-async fn encoded_trailing_space_does_not_match_trimmed_alias() {
+async fn encoded_trailing_space_is_trimmed_like_every_route() {
     let app = app();
+    // task 3004: 照合前に trim するので、末尾 `%20` は落ちて `model_dir` 別名に一致する。
     let resp = get(&app, "/v1/models/qwen-test-dir%20").await;
-    assert_model_not_found(&resp, "qwen-test-dir ");
+    assert_eq!(resp.status, StatusCode::OK, "body = {}", resp.body);
+    assert_eq!(resp.body["id"], "denno-test");
 }
 
 #[tokio::test]

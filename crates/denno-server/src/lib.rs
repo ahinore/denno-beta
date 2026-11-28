@@ -375,6 +375,42 @@ pub fn redact_credential_tokens(input: &str) -> String {
     out
 }
 
+/// エラー本文に反射するモデル名の最大文字数 (task 3004)。
+///
+/// 10 KiB の名前をそのまま返すと応答が肥大し、制御文字をそのまま返すと
+/// ログ / 端末側で行が壊れる。診断に必要な先頭だけを残す。
+pub const MAX_MODEL_LABEL_CHARS: usize = 64;
+
+/// エラー応答へ埋め込むモデル名を安全な形にする (task 3004)。
+///
+/// - 資格情報の形をした部分は [`redact_credential_tokens`] で伏せる。
+/// - 制御文字は `\n` / `\r` / `\t` / `\u{..}` の可視表現へ置き換える。
+/// - [`MAX_MODEL_LABEL_CHARS`] 文字を超えた分は `...` に置き換える。
+///
+/// 冪等ではない (2 回目も同じ結果になるが、`...` 済みの入力を再度切るだけ)。
+/// 通常の識別子 (`denno-test` など) は 1 文字も変えない。
+pub fn sanitize_model_label(input: &str) -> String {
+    let redacted = redact_credential_tokens(input);
+    let mut out = String::with_capacity(redacted.len().min(MAX_MODEL_LABEL_CHARS * 2));
+    for (n, c) in redacted.chars().enumerate() {
+        if n >= MAX_MODEL_LABEL_CHARS {
+            out.push_str("...");
+            break;
+        }
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// JSON 値が文字列なら [`redact_credential_tokens`] を適用した複製を返す。
 ///
 /// エラー応答が content block の `type` などクライアント入力を `{:?}` で
@@ -2824,7 +2860,7 @@ fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat,
     if !openai::model_matches(state, &req.model) {
         return Err(ApiError::not_found(format!(
             "model: {} not found",
-            redact_credential_tokens(&req.model)
+            sanitize_model_label(&req.model)
         )));
     }
     if req.messages.is_empty() {

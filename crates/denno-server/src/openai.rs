@@ -209,7 +209,12 @@ pub(crate) fn model_aliases(state: &AppState) -> Vec<String> {
 
 /// `requested` が今サービングしているモデル (canonical 名 or 登録別名) を
 /// 指すか。空文字は「未指定」として呼び出し側が扱う。
+///
+/// task 3004: 前後の空白は無視する。`/api/show` だけが trim していた
+/// (task 2461) のを全経路の共通規則へ揃えた。名前の途中の空白・大文字小文字は
+/// 引き続き区別する (バイト一致)。
 pub(crate) fn model_matches(state: &AppState, requested: &str) -> bool {
+    let requested = requested.trim();
     requested == state.model_name || model_aliases(state).iter().any(|a| a == requested)
 }
 
@@ -300,7 +305,10 @@ pub(crate) async fn model_by_id(
         return Err(OaError::new(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            format!("model: {} not found", crate::redact_credential_tokens(&id)),
+            format!(
+                "model: {} not found",
+                crate::sanitize_model_label(&id)
+            ),
         ));
     }
     Ok(Json(model_object(&state)))
@@ -1191,10 +1199,10 @@ pub async fn chat_completions(
     // model: /v1/messages と同じ規則 (不一致は 400/404 系。OpenAI は 404 ではなく
     // 400 invalid_request_error を返す実装が多いが、既存の分類を尊重する)
     // task 901: 登録別名 (canonical 名以外) も同じモデルとして受ける。
-    if !req.model.is_empty() && !model_matches(&state, &req.model) {
+    if !req.model.trim().is_empty() && !model_matches(&state, &req.model) {
         return Err(OaError::from(ApiError::not_found(format!(
             "model: {} not found",
-            crate::redact_credential_tokens(&req.model)
+            crate::sanitize_model_label(&req.model)
         ))));
     }
     if req.messages.is_empty() {
@@ -1939,10 +1947,10 @@ pub async fn completions(
     let req: CompletionRequest = serde_json::from_slice(&body).map_err(oa_body_error)?;
 
     // task 901: `/v1/chat/completions` と同じく登録別名を受ける。
-    if !req.model.is_empty() && !model_matches(&state, &req.model) {
+    if !req.model.trim().is_empty() && !model_matches(&state, &req.model) {
         return Err(OaError::from(ApiError::not_found(format!(
             "model: {} not found",
-            crate::redact_credential_tokens(&req.model)
+            crate::sanitize_model_label(&req.model)
         ))));
     }
     let prompt = normalize_prompt(&req.prompt)?;
