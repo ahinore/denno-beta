@@ -1,6 +1,6 @@
 //! Task 2416: serve-flash の応答 framing / error envelope / ヘッダ衛生の監査。
 //!
-//! 対象は `src/serve_flash.rs` の送信口 (`send_json` / `send_text` / `send_metrics`
+//! 対象は `src/serve_flash.rs` の送信口 (`send_json` / `send_metrics`
 //! / `send_bytes` / SSE の `head`) と、その土台の `src/serve_flash_admin.rs` の
 //! 純関数 (`response_head` / `admin_head` / `reject`)。denno-cli は bin クレート
 //! なので `serve_flash_admin_audit_2241.rs` と同じく `#[path]` で実ファイルを
@@ -437,7 +437,8 @@ fn sse_json_data_is_single_line() {
 #[test]
 fn json_senders_use_admin_head_and_body_len() {
     let s = squashed(&src("serve_flash.rs"));
-    for f in ["fnsend_json(", "fnsend_text(", "fnsend_metrics("] {
+    // task 3186: 未使用だった `send_text` は削除した (残る送信口だけを検査する)。
+    for f in ["fnsend_json(", "fnsend_metrics("] {
         let i = s.find(f).unwrap_or_else(|| panic!("{f} が無い"));
         let rest = &s[i + f.len()..];
         let end = rest.find("fn").unwrap_or(rest.len());

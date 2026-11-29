@@ -47,7 +47,7 @@
 //! sentinel splice に落ちる。返送本文の照合も、テンプレートが端の空白を
 //! 落とすのに合わせて端の空白差を許す。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -71,7 +71,7 @@ use kv_radix::kv_radix_enabled;
 mod flash_env;
 pub(crate) use flash_env::{
     aux_ctx_enabled, aux_ctx_max_tok, aux_ctx_ratio, kv_slot_max_tok, kv_slots_from,
-    model_reuse_enabled, prefix_splice_enabled, KV_SLOTS_MAX,
+    model_reuse_enabled, prefix_splice_enabled,
 };
 
 // task 1606: 連続バッチングの受付キュー / スロットスケジューラ。既定
@@ -2398,21 +2398,6 @@ fn send_json(stream: &mut TcpStream, status: &str, v: &Value) -> Result<()> {
         )
     )?;
     stream.write_all(&body)?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn send_text(stream: &mut TcpStream, status: &str, s: &str) -> Result<()> {
-    write!(
-        stream,
-        "{}",
-        admin_route::admin_head(
-            status,
-            "text/plain; charset=utf-8",
-            &format!("Content-Length: {}\r\n", s.len())
-        )
-    )?;
-    stream.write_all(s.as_bytes())?;
     stream.flush()?;
     Ok(())
 }
@@ -4896,6 +4881,8 @@ mod flash_synth;
 #[cfg(test)]
 mod flash_tests {
     use super::*;
+    // task 3186: `Read` は本番コードでは使わない (テストの `read_to_end` だけ)。
+    use std::io::Read;
     // task 2101: 要求 framing の実体は `http_req` 側にある。
     use super::http_req::{read_req_limited, ReqLimits, DEFAULT_MAX_HEADERS, DEFAULT_MAX_LINE};
     use std::net::TcpListener;

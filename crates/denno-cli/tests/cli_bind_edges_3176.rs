@@ -25,6 +25,9 @@
 //! 8097 / 8098 は触らない。数値経路 (decode / prefill) には触れない。
 
 #[path = "../src/serve_flash_bind.rs"]
+// task 3186: 実ファイルには本番用の関数が全部入っている。この試験が使わない
+// ぶんは dead_code になるので、取り込み側だけで黙らせる (実装は変えない)。
+#[allow(dead_code)]
 mod bind_mod;
 
 use std::io::Read;
