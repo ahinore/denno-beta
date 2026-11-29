@@ -10,6 +10,7 @@ mod inspect;
 mod output;
 mod pull;
 mod serve_flash;
+mod serve_flash_bind;
 mod tokenize;
 
 use anyhow::{bail, Context, Result};
