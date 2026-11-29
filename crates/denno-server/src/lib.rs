@@ -1580,6 +1580,9 @@ pub fn router_with_request_timeouts(
         .merge(ollama::admin_router())
         // P13: 推論テレメトリの WebSocket ストリーム (denno-trace)。
         // Anthropic 互換 API とは別系統で、互換性には影響しない。
+        //
+        // task 3144: `get()` は HEAD を暗黙に受ける。HEAD の扱いは
+        // `telemetry_ws` 側で揃える (抽出器の 405 は Allow を欠くため)。
         .route("/v1/telemetry/ws", get(telemetry_ws))
         // task 916: 未知ルート (404) と未対応メソッド (405) も空ボディではなく
         // OpenAI 形式の JSON 封筒で返す。`.layer()` より前に置くことで、
@@ -1983,13 +1986,30 @@ async fn route_not_found(req: axum::extract::Request) -> Response {
 
 /// task 916: 既知ルートへの未対応メソッド (405)。
 async fn method_not_allowed(req: axum::extract::Request) -> Response {
-    let path = redact_credential_tokens(req.uri().path());
+    method_not_allowed_response(req.method(), req.uri().path())
+}
+
+/// task 3144: 405 封筒を method / path から組み立てる。
+///
+/// `method_not_allowed_fallback` は axum が `Allow` ヘッダを付けるが、
+/// ハンドラ側から同じ 405 を返す経路 (WebSocket の HEAD など) では
+/// ヘッダが付かないため、呼び出し側で必要なら足す。
+fn method_not_allowed_response(method: &axum::http::Method, path: &str) -> Response {
     openai_error_response(
         StatusCode::METHOD_NOT_ALLOWED,
         "method_not_allowed",
-        format!("Method {} not allowed for {}", req.method(), path),
+        format!(
+            "Method {} not allowed for {}",
+            method,
+            redact_credential_tokens(path)
+        ),
     )
 }
+
+/// task 3144: `GET /v1/telemetry/ws` の HEAD。`get()` は HEAD を暗黙に受けるが、
+/// `WebSocketUpgrade` 抽出器が HEAD を 405 で弾くと `method_not_allowed_fallback`
+/// を通らず `Allow` ヘッダも JSON 封筒も付かない。抽出器の前に HEAD を判定し、
+/// ルータの他メソッドと同じ 405 (`Allow: GET,HEAD`) に揃える。
 
 /// OpenAI 互換のエラー封筒
 /// `{"error":{"message","type","param","code"}}` を組み立てる。
@@ -3307,10 +3327,32 @@ fn start_telemetry_relay() {
 }
 
 /// GET /v1/telemetry/ws — 推論テレメトリのバイナリフレームストリーム。
+///
+/// task 3144: `get()` は HEAD もこのハンドラへ流すが、`WebSocketUpgrade` の
+/// 抽出器が HEAD を 405 で弾くと `method_not_allowed_fallback` を通らず、
+/// `Allow` ヘッダも JSON 封筒も付かない。抽出の前に HEAD を判定し、ルータの
+/// 他メソッドと同じ 405 (`Allow: GET,HEAD`) に揃える。
 async fn telemetry_ws(
     State(state): State<Arc<AppState>>,
-    upgrade: WebSocketUpgrade,
+    req: axum::extract::Request,
 ) -> Response {
+    use axum::extract::FromRequestParts;
+
+    let (mut parts, _body) = req.into_parts();
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => {
+            if parts.method == axum::http::Method::HEAD {
+                let mut resp = method_not_allowed_response(&parts.method, "/v1/telemetry/ws");
+                resp.headers_mut().insert(
+                    axum::http::header::ALLOW,
+                    axum::http::HeaderValue::from_static("GET,HEAD"),
+                );
+                return resp;
+            }
+            return rejection.into_response();
+        }
+    };
     if !telem::enabled() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
