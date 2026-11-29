@@ -226,11 +226,22 @@ static TPOT_SUM_NS: AtomicU64 = AtomicU64::new(0);
 static TPOT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// 1 サンプルを積む。バケットは非累積で持ち、描画時に累積へ直す。
+///
+/// `_sum` には有限かつ正の値だけを足す。`+Inf` を `u64` へキャストすると
+/// `u64::MAX` になり、次の加算が wrap して `_sum` が減る (counter の単調性が
+/// 壊れ、`_sum < _bucket{le="+Inf"}` の関係も崩れる)。NaN / 負値も足さない。
+/// バケットと count には従来どおり積む (観測そのものは数える)。
 fn observe(le: &[f64], buckets: &[AtomicU64], sum_ns: &AtomicU64, count: &AtomicU64, secs: f64) {
     let idx = le.iter().position(|&b| secs <= b).unwrap_or(le.len());
     buckets[idx].fetch_add(1, Ordering::Relaxed);
-    let ns = (secs.max(0.0) * 1e9) as u64;
-    sum_ns.fetch_add(ns, Ordering::Relaxed);
+    if secs.is_finite() && secs > 0.0 {
+        // 巨大な有限値 (1e308 等) のキャストは u64::MAX に飽和するので、
+        // 加算も飽和させる (fetch_add だと wrap して _sum が減り得る)。
+        let ns = (secs * 1e9) as u64;
+        let _ = sum_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_add(ns))
+        });
+    }
     count.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -238,11 +249,31 @@ fn observe(le: &[f64], buckets: &[AtomicU64], sum_ns: &AtomicU64, count: &Atomic
 // 描画 (ここだけ確保する)
 // ---------------------------------------------------------------------------
 
+/// ラベル値を text format 0.0.4 の引用文字列へ入る形にする。
+///
+/// - `\\` / `"` / 改行は仕様どおり `\\` `\"` `\n` へ逃がす。
+/// - それ以外の制御文字 (CR・タブ・C0/DEL) は生のまま出すと 1 行が壊れ、
+///   行指向のスクレイパ (と本リポジトリの厳格パーサ) が本文を捨てる。
+///   モデル名は起動引数由来で任意のバイトを含み得るので、空白へ落とす。
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// f64 を Prometheus が読める形にする (指数表記を避ける)。
+///
+/// 非整数は最短の往復表現 (`Display`) を使う。以前は `{:.6}` で 6 桁に
+/// 切り捨てていたため、`denno_kv_reuse_ratio` のような小さな比率が
+/// 0 でないのに `0` と出ていた (1e-7 が 0 になる)。
 fn fmt_f(v: f64) -> String {
     if !v.is_finite() {
         return "0".to_string();
@@ -250,13 +281,13 @@ fn fmt_f(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e15 {
         return format!("{}", v as i64);
     }
-    let s = format!("{v:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-    if s.is_empty() || s == "-" {
-        "0".to_string()
-    } else {
-        s
+    let s = format!("{v}");
+    if s.contains('e') || s.contains('E') || s.is_empty() || s == "-" {
+        // Display は f64 で指数表記を出さない想定だが、出ても壊れないように
+        // 固定小数点へ落とす。
+        return format!("{v:.6}");
     }
+    s
 }
 
 fn metric(out: &mut String, name: &str, help: &str, ty: &str, labels: &str, value: impl std::fmt::Display) {
@@ -311,7 +342,14 @@ pub fn render(
 
     let prompt = PROMPT_TOKENS_TOTAL.load(Ordering::Relaxed);
     let cached = KV_CACHE_READ_TOKENS_TOTAL.load(Ordering::Relaxed);
-    let ratio = if prompt > 0 { cached as f64 / prompt as f64 } else { 0.0 };
+    // prompt と cached は別々の原子的読み取りなので、間に完走が挟まると
+    // cached が先に読んだ prompt を追い越し得る (比率が 1 を超える)。
+    // 比率は定義上 [0, 1] なので飽和させる (系列の意味を壊さない)。
+    let ratio = if prompt > 0 {
+        (cached as f64 / prompt as f64).min(1.0)
+    } else {
+        0.0
+    };
 
     metric(
         &mut o,
