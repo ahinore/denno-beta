@@ -95,7 +95,11 @@ pub const EXTENSION: &str = "kvsnap";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// スナップショットの読み書きで起きうる失敗。
-#[derive(Debug)]
+///
+/// task 2872: `Debug` は手書き。`BadMagic` が持つ先頭 8 バイトは **入力ファイルの
+/// 生データ** なので、Display/Debug のどちらにも出さない (誤って鍵ファイル等を
+/// スナップショットとして渡したとき、ログに先頭 8 バイトが載るのを避ける)。
+/// 他の variant の整形は derive 相当のまま。
 pub enum SnapshotError {
     /// ファイル操作の失敗。
     Io(io::Error),
@@ -123,7 +127,10 @@ impl std::fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SnapshotError::Io(e) => write!(f, "kv snapshot io: {e}"),
-            SnapshotError::BadMagic(m) => write!(f, "kv snapshot magic 不一致: {m:?}"),
+            SnapshotError::BadMagic(_) => {
+                // task 2872: 生バイトは出さない (入力ファイルの先頭 8 バイト)。
+                write!(f, "kv snapshot magic 不一致 (DNKVSNAP でない)")
+            }
             SnapshotError::UnsupportedVersion(v) => {
                 write!(f, "kv snapshot version {v} は未対応 (期待 {VERSION})")
             }
@@ -145,6 +152,37 @@ impl std::fmt::Display for SnapshotError {
             SnapshotError::ShapeMismatch(s) => write!(f, "kv snapshot 形状不一致: {s}"),
             SnapshotError::QuotaExceeded { needed, quota } => {
                 write!(f, "kv snapshot が上限超過: {needed} > {quota} バイト")
+            }
+        }
+    }
+}
+
+/// task 2872: derive の `Debug` は `BadMagic([u8; 8])` をそのまま出すため、
+/// 誤って渡したファイルの先頭 8 バイトがログに載る。ここだけ伏せる。
+impl std::fmt::Debug for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapshotError::BadMagic(_) => f.write_str("BadMagic(<8 bytes redacted>)"),
+            SnapshotError::Io(e) => write!(f, "Io({e:?})"),
+            SnapshotError::UnsupportedVersion(v) => write!(f, "UnsupportedVersion({v})"),
+            SnapshotError::Truncated { expected, actual } => {
+                write!(f, "Truncated {{ expected: {expected}, actual: {actual} }}")
+            }
+            SnapshotError::LengthMismatch { declared, actual } => {
+                write!(f, "LengthMismatch {{ declared: {declared}, actual: {actual} }}")
+            }
+            SnapshotError::BadChecksum { expected, actual } => {
+                write!(f, "BadChecksum {{ expected: {expected}, actual: {actual} }}")
+            }
+            SnapshotError::ModelMismatch { expected, found } => {
+                write!(f, "ModelMismatch {{ expected: {expected}, found: {found} }}")
+            }
+            SnapshotError::PromptMismatch { expected, found } => {
+                write!(f, "PromptMismatch {{ expected: {expected}, found: {found} }}")
+            }
+            SnapshotError::ShapeMismatch(s) => write!(f, "ShapeMismatch({s:?})"),
+            SnapshotError::QuotaExceeded { needed, quota } => {
+                write!(f, "QuotaExceeded {{ needed: {needed}, quota: {quota} }}")
             }
         }
     }
