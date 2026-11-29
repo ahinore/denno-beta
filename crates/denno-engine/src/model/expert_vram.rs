@@ -1147,6 +1147,23 @@ pub const PREFILL_WORK_MB_ENV: &str = "DENNO_PREFILL_WORK_MB";
 /// task 256: 予約中のバイト数 (入れ子の予約を二重に空けないため)。
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
 
+/// task 3107: 予約カウンタから `need` を引く (0 で止まる)。
+///
+/// 以前は `fetch_sub(need.min(RESERVED.load()))` だった。load と sub の間に
+/// 別スレッドが同じだけ引くと 0 を通り越して `usize::MAX` 付近へ回り込む
+/// (mem_audit の `LIVE_BYTES` と同じ class。task 2502 でそちらは CAS にした)。
+/// ここも CAS で現在値を読み直してから引く。
+fn release_reserved(need: usize) {
+    let _ = RESERVED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(need))
+    });
+}
+
+/// task 3107: いま予約中のバイト数 (診断・テスト用。値は変えない)。
+pub fn reserved_work_bytes() -> usize {
+    RESERVED.load(Ordering::Relaxed)
+}
+
 /// `need` の予約で空けるべき不足分 (純関数)。
 ///
 /// 既に `reserved` バイト予約済みなら、その分は「これから使う空き」として数える。
@@ -1184,7 +1201,7 @@ impl WorkReserve {
 
 impl Drop for WorkReserve {
     fn drop(&mut self) {
-        RESERVED.fetch_sub(self.need.min(RESERVED.load(Ordering::Relaxed)), Ordering::Relaxed);
+        release_reserved(self.need);
         if !self.report.is_empty() {
             tracing::info!(
                 "task256: prefill の作業域を解放 ({} / 予約 {} MiB)",
@@ -3404,6 +3421,55 @@ mod tests {
         assert_eq!(reserve_deficit(0, 0, 0), 0);
         // 予約済みが要求より大きくても負にしない。
         assert_eq!(reserve_deficit(100 * mib, 0, 200 * mib), 0);
+    }
+
+    /// task 3107: 予約カウンタは引きすぎても 0 で止まる (回り込まない)。
+    ///
+    /// 以前は `fetch_sub(need.min(RESERVED.load()))` だったので、load と sub の
+    /// 間に別スレッドが同じだけ引くと 0 を通り越して `usize::MAX` 付近へ回り込んだ
+    /// (mem_audit の `LIVE_BYTES` と同じ class。task 2502 でそちらは修正済み)。
+    /// 逐次の二重解放は `min` で 0 に落ちるので、**競合**を回して縛る。
+    #[test]
+    fn release_reserved_never_wraps() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        let base = reserved_work_bytes();
+        // 逐次: 二重解放でも 0 で止まる。
+        RESERVED.store(100, O::Relaxed);
+        release_reserved(100);
+        release_reserved(100);
+        assert_eq!(reserved_work_bytes(), 0, "逐次の引きすぎで回り込んだ");
+
+        // 競合: 予約を 100 に戻す役 (main) と、引く役 (8 本) を同時に回す。
+        // 旧実装は stale な load で 0 を越えて引くので、途中で巨大値が観測される。
+        static WRAPPED: AtomicBool = AtomicBool::new(false);
+        WRAPPED.store(false, O::Relaxed);
+        let barrier = std::sync::Barrier::new(9);
+        std::thread::scope(|s| {
+            let b = &barrier;
+            s.spawn(move || {
+                b.wait();
+                for _ in 0..200_000 {
+                    RESERVED.store(100, O::Relaxed);
+                }
+            });
+            for _ in 0..8 {
+                let b = &barrier;
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..200_000 {
+                        release_reserved(100);
+                        if reserved_work_bytes() > 1_000 {
+                            WRAPPED.store(true, O::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(
+            !WRAPPED.load(O::Relaxed),
+            "0 を通り越して usize::MAX 付近へ回り込んだ"
+        );
+        RESERVED.store(base, O::Relaxed);
     }
 
     /// ログ 1 行に要求・チャンク数・expert 数・解放バイトが入る。
