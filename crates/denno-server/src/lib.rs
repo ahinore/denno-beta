@@ -109,6 +109,8 @@ impl EngineInfo {
     }
 }
 
+/// ルーター全体で共有するサーバー状態 (エンジン・認証・スケジューラ・CORS・
+/// ボディ上限)。`Arc` で各ハンドラへ配られる。
 pub struct AppState {
     pub engine: Arc<Mutex<Engine>>,
     /// task 951: 受理する API キーの一覧を **カンマ区切りの 1 本** で持つ
@@ -186,6 +188,8 @@ pub struct ServeConfig {
 
 // ---------- Anthropic 形式エラー ----------
 
+/// Anthropic 形式のエラー封筒 (`{"type":"error","error":{...}}`) を組み立てる
+/// ためのステータス + 種別 + メッセージ (+ 任意の `Retry-After`)。
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
@@ -753,6 +757,7 @@ pub fn resolve_max_tokens(
         .min(MAX_TOKENS_CLAMP)
 }
 
+/// `POST /v1/messages` (Anthropic Messages API) のリクエスト本文。
 #[derive(Deserialize)]
 pub struct MessagesRequest {
     pub model: String,
@@ -1075,6 +1080,7 @@ fn validate_anthropic_tools(tools: &[ToolDef]) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Anthropic 形式の入力メッセージ 1 件 (`role` + `content` ブロック)。
 #[derive(Deserialize)]
 pub struct InMessage {
     pub role: String,
@@ -1472,6 +1478,7 @@ pub(crate) fn new_tool_id() -> String {
 
 // ---------- ルーター ----------
 
+/// 既定の CORS 設定でサーバーの [`Router`] を構築する。
 pub fn router(state: Arc<AppState>) -> Router {
     // task 916: 既定は「ループバック (localhost / 127.0.0.1 / [::1]) の任意ポート」
     // だけを許可する。既存のローカルブラウザからのアクセスはそのまま通り、
@@ -2523,6 +2530,7 @@ fn cache_admin_router() -> Router<Arc<AppState>> {
         .route(CACHE_FLUSH_PATH, delete(cache_flush))
 }
 
+/// サーバーを起動し、停止シグナルまで実行する。
 pub async fn run(cfg: ServeConfig) -> Result<()> {
     let model_dir = cfg.model_dir.clone();
     let name = cfg.name.clone();

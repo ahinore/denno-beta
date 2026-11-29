@@ -296,7 +296,7 @@ enum Commands {
         /// task 916: CORS の許可オリジン。`*` (任意) またはカンマ区切りの
         /// オリジン一覧 (例 `https://app.example.com,http://localhost:5173`)。
         /// 未指定時は DENNO_CORS_ORIGIN、それも無ければループバック
-        /// (localhost / 127.0.0.1 / [::1]) の任意ポートだけを許可する。
+        /// (localhost / 127.0.0.1 / `[::1]`) の任意ポートだけを許可する。
         #[arg(long, value_name = "ORIGINS")]
         cors_origin: Option<String>,
         /// task 946: HTTP リクエストボディの上限 (MiB)。上限を超えると
