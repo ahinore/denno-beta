@@ -488,6 +488,13 @@ pub fn apply_on() -> bool {
 /// 適用があるときだけ [`snapshot`] を 1 回読み、層ループの中では `Arc` を参照する。
 #[inline]
 pub fn active() -> Option<Arc<Steer>> {
+    // task 2862: ピン中はグローバルの入口フラグを見ない。
+    // `clear_apply` が生成の途中で来ても、そのリクエストは開始時の設定で走り切る
+    // (逆に、ピン時に適用が無ければ後から設定されても効かない)。これが無いと
+    // `APPLY_ON` の false で先に抜けて、固定したはずの適用が step の途中で消える。
+    if let Some(c) = PINS.with(|p| p.borrow().last().cloned()) {
+        return if c.apply.is_some() { Some(c) } else { None };
+    }
     if !apply_on() {
         return None;
     }
@@ -617,12 +624,14 @@ fn build_apply(
             shape.n_layer, shape.n_layer
         ));
     }
-    if !alpha.is_finite() {
-        return Err("alpha が有限でない".into());
+    if !alpha.is_finite() || alpha.abs() > MAX_SCALE {
+        return Err(format!(
+            "alpha が有限の範囲に無い (|alpha| <= {MAX_SCALE:e})"
+        ));
     }
     for t in terms {
-        if !t.coef.is_finite() {
-            return Err(format!("coef が有限でない ({})", t.snapshot));
+        if !t.coef.is_finite() || t.coef.abs() > MAX_SCALE {
+            return Err(format!("coef が有限の範囲に無い ({})", t.snapshot));
         }
         if !snaps.iter().any(|s| s.name == t.snapshot) {
             return Err(format!("スナップショット {:?} が無い", t.snapshot));
@@ -705,6 +714,13 @@ fn normalize_layers(shape: &Shape, v: &[f32], from: usize, to: usize) -> Vec<f32
 
 /// task 849: 重ね掛けする規則の上限 (壊れた入力でメモリを食い潰さないため)。
 pub const MAX_RULES: usize = 16;
+
+/// task 2862: alpha / coef の絶対値の上限。
+///
+/// JSON のインポート経路 (`import_json` / `SteerRecipe::from_json` の 1e30) と
+/// 揃える。f32 で有限でも、これを超える倍率は残差を 1 回の掛け算で Inf にするので、
+/// 適用を組む前に閉じる (NaN / Inf と同じ扱い)。
+pub const MAX_SCALE: f32 = 1e30;
 
 /// task 957: 重ね掛けの project を正規直交基底で掛ける (`DENNO_STEER_ORTHO=1`)。
 ///
@@ -831,12 +847,17 @@ fn build_rules_apply_opt(
                 sp.to, shape.n_layer, sp.from, shape.n_layer
             ));
         }
-        if !sp.alpha.is_finite() {
-            return Err(format!("rules[{i}].alpha が有限でない"));
+        if !sp.alpha.is_finite() || sp.alpha.abs() > MAX_SCALE {
+            return Err(format!(
+                "rules[{i}].alpha が有限の範囲に無い (|alpha| <= {MAX_SCALE:e})"
+            ));
         }
         for t in &sp.terms {
-            if !t.coef.is_finite() {
-                return Err(format!("rules[{i}].coef が有限でない ({})", t.snapshot));
+            if !t.coef.is_finite() || t.coef.abs() > MAX_SCALE {
+                return Err(format!(
+                    "rules[{i}].coef が有限の範囲に無い ({})",
+                    t.snapshot
+                ));
             }
             if !snaps.iter().any(|s| s.name == t.snapshot) {
                 return Err(format!("スナップショット {:?} が無い", t.snapshot));
