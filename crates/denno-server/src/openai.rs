@@ -1794,6 +1794,7 @@ pub struct CompletionRequest {
     /// まま) が、範囲外・型違いは黙って無視せず 400 にする。bool は従来互換で
     /// 受理して無視する (P2149 / legacy_models_1044 の固定)。
     #[serde(default, deserialize_with = "de_legacy_logprobs")]
+    #[allow(dead_code)] // 受理・検証のみ (旧経路は logprobs を返さない)
     pub logprobs: Option<LegacyLogprobs>,
     /// task 3016: 旧 Completions も chat と同じ `seed` を受ける。未宣言だったため
     /// `seed` は黙って無視され、`{"seed": "x"}` のような型違いも 200 で通っていた

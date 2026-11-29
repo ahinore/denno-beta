@@ -21,8 +21,10 @@
 //!
 //! 数値経路 (decode / 推論) には触れない。
 
+#[allow(dead_code)]
 #[path = "../src/serve_flash_admin.rs"]
 mod admin_route;
+#[allow(dead_code)]
 #[path = "../src/serve_flash_http.rs"]
 mod http_req;
 

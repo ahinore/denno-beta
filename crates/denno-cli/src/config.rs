@@ -132,6 +132,7 @@ impl FileConfig {
 }
 
 /// パスから読む。読めない / 解析できないときは人間向けの 1 行エラー。
+#[allow(dead_code)] // bin と config を読むテストだけが使う (mod 取り込み型テストでは未使用)
 pub fn load(path: &Path) -> Result<FileConfig, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("config {}: 読めない: {e}", path.display()))?;
@@ -478,6 +479,7 @@ impl Resolved {
         Ok(Some(n))
     }
 
+    #[allow(dead_code)] // bin と config 系テストだけが使う
     pub fn u16(&self, key: &str) -> Result<Option<u16>, String> {
         match self.number(key)? {
             Some(n) => Ok(Some(n as u16)),
@@ -485,6 +487,7 @@ impl Resolved {
         }
     }
 
+    #[allow(dead_code)] // bin と config 系テストだけが使う
     pub fn usize(&self, key: &str) -> Result<Option<usize>, String> {
         match self.number(key)? {
             Some(n) => Ok(Some(n as usize)),

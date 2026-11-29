@@ -25,6 +25,7 @@ mod flash_env;
 #[path = "../src/flash_batch.rs"]
 mod flash_batch;
 
+#[allow(dead_code)]
 #[path = "../src/serve_flash_http.rs"]
 mod http_req;
 

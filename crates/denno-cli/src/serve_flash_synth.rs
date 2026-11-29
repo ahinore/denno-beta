@@ -1612,7 +1612,7 @@ fn aux_multi_turn_interleaved_matches_fresh_build() {
     let mut b_hist: Vec<(String, String)> = Vec::new();
     let mut a_ctx_len = 0usize;
     let mut b_ctx_len = 0usize;
-    let mut a_toks: Vec<u32> = Vec::new();
+    let mut a_toks: Vec<u32>;
     let mut b_toks: Vec<u32> = Vec::new();
 
     for turn in 0..3 {

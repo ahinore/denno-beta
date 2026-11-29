@@ -18,6 +18,7 @@
 //! 数値経路 (decode / 推論) には触れない。ポート 8098 は使わない
 //! (loopback の ephemeral port だけ)。
 
+#[allow(dead_code)]
 #[path = "../src/serve_flash_http.rs"]
 mod http_req;
 

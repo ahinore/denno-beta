@@ -18,6 +18,7 @@
 //! 数値経路 (decode / 推論) には触れない。env を触るテストは
 //! `env_lock()` で直列化する (同一バイナリ内の並列実行で競合させない)。
 
+#[allow(dead_code)]
 #[path = "../src/serve_flash_http.rs"]
 mod http_req;
 
