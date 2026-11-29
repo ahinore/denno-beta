@@ -1523,6 +1523,52 @@ mod tests {
         assert_eq!(super::read_recover(&lock).as_deref(), Some(&[1u8, 2, 3][..]));
     }
 
+    /// task 3159: broadcast の送信側が全滅したとき、SSE ストリームはエラーでは
+    /// なく静かに終わる (`RecvError::Closed` → unfold が None → 本文が終端)。
+    /// 本物のプロセスでは `AppState` が送信側を寿命いっぱい保持するためこの
+    /// 分岐は到達しないが、終了経路としての契約をここで固定する。
+    #[tokio::test]
+    async fn sse_stream_ends_cleanly_when_broadcast_sender_drops() {
+        use futures_util::StreamExt as _;
+        let (tx, _rx) = broadcast::channel::<Vec<u8>>(8);
+        let app = AppState {
+            bcast: Arc::new(tx.clone()),
+            srv: Arc::new(std::sync::RwLock::new(None)),
+            kv: Arc::new(std::sync::RwLock::new(None)),
+            api: Arc::new("http://127.0.0.1:1".to_string()),
+            http: super::proxy_client(),
+            api_timeout: None,
+            body_limit: super::PROXY_BODY_LIMIT_DEFAULT,
+        };
+        let resp = super::sse_events(axum::extract::State(app.clone())).await;
+        assert_eq!(resp.status(), 200);
+        let mut stream = resp.into_body().into_data_stream();
+
+        let hello = stream.next().await.expect("hello が無い").expect("hello");
+        assert!(
+            String::from_utf8_lossy(&hello).contains("retry: 1000"),
+            "hello が想定外: {:?}",
+            String::from_utf8_lossy(&hello)
+        );
+
+        tx.send(vec![1, 2, 3]).expect("send");
+        let frame = stream.next().await.expect("frame が無い").expect("frame");
+        let text = String::from_utf8_lossy(&frame).into_owned();
+        assert!(text.contains("event: frame"), "{text:?}");
+        assert!(text.contains("\"seq\":1"), "seq が 1 から始まらない: {text:?}");
+
+        // 送信側を全滅させる。
+        drop(tx);
+        drop(app);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("送信側 drop 後に stream が終わらない (Closed を処理していない)");
+        assert!(
+            end.is_none(),
+            "stream が None で終わらない (エラーを返した): {end:?}"
+        );
+    }
+
     /// Router を組むのに要る最小の AppState (上流へは繋がない)。
     fn test_state(api: &str) -> AppState {
         let (tx, _rx) = broadcast::channel::<Vec<u8>>(8);
