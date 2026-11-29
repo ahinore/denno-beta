@@ -74,6 +74,17 @@ pub const VERSION: u8 = 1;
 /// あり、正常なフレームを弾くためのものではない。
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// NDJSON 1 行の最大バイト数 (末尾の改行を含む)。task 3094。
+///
+/// [`NdjsonFrames`] は `BufRead` から 1 行ずつ読むが、改行が来ない壊れた
+/// ストリーム (巨大な 1 行) をそのままバッファに積むと、入力サイズに比例して
+/// メモリを食う。行長を [`MAX_FRAME_BYTES`] で打ち切り、超過した行は内容を
+/// 保持せず行末まで読み捨てて `Err` を 1 個返し、次の行から読み続ける。
+///
+/// 正常な最大は prefill の token 列 (32k × 最大 6 文字 ≈ 200 KiB) なので
+/// 8 MiB は十分に余裕がある。`parse_frame_line` も同じ上限で早期に `Err`。
+pub const MAX_NDJSON_LINE_BYTES: usize = MAX_FRAME_BYTES;
+
 /// [`Frame::ExpertResidency`] の `in_vram` の上限 (本)。
 ///
 /// 1 層の expert は最大 256 本だが、ビューア側の配列を固定長で持てるように
@@ -1546,6 +1557,14 @@ fn normalize_parallel(f: Frame) -> Frame {
 /// NDJSON の 1 行を [`Frame`] にする。JSON として不正・フィールド欠落・
 /// 型違い・未知の kind・末尾の余分なバイトはすべて `Err` (panic しない)。
 pub fn parse_frame_line(line: &str) -> Result<Frame, String> {
+    // 巨大な行は JSON として解釈する前に落とす (task 3094)。呼び出し元が
+    // 既に確保した `&str` をさらに走査しないための早期チェック。
+    if line.len() > MAX_NDJSON_LINE_BYTES {
+        return Err(format!(
+            "line too long: {} B > MAX_NDJSON_LINE_BYTES {MAX_NDJSON_LINE_BYTES}",
+            line.len()
+        ));
+    }
     let mut p = JsonParser::new(line.as_bytes());
     let v = p.parse_value(0)?;
     p.skip_ws();
@@ -1706,8 +1725,12 @@ impl<R: BufRead> Iterator for NdjsonFrames<R> {
         }
         loop {
             self.buf.clear();
-            let n = match self.reader.read_until(b'\n', &mut self.buf) {
-                Ok(n) => n,
+            let overlong = match read_line_capped(&mut self.reader, &mut self.buf) {
+                Ok(Some(overlong)) => overlong,
+                Ok(None) => {
+                    self.done = true;
+                    return None;
+                }
                 Err(e) => {
                     self.done = true;
                     self.line += 1;
@@ -1717,12 +1740,18 @@ impl<R: BufRead> Iterator for NdjsonFrames<R> {
                     }));
                 }
             };
-            if n == 0 {
-                self.done = true;
-                return None;
-            }
             self.line += 1;
             let line_no = self.line;
+            if overlong {
+                // 内容は捨てた。行末までは読み終えているので次の行から続ける。
+                self.buf.clear();
+                return Some(Err(NdjsonError {
+                    line: line_no,
+                    message: format!(
+                        "line too long: exceeds MAX_NDJSON_LINE_BYTES {MAX_NDJSON_LINE_BYTES}"
+                    ),
+                }));
+            }
             while matches!(self.buf.last(), Some(b'\n') | Some(b'\r')) {
                 self.buf.pop();
             }
@@ -1741,6 +1770,42 @@ impl<R: BufRead> Iterator for NdjsonFrames<R> {
             return Some(
                 parse_frame_line(text).map_err(|message| NdjsonError { line: line_no, message }),
             );
+        }
+    }
+}
+
+/// `r` から 1 行 (改行込み) を [`MAX_NDJSON_LINE_BYTES`] まで読む。
+///
+/// 戻り値は `None` = EOF (まだ 1 バイトも無い)。`Some(overlong)` の
+/// `overlong` は行が上限を超えたため内容を捨てたことを示す。超過しても
+/// 行末まで `consume` して次行から読み直すので、バッファは上限以上に伸びず、
+/// ストリーム位置も行境界に揃う。
+fn read_line_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+    let mut overlong = false;
+    let mut any = false;
+    loop {
+        let (consumed, found_nl) = {
+            let avail = r.fill_buf()?;
+            if avail.is_empty() {
+                return Ok(if any { Some(overlong) } else { None });
+            }
+            any = true;
+            let end = match avail.iter().position(|&b| b == b'\n') {
+                Some(p) => p + 1,
+                None => avail.len(),
+            };
+            if !overlong {
+                if buf.len() + end > MAX_NDJSON_LINE_BYTES {
+                    overlong = true;
+                } else {
+                    buf.extend_from_slice(&avail[..end]);
+                }
+            }
+            (end, avail[end - 1] == b'\n')
+        };
+        r.consume(consumed);
+        if found_nl {
+            return Ok(Some(overlong));
         }
     }
 }
