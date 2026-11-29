@@ -5684,6 +5684,17 @@ pub(crate) fn pf2_gemm(
     if nt == 0 || n_in == 0 || n_out == 0 || n_in % blk != 0 {
         bail!("pf2_gemm: 形が不正 (nt={nt}, n_in={n_in}, n_out={n_out}, blk={blk})");
     }
+    // 0. task 2435: MTP 検証の多列 (m = 2..=4) を重み 1 回読みで回す
+    //    (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。1 列ぶんの値は dn8 とビット一致。
+    //    PTX が無い / 形が合わないときは従来の GEMM へ静かに落ちる。
+    if let Some((plan, m)) = mix_mcol_pick(ty, nt, n_in, n_out, rb) {
+        if mix_mcol_kernels().is_some() {
+            launch_mix_mcol(ctx, &plan, w, x, y, n_in, n_out, rb)?;
+            mix_mcol_note();
+            let _ = m;
+            return Ok(());
+        }
+    }
     // 1. v2 (Q8_0 / Q4_K / Q5_K。型ごとにカーネルを選ぶ)。
     let tc_kind = pf2_tc_kind(ty, nt, n_in, n_out);
     // 1a. task 1612: int8 mma の試作 (既定 off。Q8_0 専用)。

@@ -4161,6 +4161,281 @@ pub fn mix_dn8_reset() {
 
 
 // ===========================================================================
+// task 2435: MTP 検証の **多列** (m = 2..4) Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)
+// ===========================================================================
+//
+// task 2120 の実測: MTP の検証を decode 常駐鎖で逐次に回すと m = 3 で
+// 25.7-27.0 ms/step (m = 1 の約 2.5 倍)。dense の重み 4.48 GB を 3 回読むため。
+// 1 回の起動で m 本の入力列を同じ重みブロックへ掛ければ、重みの DRAM 読みは
+// 1 回で済む (`kernels_mix_mcol.cu`)。
+//
+// 値: 1 列ぶんの演算列は dn8 と同一 (4 アキュムレータ / 対の昇順 1 本) なので
+// **mcol の列 c は「x の列 c を dn8 で撃った値」とビット一致**する。
+// ゲート off では 1 バイトも触らない (従来の GEMM / GEMV のまま)。
+
+/// 新カーネルの名前。
+pub(crate) const MIX_MCOL_KERNEL_NAME: &str = "dno_mix_gemv_q8_0_mcol";
+
+/// 新カーネルの引数の数 (w, x, out, n_in, n_out, row_bytes, rows, m)。
+pub(crate) const MIX_MCOL_NARGS: usize = 8;
+
+/// 1 回の起動で扱う列数の上限 (`.cu` の `DNO_MCOL_MAX_M`)。
+pub(crate) const MIX_MCOL_MAX_M: usize = 4;
+
+/// 1 ブロックの item 数上限 (`.cu` の `DNO_MCOL_MAX_ITEMS` = 静的 shared の行長)。
+const MIX_MCOL_MAX_ITEMS: usize = 1024;
+
+/// 1 ブロックのスレッド数上限 (dn8 と同じ 640。~100 レジスタ/スレッド)。
+const MIX_MCOL_MAX_BLOCK: usize = 640;
+
+/// mcol の起動形 (純関数 [`mix_mcol_plan`] の結果)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MixMcolPlan {
+    /// 1 行あたりの対の数 (n_in / 64)。
+    pub np: usize,
+    /// 1 ブロックが持つ行数。
+    pub rows: usize,
+    /// 1 ブロックのスレッド数 (32 の倍数)。
+    pub block: usize,
+    /// 列数 (2..=4)。
+    pub m: usize,
+    /// grid (= ceil(n_out / rows))。
+    pub grid: usize,
+}
+
+pub(crate) struct MixMcolKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    f: CUfunction,
+}
+
+unsafe impl Send for MixMcolKernels {}
+
+unsafe impl Sync for MixMcolKernels {}
+
+static MIX_MCOL_KERNELS: OnceLock<Option<MixMcolKernels>> = OnceLock::new();
+
+fn mix_mcol_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_MIX_MCOL_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_mix_mcol.ptx"),
+    }
+}
+
+/// 新カーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
+pub(crate) fn mix_mcol_kernels() -> Option<&'static MixMcolKernels> {
+    MIX_MCOL_KERNELS
+        .get_or_init(|| {
+            let path = mix_mcol_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let text = String::from_utf8_lossy(&image).to_string();
+            if ptx_entry_params(&text, MIX_MCOL_KERNEL_NAME) != Some(MIX_MCOL_NARGS) {
+                eprintln!(
+                    "[mix-mcol] PTX の引数が {MIX_MCOL_NARGS} 本でない → 従来の GEMM へ。\
+                     `bash build_ptx.sh mix_mcol` で再生成する"
+                );
+                return None;
+            }
+            image.push(0);
+            let lib = lib().ok()?;
+            unsafe {
+                let mut module: CUmodule = std::ptr::null_mut();
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut cname = MIX_MCOL_KERNEL_NAME.as_bytes().to_vec();
+                cname.push(0);
+                let mut f: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(&mut f, module, cname.as_ptr() as *const c_char)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[mix-mcol] PTX に {MIX_MCOL_KERNEL_NAME} が無い → 従来の GEMM へ");
+                    return None;
+                }
+                Some(MixMcolKernels { module, f })
+            }
+        })
+        .as_ref()
+}
+
+/// 新カーネルが載っているか (テスト / 診断用)。
+pub fn mix_mcol_loaded() -> bool {
+    mix_mcol_kernels().is_some()
+}
+
+/// ゲートの値の解釈 (純関数)。明示的な真値だけ on。
+pub fn mix_mcol_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+#[cfg(test)]
+pub(crate) static MIX_MCOL_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用: ゲートを強制する (None = env の解釈)。
+#[cfg(test)]
+pub(crate) fn set_mix_mcol_for_test(v: Option<bool>) {
+    MIX_MCOL_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// `DENNO_CUDA_DEC_MT_MCOL` (**既定 off**)。
+pub(crate) fn mix_mcol_on() -> bool {
+    #[cfg(test)]
+    {
+        match MIX_MCOL_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        mix_mcol_from_value(std::env::var("DENNO_CUDA_DEC_MT_MCOL").ok().as_deref())
+    })
+}
+
+/// 起動形の門番 (純関数)。
+///
+/// 前提: `n_in % 64 == 0` / `1 <= m <= 4` / `items = rows * np <= 1024` /
+/// `block = 32 * ceil(items / 32) <= 640`。満たさなければ `None` (従来経路)。
+pub fn mix_mcol_plan(n_in: usize, n_out: usize, m: usize) -> Option<MixMcolPlan> {
+    if n_in == 0 || n_in % 64 != 0 || n_out == 0 || !(1..=MIX_MCOL_MAX_M).contains(&m) {
+        return None;
+    }
+    let np = n_in / 64;
+    // 1 ブロックの item 数が 640 を超えない範囲で行数を大きく取る
+    // (dn8 の t496a と同じく rows を増やすほど重みの再利用が効く)。
+    let rows = (MIX_MCOL_MAX_BLOCK / np).clamp(1, 16);
+    let items = np.checked_mul(rows)?;
+    if items == 0 || items > MIX_MCOL_MAX_ITEMS {
+        return None;
+    }
+    let block = 32 * items.div_ceil(32);
+    if block > MIX_MCOL_MAX_BLOCK {
+        return None;
+    }
+    let grid = n_out.div_ceil(rows);
+    if grid == 0 || grid > u32::MAX as usize {
+        return None;
+    }
+    Some(MixMcolPlan {
+        np,
+        rows,
+        block,
+        m,
+        grid,
+    })
+}
+
+/// 呼び出し側 (pf2_gemm) の判定 (純関数・GPU 無しでテストできる)。
+///
+/// `ty` が Q8_0 / `nt` が 2..=4 / `row_bytes == n_in / 32 * 34` / 形が
+/// [`mix_mcol_plan`] を通るときだけ `Some((plan, m))`。ゲート off は `None`。
+pub fn mix_mcol_pick(
+    ty: crate::kquant::GgmlType,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+) -> Option<(MixMcolPlan, usize)> {
+    if !mix_mcol_on() || !matches!(ty, crate::kquant::GgmlType::Q8_0) {
+        return None;
+    }
+    if !(2..=MIX_MCOL_MAX_M).contains(&nt) {
+        return None;
+    }
+    if n_in % 32 != 0 || row_bytes != n_in / 32 * 34 {
+        return None;
+    }
+    let plan = mix_mcol_plan(n_in, n_out, nt)?;
+    Some((plan, nt))
+}
+
+/// mcol を 1 本積む (grid = plan.grid、block = plan.block、動的 shared なし)。
+pub(crate) fn launch_mix_mcol(
+    ctx: &CudaCtx,
+    plan: &MixMcolPlan,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    o: CUdeviceptr,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+) -> Result<()> {
+    let k = mix_mcol_kernels().ok_or_else(|| anyhow!("mcol のカーネルが無い"))?;
+    let (mut pw, mut px, mut po) = (w, x, o);
+    let (mut ni, mut no, mut rb) = (n_in as c_int, n_out as c_int, row_bytes as c_int);
+    let mut rw = plan.rows as c_int;
+    let mut mc = plan.m as c_int;
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut po as *mut _ as *mut c_void,
+        &mut ni as *mut _ as *mut c_void,
+        &mut no as *mut _ as *mut c_void,
+        &mut rb as *mut _ as *mut c_void,
+        &mut rw as *mut _ as *mut c_void,
+        &mut mc as *mut _ as *mut c_void,
+    ];
+    unsafe {
+        ctx.launch_async(
+            k.f,
+            (plan.grid as u32, 1, 1),
+            (plan.block as u32, 1, 1),
+            0,
+            &mut args,
+        )
+    }
+}
+
+/// task 2435: mcol を撃った回数 (診断。`[mix-mcol]` に出る)。
+static MIX_MCOL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// task 2435: mcol を撃った回数。
+pub fn mix_mcol_hits() -> u64 {
+    MIX_MCOL_HITS.load(Ordering::Relaxed)
+}
+
+/// task 2435: 1 回ぶん数える (呼び出し側 = pf2_gemm)。
+pub(crate) fn mix_mcol_note() {
+    MIX_MCOL_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// task 2435: 集計を 0 に戻す (リクエスト終端)。
+pub fn mix_mcol_reset() {
+    MIX_MCOL_HITS.store(0, Ordering::Relaxed);
+}
+
+/// task 2435: `[mix-mcol]` の 1 行 (ゲート on のときだけ = 発火の証拠)。
+pub fn mix_mcol_line() -> Option<String> {
+    if !mix_mcol_on() {
+        return None;
+    }
+    Some(format!(
+        "[mix-mcol] on hits={} loaded={}",
+        mix_mcol_hits(),
+        mix_mcol_loaded()
+    ))
+}
+
+// ===========================================================================
 // task 431: mix の down を 1 対 = 4 レーンで回す (`DENNO_MIX_QK=dn7`)
 // ===========================================================================
 //
@@ -7815,4 +8090,252 @@ pub(crate) fn mix_nowait_line_with(deferred: u64, alias_hits: u64) -> Option<Str
 pub fn mix_nowait_reset() {
     MIX_NOWAIT_HITS.store(0, Ordering::Relaxed);
     MIX_DEFERRED.with(|c| c.set(false));
+}
+
+
+#[cfg(test)]
+mod mix_mcol_tests {
+    use super::*;
+
+    /// task 2435: `DENNO_CUDA_DEC_MT_MCOL` の真理値表。**既定 off** (明示的な真値だけ on)。
+    #[test]
+    fn task2435_mcol_gate_truth_table() {
+        for on in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(mix_mcol_from_value(Some(on)), "{on:?} を off と読んだ");
+        }
+        for off in ["0", "off", "false", "no", "", " x "] {
+            assert!(!mix_mcol_from_value(Some(off)), "{off:?} を on と読んだ");
+        }
+        assert!(!mix_mcol_from_value(None), "既定が on");
+        // FORCE の配線 (env を読まずに切り替わること)。
+        set_mix_mcol_for_test(Some(true));
+        assert!(mix_mcol_on());
+        set_mix_mcol_for_test(Some(false));
+        assert!(!mix_mcol_on());
+        set_mix_mcol_for_test(None);
+    }
+
+    /// task 2435: 起動形の門番。実形 (GDN qkv 2,560 x 16,384) が通り、
+    /// 形が合わないものは落ちること。
+    #[test]
+    fn task2435_mcol_plan_shapes() {
+        // 実形: np = 40、rows = 16 (640 / 40)、block = 640、grid = 1,024。
+        let p = mix_mcol_plan(2560, 16384, 3).expect("GDN qkv が通らない");
+        assert_eq!((p.np, p.rows, p.block, p.m, p.grid), (40, 16, 640, 3, 1024));
+        // out_proj (n_in = 6,144): np = 96、rows = 6、block = 576。
+        let p = mix_mcol_plan(6144, 2560, 2).expect("out_proj が通らない");
+        assert_eq!((p.np, p.rows, p.block), (96, 6, 576));
+        assert_eq!(p.grid, 2560usize.div_ceil(6));
+        // 列数は 1..=4 の外で落ちる (呼び出し側は 2..=4 に絞る)。
+        assert!(mix_mcol_plan(2560, 16384, 0).is_none());
+        assert!(mix_mcol_plan(2560, 16384, 5).is_none());
+        // n_in が 64 の倍数でない / 0 行。
+        assert!(mix_mcol_plan(2592, 16384, 3).is_none());
+        assert!(mix_mcol_plan(2560, 0, 3).is_none());
+        // 細い形でも block が 640 を超えない (np = 160 -> rows = 4)。
+        let p = mix_mcol_plan(10240, 100, 4).expect("n_in 10,240 が通らない");
+        assert!(p.block <= 640, "block {} が上限超え", p.block);
+        assert_eq!(p.rows, 4);
+    }
+
+    /// task 2435: 呼び出し側の判定 (`pf2_gemm` の分岐が使う純関数)。
+    #[test]
+    fn task2435_mcol_pick_gate_and_types() {
+        let q8 = crate::kquant::GgmlType::Q8_0;
+        set_mix_mcol_for_test(Some(false));
+        assert!(
+            mix_mcol_pick(q8, 3, 2560, 16384, 2560 / 32 * 34).is_none(),
+            "ゲート off で選ばれた"
+        );
+        set_mix_mcol_for_test(Some(true));
+        assert!(
+            mix_mcol_pick(q8, 3, 2560, 16384, 2560 / 32 * 34).is_some(),
+            "ゲート on で実形が選ばれない"
+        );
+        // 1 列 (通常 decode) と 5 列は受けない。
+        assert!(mix_mcol_pick(q8, 1, 2560, 16384, 2560 / 32 * 34).is_none());
+        assert!(mix_mcol_pick(q8, 5, 2560, 16384, 2560 / 32 * 34).is_none());
+        // row_bytes が Q8_0 の式と違う (別型) は受けない。
+        assert!(mix_mcol_pick(q8, 3, 2560, 16384, 2560 / 32 * 34 + 2).is_none());
+        // Q8_0 以外は受けない。
+        assert!(
+            mix_mcol_pick(crate::kquant::GgmlType::Q6K, 3, 2560, 16384, 2560 / 32 * 34).is_none()
+        );
+        set_mix_mcol_for_test(None);
+    }
+
+    // ---- カーネルの索引算術のミラー (GPU 無しで要素一致を見る) ----
+
+    /// f16 -> f32 (`kernels_mix_mcol.cu` の `dno_mcol_f16_bits` と同じ)。
+    fn f16_bits(h: u32) -> f32 {
+        if (h & 0x7c00) == 0x7c00 {
+            let sign = (h & 0x8000) << 16;
+            f32::from_bits(sign | 0x7f80_0000 | ((h & 0x3ff) << 13))
+        } else {
+            half::f16::from_bits(h as u16).to_f32()
+        }
+    }
+
+    /// 1 対 (64 要素) の内積 (`dno_mcol_dot64` と同じ演算列)。
+    fn dot64(cur: &[u32; 17], xv: &[f32]) -> f32 {
+        let d0 = f16_bits(cur[0] & 0xffff);
+        let d1 = f16_bits((cur[8] >> 16) & 0xffff);
+        let (mut a0, mut a1, mut a2, mut a3) = (0f32, 0f32, 0f32, 0f32);
+        let i8at = |word: u32, byte: u32| -> f32 {
+            (((word >> (byte * 8)) & 0xff) as u8 as i8) as f32
+        };
+        for j in 0..32u32 {
+            let t = (i8at(cur[((2 + j) >> 2) as usize], (2 + j) & 3) * d0) * xv[j as usize];
+            match j & 3 {
+                0 => a0 += t,
+                1 => a1 += t,
+                2 => a2 += t,
+                _ => a3 += t,
+            }
+        }
+        for j in 0..32u32 {
+            let t = (i8at(cur[9 + (j >> 2) as usize], j & 3) * d1) * xv[32 + j as usize];
+            match j & 3 {
+                0 => a0 += t,
+                1 => a1 += t,
+                2 => a2 += t,
+                _ => a3 += t,
+            }
+        }
+        (a0 + a1) + (a2 + a3)
+    }
+
+    /// 参照: 行ごとに「対の昇順で 1 本に足す」(= dn8 の値)。
+    fn ref_row(w: &[u8], row_bytes: usize, n_in: usize, row: usize, xc: &[f32]) -> f32 {
+        let np = n_in / 64;
+        let mut s = 0f32;
+        for p in 0..np {
+            let base = row * row_bytes + p * 68;
+            let mut cur = [0u32; 17];
+            for (i, c) in cur.iter_mut().enumerate() {
+                let o = base + i * 4;
+                *c = u32::from_le_bytes([w[o], w[o + 1], w[o + 2], w[o + 3]]);
+            }
+            let v = dot64(&cur, &xc[p * 64..p * 64 + 64]);
+            s = if p == 0 { v } else { s + v };
+        }
+        s
+    }
+
+    /// 合成の Q8_0 行列 (d = 1.0 の f16、qs は決定的な擬似乱数)。
+    fn make_w(n_in: usize, n_out: usize) -> Vec<u8> {
+        let np = n_in / 64;
+        let row_bytes = np * 68;
+        let mut w = vec![0u8; n_out * row_bytes];
+        let mut st = 0x1234_5678u32;
+        for row in 0..n_out {
+            for p in 0..np {
+                let b = row * row_bytes + p * 68;
+                w[b..b + 2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d0 = 1.0
+                for k in 0..32 {
+                    st = st.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    w[b + 2 + k] = (st >> 16) as u8;
+                }
+                w[b + 34..b + 36].copy_from_slice(&0x3c00u16.to_le_bytes()); // d1 = 1.0
+                for k in 0..32 {
+                    st = st.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    w[b + 36 + k] = (st >> 16) as u8;
+                }
+            }
+        }
+        w
+    }
+
+    /// カーネルのレイアウトをそのまま写した m 列の計算。
+    fn mirror_mcol(w: &[u8], x: &[f32], n_in: usize, n_out: usize, m: usize) -> Vec<f32> {
+        let plan = mix_mcol_plan(n_in, n_out, m).expect("plan");
+        let np = plan.np;
+        let rows = plan.rows;
+        let items = np * rows;
+        let row_bytes = np * 68;
+        let mut out = vec![f32::NAN; m * n_out];
+        for blk in 0..plan.grid {
+            let mut part = vec![vec![0f32; items]; m];
+            for tid in 0..plan.block {
+                if tid >= items {
+                    continue;
+                }
+                let r = tid / np;
+                let pair = tid - r * np;
+                let row = blk * rows + r;
+                let ok = row < n_out;
+                let mut cur = [0u32; 17];
+                if ok {
+                    let base = row * row_bytes + pair * 68;
+                    for (i, c) in cur.iter_mut().enumerate() {
+                        let o = base + i * 4;
+                        *c = u32::from_le_bytes([w[o], w[o + 1], w[o + 2], w[o + 3]]);
+                    }
+                }
+                for c in 0..m {
+                    let xc = &x[c * n_in + pair * 64..c * n_in + pair * 64 + 64];
+                    part[c][tid] = if ok { dot64(&cur, xc) } else { 0.0 };
+                }
+            }
+            for tid in 0..rows {
+                let orow = blk * rows + tid;
+                if orow >= n_out {
+                    continue;
+                }
+                for c in 0..m {
+                    let p = &part[c][tid * np..tid * np + np];
+                    let mut s = p[0];
+                    for v in &p[1..] {
+                        s += *v;
+                    }
+                    out[c * n_out + orow] = s;
+                }
+            }
+        }
+        out
+    }
+
+    /// task 2435: ミラーが (1) 列ごとに独立で、(2) 各列が「その列を dn8 で
+    /// 撃った値」とビット一致すること (索引の取り違えだけが落ちる)。
+    #[test]
+    fn task2435_mcol_mirror_columns_match_single() {
+        for (n_in, n_out) in [(2560usize, 37usize), (256, 9), (6144, 13)] {
+            let w = make_w(n_in, n_out);
+            let row_bytes = n_in / 64 * 68;
+            let m = 4usize;
+            let mut st = 0x9e37_79b9u32;
+            let x: Vec<f32> = (0..m * n_in)
+                .map(|_| {
+                    st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((st >> 8) as f32 / 16_777_216.0) - 0.5
+                })
+                .collect();
+            let got = mirror_mcol(&w, &x, n_in, n_out, m);
+            for c in 0..m {
+                let xc = &x[c * n_in..(c + 1) * n_in];
+                for row in 0..n_out {
+                    let want = ref_row(&w, row_bytes, n_in, row, xc);
+                    assert_eq!(
+                        got[c * n_out + row].to_bits(),
+                        want.to_bits(),
+                        "n_in={n_in} 列 {c} 行 {row} が違う"
+                    );
+                }
+            }
+        }
+    }
+
+    /// task 2435: m = 1 のミラーは dn8 の値そのもの (カーネルの列ループが
+    /// 1 列のとき余計な演算をしないこと)。
+    #[test]
+    fn task2435_mcol_mirror_m1_is_single_column() {
+        let (n_in, n_out) = (512usize, 5usize);
+        let w = make_w(n_in, n_out);
+        let x: Vec<f32> = (0..n_in).map(|i| (i as f32) * 0.001 - 0.25).collect();
+        let got = mirror_mcol(&w, &x, n_in, n_out, 1);
+        for row in 0..n_out {
+            let want = ref_row(&w, n_in / 64 * 68, n_in, row, &x);
+            assert_eq!(got[row].to_bits(), want.to_bits(), "行 {row}");
+        }
+    }
 }

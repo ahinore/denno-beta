@@ -2428,6 +2428,53 @@ impl CudaCtx {
         use crate::kquant::GgmlType as T;
         const ROWS: usize = 16; // kernels_gemm.cu の GEMM_ROWS
         const NTG_MAX: usize = 8; // kernels_gemm.cu の GEMM_NTG_MAX
+        // task 3015: 多トークン検証 (`forward_verify_m`、nt = 2..=4) の SSM / HC-mix
+        // 射影を**重み 1 回読み**の多列 Q8_0 GEMV で回す
+        // (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。1 列ぶんの値は dn8 とビット一致。
+        // ゲート off / PTX 無し / 形が合わないときは下の従来 GEMM へ静かに落ちる。
+        if let Some(rb) = gguf_row_bytes(ty, n_in) {
+            if let Some((plan, _m)) = dec_mt_mcol_pick(ty, nt, n_in, n_out, rb) {
+                if crate::cuda::dec_mt_mcol_loaded() {
+                    if x.len() != nt * n_in || out.len() != nt * n_out {
+                        bail!(
+                            "moe_gemm_dev(mcol): 形状が不正 (nt={nt}, n_in={n_in}, n_out={n_out}, \
+                             x={}, out={})",
+                            x.len(),
+                            out.len()
+                        );
+                    }
+                    if dev_w.bytes() != n_out * rb {
+                        bail!(
+                            "moe_gemm_dev(mcol): 重みのデバイスバイト数 {} が n_out * row_bytes = {} と違う",
+                            dev_w.bytes(),
+                            n_out * rb
+                        );
+                    }
+                    self.make_current()?;
+                    MOE_SCRATCH.with(|cell| -> Result<()> {
+                        let mut s = cell.borrow_mut();
+                        MoeScratch::ensure_tagged(&mut s.x, nt * n_in * 4, crate::mem_audit::TAG_GEMV)?;
+                        MoeScratch::ensure_tagged(&mut s.o, nt * n_out * 4, crate::mem_audit::TAG_GEMV)?;
+                        let xb = s.x.as_ref().expect("x は ensure 済み");
+                        let ob = s.o.as_ref().expect("o は ensure 済み");
+                        xb.copy_from(x)?;
+                        dbg_htod(nt * n_in * 4);
+                        let t_sync = crate::model::devprof::sync_start();
+                        dec_mt_mcol_launch(
+                            self, &plan, dev_w.ptr, xb.ptr, ob.ptr, n_in, n_out, rb,
+                        )?;
+                        self.sync()?;
+                        let got: Vec<f32> = ob.to_vec(nt * n_out)?;
+                        if let Some(t) = t_sync {
+                            crate::model::devprof::note_sync(t.elapsed().as_nanos() as u64);
+                        }
+                        out[..nt * n_out].copy_from_slice(&got);
+                        Ok(())
+                    })?;
+                    return Ok(true);
+                }
+            }
+        }
         // task 169: Q8_0 は BF16 テンソルコア GEMM (ゲート on・形が合うとき)。
         // 従来カーネルは 1 起動 128 トークンまでだが、こちらは 2048 トークンまでを
         // 1 起動で畳む (起動・同期・H2D/D2H の回数が 1/16 になる)。
