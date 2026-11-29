@@ -2002,4 +2002,204 @@ mod tests {
             "data に CR/LF のエスケープが無い: {data:?}"
         );
     }
+
+    // ---- task 3111: セキュリティ・チェックリスト (ヘッダ / 非漏洩 / 有界) ----
+
+    /// 本文上限だけ差し替えた AppState (上流へは繋がない)。
+    fn test_state_with_body_limit(api: &str, limit: usize) -> AppState {
+        let mut s = test_state(api);
+        s.body_limit = limit;
+        s
+    }
+
+    /// 全ルートクラスに同一のセキュリティヘッダが付き、敵対的ターゲットでも
+    /// panic せず応答が有界であること。
+    #[tokio::test]
+    async fn security_headers_are_uniform_and_adversarial_targets_are_bounded() {
+        // 上流は閉じたポート (127.0.0.1:1)。502 経路も同時に踏む。
+        let base = serve(build_router(test_state("http://127.0.0.1:1"))).await;
+        let c = reqwest::Client::new();
+
+        let long_path = format!("{base}/{}", "a".repeat(4000));
+        let long_query = format!("{base}/healthz?x={}", "b".repeat(8000));
+
+        let samples: Vec<(&str, reqwest::Response)> = vec![
+            ("GET /", c.get(format!("{base}/")).send().await.unwrap()),
+            ("GET /status", c.get(format!("{base}/status")).send().await.unwrap()),
+            ("GET /healthz", c.get(format!("{base}/healthz")).send().await.unwrap()),
+            (
+                "GET /no-such-3111",
+                c.get(format!("{base}/no-such-3111")).send().await.unwrap(),
+            ),
+            (
+                "POST / (405)",
+                c.post(format!("{base}/")).send().await.unwrap(),
+            ),
+            (
+                "GET /api/v1/x (502)",
+                c.get(format!("{base}/api/v1/x")).send().await.unwrap(),
+            ),
+            (
+                "GET /api/%zz (400)",
+                c.get(format!("{base}/api/%zz")).send().await.unwrap(),
+            ),
+            ("GET long path", c.get(&long_path).send().await.unwrap()),
+            ("GET long query", c.get(&long_query).send().await.unwrap()),
+        ];
+
+        for (label, r) in samples {
+            let status = r.status().as_u16();
+            assert_ne!(status, 500, "{label}: 500 が返った");
+            let headers = r.headers().clone();
+            assert_eq!(
+                headers.get("content-security-policy").and_then(|v| v.to_str().ok()),
+                Some(super::CSP_POLICY),
+                "{label}: CSP が既存ポリシーと一致しない"
+            );
+            assert_eq!(
+                headers.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "{label}: nosniff が無い"
+            );
+            assert_eq!(
+                headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+                Some(super::REFERRER_POLICY),
+                "{label}: Referrer-Policy が無い"
+            );
+            for name in ["server", "x-powered-by", "x-aspnet-version", "x-generator"] {
+                assert!(headers.get(name).is_none(), "{label}: {name} を付けている");
+            }
+            let body = r.bytes().await.unwrap();
+            // 敵対的ターゲットとエラー応答は小さく有界。正常な HTML ページだけは
+            // 同梱資産ぶん大きいので 1 MiB を上限にする。
+            let limit = if status >= 400 || label.contains("long") {
+                64 * 1024
+            } else {
+                1024 * 1024
+            };
+            assert!(
+                body.len() < limit,
+                "{label}: 応答本文が大きすぎる ({} bytes)",
+                body.len()
+            );
+            let text = String::from_utf8_lossy(&body);
+            // 内部情報の漏洩検査はエラー応答だけ (正常な HTML/JS は
+            // `src/` などの語を正当に含む)。
+            if status >= 400 {
+                for leak in ["panicked", "src/", "unwrap()", "RUST_BACKTRACE"] {
+                    assert!(!text.contains(leak), "{label}: 内部情報が漏れた: {text}");
+                }
+            }
+        }
+    }
+
+    /// 上流に繋がらないときの 502 は宛先 (ホスト・ポート・URL) を漏らさない。
+    #[tokio::test]
+    async fn upstream_failure_does_not_leak_target() {
+        let base = serve(build_router(test_state("http://127.0.0.1:1"))).await;
+        let c = reqwest::Client::new();
+
+        for (label, r) in [
+            (
+                "GET /api/v1/x",
+                c.get(format!("{base}/api/v1/x")).send().await.unwrap(),
+            ),
+            (
+                "POST /chat",
+                c.post(format!("{base}/chat"))
+                    .header("content-type", "application/json")
+                    .body(r#"{"model":"denno-test","messages":[]}"#)
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(r.status().as_u16(), 502, "{label}: 502 でない");
+            let headers = r.headers().clone();
+            let body = r.text().await.unwrap();
+            for marker in ["127.0.0.1", "localhost", "http://", "https://", "ws://"] {
+                assert!(!body.contains(marker), "{label}: 本文に宛先 {marker}: {body}");
+                for (k, v) in &headers {
+                    assert!(
+                        !v.to_str().unwrap_or("").contains(marker),
+                        "{label}: ヘッダ {k} に宛先 {marker}"
+                    );
+                }
+            }
+            assert!(body.contains("upstream unreachable"), "{label}: 文言: {body}");
+        }
+    }
+
+    /// プロキシのボディ上限は 413 の小さい JSON で止まり、上流へ流さない。
+    #[tokio::test]
+    async fn proxy_body_limit_returns_small_413() {
+        const LIMIT: usize = 512;
+        let base = serve(build_router(test_state_with_body_limit(
+            "http://127.0.0.1:1",
+            LIMIT,
+        )))
+        .await;
+        let c = reqwest::Client::new();
+        let big = "x".repeat(LIMIT * 8);
+
+        for (label, r) in [
+            (
+                "POST /api/v1/intervene",
+                c.post(format!("{base}/api/v1/intervene"))
+                    .header("content-type", "application/json")
+                    .body(big.clone())
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "POST /chat",
+                c.post(format!("{base}/chat"))
+                    .header("content-type", "application/json")
+                    .body(big.clone())
+                    .send()
+                    .await
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(r.status().as_u16(), 413, "{label}: 413 でない");
+            assert_eq!(
+                r.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{label}: cache-control"
+            );
+            let body = r.text().await.unwrap();
+            assert!(
+                body.len() < 1024,
+                "{label}: 413 本文が大きい ({} bytes)",
+                body.len()
+            );
+            assert!(body.contains("request body too large"), "{label}: {body}");
+            assert!(!body.contains("127.0.0.1"), "{label}: 宛先を漏らした: {body}");
+        }
+    }
+
+    /// 中継メソッドの allowlist: 危険メソッドは上流へ流さず 405/404 で拒否。
+    #[tokio::test]
+    async fn unsafe_proxy_methods_are_rejected() {
+        let base = serve(build_router(test_state("http://127.0.0.1:1"))).await;
+        let c = reqwest::Client::new();
+        for m in ["TRACE", "CONNECT"] {
+            let method = reqwest::Method::from_bytes(m.as_bytes()).unwrap();
+            let r = c
+                .request(method, format!("{base}/api/v1/x"))
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            // 上流 (閉じたポート) へ流れれば 502 になる。405 (allowlist 拒否)
+            // か 404 (CONNECT の authority-form はルートに一致しない) のどちらかで
+            // 止まること。
+            assert!(
+                status == 405 || status == 404,
+                "{m}: 危険メソッドが拒否されていない (status {status})"
+            );
+            assert_ne!(status, 502, "{m}: 上流へ中継された");
+        }
+    }
 }
