@@ -254,9 +254,7 @@ impl GgufTokenizer {
             "enable_thinking": false,
         });
 
-        let mut env = minijinja::Environment::new();
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+        let env = crate::tokenizer::chat_template_env();
         match env.render_str(tpl, ctx) {
             Ok(s) if !s.is_empty() => Some(s),
             Ok(_) => None,
@@ -346,9 +344,7 @@ impl GgufTokenizer {
             "tools": tools.cloned().unwrap_or(serde_json::Value::Null),
             "enable_thinking": enable_thinking,
         });
-        let mut env = minijinja::Environment::new();
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+        let env = crate::tokenizer::chat_template_env();
         match env.render_str(tpl, ctx) {
             Ok(s) if !s.is_empty() => Some(s),
             Ok(_) => None,

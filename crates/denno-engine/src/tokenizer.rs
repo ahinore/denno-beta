@@ -181,6 +181,10 @@ impl DennoTokenizer {
     /// 従来経路と同一。テンプレート側は未定義を思考 ON として扱う — 実モデル観測と一致)。
     /// テンプレートがない/失敗する場合は簡易フォールバック (tools / enable_thinking
     /// は反映されない — fallback テンプレートに thinking の概念は無い)。
+    ///
+    /// ただし `DENNO_CHAT_TPL_STRICT=1` のときは、テンプレートはあるのに描画できなかった
+    /// 場合に fallback へ落とさず Err を返す (fail-closed。壊れたテンプレートで
+    /// 黙って別形式のプロンプトを送るのを避けたいとき用。既定 off = 旧挙動)。
     pub fn apply_chat_template(
         &self,
         system: Option<&str>,
@@ -193,6 +197,9 @@ impl DennoTokenizer {
         }
         match self.render_chat_template(system, messages, tools, true, enable_thinking) {
             Some(s) => Ok(s),
+            None if self.template.is_some() && chat_template_strict() => {
+                bail!("chat template の描画に失敗 (DENNO_CHAT_TPL_STRICT=1)")
+            }
             None => Ok(fallback_template(system, messages)),
         }
     }
@@ -214,7 +221,13 @@ impl DennoTokenizer {
         }
         self.render_chat_template(system, messages, tools, false, enable_thinking)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("chat template が無く base 描画が不可能"))
+            .ok_or_else(|| {
+                if self.template.is_some() {
+                    anyhow::anyhow!("chat template の描画に失敗 (base)")
+                } else {
+                    anyhow::anyhow!("chat template が無く base 描画が不可能")
+                }
+            })
     }
 
     /// chat template 描画の実体。`add_gen_prompt` はテンプレートの
@@ -259,11 +272,7 @@ impl DennoTokenizer {
             if let Some(v) = enable_thinking {
                 ctx["enable_thinking"] = serde_json::json!(v);
             }
-            let mut env = minijinja::Environment::new();
-            // Python 風 str メソッド (startswith 等) を登録 — HF chat template
-            // (Qwen3 等) はこれらに依存する
-            env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-            env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+            let env = chat_template_env();
             return match env.render_str(template, ctx) {
                 Ok(s) if !s.is_empty() => Some(s),
                 Err(e) => {
@@ -278,6 +287,51 @@ impl DennoTokenizer {
         }
         None
     }
+}
+
+/// chat template 描画 1 回あたりの命令数上限 (minijinja の fuel)。
+///
+/// テンプレートはモデル配布物 (tokenizer_config.json) 由来で、壊れた/敵対的な
+/// テンプレートが `{% for i in range(100000) %}{% for j in range(100000) %}` の
+/// ような多重ループを持つと描画が終わらず、serve がリクエスト処理ごと固まる
+/// (task 2867 で実測: 600 s で戻らない)。上限に達した描画は Err になり、
+/// 呼び出し側の既存の失敗経路 (fallback / 1 ターン形 / Err) に落ちる。
+///
+/// 正常なテンプレートは 1 メッセージあたり数十命令なので、1e6 は十分な余裕。
+/// `DENNO_CHAT_TPL_FUEL=0` で無効化 (旧挙動 = 無制限)、`=N` で上限 N。
+pub(crate) const DEFAULT_CHAT_TEMPLATE_FUEL: u64 = 1_000_000;
+
+/// `DENNO_CHAT_TPL_FUEL` を読む (0 = 無制限 = None)。
+pub(crate) fn chat_template_fuel() -> Option<u64> {
+    match std::env::var("DENNO_CHAT_TPL_FUEL") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => Some(DEFAULT_CHAT_TEMPLATE_FUEL),
+        },
+        Err(_) => Some(DEFAULT_CHAT_TEMPLATE_FUEL),
+    }
+}
+
+/// `DENNO_CHAT_TPL_STRICT` が真値なら、テンプレートはあるのに描画できなかった
+/// ときに fallback へ落とさず Err を返す (fail-closed。既定 off)。
+pub(crate) fn chat_template_strict() -> bool {
+    matches!(
+        std::env::var("DENNO_CHAT_TPL_STRICT").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
+}
+
+/// chat template 描画用の minijinja Environment (DennoTokenizer / GgufTokenizer
+/// 共通の設定)。fuel 上限つき。
+pub(crate) fn chat_template_env() -> minijinja::Environment<'static> {
+    let mut env = minijinja::Environment::new();
+    // Python 風 str メソッド (startswith 等) を登録 — HF chat template
+    // (Qwen3 等) はこれらに依存する
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+    env.set_fuel(chat_template_fuel());
+    env
 }
 
 /// テンプレート未搭載モデル(GPT-2等)用の簡易プロンプト
