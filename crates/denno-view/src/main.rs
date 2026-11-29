@@ -31,6 +31,22 @@ type Bcast = Arc<broadcast::Sender<Vec<u8>>>;
 /// 層スタック / KV スロットが構築できるようにする (P14.1)。
 type Snap = Arc<std::sync::RwLock<Option<Vec<u8>>>>;
 
+/// task 3186: スナップショットの `RwLock` を poison されていても取る。
+///
+/// 触るのは (a) 上流フレームを書き込む中継タスク `pump_upstream`、(b) 新規
+/// ブラウザ接続で最新スナップショットを読む `view_socket` の 2 箇所。どちらかが
+/// ロック保持中に panic すると `RwLock` は poisoned になり、以降の `read()` /
+/// `write()` は **全部** panic する: 中継タスクは死んでブラウザへフレームが
+/// 二度と届かず、`/ws` は接続のたびに落ちる。`into_inner()` で回復して、
+/// 一度の panic が中継そのものを止めないようにする。
+fn read_recover<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_recover<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone)]
 struct AppState {
     bcast: Bcast,
@@ -945,7 +961,7 @@ async fn pump_upstream(
                                 Ok(f) => {
                                     match &f {
                                         Frame::ServerInfo { model, quant, slots, context, layers, .. } => {
-                                            *srv_snap.write().unwrap() = Some(bin.clone());
+                                            *write_recover(&srv_snap) = Some(bin.clone());
                                             tracing::info!(
                                                 "server: {} (quant={}, slots={}, ctx={}, layers={})",
                                                 model, quant, slots, context, layers
@@ -964,7 +980,7 @@ async fn pump_upstream(
                                             );
                                         }
                                         Frame::KvUsage { .. } => {
-                                            *kv_snap.write().unwrap() = Some(bin.clone());
+                                            *write_recover(&kv_snap) = Some(bin.clone());
                                         }
                                         Frame::Gap { lost } => {
                                             gap_pending += *lost;
@@ -1420,13 +1436,13 @@ async fn view_ws(
 async fn view_socket(mut socket: WebSocket, app: AppState) {
     // 新規クライアントにまず最新スナップショット (ServerInfo / KvUsage) を配信 —
     // ページ読み込みがフレーム列の途中でも層スタックと KV スロットが構築される
-    let srv_bin = app.srv.read().unwrap().clone();
+    let srv_bin = read_recover(&app.srv).clone();
     if let Some(bin) = srv_bin {
         if socket.send(Message::Binary(bin)).await.is_err() {
             return;
         }
     }
-    let kv_bin = app.kv.read().unwrap().clone();
+    let kv_bin = read_recover(&app.kv).clone();
     if let Some(bin) = kv_bin {
         if socket.send(Message::Binary(bin)).await.is_err() {
             return;
@@ -1487,6 +1503,25 @@ mod tests {
     use axum::Router;
     use std::sync::{Arc, Mutex};
     use tokio::sync::broadcast;
+
+    /// task 3186: poison された `RwLock` でも読める / 書ける (回復経路が走る)。
+    #[test]
+    fn snapshot_locks_are_recovered_after_poison() {
+        let lock = Arc::new(std::sync::RwLock::new(None::<Vec<u8>>));
+        let l2 = lock.clone();
+        let r = std::thread::spawn(move || {
+            let _g = l2.write().unwrap();
+            panic!("poison on purpose");
+        })
+        .join();
+        assert!(r.is_err(), "意図した panic が起きていない");
+        assert!(lock.is_poisoned(), "RwLock が poisoned になっていない (試験が空振り)");
+
+        // 回復経路 (旧実装の `read().unwrap()` はここで panic する)。
+        assert!(super::read_recover(&lock).is_none());
+        *super::write_recover(&lock) = Some(vec![1, 2, 3]);
+        assert_eq!(super::read_recover(&lock).as_deref(), Some(&[1u8, 2, 3][..]));
+    }
 
     /// Router を組むのに要る最小の AppState (上流へは繋がない)。
     fn test_state(api: &str) -> AppState {

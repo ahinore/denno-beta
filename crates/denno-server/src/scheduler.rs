@@ -758,7 +758,7 @@ fn worker(
             .position(|r| !r.sess.as_ref().unwrap().prefill_done())
         {
             let step = {
-                let mut g = engine.lock().unwrap();
+                let mut g = crate::lock_recover(&engine);
                 g.step_chat(active[i].sess.as_mut().unwrap(), &mut |_| {})
             };
             match step {
@@ -837,7 +837,7 @@ fn worker(
                     cb
                 })
                 .collect();
-            let mut g = engine.lock().unwrap();
+            let mut g = crate::lock_recover(&engine);
             let mut sess_refs: Vec<&mut ChatSession> =
                 active.iter_mut().map(|r| r.sess.as_mut().unwrap()).collect();
             g.step_chat_batch(&mut sess_refs, &mut boxed_cbs)
@@ -926,7 +926,7 @@ fn expired(run: &Run, limits: Limits) -> Option<anyhow::Error> {
 /// セッションをエンジンへ返す (`install_session` 前なら no-op)。
 fn release_run(engine: &Arc<Mutex<Engine>>, run: &mut Run) {
     if let Some(sess) = run.sess.as_mut() {
-        engine.lock().unwrap().release_session(sess);
+        crate::lock_recover(engine).release_session(sess);
     }
 }
 
@@ -944,7 +944,7 @@ fn build_run(engine: &Arc<Mutex<Engine>>, job: Job, submitted: Instant, limits: 
         }
     };
     let (sess, error) = {
-        let g = engine.lock().unwrap();
+        let g = crate::lock_recover(engine);
         // P837: `raw_prompt` があれば chat template を通さない (completion 経路)
         let built = match raw_prompt.as_deref() {
             Some(p) => g.begin_completion(p, &params),
@@ -1239,7 +1239,7 @@ fn admit(engine: &Arc<Mutex<Engine>>, run: &mut Run, live: usize, send_timeout: 
         return Err(e);
     }
     {
-        let mut g = engine.lock().unwrap();
+        let mut g = crate::lock_recover(engine);
         let sess = run.sess.as_mut().unwrap();
         if let Err(e) = g.install_session(sess) {
             // s146 (B8-3): install_session の失敗を **分類してから** 返す。
@@ -1255,7 +1255,7 @@ fn admit(engine: &Arc<Mutex<Engine>>, run: &mut Run, live: usize, send_timeout: 
     if run.events.is_some() && !run.started {
         run.started = true;
         let events = run.events.as_ref().unwrap();
-        let model = engine.lock().unwrap().name.clone();
+        let model = crate::lock_recover(engine).name.clone();
         let input_tokens = run.sess.as_ref().unwrap().input_tokens();
         // P805: prefix cache から再利用した長さ (Anthropic 互換 usage)。
         let reused = run.sess.as_ref().unwrap().reused_prefix_tokens();

@@ -299,7 +299,8 @@ fn dispatcher_uses_the_contract() {
         "経路のクエリ落としが契約関数を通っていない"
     );
     // 管理応答の送信口は no-store 付きのヘッダ組み立てを使う。
-    for f in ["fnsend_json(", "fnsend_text(", "fnsend_metrics("] {
+    // task 3186: 未使用だった `send_text` は削除した (残る送信口だけを検査する)。
+    for f in ["fnsend_json(", "fnsend_metrics("] {
         let i = s.find(f).unwrap_or_else(|| panic!("{f} が無い"));
         let rest = &s[i + f.len()..];
         let end = rest.find("fn").unwrap_or(rest.len());

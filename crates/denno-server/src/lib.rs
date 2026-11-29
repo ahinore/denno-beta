@@ -55,6 +55,23 @@ pub use startup::{
     StartupSummary,
 };
 
+/// task 3186: リクエスト経路で `Mutex` を取る。poison されていても中身を
+/// 取り出して続行する。
+///
+/// エンジン Mutex を握るのはスケジューラのワーカースレッド 1 本と、管理系
+/// ハンドラ (`/v1/cache/*`) の `spawn_blocking` だけ。`lock().unwrap()` は
+/// **1 回の panic で Mutex が poisoned になった後、以降の全取得を panic に
+/// 変える**: ワーカーならスレッドが死んでキューが永久に流れず (全リクエストが
+/// 最終的にキュー詰まりで失敗)、ハンドラなら 500 が固定化する。原因の panic は
+/// 1 リクエスト分なのに、影響がプロセス寿命まで伸びるのが問題。
+///
+/// `ratelimit.rs` と同じく `into_inner()` で回復する。panic 時点のエンジン
+/// 内部状態は保証されないが、配信を止めるよりは悪くない (回復後も同じ要求で
+/// 失敗すれば 500 として返り、サーバは生き続ける)。
+pub(crate) fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// P57: エンジンの **不変情報**。起動時に 1 回だけ読み、以降はハンドラが
 /// `engine.lock()` を取らずに応答するために使う。
 ///
@@ -2448,7 +2465,7 @@ async fn cache_stats(
     check_auth(&state, &headers)?;
     let engine = state.engine.clone();
     let (entries, budget, kv_slots, kv_busy) = tokio::task::spawn_blocking(move || {
-        let g = engine.lock().unwrap();
+        let g = lock_recover(&engine);
         (
             g.prefix_cache_entries(),
             g.prefix_cache_max_tokens(),
@@ -2481,7 +2498,7 @@ async fn cache_flush(
     check_auth(&state, &headers)?;
     let engine = state.engine.clone();
     let (before, after, budget) = tokio::task::spawn_blocking(move || {
-        let mut g = engine.lock().unwrap();
+        let mut g = lock_recover(&engine);
         let before = g.prefix_cache_entries();
         let budget = g.prefix_cache_max_tokens();
         if before > 0 && budget > 0 {
@@ -4268,5 +4285,52 @@ mod system_blocks_991_tests {
         assert!(m.contains("system must be a string or an array"), "message = {m}");
         let m = err_msg(json!({"type": "text", "text": "hi"}));
         assert!(m.contains("system must be a string or an array"), "message = {m}");
+    }
+}
+
+// task 3186: リクエスト経路の Mutex 取得が poison で死なないことを固定する。
+#[cfg(test)]
+mod engine_lock_recover_tests {
+    use super::lock_recover;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// 正常時は普通に取れる。
+    #[test]
+    fn unpoisoned_mutex_locks_normally() {
+        let m = Mutex::new(7u32);
+        assert_eq!(*lock_recover(&m), 7);
+        assert!(!m.is_poisoned());
+    }
+
+    /// poison された後でも値を読める (回復経路が実際に走る)。
+    ///
+    /// `lock().unwrap()` だとここで 2 回目の取得が panic する。回復しないと
+    /// ワーカースレッド / ハンドラが同じ panic を繰り返す。
+    #[test]
+    fn poisoned_mutex_is_recovered() {
+        let m = Arc::new(Mutex::new(11u32));
+        let m2 = m.clone();
+        let poisoned = std::thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = 12;
+            panic!("poison on purpose");
+        })
+        .join();
+        assert!(poisoned.is_err(), "意図した panic が伝わっていない");
+        assert!(m.is_poisoned(), "Mutex が poisoned になっていない (試験が空振り)");
+
+        // ここが回復経路。旧実装 (`lock().unwrap()`) はこの行で panic する。
+        let g = lock_recover(&m);
+        assert_eq!(*g, 12, "panic 直前の書き込みが失われている");
+
+        // 回復後もロックは使える (poisoned フラグは残るが取得は成功する)。
+        drop(g);
+        let hits = AtomicUsize::new(0);
+        {
+            let g = lock_recover(&m);
+            hits.store(*g as usize, Ordering::Relaxed);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 12);
     }
 }
