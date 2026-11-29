@@ -775,6 +775,18 @@ pub async fn show(
     let req: ShowRequest = if body.is_empty() {
         ShowRequest::default()
     } else {
+        // task 3129: serde の struct derive は JSON 配列を positional としても
+        // 復元するため、`["denno-test"]` がそのまま 200 になっていた。
+        // Ollama (Go) は object 以外のトップレベルを 400 にするので、
+        // 配列で「型エラーにならずに通ってしまう」入力だけをここで拒否する。
+        // 型エラーになる値 (文字列・数値・null 等) は下の from_slice に任せ、
+        // 既存の伏せ字処理 (`json_body_error_message`) をそのまま効かせる。
+        let is_object = matches!(serde_json::from_slice::<Value>(&body), Ok(Value::Object(_)));
+        if !is_object && serde_json::from_slice::<ShowRequest>(&body).is_ok() {
+            return Err(OllamaError::invalid(
+                "invalid request body: expected a JSON object",
+            ));
+        }
         serde_json::from_slice(&body)
             .map_err(|e| OllamaError::invalid(crate::json_body_error_message(&e)))?
     };
