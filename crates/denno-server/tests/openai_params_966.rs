@@ -280,15 +280,34 @@ async fn max_tokens_zero_and_clamp_are_preserved() {
 #[tokio::test]
 async fn unspecified_params_keep_defaults() {
     let app = test_app();
+    // 省略可能パラメータを全部省いても受理される (既定が入る)。
+    for (uri, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": "denno-test", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "denno-test", "prompt": "hi"}),
+        ),
+    ] {
+        let (s, v) = post(&app, uri, body).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+    }
+
+    // max_tokens を指定したときの既定はそのまま効く。temperature を省くと
+    // 既定 (サンプリング) になり、ダミーモデルでは EOS が 2 番手に来るため
+    // トークン数が確率的にぶれる。生成数の検証は greedy 固定で行う。
     for (uri, body) in [
         (
             "/v1/chat/completions",
             json!({"model": "denno-test", "messages": [{"role": "user", "content": "hi"}],
-                   "max_tokens": 4}),
+                   "max_tokens": 4, "temperature": 0.0}),
         ),
         (
             "/v1/completions",
-            json!({"model": "denno-test", "prompt": "hi", "max_tokens": 4}),
+            json!({"model": "denno-test", "prompt": "hi", "max_tokens": 4,
+                   "temperature": 0.0}),
         ),
     ] {
         let (s, v) = post(&app, uri, body).await;

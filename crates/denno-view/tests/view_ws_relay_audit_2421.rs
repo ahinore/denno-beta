@@ -37,8 +37,25 @@ const MAIN_RS: &str = include_str!("../src/main.rs");
 // ---------------------------------------------------------------------------
 
 fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // 並列に走るテスト同士が同じ番号を引くと、先に起動した子プロセスが相手の
+    // 接続にも応答し、そのテスト終了時に相手側が RST / ConnectionRefused に
+    // なる (bind に失敗した方は readiness 判定を通ってしまう)。
+    // プロセス内カウンタで必ず別の番号を選び、bind 可否で空きを確かめる。
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20000 + (std::process::id() % 400) as u16 * 16;
+    for _ in 0..512 {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 512;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    // 候補が全部埋まるのは異常時だけ。従来どおり OS 任せにフォールバックする。
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// 起動中の denno-view。Drop で子プロセスを落とす。
