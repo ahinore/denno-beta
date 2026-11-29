@@ -674,8 +674,14 @@ impl InvariantSnap {
 }
 
 /// 符号付き差分 (バイト)。`cur - prev`。テストしやすいよう i64 で返す。
+///
+/// task 3107: `usize` の全範囲で安全に計算する。以前は `cur as i64 - prev as i64`
+/// だったので、台帳が飽和で `i64::MAX` を超える値 (合計は `usize::MAX` まで行ける)
+/// になると、debug では引き算が overflow panic、release では符号が反転した
+/// 無意味な値になった。i128 で引いて i64 に飽和させる。
 pub fn signed_delta(cur: usize, prev: usize) -> i64 {
-    cur as i64 - prev as i64
+    let d = cur as i128 - prev as i128;
+    d.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 /// 台帳差分の 1 行を組む (純関数)。`prev` が無い最初の境界は `None`。
