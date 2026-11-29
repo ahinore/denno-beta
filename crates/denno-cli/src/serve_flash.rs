@@ -4340,6 +4340,9 @@ pub fn run(cfg: FlashConfig) -> Result<()> {
              アドレスとして解釈できないか、そのポートは既に使用中)"
         )
     })?;
+    // task 3029: 起動サマリには**実際に bind できた**アドレスを出す。
+    // `--port 0` (OS 任せ) では要求値の 0 を出すと接続できない URL になる。
+    let bound = listener.local_addr().ok();
     // task 347: `/metrics` のゲート (既定 on) と、`model_name` ラベルの材料。
     metrics::init_from_env();
     metrics::set_model(&cfg.name, cfg.max_ctx);
@@ -4781,7 +4784,13 @@ pub fn run(cfg: FlashConfig) -> Result<()> {
     );
 
     // task 2806: listener は run() の先頭で取ってある (モデル読み込みより前)。
-    eprintln!("[flash] listening on http://{addr} model={}", cfg.name);
+    // task 3029: 表示は bind 済みの実アドレス。モデル名の制御文字は潰して
+    // 1 行を保つ (生の改行でログ行を偽造できないようにする)。
+    eprintln!(
+        "[flash] listening on http://{} model={}",
+        crate::serve_flash_bind::display_addr(&addr, bound),
+        crate::serve_flash_bind::escape_controls(&cfg.name)
+    );
     let rx = spawn_acceptor(listener);
     for s in rx {
         match s {
