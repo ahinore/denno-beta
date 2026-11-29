@@ -200,6 +200,24 @@ fn user_path(arg: &str) -> Result<&Path> {
     Ok(Path::new(arg))
 }
 
+/// スラッシュコマンドの引数を解析する。
+///
+/// 引数全体を同じ引用符 (`"` または `'`) で囲んだ場合は外す。パスに空白を
+/// 含めるときに `/save "my file.json"` と書けるようにするため。閉じ引用符が
+/// 無い入力は、意図しないファイル名として扱わずエラーにする。
+fn unquote_arg(arg: &str) -> Result<&str> {
+    let bytes = arg.as_bytes();
+    if let Some(&first) = bytes.first() {
+        if first == b'"' || first == b'\'' {
+            if bytes.len() >= 2 && bytes[bytes.len() - 1] == first {
+                return Ok(&arg[1..arg.len() - 1]);
+            }
+            bail!("unbalanced quote in argument: {arg}");
+        }
+    }
+    Ok(arg)
+}
+
 /// 通常ファイルでないパス (FIFO / ディレクトリ / デバイス) を弾く。
 ///
 /// FIFO を `/load` すると書き手が来るまで `read_to_string` が返らず REPL が
@@ -559,6 +577,11 @@ impl Session {
         let (cmd, arg) = match line.split_once(char::is_whitespace) {
             Some((c, a)) => (c, a.trim()),
             None => (line, ""),
+        };
+        let arg = if arg.is_empty() {
+            arg
+        } else {
+            unquote_arg(arg)?
         };
         match cmd {
             "/help" => {
@@ -1003,6 +1026,16 @@ mod tests {
         // 通常の絶対パスと、名前に ".." を含むだけのパスは通す。
         assert!(user_path("/tmp/conv.json").is_ok());
         assert!(user_path("/tmp/a..b.json").is_ok());
+    }
+
+    #[test]
+    fn unquote_arg_strips_matching_quotes_and_rejects_unbalanced() {
+        assert_eq!(unquote_arg("\"/tmp/a b.json\"").unwrap(), "/tmp/a b.json");
+        assert_eq!(unquote_arg("'/tmp/a b.json'").unwrap(), "/tmp/a b.json");
+        assert_eq!(unquote_arg("plain.json").unwrap(), "plain.json");
+        assert_eq!(unquote_arg("a\"b.json").unwrap(), "a\"b.json");
+        let e = unquote_arg("\"unterminated").unwrap_err().to_string();
+        assert!(e.contains("unbalanced quote"), "{e}");
     }
 
     #[test]
