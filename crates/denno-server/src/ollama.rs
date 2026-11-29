@@ -35,6 +35,18 @@
 //!   形が不正な要素は読み飛ばす (400 にしない)。
 //! - メッセージ側の `images` / `tool_calls` / `thinking` 等の未知キーは
 //!   serde が無視する (元から 400 にしない)。
+//!
+//! task 3201 (互換の監査): `/api/generate` の `context` / `template` / `suffix` も
+//! **落とさない**。Ollama と同じ型 (`[]int` / `string` / `string`) で検証して
+//! 受理し、値は使わない:
+//!
+//! - `context` — engine はトークン id を外部へ公開しないので継続生成には使えず、
+//!   `prompt` の代わりにもならない (`prompt` 空は従来どおり 400)。
+//! - `template` — chat template は engine 内で固定。上書きは効かない。
+//! - `suffix` — FIM は未実装。出力に付かない。
+//!
+//! 型違いは Ollama (Go の unmarshal) と同じく 400 にする (以前は未知キーとして
+//! 黙って捨てていた)。
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -245,6 +257,17 @@ pub struct GenerateRequest {
     pub prompt: Option<String>,
     #[serde(default)]
     pub system: Option<String>,
+    /// task 3201: Ollama の FIM 用 `suffix`。denno は FIM を実装していないので
+    /// 受理して無視する。型は Ollama の `string` と同じに検証する (非文字列は 400)。
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub suffix: Option<String>,
+    /// task 3201: Ollama の `template` (プロンプトテンプレートの上書き)。denno の
+    /// chat template は engine 内で固定なので受理して無視する。型は Ollama の
+    /// `string` と同じに検証する。
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub template: Option<String>,
     /// true なら chat template を通さない (生プロンプト)。
     #[serde(default)]
     pub raw: Option<bool>,
@@ -252,6 +275,12 @@ pub struct GenerateRequest {
     pub stream: Option<bool>,
     #[serde(default, deserialize_with = "de_ollama_options")]
     pub options: OllamaOptions,
+    /// task 3201: Ollama の会話状態 (`[]int` のトークン列)。engine はトークン id を
+    /// 外部へ公開しないため継続生成には使えず、受理して無視する (prompt の
+    /// 代わりにはならない)。型は Ollama の `[]int` と同じに検証する。
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub context: Option<Vec<i64>>,
     /// task 1071: 受理して無視する (型は検証しない)。
     #[serde(default)]
     #[allow(dead_code)]
