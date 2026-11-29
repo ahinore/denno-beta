@@ -420,20 +420,133 @@ async fn tokenizer_json() -> axum::response::Response {
     }
 }
 
+/// task 3164: `VIEW_UPSTREAM` の既定値。
+const DEFAULT_UPSTREAM: &str = "ws://127.0.0.1:8080/v1/telemetry/ws";
+
+/// task 3164: `VIEW_PORT` の既定値。
+const DEFAULT_PORT: u16 = 8093;
+
+/// task 3164: `--help` の本文。引数は環境変数より先に処理する。
+const USAGE: &str = "\
+denno-view - telemetry relay and live dashboard for denno
+
+Usage:
+  denno-view [--help] [--version]
+
+Configuration is read from the environment:
+  VIEW_UPSTREAM         upstream telemetry WebSocket (default ws://127.0.0.1:8080/v1/telemetry/ws)
+  VIEW_PORT             listen port, 1-65535 (default 8093)
+  VIEW_RECORD           append received frames to a file
+  VIEW_REPLAY           record file served by GET /replay
+  VIEW_CAPTURE          capture file served by GET /capture.bin
+  VIEW_TRACE_DIR        directory of *.jsonl traces for GET /traces
+  VIEW_TOKENIZER        tokenizer.json path for token text display
+  VIEW_SSE_KEEPALIVE_MS SSE keepalive interval in ms (default 15000)
+  VIEW_API_TIMEOUT_MS   upstream proxy timeout in ms, 0 = unlimited (default 10000)
+  VIEW_PROXY_MAX_BODY   proxy request body limit in bytes, 0 = unlimited (default 8 MiB)
+";
+
+/// task 3164: `--help` / `--version` の本文を stdout へ書く。サーバー用の
+/// ログは tracing (stderr) に集約し、stdout はこの 2 つの定型出力だけに使う。
+fn write_stdout(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+/// task 3164: 引数を検証する。`--help` / `--version` は 0 で、未知の引数は 2 で
+/// 終了し、どちらもサーバーを起動しない。引数が無ければ何もしない。
+fn handle_cli_args<I: IntoIterator<Item = String>>(args: I) {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                write_stdout(USAGE);
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                write_stdout(&format!("denno-view {}\n", env!("CARGO_PKG_VERSION")));
+                std::process::exit(0);
+            }
+            other => {
+                tracing::error!("denno-view: unknown argument: {other}");
+                tracing::error!("Try 'denno-view --help' for usage.");
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
+/// task 3164: `VIEW_PORT` を厳格に読む。未設定は既定 8093。設定されているのに
+/// u16 (1-65535) として読めない値は、黙って既定へ戻さず起動を拒否する
+/// (旧挙動は typo した `VIEW_PORT` が 8093 を掴んだまま別プロセスと衝突した)。
+fn parse_view_port(raw: Option<String>) -> Result<u16, String> {
+    match raw {
+        None => Ok(DEFAULT_PORT),
+        Some(s) => match s.parse::<u16>() {
+            Ok(p) if p != 0 => Ok(p),
+            _ => Err(format!(
+                "invalid VIEW_PORT {s:?} (expected an integer in 1-65535)"
+            )),
+        },
+    }
+}
+
+/// task 3164: `VIEW_UPSTREAM` は `ws://` か `wss://` の絶対 URL だけを受け付ける。
+/// 不正な値は起動時に拒否する (旧挙動は文字列置換だけで `http://` 等を受け入れ、
+/// 中継タスクが永久に再接続を繰り返していた)。
+fn validate_upstream(raw: String) -> Result<String, String> {
+    let rest = raw
+        .strip_prefix("ws://")
+        .or_else(|| raw.strip_prefix("wss://"));
+    let Some(rest) = rest else {
+        return Err(format!(
+            "invalid VIEW_UPSTREAM {raw:?} (expected a ws:// or wss:// URL)"
+        ));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+    if authority.is_empty()
+        || host.is_empty()
+        || authority.starts_with(':')
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid VIEW_UPSTREAM {raw:?} (missing host)"));
+    }
+    Ok(raw)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // task 3164: 起動診断は stderr に出す (stdout は --help / --version 専用)。
+    // 引数の検証より先に初期化し、致命的な設定エラーも同じ経路で報告する。
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let upstream = std::env::var("VIEW_UPSTREAM")
-        .unwrap_or_else(|_| "ws://127.0.0.1:8080/v1/telemetry/ws".into());
-    let port: u16 = std::env::var("VIEW_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8093);
+
+    handle_cli_args(std::env::args().skip(1));
+
+    let upstream = match std::env::var("VIEW_UPSTREAM") {
+        Ok(raw) => match validate_upstream(raw) {
+            Ok(u) => u,
+            Err(msg) => {
+                tracing::error!("{msg}");
+                std::process::exit(2);
+            }
+        },
+        Err(_) => DEFAULT_UPSTREAM.to_string(),
+    };
+    let port = match parse_view_port(std::env::var("VIEW_PORT").ok()) {
+        Ok(p) => p,
+        Err(msg) => {
+            tracing::error!("{msg}");
+            std::process::exit(2);
+        }
+    };
     let record = std::env::var("VIEW_RECORD").ok();
 
     // task 2764: SSE の keepalive 間隔 (ms)。不正値は既定値のまま。

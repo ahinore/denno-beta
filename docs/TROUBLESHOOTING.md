@@ -609,6 +609,8 @@ prefix cache の計器は `DENNO_SERVER_METRICS=0` でも数え続ける。
 ```bash
 VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws denno-view
 # 既定: VIEW_UPSTREAM=ws://127.0.0.1:8080/v1/telemetry/ws, VIEW_PORT=8093
+denno-view --help      # 環境変数一覧を表示して終了
+denno-view --version   # バージョンを表示して終了
 ```
 
 | 症状 | 原因 |
@@ -616,7 +618,8 @@ VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws denno-view
 | ページは出るが全部空 | 上流に繋がっていない。ログに `upstream disconnected, retrying in 2s ...` が 2 秒ごとに出る |
 | `/2d` のチャットだけ 502 `upstream unreachable: ...` | 上流の HTTP が落ちている。`/api/*` は `VIEW_UPSTREAM` から `ws://`→`http://` に読み替えたホストへ中継する |
 | `serve-flash` (8098) を動かしているのに繋がらない | 既定の 8080 を見ている。`VIEW_UPSTREAM` を明示する |
-| `VIEW_PORT` を変えたのに繋がらない | 値が `u16` として読めないと黙って 8093 に戻る |
+| `invalid VIEW_PORT ...` で即終了する | 値が `u16` (1-65535) として読めない。既定 8093 へは戻らないので、値を直す |
+| `invalid VIEW_UPSTREAM ...` で即終了する | `ws://` / `wss://` 以外、またはホストが無い URL を指定した。値を直す |
 
 上流が落ちてもビューアは死なない。2 秒間隔で再接続し、戻ると最初に
 `ServerInfo` と `KVUsage` のスナップショットを配る。

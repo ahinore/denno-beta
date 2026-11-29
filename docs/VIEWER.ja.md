@@ -115,12 +115,16 @@ mixer: kind == "qsa" and layer % 8 == 3; moe: layer in [5, 9, 17]
 
 `denno-view`:
 
-- `VIEW_UPSTREAM` — 上流のテレメトリ websocket(既定 `ws://127.0.0.1:8080/v1/telemetry/ws`)。
-- `VIEW_PORT` — 待受ポート(既定 8093)。
+- `VIEW_UPSTREAM` — 上流のテレメトリ websocket(既定 `ws://127.0.0.1:8080/v1/telemetry/ws`)。`ws://` / `wss://` 以外やホストの無い値は起動時に拒否する。
+- `VIEW_PORT` — 待受ポート(既定 8093)。1-65535 の整数以外は起動時に拒否する(黙って既定へは戻らない)。
 - `VIEW_RECORD` — 受けたフレームをファイルに追記。
 - `VIEW_REPLAY` — 記録を `/replay` で配信(ダッシュボードのリプレイ操作が有効になる)。
 - `VIEW_CAPTURE` — 連結フレーム列を `/capture.bin` で配信(`/3d?replay=1`)。
 - `VIEW_TOKENIZER` — トークン文字表示用の `tokenizer.json`。
+- `VIEW_TRACE_DIR` — `*.jsonl` トレースを `/traces` で配信するディレクトリ(未設定/不在なら 404)。
+
+`denno-view --help` は環境変数の一覧を、`--version` はバージョンを表示して終了する
+(どちらもサーバーは起動しない)。未知の引数は終了コード 2 で拒否する。
 
 `serve-flash` のテレメトリ制御:
 
