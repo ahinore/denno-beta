@@ -4,6 +4,37 @@
 ルートと実装のドリフトは `crates/denno-server/tests/openapi_contract.rs` が落とす。
 以下は各経路の意味とフィールド対応表(散文の一次資料)。
 
+## ルート一覧 (実装との drift 検査の基準)
+
+`crates/denno-server` のルータに登録されている全ルート。`代表ステータス` は
+最小の正しいリクエストを投げたときに実際に返る値。
+`crates/denno-server/tests/api_docs_drift_3106.rs` が、この表・ルータの
+`.route(...)`・`docs/openapi.yaml` の 3 者をメソッド/パス/ステータスで突き合わせる。
+
+| メソッド | パス | 代表ステータス | 認証 | 備考 |
+| --- | --- | --- | --- | --- |
+| GET | `/health` | 200 | 不要 | liveness |
+| GET | `/ready` | 200 | 不要 | readiness (未準備は 503) |
+| GET | `/metrics` | 200 | 不要 | Prometheus text |
+| GET | `/v1/models` | 200 | 必要 | モデル一覧 |
+| GET | `/v1/models/{id}` | 200 | 必要 | 未知 id は 404 |
+| GET | `/v1/cache/stats` | 200 | 必要 | prefix cache 統計 |
+| DELETE | `/v1/cache` | 200 | 必要 | prefix cache 全消去 |
+| POST | `/v1/messages` | 200 | 必要 | Anthropic Messages |
+| POST | `/v1/messages/count_tokens` | 200 | 必要 | トークン数見積り |
+| POST | `/v1/chat/completions` | 200 | 必要 | OpenAI Chat |
+| POST | `/v1/completions` | 200 | 必要 | OpenAI Completions |
+| GET | `/api/tags` | 200 | 必要 | Ollama モデル一覧 |
+| GET | `/api/version` | 200 | 必要 | Ollama バージョン |
+| POST | `/api/chat` | 200 | 必要 | Ollama Chat |
+| POST | `/api/generate` | 200 | 必要 | Ollama Generate |
+| POST | `/api/show` | 200 | 必要 | Ollama show |
+| GET | `/api/ps` | 200 | 必要 | Ollama ps |
+| GET | `/v1/telemetry/ws` | 400 | 不要 | WS upgrade 無しは 400 |
+
+「認証」は `--api-key` / `DENNO_API_KEYS` を設定した場合。`/health`・`/ready`・
+`/metrics` はプローブとスクレイパがキーを持たないため常に不要。
+
 ## POST /v1/messages
 
 Anthropic Messages API 互換。対応フィールド:
@@ -345,7 +376,8 @@ base URL を差し替えるだけで繋がる facade。`/v1/messages` / `/v1/cha
 **同じ** Scheduler・chat template・KV prefix cache・切断 abort を通る (エンジン・
 数値経路の変更は無い)。違うのはワイヤ形式だけ。
 
-認証は他経路と同じ (`--api-key` 指定時は `x-api-key` か `Authorization: Bearer`)。
+認証は他経路と同じ (`--api-key` 指定時は `x-api-key` か
+`Authorization` ヘッダ (Bearer 形式) が必要)。
 
 ### GET /api/tags
 
@@ -659,13 +691,13 @@ tools + stream の場合、生成中の `<tool_call>` block は block 単位で�
   P873 から `Retry-After: 1` を付ける。同じ状況の OpenAI 経路 (`/v1/chat/completions`,
   `/v1/completions`) は **429 rate_limit_exceeded**、Ollama 経路 (`/api/chat`, `/api/generate`) は
   **503** + `Retry-After` (プロトコルごとの過負荷表現に合わせる)。
-  上表 5 種が s101 時点でコードに存在する全 type
+  上表 6 種が s101 時点でコードに存在する全 type
 - リクエスト期限 (`--request-timeout-secs` / `DENNO_REQUEST_TIMEOUT_SECS`、既定 0 = 無効) を
   超えた生成は、ステップ境界で打ち切られ KV スロットが解放される。非ストリームは 500 api_error
   (`timeout: request wall clock exceeded ...`)、SSE は `error` イベントで同じ本文を流して閉じる
 
-認証: `--api-key` 指定時は `x-api-key` ヘッダ(または `Authorization: Bearer ...`)を検証する。
-`anthropic-version` ヘッダは検証せず受け流す。
+認証: `--api-key` 指定時は `x-api-key` ヘッダ(または `Authorization` ヘッダの
+Bearer 形式)が必要。`anthropic-version` ヘッダは検証せず受け流す。
 
 ## その他
 
@@ -674,6 +706,75 @@ tools + stream の場合、生成中の `<tool_call>` block は block 単位で�
   フィールドも併記する (既存の `type` / `display_name` / `context_length` / `has_more` は
   そのまま — Anthropic 側クライアントも同じ応答で動く)
 - `GET /health`: `{"status": "ok"}`
+
+## 運用・照会エンドポイント
+
+ルート一覧のうち、上の各 API 節で説明していない経路の補足。
+
+### GET /ready
+
+`/health` (liveness) と別の readiness。モデルロード済み・ワーカー生存・drain 中で
+ないときだけ 200、それ以外は 503。認証不要。本文は 200 と 503 で同じ形:
+
+```json
+{"status": "ready", "ready": true, "draining": false,
+ "model_loaded": true, "worker_alive": true,
+ "model": "denno-test", "context_length": 32768,
+ "pending": 0, "in_flight": 0,
+ "aborts": {"completed": 0, "timeout": 0, "disconnected": 0, "error": 0},
+ "limits": {"max_queue_depth": 8, "request_timeout_secs": 0}}
+```
+
+`status` は `ready` / `loading` / `draining` のいずれか。
+
+### GET /v1/models/{id}
+
+canonical 名 (`--name`) または登録別名 (`DENNO_MODEL_ALIASES`) なら 200 で、
+`/v1/models` の `data[0]` と同じモデルオブジェクトを返す。それ以外は 404 の
+OpenAI 封筒。認証は他の `/v1` と同じ。不正な UTF-8 の id は 400 の OpenAI 封筒。
+
+### GET /v1/cache/stats
+
+prefix cache の計数と KV スロットの占有。認証は他の `/v1` と同じ。
+
+```json
+{"slots_used": 0, "slots_capacity": 32768,
+ "hits": 0, "misses": 0, "hit_rate": 0.0, "total_reused_tokens": 0,
+ "kv_slots": 4, "kv_slots_busy": 0}
+```
+
+`slots_capacity` は保持エントリ数の上限ではなく **トークン予算**。合計がこれを
+超えると古い順に捨てる。`kv_slots` / `kv_slots_busy` は prefix エントリとは別の
+スロット群 (実行中リクエストが握っている本数)。
+
+### DELETE /v1/cache
+
+保持中の prefix エントリを全消去する。in-flight の生成は止めず、各スロットの
+KV も触らない (次のリクエストはフル prefill になる)。
+
+```json
+{"flushed": 0, "slots_used": 0, "slots_capacity": 32768}
+```
+
+### POST /api/show
+
+Ollama のモデル情報。`model` (別名 `name` も可) が必須で、空/未指定は 400、
+未知の名前は 404 (`{"error": ...}`)。重みは読まず、起動時に固定した
+`AppState::info` だけを返すので生成中でも待たない。`license` / `parameters` /
+`template` は空文字 (denno はこれらを公開しない)、`capabilities` は
+`["completion"]`。`details` は `/api/tags` と同じ形。
+
+### GET /api/ps
+
+常駐中の 1 本だけを返す。denno は起動時のモデルをプロセス寿命まで保持するので
+`expires_at` は 100 年後、`size` / `size_vram` は engine が重みの実バイト数を
+公開しないため 0 (推定値を出さない)。
+
+### GET /v1/telemetry/ws
+
+推論テレメトリ (denno-trace) の WebSocket。互換 API とは独立で認証も要求しない
+(`--api-key` の対象外)。`Upgrade: websocket` を伴わない通常の GET は 400
+(`text/plain`)。
 
 ## レスポンスヘッダ (`denno serve` の全経路共通)
 
@@ -716,6 +817,10 @@ img-src 'self' data: blob:; font-src 'self'; form-action 'self'`) と
 ## GET /metrics (Prometheus)
 
 serve_flash (`denno serve-flash`、本番 8098) の Prometheus text format 0.0.4。
+`denno serve` (denno-server) も同じ text format 0.0.4 で `/metrics` を返すが、
+系列名は `denno_` 接頭辞の独自セット (`denno_server_ready` /
+`denno_requests_in_flight` / `denno_prefix_cache_hits_total` など) で、下の
+`vllm:` 系とは別 (こちらは `DENNO_METRICS` ゲートを持たず常に有効、認証不要)。
 `Content-Type: text/plain; version=0.0.4; charset=utf-8`。
 ゲートは `DENNO_METRICS` (既定 on)。`0` / `false` / `no` で経路ごと消える (404)。
 
