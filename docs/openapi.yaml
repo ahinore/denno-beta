@@ -602,6 +602,9 @@ paths:
       summary: Inference telemetry WebSocket
       operationId: telemetryWebSocket
       x-denno-impl: engine
+      # 実装はこの経路で check_auth を呼ばない (互換 API とは別系統の
+      # テレメトリで、WS クライアントは API キーを送らない)。
+      security: []
       description: |
         WebSocket upgrade only. Frames carry denno-trace telemetry and are
         independent of the compatibility APIs. A plain GET without the upgrade
