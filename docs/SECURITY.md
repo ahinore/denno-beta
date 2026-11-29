@@ -146,9 +146,21 @@ denno は「単一テナントのローカル推論サーバ」を想定する�
 動的な応答 ( `/status`, `/healthz`, `/replay`, `/capture.bin`, `/api/*`, `/chat`,
 `/code/src` ) は `cache-control: no-store` (SSE は `no-cache` +
 `x-accel-buffering: no`)。同梱アセット `/vendor/*` は 200 のときだけ
-`public, max-age=3600`、404 は `no-store`。`x-content-type-options: nosniff` と
-CSP ヘッダは現状**出していない** — view はローカル専用前提で、公開面の制御は
-リバースプロキシに置く (§7)。
+`public, max-age=3600`、404 は `no-store`。
+
+`security_headers` ミドルウェアが **全応答** (200 / 400 / 404 / 405 / 502 / 504、
+`/events` の SSE を含む) に次を一律で付ける。
+
+- `content-security-policy` — `default-src 'self'` / `base-uri 'none'` /
+  `frame-ancestors 'none'` / `object-src 'none'` / `script-src 'self'
+  'unsafe-inline'` / `style-src 'self' 'unsafe-inline'` / `img-src 'self' data:
+  blob:` / `font-src 'self'` / `form-action 'self'`。外部ホスト・ワイルドカード・
+  `unsafe-eval` は無い。
+- `x-content-type-options: nosniff`
+- `referrer-policy: no-referrer`
+
+回帰テスト: `crates/denno-view/tests/view_security_headers_3084.rs`,
+`view_csp_headers_edge_2594.rs`, `view_http_edge_2169.rs`。
 
 ---
 
@@ -374,10 +386,11 @@ view は外部 CDN に依存しない。すべてのアセットをバイナリ�
 - したがってブラウザは denno-view 以外のオリジンへ静的アセットを取りに行かない。
   回帰テスト: `crates/denno-view/tests/assets_audit_1309.rs`。
 
-CSP ヘッダは現状出していない。zero-CDN は「外部参照が無い」という構造で担保して
-おり、CSP による強制ではない。CSP を足す場合は `default-src 'self'` を含め、
-ワイルドカードを入れないこと (テスト `csp_routes_edge_1724.rs` が存在する場合の
-一貫性だけを検査する)。
+CSP は `security_headers` ミドルウェアが全応答に付ける (§3.3)。zero-CDN は
+「外部参照が無い」構造に加えて、`default-src 'self'` / `script-src 'self'` の
+CSP でも強制する。ワイルドカード・外部スキーム・`unsafe-eval` は入れない。
+回帰テスト: `crates/denno-view/tests/view_security_headers_3084.rs`,
+`view_csp_headers_edge_2594.rs`, `csp_routes_edge_1724.rs`。
 
 ### 7.2 公開面
 
