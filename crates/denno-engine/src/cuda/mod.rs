@@ -51,6 +51,8 @@ use crate::quant::Quant8Linear;
 
 mod attn;
 mod ctx;
+// task 3015: 多トークン検証の多列 (m = 2..=4) Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。
+mod dec_mt_mcol;
 mod gdn;
 mod gemm;
 pub(crate) mod h2d;
@@ -70,6 +72,7 @@ mod qkv_post;
 #[cfg(test)] mod tests;
 
 pub use self::attn::*;
+pub use self::dec_mt_mcol::*;
 pub use self::gdn::*;
 pub use self::gemm::*;
 pub use self::mix::*;
@@ -8667,6 +8670,67 @@ pub fn pf_steer_reset_for_test() {
 /// 従来経路のほうが速いので切り替えない。
 pub(crate) const PF2_MIN_ROWS: usize = 64;
 
+/// task 3020: 多トークン検証 (`forward_verify_m`) の行数の範囲。
+pub(crate) const DEC_MT_ATTN_MIN_M: usize = 2;
+pub(crate) const DEC_MT_ATTN_MAX_M: usize = 4;
+
+/// task 3020: `DENNO_CUDA_DEC_MT_ATTN` の解釈 (純関数)。明示的な真値だけ on。
+///
+/// 既定 off。未設定は false (pf_on_from_value は未設定を on にするので使わない)。
+pub(crate) fn dec_mt_attn_from_value(v: Option<&str>) -> bool {
+    match v {
+        Some(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        ),
+        None => false,
+    }
+}
+
+/// task 3020: 多トークン検証の full 層をデバイス連鎖で閉じるゲートが on か。
+///
+/// `DENNO_CUDA_DEC_MT_ATTN` (既定 off)。cuda 無しのビルドでも呼べるよう、
+/// ゲートの解釈は model 側に置いてある。
+pub(crate) fn dec_mt_attn_gate() -> bool {
+    crate::model::qwen4exp::dec_mt_attn_on()
+}
+
+/// task 3020: full 層のデバイス連鎖が `nt` 行を受けるか。
+///
+/// 既定は `PF2_MIN_ROWS` = 64 行以上だけ。`DENNO_CUDA_DEC_MT_ATTN` が on の
+/// ときだけ、検証列の m = 2..=4 行も受ける (それ以外の小さい nt は従来どおり
+/// 断る = ゲートを広げすぎない)。
+pub(crate) fn pf2_rows_ok(nt: usize) -> bool {
+    nt >= PF2_MIN_ROWS
+        || (dec_mt_attn_gate() && (DEC_MT_ATTN_MIN_M..=DEC_MT_ATTN_MAX_M).contains(&nt))
+}
+
+/// task 3020: full 層 attention カーネルの最小行数。
+///
+/// 検証列の 2..=4 行をデバイスで受けるときだけ 2 まで下げる
+/// (それ以外は `ATTN_Q4_PF_MIN_ROWS` = 8)。
+pub(crate) fn pf2_attn_min_rows(nt: usize) -> usize {
+    if dec_mt_attn_gate() && (DEC_MT_ATTN_MIN_M..=DEC_MT_ATTN_MAX_M).contains(&nt) {
+        DEC_MT_ATTN_MIN_M
+    } else {
+        crate::cuda::attn::ATTN_Q4_PF_MIN_ROWS
+    }
+}
+
+/// task 3020: 多トークン検証の full 層がデバイス連鎖で閉じた回数。
+pub static DEC_MT_ATTN_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+
+/// task 3020: 発火を 1 回だけログに出す (lab のログで分岐の証拠にする)。
+pub(crate) fn dec_mt_attn_note(nt: usize) {
+    DEC_MT_ATTN_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[dec-mt-attn] 多トークン検証の full 層をデバイス連鎖で閉じる (nt={nt}、DENNO_CUDA_DEC_MT_ATTN)"
+        );
+    }
+}
+
 
 /// 連鎖が動かなかった理由を 1 行だけ出す (プロセスで 1 回)。
 pub(crate) static PF2_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -9788,6 +9852,18 @@ pub(crate) fn gguf_gemm_dev_launch(
     use crate::kquant::GgmlType as T;
     const ROWS: usize = 16; // kernels_gemm.cu の GEMM_ROWS
     const NTG_MAX: usize = 8; // kernels_gemm.cu の GEMM_NTG_MAX
+    // task 2435: MTP 検証の多列 (m = 2..=4) を重み 1 回読みで回す
+    // (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。1 列ぶんの値は dn8 とビット一致。
+    // PTX が無い / 形が合わないときは下の従来経路へ静かに落ちる。
+    if let Some(rb) = gguf_row_bytes(ty, n_in) {
+        if let Some((plan, _m)) = mix_mcol_pick(ty, nt, n_in, n_out, rb) {
+            if mix_mcol_kernels().is_some() {
+                launch_mix_mcol(ctx, &plan, wptr, xptr, optr, n_in, n_out, rb)?;
+                mix_mcol_note();
+                return Ok(true);
+            }
+        }
+    }
     // task 176: v2 カーネル (Q8_0 / Q4_K / Q5_K・出力行 128・2 段プリフェッチ)。
     // task 407: `prefer_tc1` のときは飛ばす (br169 の方が速い形がある)。
     if !prefer_tc1 && pf_tc2_gemm_on() && pf_tc2_eligible(ty, nt, n_in, n_out, pf_tc_min_m()) {

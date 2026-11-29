@@ -1039,6 +1039,16 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         eprintln!("{line}");
     }
     denno_engine::model::qwen4exp::mix_qchain_reset();
+    // task 2435: MTP 検証の多列 dense Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL` のときだけ 1 行)。
+    if let Some(line) = denno_engine::model::qwen4exp::mix_mcol_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::model::qwen4exp::mix_mcol_reset();
+    // task 3015: 多トークン検証の多列 Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL` のときだけ 1 行)。
+    if let Some(line) = denno_engine::model::qwen4exp::dec_mt_mcol_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::model::qwen4exp::dec_mt_mcol_reset();
     // task 576: shared expert の gate+up+silu 融合 (`DENNO_DEC_SH_GU` のときだけ 1 行)。
     if let Some(line) = denno_engine::gpu_report::sh_gu_line() {
         eprintln!("{line}");
@@ -1286,12 +1296,15 @@ impl Flash {
             denno_engine::model::expert_vram::prefill_work_bytes(),
         );
         if !self.tap_on() {
-            return Ok(dec.prefill_batched(prompt, self.batch)?);
+            let logits = dec.prefill_batched(prompt, self.batch)?;
+            dec_mt_attn_probe(dec);
+            return Ok(logits);
         }
         let mut tap = ActTap::new(&self.telem, true);
         let logits =
             dec.prefill_batched_tapped(prompt, self.batch, TapTokens::Last, |o| tap.on_layer(o))?;
         tap.report_summary("prefill");
+        dec_mt_attn_probe(dec);
         Ok(logits)
     }
 
@@ -5953,5 +5966,44 @@ mod flash_tests {
         std::env::remove_var("DENNO_STEER_RECIPE");
         steer::clear_apply();
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+
+/// task 3020: 多トークン検証 (`forward_verify_m`) の自己診断を 1 回だけ出す。
+///
+/// `DENNO_CUDA_DEC_MT_ATTN=1` のとき、最初の prefill のあとで m = 2,3,4 の
+/// 多トークン batch と逐次 decode を比べる (`[dec-mt-attn]` の 1 行)。
+/// 状態は snapshot で戻すので、serve の出力・md5 は変わらない。
+fn dec_mt_attn_probe(dec: &mut Qwen4ExpDecoder) {
+    // 診断は `DENNO_CUDA_DEC_MT_ATTN` が**設定されている**ときだけ走らせる
+    // (0 でも走る = ゲート off の batch を同じ物差しで測れる)。
+    if std::env::var_os("DENNO_CUDA_DEC_MT_ATTN").is_none() {
+        return;
+    }
+    // 深い文脈で 1 回だけ測る (短いプロンプトでは attention の履歴が短く、
+    // 多トークン検証の単価が読めない)。
+    if dec.tokens().len() < 1024 {
+        return;
+    }
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    for m in [2usize, 3, 4] {
+        match dec.dec_mt_attn_selfcheck(m) {
+            Ok(c) => eprintln!(
+                "[dec-mt-attn] m={} batch={}us seq={}us match={}/{} hash_b={:016x} hash_s={:016x} launches={}",
+                c.m,
+                c.batch_us,
+                c.seq_us,
+                c.matches,
+                c.m,
+                c.hash_batch,
+                c.hash_seq,
+                denno_engine::model::qwen4exp::dec_mt_attn_launches(),
+            ),
+            Err(e) => eprintln!("[dec-mt-attn] m={m} skip: {e:#}"),
+        }
     }
 }

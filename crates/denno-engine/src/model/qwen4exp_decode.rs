@@ -632,6 +632,96 @@ impl Qwen4ExpDecoder {
     }
 }
 
+/// task 3020: 多トークン検証 (`forward_verify_m`、m = 2..=4) の自己診断。
+///
+/// 現在の系列 (長さ L) から m 本のダミー列 (直近のトークン) を食い、逐次 decode
+/// ([`Qwen4Exp::forward_token_at`] を 1 本ずつ) と多トークン batch
+/// ([`Qwen4Exp::forward_verify_m`]) の各位置 argmax を比べる。状態は
+/// `spec_snapshot` / `spec_restore` で元へ戻すので、serve の出力・状態に影響しない。
+/// `DENNO_CUDA_DEC_MT_ATTN=1` のとき serve がリクエスト先頭で 1 回だけ呼ぶ。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecMtAttnCheck {
+    pub m: usize,
+    /// 多トークン batch の所要 (us)。
+    pub batch_us: u64,
+    /// 逐次 decode (m 本) の所要 (us)。
+    pub seq_us: u64,
+    /// 位置ごとの argmax が一致した本数。
+    pub matches: usize,
+    /// 検証列 argmax 列のハッシュ (FNV-1a)。逐次と同じなら一致する。
+    pub hash_batch: u64,
+    pub hash_seq: u64,
+}
+
+impl Qwen4ExpDecoder {
+    /// task 3020: 多トークン検証の自己診断 (m = 2..=4)。状態は元へ戻す。
+    ///
+    /// `m` 本のダミー列は系列の直近 m トークン。文脈長は `ple_window` の窓で切る。
+    pub fn dec_mt_attn_selfcheck(&mut self, m: usize) -> Result<DecMtAttnCheck> {
+        if !(2..=4).contains(&m) {
+            return Err(one(format!("dec_mt_attn_selfcheck: m={m} が 2..=4 の外")));
+        }
+        let win = self.cfg.ple_window;
+        let l = self.tokens.len();
+        if win == 0 || l < m + 1 {
+            return Err(one("dec_mt_attn_selfcheck: 文脈が短い"));
+        }
+        if !self.model.spec_restorable() {
+            return Err(one("dec_mt_attn_selfcheck: 巻き戻し非対応 (QSA)"));
+        }
+        let extra: Vec<u32> = self.tokens[l - m..].to_vec();
+        let snap = self.model.spec_snapshot();
+        // 1. 多トークン batch: 窓 + m 本を 1 回で食う。
+        let w0 = l.saturating_sub(win);
+        let mut ctx: Vec<u32> = self.tokens[w0..].to_vec();
+        let n_hist = ctx.len();
+        ctx.extend_from_slice(&extra);
+        let t0 = std::time::Instant::now();
+        let batch = self.model.forward_verify_m(&ctx, n_hist, m)?;
+        let batch_us = t0.elapsed().as_micros() as u64;
+        self.model.spec_restore(&snap)?;
+        // 2. 逐次 decode: 同じ m 本を 1 本ずつ (decode 常駐経路)。
+        let t1 = std::time::Instant::now();
+        let mut work: Vec<u32> = self.tokens[w0..].to_vec();
+        let mut seq: Vec<Vec<f32>> = Vec::with_capacity(m);
+        for i in 0..m {
+            work.push(extra[i]);
+            let s = work.len().saturating_sub(win);
+            let lg = self.model.forward_token_at(&work[s..], 0, 1, false, None, None)?;
+            seq.push(lg);
+        }
+        let seq_us = t1.elapsed().as_micros() as u64;
+        self.model.spec_restore(&snap)?;
+        if batch.len() != m || seq.len() != m {
+            return Err(one(format!(
+                "dec_mt_attn_selfcheck: logits の本数 (batch {} / seq {}) が m={m} と違う",
+                batch.len(),
+                seq.len()
+            )));
+        }
+        let mut matches = 0usize;
+        let mut hash_batch = 1469598103934665603u64;
+        let mut hash_seq = 1469598103934665603u64;
+        for i in 0..m {
+            let ab = argmax(&batch[i])? as u64;
+            let asq = argmax(&seq[i])? as u64;
+            if ab == asq {
+                matches += 1;
+            }
+            hash_batch = (hash_batch ^ ab).wrapping_mul(1099511628211);
+            hash_seq = (hash_seq ^ asq).wrapping_mul(1099511628211);
+        }
+        Ok(DecMtAttnCheck {
+            m,
+            batch_us,
+            seq_us,
+            matches,
+            hash_batch,
+            hash_seq,
+        })
+    }
+}
+
 /// 層の出口の `res_hc` から (L2 ノルム, 先頭 4 要素) を作る。
 ///
 /// `n_embd * n_hc >= 4` は `validate` が保証している (`n_embd >= 1`) が、

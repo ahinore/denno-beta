@@ -4720,6 +4720,88 @@
             moe_expert::set_vnni_for_test(None);
         }
 
+        /// task 3015: `forward_verify_m` は `forward_verify` と同じ経路で、
+        /// 同じ ctx に対して**ビット一致**する (m 本まとめて食う入口)。
+        #[test]
+        fn task3015_forward_verify_m_matches_verify() {
+            let _g = moe_test_guard();
+            moe_expert::set_vnni_for_test(Some(false));
+            let dir = TempDir::new("verify_m");
+            let path = build(&dir);
+            let f = GgufFile::open(&path).expect("合成モデルを開けない");
+            let (n_hist, m) = (4usize, 3usize);
+            let ctx: Vec<u32> = (0..(n_hist + m) as u32)
+                .map(|i| i % VOCAB as u32)
+                .collect();
+            let mut a = Qwen4Exp::new(&f).expect("Qwen4Exp::new");
+            let va = a.forward_verify(&ctx, n_hist).expect("forward_verify");
+            let mut b = Qwen4Exp::new(&f).expect("Qwen4Exp::new");
+            let vb = b
+                .forward_verify_m(&ctx, n_hist, m)
+                .expect("forward_verify_m");
+            assert_eq!(va.len(), m, "forward_verify の本数");
+            assert_eq!(vb.len(), m, "forward_verify_m の本数");
+            for (i, (x, y)) in va.iter().zip(vb.iter()).enumerate() {
+                assert_eq!(x.len(), y.len(), "位置 {i} の幅");
+                for (j, (p, q)) in x.iter().zip(y.iter()).enumerate() {
+                    assert_eq!(
+                        p.to_bits(),
+                        q.to_bits(),
+                        "位置 {i} 要素 {j} が違う ({p} vs {q})"
+                    );
+                }
+            }
+            // m の門番: 0 本 / 本数違いはエラー (黙って別の列を食わない)。
+            let mut c = Qwen4Exp::new(&f).expect("Qwen4Exp::new");
+            assert!(c.forward_verify_m(&ctx, n_hist, 0).is_err(), "m=0 が通った");
+            assert!(
+                c.forward_verify_m(&ctx, n_hist, m + 1).is_err(),
+                "m の不一致が通った"
+            );
+            moe_expert::set_vnni_for_test(None);
+        }
+
+        /// task 3020: 多トークン検証 (m = 2..=4) の full attention を
+        /// デバイス連鎖で閉じるゲートの真理値表。
+        ///
+        /// - `dec_mt_attn_from_value` は明示的な真値だけ on。
+        /// - `pf2_rows_ok` は既定 (off) で 64 行未満を断り、on では
+        ///   m = 2..=4 だけを追加で受ける (5..63 は従来どおり断る)。
+        /// - `pf2_attn_min_rows` は on の m = 2..=4 で 2 まで下げる。
+        #[cfg(feature = "cuda")]
+        #[test]
+        fn task3020_dec_mt_attn_gate_truth_table() {
+            for v in [None, Some("0"), Some("off"), Some("false"), Some(""), Some("no")] {
+                assert!(!dec_mt_attn_from_value(v), "off でない: {v:?}");
+            }
+            for v in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {
+                assert!(dec_mt_attn_from_value(v), "on でない: {v:?}");
+            }
+            // off: 64 行未満は全部断る (従来どおり)。
+            set_dec_mt_attn_for_test(Some(false));
+            for nt in [1usize, 2, 3, 4, 5, 63] {
+                assert!(!crate::cuda::pf2_rows_ok(nt), "off で nt={nt} が通った");
+            }
+            assert!(crate::cuda::pf2_rows_ok(64));
+            assert!(crate::cuda::pf2_rows_ok(512));
+            // on: m = 2..=4 だけ通り、attn の下限が 2 になる。
+            set_dec_mt_attn_for_test(Some(true));
+            for nt in [2usize, 3, 4] {
+                assert!(crate::cuda::pf2_rows_ok(nt), "on で nt={nt} が落ちた");
+                assert_eq!(
+                    crate::cuda::pf2_attn_min_rows(nt),
+                    crate::cuda::DEC_MT_ATTN_MIN_M,
+                    "on の attn 下限 (nt={nt})"
+                );
+            }
+            for nt in [1usize, 5, 8, 63] {
+                assert!(!crate::cuda::pf2_rows_ok(nt), "on で nt={nt} が通った");
+            }
+            assert!(crate::cuda::pf2_rows_ok(64), "on でも 64 行は通る");
+            set_dec_mt_attn_for_test(None);
+            assert!(!dec_mt_attn_on(), "未設定が on になっている");
+        }
+
         /// P78: `DENNO_PRE_KPROF` の区間計測が prefill で実際に積まれ、
         /// decode (同じ `forward_token_at` を通る) では積まれないこと。
         #[test]

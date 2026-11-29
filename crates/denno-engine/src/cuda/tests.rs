@@ -9358,6 +9358,41 @@ mod task204_tests {
         );
     }
 
+    /// task 2435: 収録済みの `kernels_mix_mcol.ptx` の引数が 8 本であることを
+    /// 固定する (古い PTX を読むと黙って別の行を書くため)。PTX が無いときは省略。
+    #[test]
+    fn ptx_entry_params_counts_the_committed_mix_mcol_ptx() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_mix_mcol.ptx");
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            eprintln!("PTX が無いので省略: {}", p.display());
+            return;
+        };
+        assert_eq!(
+            ptx_entry_params(&text, MIX_MCOL_KERNEL_NAME),
+            Some(MIX_MCOL_NARGS),
+            "{} の引数の数 (ptx パーサの前提)",
+            MIX_MCOL_KERNEL_NAME
+        );
+    }
+
+    /// task 2435: build_ptx.sh が mix_mcol を nofmad で作る target として持つこと。
+    #[test]
+    fn build_ptx_has_mix_mcol_target() {
+        let sh = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("kernels")
+                .join("build_ptx.sh"),
+        )
+        .expect("build_ptx.sh が読めない");
+        assert!(
+            sh.contains("mix_mcol)     echo \"kernels_mix_mcol.cu|nofmad\" ;;"),
+            "build_ptx.sh の mix_mcol が nofmad でない"
+        );
+        assert!(sh.contains("targets_all=(mix_mcol "), "targets_all に無い");
+    }
+
     /// task 204: 融合の倍の表を載せてもレイアウトが 8 バイト整列で重ならない。
     #[test]
     fn dec_stage_layout_with_gu_block() {

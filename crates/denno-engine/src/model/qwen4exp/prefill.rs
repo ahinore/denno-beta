@@ -1168,6 +1168,76 @@ pub(crate) fn pf2_forced(which: usize) -> Option<bool> {
     }
 }
 
+/// task 3020: `DENNO_CUDA_DEC_MT_ATTN` の解釈 (純関数)。明示的な真値だけ on。
+///
+/// 多トークン検証 (`forward_verify_m`、m = 2..=4) の full attention 層を、
+/// 既存の pf デバイス連鎖 (`pf_full_qkv` / `pf_full_out` の
+/// qkv 射影 + per-head RMSNorm + partial NeoX rope + KV 追記 + 因果
+/// multi-query attention + 出力射影) で閉じる。連鎖はもともと
+/// `PF2_MIN_ROWS` = 64 行未満を断っていた (小さい m は CPU のほうが速い前提)
+/// ので、このゲートは「検証列の 2..=4 行だけ下限を下げる」働きをする。
+/// 既定 off では 1 バイトも変えない。
+pub(crate) fn dec_mt_attn_from_value(v: Option<&str>) -> bool {
+    // 解釈は cuda 側に 1 本だけ置く (台帳 t2155 が src/cuda を読む)。
+    // cuda feature 無しではデバイス経路が無いので常に false。
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::dec_mt_attn_from_value(v)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = v;
+        false
+    }
+}
+
+/// task 3020: 多トークン検証の full attention をデバイス連鎖で閉じるか
+/// (`DENNO_CUDA_DEC_MT_ATTN`、既定 off)。
+pub fn dec_mt_attn_on() -> bool {
+    #[cfg(test)]
+    {
+        match DEC_MT_ATTN_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        dec_mt_attn_from_value(std::env::var("DENNO_CUDA_DEC_MT_ATTN").ok().as_deref())
+    })
+}
+
+/// task 3020: 多トークン検証の full 層がデバイス連鎖で閉じた回数。
+///
+/// cuda feature 無しでは常に 0 (cuda 側の計器を持たない)。
+pub fn dec_mt_attn_launches() -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::DEC_MT_ATTN_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        0
+    }
+}
+
+#[cfg(test)]
+pub(crate) static DEC_MT_ATTN_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_dec_mt_attn_for_test(v: Option<bool>) {
+    DEC_MT_ATTN_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// task 172: `DENNO_PF_FULL_DEV` の解釈 (純関数)。明示的な真値だけ on。
 pub(crate) fn pf_full_dev_from_value(v: Option<&str>) -> bool {
     pf_on_from_value(v)
@@ -4704,6 +4774,34 @@ impl Qwen4Exp {
             }
             Ok(out)
         }
+    }
+
+    /// task 3015: 検証列を **m 本まとめて** 食う多トークン検証 forward。
+    ///
+    /// [`Self::forward_verify`] と同じ本体 (層優先バッチ。`layer_major_safe` でない
+    /// 実装は逐次) を、`ctx.len() - n_hist == m` を確かめてから回すだけの入口。
+    /// 戻り値は [`Self::forward_verify`] と同じく検証トークンごとの logits。
+    ///
+    /// 数値: [`Self::forward_verify`] と同一の経路・同一の順序なので、同じ `ctx` に
+    /// 対して**ビット一致**する (テスト `task3015_forward_verify_m_matches_verify`)。
+    ///
+    /// 多列化: 層優先バッチの nt = 2..=4 の射影は `gemv_batch` → `gemm_try` →
+    /// [`crate::cuda::CudaCtx::moe_gemm_dev`] に流れるので、
+    /// `DENNO_CUDA_DEC_MT_MCOL=1` のときだけ SSM / HC-mix の Q8_0 射影が
+    /// 重み 1 回読みの多列 GEMV ([`crate::cuda::dec_mt_mcol_pick`]) になる。
+    /// 既定 off では従来の GEMM のまま。
+    pub fn forward_verify_m(&mut self, ctx: &[u32], n_hist: usize, m: usize) -> Result<Vec<Vec<f32>>> {
+        if m == 0 {
+            return Err(one("forward_verify_m: m が 0 (検証するトークンが無い)"));
+        }
+        let nt = ctx.len().saturating_sub(n_hist);
+        if nt != m {
+            return Err(one(format!(
+                "forward_verify_m: 検証列が m 本でない (ctx {} - 履歴 {n_hist} = {nt}, m = {m})",
+                ctx.len()
+            )));
+        }
+        self.forward_verify(ctx, n_hist)
     }
 
 /// task 154: 常駐経路を使う最小トークン数 (これ未満は従来の CPU バッチ)。
