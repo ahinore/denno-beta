@@ -2549,7 +2549,7 @@ impl FullAttn {
             );
         }
         let cache = AttnCache::new(p.n_layer, p.n_head_kv, p.n_embd_head_k, max_ctx)?;
-        let layers_len = layers.len();
+        let _layers_len = layers.len();
         // QSA を切っているときは indexer のテンソルに触らない (dense 経路の前提を変えない)。
         let qsa = if use_qsa {
             Some(QsaState::from_gguf(f, p, max_ctx).context("FullAttn: QSA を組めない")?)

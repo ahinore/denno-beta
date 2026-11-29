@@ -892,6 +892,7 @@ mod tests {
             let name = kind.name(1);
             let src = gguf.tensor_bytes(&name).unwrap();
             let shape = plan.layout.shape(kind);
+            #[allow(unused_variables)]
             for (i, &expert) in plan.expert_ids.iter().enumerate() {
                 let sl = ExpertSlice::new(
                     shape.ty,

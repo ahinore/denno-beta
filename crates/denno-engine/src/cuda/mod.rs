@@ -2463,6 +2463,7 @@ pub struct CudaCtx {
     driver_ver: c_int,
     #[allow(dead_code)]
     ctx: CUcontext,
+    #[allow(dead_code)]
     module: CUmodule,
     f_quant: CUfunction,
     f_mv: CUfunction,
@@ -5330,7 +5331,7 @@ fn arena_state() -> &'static std::sync::Mutex<ArenaState> {
 
 /// arena から `bytes` バイトを切り出し、**非所有ビュー**として返す。
 /// `None` = arena 無効・チャンク確保失敗 (呼び出し側は従来の `DevBuffer::alloc`)。
-pub(crate) fn arena_alloc(key: u32, bytes: usize, tag: &'static str) -> Option<DevBuffer> {
+pub(crate) fn arena_alloc(key: u32, bytes: usize, _tag: &'static str) -> Option<DevBuffer> {
     if !arena_enabled() {
         return None;
     }
@@ -5551,6 +5552,7 @@ pub(crate) struct GpuW {
     /// s74: `w` の行数 (n を GEMM_PAD_N の倍数に切り上げた値)。dno_gemm_i8 は
     /// j 方向を 256 列単位で処理するため、重みは 256 行に 0 パディングして渡す。
     /// カーネル自身は `n` (実列数) で epilogue を打ち切るので `sc` は n 本のまま。
+    #[allow(dead_code)]
     npad: usize,
 }
 
@@ -7168,6 +7170,7 @@ pub(crate) const TC_SN_BM: usize = 128;
 
 pub(crate) const TC_SN_BN: usize = 64;
 
+#[allow(dead_code)]
 pub(crate) const TC_SN_BK: usize = 32;
 
 /// 共有メモリの行ストライド (`TC_SN_LD`。tc2 と同じ 8 要素の詰め物)。
@@ -7256,6 +7259,7 @@ pub(crate) const TC_SN2_BM: usize = 64;
 
 pub(crate) const TC_SN2_BN: usize = 64;
 
+#[allow(dead_code)]
 pub(crate) const TC_SN2_BK: usize = 32;
 
 /// 共有メモリの行ストライド (`TC_SN2_LD`。tc2 / sn と同じ 8 要素の詰め物)。
@@ -7405,6 +7409,7 @@ pub(crate) static SN3_GEMM: OnceLock<Option<Sn3Gemm>> = OnceLock::new();
 /// 表への書き込みなし = 既定経路の挙動不変)。`split_on()` (テレメトリのみ) の
 /// ときは表だけ積み、バケット件数は数えない (バケットは prof 専用のため)。
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn lin_stage<T>(op: usize, f: impl FnOnce() -> T) -> T {
     if !crate::prof::op_on() {
         return f();
@@ -7424,6 +7429,7 @@ pub(crate) fn lin_stage<T>(op: usize, f: impl FnOnce() -> T) -> T {
 /// 返すのと同じ `(値, GPU で走ったか)` を返すので、呼び出し側は
 /// `let (r, _) = lin_stage_ev(op, || ...);` と書ける (戻り値・数値経路は不変)。
 #[inline]
+#[allow(dead_code)]
 fn lin_stage_ev<T>(op: usize, f: impl FnOnce() -> (T, bool)) -> (T, bool) {
     if !crate::prof::op_on() {
         return f();
@@ -8915,6 +8921,7 @@ pub(crate) static PF_KV_DEFER_FORCE: std::sync::atomic::AtomicU8 = std::sync::at
 
 /// テスト用にゲートを固定する (`None` で env に戻す)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_pf_kv_defer_for_test(v: Option<bool>) {
     PF_KV_DEFER_FORCE.store(
         match v {
@@ -8947,6 +8954,7 @@ pub(crate) static PF_KV_PUSH_FORCE: std::sync::atomic::AtomicU8 = std::sync::ato
 
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_pf_kv_push_for_test(v: Option<bool>) {
     PF_KV_PUSH_FORCE.store(
         match v {
@@ -10471,6 +10479,7 @@ pub(crate) fn pf_ba_w_check(
 
 
 /// [`pf_ba_w_check`] の真偽版。
+#[allow(dead_code)]
 pub(crate) fn pf_ba_w_ok(
     ty: crate::kquant::GgmlType,
     k: usize,

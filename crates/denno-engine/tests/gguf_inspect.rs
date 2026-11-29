@@ -70,6 +70,7 @@ fn gguf_parse_and_dequant_real_file() {
     // 構造検証: オフセット差 == nbytes
     let mut sorted: Vec<_> = f.tensors.values().cloned().collect();
     sorted.sort_by_key(|t| t.offset);
+    #[allow(unused_variables)]
     let file_len = std::fs::metadata(&path).unwrap().len();
     for w in sorted.windows(2) {
         assert_eq!(

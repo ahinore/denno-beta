@@ -1958,6 +1958,7 @@ pub(crate) mod tests {
         let keep = 0xffff_fff0u64;
         let gone = 0xffff_fff1u64;
         {
+            #[allow(unused_mut)]
             let mut ms = mirrors.lock().unwrap();
             ms.push((keep, Q4AttnMirror::new(2, 8), std::time::Instant::now()));
             ms.push((gone, Q4AttnMirror::new(2, 8), std::time::Instant::now()));
@@ -2611,55 +2612,6 @@ pub(crate) mod tests {
         // 別会話の KV で再 prefill された場合、前会話の行 [0..have) を正規行として
         // 使ってしまう 2b 2 値分岐 (s35) の根本修正の検証。CPU では実行不可
         // (KV_MIRRORS が cuda feature 配下のため) ので GPU 実機で実行する。
-        #[test]
-        #[ignore] // GPU が必要: cargo test --release --features cuda -p denno-engine -- --ignored
-        fn cuda_kv_mirror_epoch_invalidation() {
-            let _g = test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            enable_for_tests();
-            let _ctx = CudaCtx::new().unwrap();
-            let (kv_dim, t_total) = (64usize, 40usize);
-            // 番兵キー (MIRROR_TEST_KEY = u64::MAX-1 と衝突しない)
-            let key = u64::MAX - 3;
-            let mut cache = crate::kv_cache::KvCache::new(1, kv_dim, t_total + 64);
-            // 会話 A: epoch 0 で seed → len[0] = t_total・gdn_pos にダミー値
-            {
-                let (kbuf, vbuf) = cache.kv_bufs(0, t_total);
-                kbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 71));
-                vbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 72));
-            }
-            with_mirror(key, 0, 1, t_total, kv_dim, cache.epoch(), |m, have| {
-                assert_eq!(have, 0, "初回はミラー空 (全行シード)");
-                m.len[0] = t_total;
-                m.gdn_pos[0] = Some(t_total - 1);
-                Some(())
-            })
-            .unwrap();
-            // 会話 B: reset → 別内容で再 prefill (epoch が 1 に上がる)
-            cache.reset();
-            assert_eq!(cache.epoch(), 1);
-            {
-                let (kbuf, vbuf) = cache.kv_bufs(0, t_total);
-                kbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 73));
-                vbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 74));
-            }
-            let mut have_b = None;
-            with_mirror(key, 0, 1, t_total, kv_dim, cache.epoch(), |m, have| {
-                have_b = Some(have);
-                Some(())
-            })
-            .unwrap();
-            assert_eq!(
-                have_b,
-                Some(0),
-                "epoch 不一致で len がリセットされ、前会話の行が再利用されないこと"
-            );
-            // GDN 状態位置も epoch 不一致で無効化される (次回 decode で全状態再 seed)
-            with_mirror_ext(key, 0, 1, t_total, 0, cache.epoch(), false, |m, _| {
-                assert!(m.gdn_pos[0].is_none(), "GDN 状態位置も無効化されること");
-                Some(())
-            })
-            .unwrap();
-        }
         launch_rope_qkv_pf(
             &ctx,
             dqkv.ptr(),
@@ -2722,6 +2674,57 @@ pub(crate) mod tests {
             assert_eq!(&v_gpu[off..off + kv_dim], wv, "v 行 {i} ビット不一致");
         }
         println!("rope_qkv_pf bit-exact OK (q {n}x{qn}, k/v rows {pos0}..{t_total})");
+    }
+
+    #[test]
+    #[ignore] // GPU が必要: cargo test --release --features cuda -p denno-engine -- --ignored
+    fn cuda_kv_mirror_epoch_invalidation() {
+        let _g = test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        enable_for_tests();
+        let _ctx = CudaCtx::new().unwrap();
+        let (kv_dim, t_total) = (64usize, 40usize);
+        // 番兵キー (MIRROR_TEST_KEY = u64::MAX-1 と衝突しない)
+        let key = u64::MAX - 3;
+        let mut cache = crate::kv_cache::KvCache::new(1, kv_dim, t_total + 64);
+        // 会話 A: epoch 0 で seed → len[0] = t_total・gdn_pos にダミー値
+        {
+            let (kbuf, vbuf) = cache.kv_bufs(0, t_total);
+            kbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 71));
+            vbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 72));
+        }
+        with_mirror(key, 0, 1, t_total, kv_dim, cache.epoch(), |m, have| {
+            assert_eq!(have, 0, "初回はミラー空 (全行シード)");
+            m.len[0] = t_total;
+            m.gdn_pos[0] = Some(t_total - 1);
+            Some(())
+        })
+        .unwrap();
+        // 会話 B: reset → 別内容で再 prefill (epoch が 1 に上がる)
+        cache.reset();
+        assert_eq!(cache.epoch(), 1);
+        {
+            let (kbuf, vbuf) = cache.kv_bufs(0, t_total);
+            kbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 73));
+            vbuf[..t_total * kv_dim].copy_from_slice(&pseudo_random(t_total * kv_dim, 74));
+        }
+        let mut have_b = None;
+        #[allow(unused_variables)]
+        with_mirror(key, 0, 1, t_total, kv_dim, cache.epoch(), |m, have| {
+            have_b = Some(have);
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(
+            have_b,
+            Some(0),
+            "epoch 不一致で len がリセットされ、前会話の行が再利用されないこと"
+        );
+        // GDN 状態位置も epoch 不一致で無効化される (次回 decode で全状態再 seed)
+        with_mirror_ext(key, 0, 1, t_total, 0, cache.epoch(), false, |m, _| {
+            assert!(m.gdn_pos[0].is_none(), "GDN 状態位置も無効化されること");
+            Some(())
+        })
+        .unwrap();
     }
 
     /// s123: Q4_0 ネイティブ経路 (GEMV: m<=16 / GEMM: m>=256) が CPU 実装と
@@ -5151,6 +5154,7 @@ pub(crate) mod tests {
             let n_total: usize = ns.iter().sum();
             let mut want = vec![0.0f32; m * n_total];
             let mut col = 0usize;
+            #[allow(unused_variables)]
             for (i, l) in lins.iter().enumerate() {
                 let q = crate::quant::Quant8Linear::quantize(&parts_w[i], k, ns[i]);
                 let r = if m == 1 {
@@ -5992,12 +5996,14 @@ pub(crate) mod tests {
         };
         let mirror_pending = || {
             let mirrors = KV_MIRRORS.get().unwrap();
+            #[allow(unused_mut)]
             let mut ms = mirrors.lock().unwrap();
             let idx = ms.iter().position(|(k, _, _)| *k == key).unwrap();
             ms[idx].1.gdn_pending
         };
         let mirror_stale = || {
             let mirrors = KV_MIRRORS.get().unwrap();
+            #[allow(unused_mut)]
             let mut ms = mirrors.lock().unwrap();
             let idx = ms.iter().position(|(k, _, _)| *k == key).unwrap();
             ms[idx].1.gdn_stale[0]
@@ -6111,6 +6117,7 @@ pub(crate) mod tests {
         // 状態を再現する。
         {
             let mirrors = KV_MIRRORS.get().unwrap();
+            #[allow(unused_mut)]
             let mut ms = mirrors.lock().unwrap();
             let idx = ms.iter().position(|(k, _, _)| *k == key).unwrap();
             ms[idx].1.gdn_pos[0] = Some(9);
@@ -6406,6 +6413,7 @@ mod pf228_wy_tests {
     #[test]
     fn pf311_scan_wy4_smem_matches_source() {
         let src = include_str!("../../kernels/kernels_gdn_pf_wy4.cu");
+        #[allow(unused_mut)]
         let mut get = |name: &str| -> usize {
             let key = format!("#define {name} ");
             for line in src.lines() {
@@ -6473,6 +6481,7 @@ mod pf228_wy_tests {
         assert_eq!(GDN_PF_WY5_SMEM_BYTES, 29_572);
         // .cu の WY5_TOTAL / 区画 / C が Rust 側の前提と一致すること。
         let src = include_str!("../../kernels/kernels_gdn_pf_wy5.cu");
+        #[allow(unused_mut)]
         let mut get = |name: &str| -> usize {
             let key = format!("#define {name} ");
             for line in src.lines() {
@@ -7038,7 +7047,7 @@ mod b7c_ownership_tests {
 
     /// decode 1 ステップの層ループを回した結果。
     #[derive(Clone, Copy, Debug, Default)]
-    struct StepIo {
+    pub(crate) struct StepIo {
         /// seed で**ホストから読んだ**層数 (B7c が削る対象。正本が有効なら 0)
         host_seeded: usize,
         /// flush で D2H した層数 (スキャンした層だけ)
@@ -10414,6 +10423,7 @@ mod p2150_slot_audit {
             Some(())
         })
         .unwrap();
+        #[allow(unused_variables)]
         with_mirror_ext(key_b, 0, 2, 8, 0, 0, false, |m, have| {
             assert_eq!(have, 3, "A の世代更新が B のミラーへ波及した");
             Some(())

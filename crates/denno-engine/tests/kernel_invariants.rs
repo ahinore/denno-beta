@@ -2166,6 +2166,7 @@ fn is_ident(t: &str) -> bool {
 ///   `const int c = x * 4;`                 -> 右辺の錨 (4)
 ///   `for (int c0 = A; c0 < B; c0 += S)`    -> A と S の錨の最大値 (4)
 ///   `for (int r = 0; r < N; r++)`          -> A と 1 の錨 = 1 (4 の倍数でないので不適)
+#[allow(unused_variables)]
 fn local_anchor(var: &str, d: &HashMap<String, String>, body: &str, depth: u32, stride: i64) -> Option<i64> {
     // ループ宣言を優先 (同じ名前が両方あることは無い)
     let loop_decl = format!("for (int {var} = ");
@@ -2337,6 +2338,7 @@ fn smem_table(
             eval_mod(off_expr, d, 8)
                 .map(|r| (p + r.saturating_mul(base_obj.stride)).rem_euclid(8))
         });
+        #[allow(unused_variables)]
         let cap = match off {
             Some(off) if is_dyn => i64::MAX,
             Some(off) => (base_obj.cap - off).max(0),
@@ -3730,6 +3732,7 @@ fn local_iv(name: &str, env: &RowEnv, depth: u32) -> Option<Iv> {
     // (`for (int v = 0; v < 16; ..)` と `for (int v = 0; v < 8; ..)`) カーネルで、
     // 全部の和を採ると上限が過大になり、内側のループの証明が効かなくなる。
     let mut best: Option<(usize, Iv)> = None;
+    #[allow(unused_mut)]
     let mut keep = |at: usize, iv: Option<Iv>, best: &mut Option<(usize, Iv)>| {
         if at >= env.line_off {
             return; // 使用位置より後ろの宣言は無関係

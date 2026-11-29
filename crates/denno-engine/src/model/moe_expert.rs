@@ -228,8 +228,8 @@ pub(crate) fn set_q4_deterministic_for_test(v: Option<bool>) {
 #[cfg(test)]
 static FUSED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// テスト用: `DENNO_Q4_DETERMINISTIC` が Q4_K / Q5_K をスカラー経路へ落とした回数。
-/// スレッドローカル (テストは 1 本 1 スレッドで、4 行の行列は行並列に入らない)。
+// テスト用: `DENNO_Q4_DETERMINISTIC` が Q4_K / Q5_K をスカラー経路へ落とした回数。
+// スレッドローカル (テストは 1 本 1 スレッドで、4 行の行列は行並列に入らない)。
 #[cfg(test)]
 thread_local! {
     static Q4_DET_SCALAR_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
@@ -883,6 +883,7 @@ pub(crate) const PAR_MIN_CHUNK_ROWS_TIGHT: usize = 16;
 /// 値の計算には使わない (粒度の監査だけ)。
 /// `par` feature 無しのビルドでは行分割そのものが無いので未使用になる。
 #[cfg_attr(not(feature = "par"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) const CACHE_LINE_BYTES: usize = 64;
 
 /// 1 チャンク (1 スレッド) が担当する行数を決める純粋関数。
@@ -4746,11 +4747,11 @@ pub fn expert_gemv_any(
     expert_gemv_any_inner(ty, blocks, n_in, n_out, x, out, true)
 }
 
-/// テスト用: [`expert_gemv_any`] を通った回数 (スレッドごと)。
-///
-/// 「GPU 経路を切ったときに CPU の入口が実際に使われた」ことを数えるためのもの。
-/// スレッドローカルにしてあるので、並列に走る他のテストの呼び出しと混ざらない
-/// (行並列の内側は別スレッドだが、数えるのは top-level の呼び出しだけ)。
+// テスト用: [`expert_gemv_any`] を通った回数 (スレッドごと)。
+//
+// 「GPU 経路を切ったときに CPU の入口が実際に使われた」ことを数えるためのもの。
+// スレッドローカルにしてあるので、並列に走る他のテストの呼び出しと混ざらない
+// (行並列の内側は別スレッドだが、数えるのは top-level の呼び出しだけ)。
 #[cfg(test)]
 thread_local! {
     pub(crate) static ANY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -5168,10 +5169,10 @@ pub(crate) fn check_gemm_matrix_shape(
     Ok(rb)
 }
 
-/// テスト用: バッチ融合カーネルが実際に発火した回数 (スレッドローカル)。
-/// 「テストが緑」= 「融合経路が通った」ではないので、ゲートの通過を数える。
-/// テストは 1 本 1 スレッドで走るので、スレッドローカルなら他のテストと混ざらない
-/// (行数が少ない行列は rayon を使わないので、数えるのは常に呼び出しスレッド)。
+// テスト用: バッチ融合カーネルが実際に発火した回数 (スレッドローカル)。
+// 「テストが緑」= 「融合経路が通った」ではないので、ゲートの通過を数える。
+// テストは 1 本 1 スレッドで走るので、スレッドローカルなら他のテストと混ざらない
+// (行数が少ない行列は rayon を使わないので、数えるのは常に呼び出しスレッド)。
 #[cfg(test)]
 thread_local! {
     static GEMM_FUSED_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
@@ -14392,6 +14393,7 @@ mod exp_kprof_tests {
         let gb = blocks.len() as f64 / 1e9;
         let mut out = vec![0f32; n_out];
         let mut best = [f64::INFINITY; 2];
+        #[allow(unused_variables)]
         for rep in 0..12 {
             for vi in 0..2usize {
                 set_q2_0_fast_for_test(Some(vi == 0));
@@ -14665,6 +14667,7 @@ mod exp_kprof_tests {
                     .build()
                     .unwrap();
                 let mut best = [f64::INFINITY; 2];
+                #[allow(unused_variables)]
                 for rep in 0..12 {
                     for vi in 0..2usize {
                         set_iq4nl_m1_for_test(Some(vi == 0));

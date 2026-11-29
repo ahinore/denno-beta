@@ -1274,6 +1274,7 @@ pub(crate) fn d2h_src_calls_for_test(phase: Phase, src: usize) -> u64 {
 /// - CH_LOGITS … 最終 logits (decode chain のステップ末尾・prefill の lm_head 入力)
 /// - それ以外 … `chain_download_at` (活性化の一部行を戻す) を含め `D2H_SRC_LINEAR`
 ///   — 線形層の結果、または線形層に渡す活性化の部分コピー
+#[allow(unused_variables)]
 pub fn chain_download_site(slot: usize) -> usize {
     // CH_LOGITS は cuda モジュール (feature = "cuda") の定数。非 cuda ビルドでも
     // この純関数だけをテストできるよう、分岐の相手を `cfg` で分ける。
@@ -1955,8 +1956,10 @@ pub const SL_SO_MEASURED: [usize; 4] = [
 /// なし・アロケータを踏まない (1 step 1 回)。
 #[derive(Clone, Copy)]
 pub struct SoCarry {
+    #[allow(dead_code)]
     p: usize,
     ns: [u64; SPLIT_SERVE_N],
+    #[allow(dead_code)]
     calls: [u64; SPLIT_SERVE_N],
 }
 
@@ -1985,6 +1988,7 @@ impl SoCarry {
     /// この行の入口号数 (ns の会計には足さない)。
     #[cfg(test)]
     #[inline]
+    #[allow(dead_code)]
     fn ticks(&self, op: usize) -> u64 {
         match split_slot(op) {
             Some((SPLIT_SERVE_TABLE, r)) => self.calls[r],
@@ -1994,6 +1998,7 @@ impl SoCarry {
 
     #[cfg(test)]
     #[inline]
+    #[allow(dead_code)]
     fn phase_idx(&self) -> usize {
         self.p
     }
@@ -4154,6 +4159,7 @@ mod tests {
     }
 
     /// 計測の強制フラグを Drop で戻すガード (panic 時も解除される)。
+    #[allow(dead_code)]
     struct ForceEnabled(bool);
     impl Drop for ForceEnabled {
         fn drop(&mut self) {

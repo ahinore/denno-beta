@@ -166,9 +166,13 @@ pub(crate) struct MtScratch {
     pub(crate) rows_g: Option<DevBuffer>,
     pub(crate) rows_d: Option<DevBuffer>,
     /// shared FFN の多列化で使う `[m][e]` の入力と `[m][sff]` の作業域。
+    #[allow(dead_code)]
     pub(crate) sx: Option<DevBuffer>,
+    #[allow(dead_code)]
     pub(crate) sga: Option<DevBuffer>,
+    #[allow(dead_code)]
     pub(crate) sgu: Option<DevBuffer>,
+    #[allow(dead_code)]
     pub(crate) sh: Option<DevBuffer>,
 }
 
@@ -313,8 +317,7 @@ pub fn exp_mt_layer(
     let bytes_rg = rows.len() * 4;
     let bytes_rd = rows_d.len() * 4;
     let total_bytes = bytes_x + bytes_p + bytes_sg + bytes_sd + bytes_rg + bytes_rd;
-    let mut staged: Option<u64> = None;
-    {
+    let staged: Option<u64> = {
         let ok = (|| -> Result<u64> {
             let (dev, slot) = crate::cuda::dec_stage_slot(total_bytes)?;
             unsafe {
@@ -366,8 +369,8 @@ pub fn exp_mt_layer(
             crate::cuda::dec_stage_issue(total_bytes)?;
             Ok(dev)
         })();
-        staged = ok.ok();
-    }
+        ok.ok()
+    };
 
     MT_SCRATCH.with(|cell| -> Result<()> {
         let mut sc = cell.borrow_mut();
@@ -495,6 +498,7 @@ pub fn exp_mt_layer(
 /// を通ること。`out` は `m * e` 要素 (トークン順)。`None` = 従来経路へ。
 ///
 /// 値: 1 列ぶんは `dno_mix_gemv_q8_0_mcol` の契約 (dn8 とビット一致) のまま。
+#[allow(dead_code)]
 pub fn shared_ffn_mt(
     xs: &[&[f32]],
     e: usize,

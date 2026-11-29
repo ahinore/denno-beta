@@ -194,6 +194,7 @@ mod tests {
     use super::*;
 
     /// 実モデルの形に近い値で被覆を検査する (GPU 不要)。
+    #[allow(unused_variables)]
     fn check_coverage(n: usize, nv: usize, dk: usize, dv: usize) -> (usize, usize) {
         let (n_chunks, chunk_len) = plan(n);
         assert!(n_chunks >= 1 && chunk_len >= 1);

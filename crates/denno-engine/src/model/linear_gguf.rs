@@ -2702,6 +2702,7 @@ mod tests {
                 .build()
                 .expect("thread pool");
             let mut best = [f64::INFINITY; 2];
+            #[allow(unused_variables)]
             for rep in 0..reps {
                 for vi in 0..2usize {
                     set_f32_exact_for_test(Some(vi == 0));

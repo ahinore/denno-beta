@@ -2049,7 +2049,7 @@ fn f32_tensor(f: &GgufFile, name: &str) -> Result<Vec<f32>> {
 ///
 /// 1 トークンで使うのは top-k 個だけなので、行列全体を f32 に展開しない
 /// (512 expert × 640 × 2560 を f32 にすると 3.3 GB/本になる)。
-struct ExpertW {
+pub(crate) struct ExpertW {
     name: String,
     blocks: WeightBlocks,
     ty: GgmlType,
@@ -2290,7 +2290,7 @@ impl ExpertW {
 }
 
 /// PLE 層 1 つぶんの重み。
-struct PleW {
+pub(crate) struct PleW {
     /// `ple_key` — in `n_embd` → out `hc_dim`
     key: GgufLinear,
     /// `ple_value` — in `n_embd` → out `n_embd`
@@ -2344,7 +2344,7 @@ impl PleW {
 }
 
 /// 層 1 つぶんの重みハンドル。
-struct LayerW {
+pub(crate) struct LayerW {
     il: usize,
     /// `hc_attn_norm` — `[hc_dim]` (変換器が `1 + w` に畳んだ gamma)
     hc_attn_norm: Vec<f32>,
@@ -3403,6 +3403,7 @@ fn set_dec_shared_dev_for_test(v: Option<bool>) {
 /// `out[j] = sum_{t<nseg} w[t] * h[t*e+j]` を t 昇順の 1 アキュムレータで積み、
 /// 最後に `out[j] += sgw * sh[j]` を足す。カーネルは `-fmad=false` なので積と和は
 /// 別の丸め (ホストの `pe * hh[j]` + `+=` と同じ 2 演算)。
+#[allow(dead_code)]
 fn dec_exp_sum_mirror(
     h: &[f32],
     w: &[f32],
@@ -4347,6 +4348,7 @@ impl SharedDownOverlap {
     }
 
     /// `act` は down の入力 (`silu(gate) * up`)、`n` は down の出力長。
+    #[allow(unused_variables)]
     fn begin(lw: &LayerW, act: &[f32], n: usize) -> Self {
         #[cfg(feature = "cuda")]
         {

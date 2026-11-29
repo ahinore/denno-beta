@@ -388,6 +388,7 @@ pub(crate) fn pf_copy_into_pin(pin_base: usize, parts: &[(usize, PfHostRange)], 
 ///
 /// 分割しても**デバイスへ渡るバイト列は 1 分割と同一** (区間の切り方が違うだけ)。
 /// `parts` の各区間と交わる部分だけを切り出して、既存の並列写しへ渡す。
+#[allow(dead_code)]
 pub(crate) fn pf_copy_into_pin_range(
     pin_base: usize,
     parts: &[(usize, PfHostRange)],
@@ -732,20 +733,17 @@ pub fn pf_dma_probe(host: &[u8]) -> bool {
     // `blk` バイトを 8 スレッドで wc へ写してから DMA するのを `reps` 回。
     let pipeline = |blk: usize, reps: usize, chunk: usize| -> (f64, u64) {
         let mut enq_max = 0u64;
-        let mut wait_ns = 0u64;
         let t_all = std::time::Instant::now();
         for _ in 0..reps {
             if chunk == 0 {
-                let (_, e1, w1) = copy_then_dma(blk);
+                let (_, e1, _) = copy_then_dma(blk);
                 enq_max = enq_max.max(e1);
-                wait_ns += w1;
             } else {
                 let mut at = 0usize;
                 while at < blk {
                     let b = chunk.min(blk - at);
-                    let (_, e1, w1) = copy_then_dma_at(at, b);
+                    let (_, e1, _) = copy_then_dma_at(at, b);
                     enq_max = enq_max.max(e1);
-                    wait_ns += w1;
                     at += b;
                 }
             }
@@ -3624,7 +3622,7 @@ pub fn pf_ple_dev_run(a: PfPleDevArgs<'_>) -> Result<Option<PfPleDevOut>, String
     let mut parts = vec![0.0f32; hc * ntiles];
     let r = PLE_DEV.with(|cell| -> Result<Option<PfPleDevOut>, String> {
         let mut d = cell.borrow_mut();
-        let mut ensure = |cap: &mut Option<DevBuffer>, bytes: usize| -> Result<(), String> {
+        let ensure = |cap: &mut Option<DevBuffer>, bytes: usize| -> Result<(), String> {
             Scratch::ensure(cap, bytes).map_err(|e| format!("PLE 作業域の確保: {e:#}"))
         };
         ensure(&mut d.flat, nt * e * 4)?;
@@ -4101,7 +4099,7 @@ impl Pf2Dev {
 pub(crate) fn pf2_forget_pool_views() {
     PF2_DEV.with(|cell| {
         let mut d = cell.borrow_mut();
-        let mut drop_if_view = |s: &mut Option<DevBuffer>| {
+        let drop_if_view = |s: &mut Option<DevBuffer>| {
             if s.as_ref().map(|b| b.is_view()).unwrap_or(false) {
                 *s = None;
             }

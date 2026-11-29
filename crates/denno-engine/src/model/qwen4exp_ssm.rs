@@ -47,11 +47,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 構築時 (`from_gguf_with` とテストの構造体リテラル) に 1 回発号する。
 static DEVICE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// task 167: 連鎖の出力を受ける作業域 (thread_local, grow-only)。
-///
-/// `vec![0f32; nt * e]` を層チャンクごとに作ると、10.5 MB のゼロ埋め
-/// (初回タッチのページフォルト) を 504 回払う。D2H が全要素を上書きするので
-/// 中身は要らない = 容量だけ持ち回る。
+// task 167: 連鎖の出力を受ける作業域 (thread_local, grow-only)。
+//
+// `vec![0f32; nt * e]` を層チャンクごとに作ると、10.5 MB のゼロ埋め
+// (初回タッチのページフォルト) を 504 回払う。D2H が全要素を上書きするので
+// 中身は要らない = 容量だけ持ち回る。
 thread_local! {
     static PF_CHAIN_OUT: std::cell::RefCell<Vec<f32>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -1741,7 +1741,9 @@ impl LayerAttn for SsmAttn {
         let mut dev: Vec<Option<(Vec<f32>, Vec<f32>)>> = (0..n).map(|_| None).collect();
         #[allow(unused_mut)]
         let mut lost = false;
+        #[allow(unused_variables)]
         for (i, l) in self.layers.iter().enumerate() {
+            #[allow(unused_variables)]
             let Some(s) = l.as_ref() else { continue };
             #[cfg(feature = "cuda")]
             if crate::cuda::gdn_gpu_scan_on() {

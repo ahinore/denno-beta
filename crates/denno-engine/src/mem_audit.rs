@@ -131,7 +131,7 @@ pub fn invariant_on() -> bool {
 /// 極端な値でも表が小さい数に化けないよう現在値を見てから足す。
 /// 戻り値は加算後の値 (ピークの判定に使う)。
 fn add_saturating(a: &AtomicUsize, bytes: usize) -> usize {
-    a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+    a.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_add(bytes))
     })
     .map(|prev| prev.saturating_add(bytes))
@@ -144,7 +144,7 @@ fn add_saturating(a: &AtomicUsize, bytes: usize) -> usize {
 /// 同時に引きすぎると 0 を通り越して `usize::MAX` 付近へ回り込んだ
 /// (task 2502: 8 スレッドで再現)。CAS で現在値を読み直してから引く。
 fn sub_saturating(a: &AtomicUsize, bytes: usize) {
-    let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+    let _ = a.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_sub(bytes))
     });
 }

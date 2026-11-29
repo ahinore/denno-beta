@@ -623,7 +623,7 @@ unsafe fn pair_group_avx2(
     }
 }
 
-/// [`matvec_rows_bt_pair_into`] の転置タイル (スレッドごと・grow-only)。
+// [`matvec_rows_bt_pair_into`] の転置タイル (スレッドごと・grow-only)。
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 thread_local! {
     static PAIR_TILE: std::cell::RefCell<Vec<f32>> = std::cell::RefCell::new(Vec::new());

@@ -1154,7 +1154,7 @@ static RESERVED: AtomicUsize = AtomicUsize::new(0);
 /// (mem_audit の `LIVE_BYTES` と同じ class。task 2502 でそちらは CAS にした)。
 /// ここも CAS で現在値を読み直してから引く。
 fn release_reserved(need: usize) {
-    let _ = RESERVED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+    let _ = RESERVED.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_sub(need))
     });
 }
