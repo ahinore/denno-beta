@@ -106,6 +106,27 @@ impl LlamaQwen2 {
         let g = |name: &str| ws.get_f32(name);
         let go = |name: &str| ws.get_f32_opt(name);
 
+        // 語彙表の要素数 = vocab_size * hidden_size。config の vocab_size が
+        // 重みの行数と食い違うと、forward の logits 確保 (vec![0; vocab]) が
+        // 過大になり、embedding lookup / lm_head の matvec が範囲外参照になる。
+        // 巨大 vocab_size は checked_mul で先に落とす。
+        let embed_elems = vocab.checked_mul(e).ok_or_else(|| {
+            anyhow::anyhow!(
+                "config.json の形状が不正: vocab_size({vocab}) * hidden_size({e}) が usize を超える"
+            )
+        })?;
+        let expect_vocab_rows = |name: &str, w: &[f32]| -> Result<()> {
+            if w.len() != embed_elems {
+                bail!(
+                    "config.json と重みの不一致: {name} の要素数 {} が vocab_size({vocab}) * hidden_size({e}) = {embed_elems} と違う",
+                    w.len()
+                );
+            }
+            Ok(())
+        };
+        let embed = g("model.embed_tokens.weight")?;
+        expect_vocab_rows("model.embed_tokens.weight", &embed)?;
+
         let mut layers = Vec::with_capacity(n_layer);
         let mut quant_bytes = 0usize;
         let mut lin = |w: Vec<f32>, k: usize, n: usize| -> Linear {
@@ -142,13 +163,15 @@ impl LlamaQwen2 {
             match quant {
                 QuantMode::Fp32 => None,
                 QuantMode::Int8 | QuantMode::Q4_0 => {
-                    let l = Linear::new(g("model.embed_tokens.weight")?, e, vocab, quant);
+                    let l = Linear::new(embed.clone(), e, vocab, quant);
                     quant_bytes += l.weight_bytes();
                     Some(l)
                 }
             }
         } else {
-            Some(lin(g("lm_head.weight")?, e, vocab))
+            let w = g("lm_head.weight")?;
+            expect_vocab_rows("lm_head.weight", &w)?;
+            Some(lin(w, e, vocab))
         };
 
         if quant == QuantMode::Int8 {
@@ -171,7 +194,7 @@ impl LlamaQwen2 {
             eps,
             theta,
             eos_ids,
-            embed: g("model.embed_tokens.weight")?,
+            embed,
             norm_w: g("model.norm.weight")?,
             lm_head,
             layers,
