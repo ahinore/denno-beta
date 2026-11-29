@@ -414,6 +414,13 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
+    // task 3040: ba (beta/alpha の F32 matvec) を qkv GEMV (dn8) の起動に融合した
+    // 版。PTX が無い / 引数が 11 本でないと静かに従来の 2 起動へ落ちる (値は
+    // ビット一致なので気づけない) ので、既定 off の台帳に載せて監査対象にする。
+    OffGate {
+        env: "DENNO_CUDA_GDN_DEC_V2",
+        parse: crate::cuda::gdn_dec_v2_from_value,
+    },
     OffGate {
         env: "DENNO_CUDA_KV_BF16",
         parse: crate::cuda::parse_kv_bf16,
