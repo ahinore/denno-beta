@@ -2153,7 +2153,7 @@ pub fn moe_experts_iq_pf_layer(
                 return Err(e);
             }
             let t_sync = std::time::Instant::now();
-            unsafe { ctx.sync()?; }
+            ctx.sync()?;
             exp_pf::note_kernel_ns(t_sync.elapsed().as_nanos() as u64);
             let t_d2h = std::time::Instant::now();
             h.to_slice(&mut out_h[..nh])?;

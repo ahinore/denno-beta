@@ -2127,6 +2127,7 @@ mod tests {
     ///   DENNO_P38_SWEEP=0 で全行スイープ (248,320 行) を省略する (既定は実行)。
     #[test]
     #[ignore]
+    #[allow(unused_assignments)]
     fn q4_row_dequant_matches_embed_table_real_gguf() {
         let path = match std::env::var("GGUF_PATH") {
             Ok(p) => std::path::PathBuf::from(p),
@@ -2551,6 +2552,7 @@ mod tests {
         let mut blocks = vec![0u8; n * row_bytes];
         const SCALES: [u16; 6] = [0x9c00, 0xa400, 0x8e66, 0xb1c3, 0x9400, 0x9d55];
         let mut s = 0x1234_5678u32;
+        #[allow(unused_mut)]
         let mut next = |s: &mut u32| -> u32 {
             *s ^= *s << 13;
             *s ^= *s >> 17;

@@ -3,6 +3,12 @@
 //! TensorFold構成の engine 相当。checkpoint(safetensors)読込、トークナイザ、
 //! KVキャッシュ、サンプリング、デコードループを持つ。CPUのみ・自前カーネル。
 
+// `cuda` feature 無しのビルドでは、GPU 専用の補助 (カーネル引数の組み立て・
+// デバイス常駐の分岐・PTX 名の表など) が丸ごと未使用になる。呼び出し側が
+// `cfg(feature = "cuda")` で消えるためで、設計どおりの未使用。cuda ビルドでは
+// 通常どおり dead_code を検査する (個別の例外は各項目の `allow` で明示)。
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
+
 pub mod auto_config;
 pub mod engine;
 pub mod gate_audit;

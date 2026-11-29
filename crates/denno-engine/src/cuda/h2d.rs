@@ -80,6 +80,7 @@ static LOGGED: std::sync::Once = std::sync::Once::new();
 
 /// 診断用のカウンタ `(積んだ回数, 枠の再利用待ち, 同期経路へ落ちた回数,
 /// 計算ストリームへ並べた待ち, ホストで待った回数)`。
+#[allow(dead_code)]
 pub fn stats() -> (u64, u64, u64, u64, u64) {
     (
         UPLOADS.load(Ordering::Relaxed),
@@ -301,6 +302,7 @@ impl H2dPending {
         }
     }
 
+    #[allow(dead_code)]
     pub fn event(&self) -> u64 {
         self.ev
     }
@@ -369,13 +371,16 @@ mod tests {
             }
         }
         struct Fake {
+            #[allow(dead_code)]
             pending: Option<H2dPending>,
+            #[allow(dead_code)]
             bufs: Bufs,
         }
         log_take();
         {
             let _f = Fake {
                 pending: Some(H2dPending::new_fake(7)),
+                #[allow(dead_code)]
                 bufs: Bufs,
             };
         }

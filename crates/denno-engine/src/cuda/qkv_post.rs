@@ -105,6 +105,7 @@ pub(crate) fn qkv_post_shape_ok(
 /// q は `q_out`、gate は `gate_out`、k は `k_out`、そして KV 行 (k の後ろに v)
 /// は `kv_out` へ書く (カーネルがミラーへ書く内容と同じ並び)。
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn cpu_qknorm_rope_kv_mirror(
     qkv: &[f32],
     wq: &[f32],

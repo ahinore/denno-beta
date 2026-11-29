@@ -254,6 +254,7 @@ mod tests {
     use super::*;
 
     /// テスト用の最小トークナイザ (byte-level decoder + testutil 共有語彙)。
+    #[allow(dead_code)]
     fn tok_with_voc() -> DennoTokenizer {
         crate::testutil::tool_tokenizer().unwrap()
     }

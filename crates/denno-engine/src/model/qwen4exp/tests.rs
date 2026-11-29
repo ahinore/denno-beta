@@ -185,6 +185,7 @@
     /// `moe_ffn_quant` (mmap 経路 = 並列分岐に入りうる) を回すテストを直列化する。
     /// P-MOE-G5 のカウンタ (PAR_CONTRIB_CALLS / SEQ_CALLS) はプロセス全体の
     /// 静的値なので、並行に走る別テストの寄与を混ぜないため。
+    #[allow(dead_code)]
     static MOE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn moe_test_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -4679,6 +4680,7 @@
         let x = cache_test_x(p.n_embd);
         let lens = expert_lens(&lw);
 
+        #[allow(unused_mut)]
         let mut set =
             ExpertCacheSet::new_with_slots([1, 1, 1], lens, &[path.clone()], 1).expect("cache set");
         for m in ExpertMatrix::ALL {
@@ -4719,6 +4721,7 @@
         let lens = expert_lens(&lw);
 
         let want = moe_ffn_quant(&p, &lw, &x, None).expect("mmap 経路");
+        #[allow(unused_mut)]
         let mut set =
             ExpertCacheSet::new_with_slots([0, 0, 0], lens, &[path.clone()], 0).expect("cache set");
         for m in ExpertMatrix::ALL {
@@ -4780,6 +4783,7 @@
         let mut lens = expert_lens(&lw);
         lens[2] -= 1; // down だけ 1 バイト足りない
 
+        #[allow(unused_mut)]
         let mut set =
             ExpertCacheSet::new_with_slots([2, 2, 2], lens, &[path.clone()], 2).expect("cache set");
         let err = moe_ffn_quant(&p, &lw, &x, Some(&set)).expect_err("切り詰めて通った");

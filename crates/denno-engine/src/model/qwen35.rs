@@ -251,6 +251,7 @@ pub struct Qwen35 {
     lm_head: Option<Linear>, // tied: Int8 モードのみ量子化コピー / Fp32 は None
     gdn_p: GdnParams,
     layers: Vec<Layer>,
+    #[allow(dead_code)]
     quant_bytes: usize,
     /// C4: プロセス内で一意なモデル ID (ロード毎に採番)。cuda chain が fp32 重み
     /// (beta/alpha/QK-Norm/conv/ssm 系) を (model_id, layer, tag) でデバイス
@@ -760,7 +761,7 @@ impl Qwen35 {
         }
 
         let mut layers: Vec<Layer> = Vec::with_capacity(n_layer);
-        let mut quant_bytes = std::cell::Cell::new(0usize);
+        let quant_bytes = std::cell::Cell::new(0usize);
         let lin = |w: Vec<f32>, k: usize, n: usize| -> Linear {
             let l = Linear::new(w, k, n, quant);
             quant_bytes.set(quant_bytes.get() + l.weight_bytes());
@@ -1164,6 +1165,7 @@ impl Qwen35 {
 
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables, dead_code))]
     /// 直前の段 (`op`) を締めて、同じ段の tick を打ち直す (区間の区切りだけ入れる)。
+    #[allow(dead_code)]
     fn chain_seg_mark(&self, op: usize) {
         #[cfg(feature = "cuda")]
         crate::cuda::chain_seg_mark(op);
@@ -1171,6 +1173,7 @@ impl Qwen35 {
 
     /// chain 本体に入った = このステップの表 A は「分割できた」サンプル。
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[allow(dead_code)]
     fn chain_step_entered(&self) {
         #[cfg(feature = "cuda")]
         crate::cuda::chain_step_entered();
@@ -1468,6 +1471,7 @@ impl Qwen35 {
     /// ときだけデバイスの `CH_ATT` に確定しており、呼び出し側はアップロードを
     /// 省く (s172/P12)。
     #[allow(clippy::too_many_arguments)]
+    #[allow(unused_variables)]
     fn full_attn_host_side(
         &self,
         fl: &FullLayer,
@@ -4565,6 +4569,7 @@ mod tests {
         let sentinel = 7.25f32;
         let mut q2 = vec![0.0f32; n * heads * dh];
         let mut k2 = vec![0.0f32; n * kv_dim];
+        #[allow(unused_mut)]
         let mut v2 = vec![sentinel; n * kv_dim];
         m.pf_prepare_into(
             fl,
@@ -4716,8 +4721,11 @@ mod tests {
     const DV: usize = 8; // linear_value_head_dim (実 128)
     const DCONV: usize = 4; // linear_conv_kernel_dim
 
+    #[allow(dead_code)]
     const KD: usize = NK * DK; // 16
+    #[allow(dead_code)]
     const VD: usize = NV * DV; // 48
+    #[allow(dead_code)]
     const QKVD: usize = 2 * KD + VD; // 80
     const KVDIM: usize = KVH * DH; // 32
     const QTOT: usize = HEADS * DH * 2; // 192 (q|gate 融合)
@@ -5534,6 +5542,7 @@ mod tests {
     #[test]
     fn q35_rope_pi_table_bit_matches_rope_partial_interleaved() {
         let mut st = 0xC4_00_01u32;
+        #[allow(unused_mut)]
         let mut next = |s: &mut u32| -> f32 {
             *s = s.wrapping_mul(1103515245).wrapping_add(12345);
             (((*s >> 16) & 0xff) as f32 / 255.0 - 0.5) * 2.0
@@ -6047,6 +6056,7 @@ mod tests {
         let mut blocks = vec![0u8; n * row_bytes];
         const SCALES: [u16; 6] = [0x9c00, 0xa400, 0x8e66, 0xb1c3, 0x9400, 0x9d55];
         let mut s = 0x1234_5678u32;
+        #[allow(unused_mut)]
         let mut next = |s: &mut u32| -> u32 {
             *s ^= *s << 13;
             *s ^= *s >> 17;

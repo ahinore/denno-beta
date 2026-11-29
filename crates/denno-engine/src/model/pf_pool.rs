@@ -1440,6 +1440,7 @@ mod tests {
     /// 見落としていた (本番形状 hc=4 / e=2560)。
     #[test]
     fn lm_work_need_counts_the_park_with_hc_times_e() {
+        #[allow(dead_code)]
         const MIB: usize = 1 << 20;
         let park = |nt: usize| {
             let n = Need { nt_all: nt, tile: 5_120, ..need_nt(nt) };

@@ -71,6 +71,7 @@ pub(crate) mod dec_full_dev {
 
     /// テストが env を立てずに on/off を強制する。
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_force_for_test(v: Option<bool>) {
         FORCE.with(|c| c.set(v));
     }
@@ -570,6 +571,7 @@ pub(crate) mod dec_full_dev {
         }
     }
 
+    #[allow(unused_assignments)]
     fn forward_inner(ctx: &CudaCtx, a: &Call<'_>, st: &mut St) -> Result<Out> {
         let qd = a.heads * a.dh;
         let kv_dim = a.kv_dim;
@@ -1676,7 +1678,7 @@ pub(crate) mod dec_full_dev {
         let mut group_c = group as c_int;
         let mut dh_c = dh as c_int;
         let mut scale_c = scale;
-        let mut heads_c = heads as c_int;
+        let heads_c = heads as c_int;
         let mut nsplit_c;
         // 既定 (t179a の log と同じ) は「1024 未満は split・以上は flashdec」。
         if attn_flashdec_enabled() && len >= attn_flashdec_min_ctx() {
@@ -2333,6 +2335,7 @@ pub fn chain_step_entered() {
 /// 発行直後と sync 直後に同じ tick を読み、その差を `kernel_wait` として
 /// 待ち行から分離する (待ちの合計は動かない)。計測 OFF はクロック読みゼロ。
 #[inline]
+#[allow(dead_code)]
 fn chain_mark_span(op: usize, t0: Instant) {
     if !crate::prof::split_on() {
         return;
@@ -2476,6 +2479,7 @@ fn chain_step_flush() {
 /// `kernel` は直前に発行した 1 本のカーネルの実行時間 (発行直後と sync 直後の
 /// tick の差)。計測 OFF なら `secs` / `kernel` は読まれない (呼び出し側が None)。
 #[inline]
+#[allow(dead_code)]
 fn chain_observe_sync(secs: f64, kernel: Option<f64>) {
     if !crate::prof::split_on() {
         return;
@@ -2974,6 +2978,7 @@ static PF_ATTN_V3_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_pf_attn_v3_for_test(v: Option<bool>) {
     PF_ATTN_V3_FORCE.store(
         match v {
@@ -3071,6 +3076,7 @@ pub(crate) fn pf_attn_kvbf16_on() -> bool {
 
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_pf_attn_kvbf16_for_test(v: Option<bool>) {
     PF_ATTN_KVBF16_FORCE.store(
         match v {
@@ -3420,6 +3426,7 @@ pub(crate) fn attn_pf_sh_f(dh: usize) -> usize {
 pub(crate) struct ChainScratch {
     pub(crate) bufs: Vec<Option<DevBuffer>>,
     pub(crate) pin_x: Option<PinMem>,  // x / att アップロード用 (使用間に必ず sync が挟まる)
+    #[allow(dead_code)]
     pub(crate) pin_dn: Option<PinMem>, // ダウンロード用
     pub(crate) aq: Option<DevBuffer>,  // int8 カーネル用スクラッチ (chain 専用)
     pub(crate) attn_q: Option<DevBuffer>,  // P17g: attention q アップロード用
@@ -4919,7 +4926,7 @@ pub(crate) fn attn_fdec_cbg_on() -> bool {
 /// テスト用: decode のカーネル選択を差し替える (`None` で env の解釈に戻す)。
 #[cfg(test)]
 #[doc(hidden)]
-pub fn set_q4_gpu_attn_kernel_for_test(k: Option<Q4AttnKernel>) {
+pub(crate) fn set_q4_gpu_attn_kernel_for_test(k: Option<Q4AttnKernel>) {
     Q4_ATTN_KERNEL_FORCE.store(
         match k {
             Some(Q4AttnKernel::Decode) => 0,
@@ -8070,7 +8077,7 @@ pub fn chain_attention_prefill_dev(
         ))
     })?;
     CHAIN.with(|cell| -> Option<()> {
-        let mut s = cell.borrow_mut();
+        let s = cell.borrow_mut();
         let mut qptr = s.qkv_q.as_ref()?.ptr();
         let mut aptr = s.bufs[CH_ATT].as_ref().unwrap().ptr();
         let (mut heads_c, mut n_c, mut pos0_c) =

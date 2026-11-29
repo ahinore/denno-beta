@@ -163,6 +163,7 @@ pub(crate) fn moe_gemv_v4_loaded() -> bool {
 
 /// v5 が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn moe_gemv_v5_loaded() -> bool {
     gemv_v5_kernels().is_some()
 }
@@ -180,6 +181,7 @@ pub(crate) fn v5_q5k_ptx_path() -> std::path::PathBuf {
 
 /// Q5_K v5 が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn moe_gemv_v5_q5k_loaded() -> bool {
     gemv_v5_q5k_kernels().is_some()
 }

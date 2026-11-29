@@ -2813,6 +2813,7 @@ mod tests {
         }
         assert!(done.iter().all(|&d| d), "全セッションが完了していない");
 
+        #[allow(unused_variables)]
         for (i, s) in sessions.iter_mut().enumerate() {
             e.release_session(s);
         }
@@ -3038,6 +3039,8 @@ mod tests {
         // s163 (K4): prof のカウンタ窓と排他 (同じグローバルカウンタを汚し得る)。
         let _g = crate::prof::counters_guard();
         use crate::testutil::dummy_engine;
+        #[allow(unused_variables)]
+        #[allow(unused_mut)]
         let mut e = dummy_engine("m", None).unwrap();
         let p = GenParams {
             max_tokens: 4,

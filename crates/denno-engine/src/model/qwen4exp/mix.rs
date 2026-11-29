@@ -1061,6 +1061,7 @@ pub(crate) fn hc_mix_quant_fast(
         // sigmoid 4 本 x e の加算を回していた (実測 34 us/回 x 97 回/token)。
         // ここでは dno_hc_mixed_f32 が同じ丸め順で mixed[e] を作るので、D2H は
         // 1/hc になり、ホストの計算は無くなる (値はビット一致)。
+        #[allow(unused_mut)]
         let mut chain2_mixed: Option<Vec<f32>> = None;
         #[cfg(feature = "cuda")]
         if mix_gpu_enabled()
@@ -1239,7 +1240,7 @@ pub(crate) fn hc_mix_quant_fast(
         // 値はビット一致)。`mixed` scratch は batch 経路 (`hc_mix_quant_batch`) 専用。
         // task 150: chain2 が通ったときは GPU が mixed まで作っている (ホストの
         // hc_mixed は回さない)。
-        let mut out = match chain2_mixed {
+        let out = match chain2_mixed {
             Some(m) => m,
             None => {
                 let mut out = vec![0.0f32; e];

@@ -2402,6 +2402,7 @@ mod tests {
         dot / (na * nb)
     }
 
+    #[allow(unused_variables)]
     fn core<'a>(p: &GdnParams, w: &'a GdnWeights) -> GdnCore<'a> {
         GdnCore {
             conv1d: &w.conv1d,

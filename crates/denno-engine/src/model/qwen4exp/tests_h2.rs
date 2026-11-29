@@ -30,6 +30,7 @@
         const PLE_LAYER: usize = 1;
         const PLE_NGRAM: usize = 3;
         const PLE_CONV: usize = 4;
+        #[allow(dead_code)]
         const PLE_ROWS: u64 = 40;
         const LAYERS: usize = 4;
 

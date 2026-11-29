@@ -782,6 +782,7 @@ mod tests {
         assert_eq!(d.kv_bufs_ref(1).0[0..4], [1.0, 2.0, 3.0, 4.0]);
         assert!(d.kv_bufs_ref(0).0.is_empty());
         // GDN スロットの無いキャッシュは従来動作 (全層が対象)
+        #[allow(unused_mut)]
         let mut plain = KvCache::new(2, 2, 8);
         assert_eq!(plain.bytes_per_token(), 2 * 2 * 2 * 4);
     }

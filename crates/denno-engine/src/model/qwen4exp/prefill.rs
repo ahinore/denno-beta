@@ -4,12 +4,12 @@
 
 use super::*;
 
-/// task 266: `DENNO_MIX_QCHAIN` — 量子型 (Q8_0 / Q5_1 / Q4_K / Q5_K) の mix を
-/// **down → silu → up → hc_mixed の 1 同期**に畳む。既定 off。
-///
-/// UD-Q4_K_XL の mix は Q8_0 で、`DENNO_MIX_QUANT_GPU` の逐次経路は 1 呼び出し
-/// 2 往復 (194 起動 / 194 同期 per token) だった。ここでは中間をデバイスに
-/// 残したまま 4 本積む。値は CPU とビット一致 (silu は glibc expf の逐語再現)。
+// task 266: `DENNO_MIX_QCHAIN` — 量子型 (Q8_0 / Q5_1 / Q4_K / Q5_K) の mix を
+// **down → silu → up → hc_mixed の 1 同期**に畳む。既定 off。
+//
+// UD-Q4_K_XL の mix は Q8_0 で、`DENNO_MIX_QUANT_GPU` の逐次経路は 1 呼び出し
+// 2 往復 (194 起動 / 194 同期 per token) だった。ここでは中間をデバイスに
+// 残したまま 4 本積む。値は CPU とビット一致 (silu は glibc expf の逐語再現)。
 thread_local! {
     /// task 282: prefill の中か (`forward_prefill_inner` が立てる)。
     ///
@@ -1358,6 +1358,7 @@ pub(crate) fn pf_attn_flat_on() -> bool {
 pub(crate) static PF_ATTN_FLAT_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_pf_attn_flat_for_test(v: Option<bool>) {
     PF_ATTN_FLAT_FORCE.store(
         match v {
@@ -1414,6 +1415,7 @@ pub(crate) fn pf_attn_devres_on() -> bool {
 pub(crate) static PF_ATTN_DEVRES_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_pf_attn_devres_for_test(v: Option<bool>) {
     PF_ATTN_DEVRES_FORCE.store(
         match v {
@@ -2339,7 +2341,7 @@ pub(crate) fn iq_pf_stream_layer(
     crate::model::pf_host::mark(t_plan, crate::model::pf_host::PLAN);
     // task 333: `serial` = 上げスレッドを使わずこのスレッドで写す (再試行用)。
     let mut tgt = tgt;
-    let mut run = |tgt: &mut PfStreamTgt<'_>, serial: bool| match tgt {
+    let run = |tgt: &mut PfStreamTgt<'_>, serial: bool| match tgt {
         PfStreamTgt::Host { xs, out } => crate::cuda::moe_experts_iq_pf_layer_stream(
             lw.gate_exps.ty,
             lw.up_exps.ty,
@@ -2633,6 +2635,7 @@ pub(crate) fn iq_pf_warm_misses(
 ///
 /// キャッシュ経路 (`cache: Some`) は [`ExpertCacheSet`] が `&mut` でスロットを
 /// 共有するためバッチ化しない (トークンごとに逐次版へ落とす)。
+#[allow(dead_code)]
 pub(crate) fn moe_ffn_quant_batch(
     p: &Qwen4ExpParams,
     lw: &LayerW,
@@ -3022,6 +3025,7 @@ pub(crate) struct PfStreamGuard;
 
 /// [`moe_ffn_quant_batch`] の本体。expert ループの並べ方 (`sched`) を外から渡せる
 /// 形にしてある (テストと A/B 計測で両方の経路を同じ入力に通すため)。
+#[allow(dead_code)]
 pub(crate) fn moe_ffn_quant_batch_with(
     p: &Qwen4ExpParams,
     lw: &LayerW,
@@ -3035,6 +3039,7 @@ pub(crate) fn moe_ffn_quant_batch_with(
 
 /// [`moe_ffn_quant_batch_with`] の本体。VNNI 経路の可否 (`vnni`) も外から渡せる
 /// 形にしてある (テストが同じ入力で両方の経路を通して比べるため)。
+#[allow(dead_code)]
 pub(crate) fn moe_ffn_quant_batch_opts(
     p: &Qwen4ExpParams,
     lw: &LayerW,
@@ -4097,13 +4102,12 @@ pub(crate) fn moe_ffn_quant_batch_lm_dev(
     moe_ffn_quant_batch_lm_dev_at(p, lw, 0, nt, nt, roles, emit_router, iv)
 }
 
-/// task 250: 層優先 MoE の**トークンタイル版**。`tok0` 行目から `nt` 行だけを
-/// 受ける (`nt_all` は置き場の全行数)。`emit_last` は層の末尾トークンの
-/// router 記録 / 役割 RMS を出すか (最後のタイルだけ true)。
-///
-/// `h` などの作業域はタイルの行数で取るので、14k でも 1.5 GB の連続確保が要らない。
-#[allow(clippy::too_many_arguments)]
-/// task 257: dev MoE を諦めた理由 (診断。層ループの外で 1 行だけ出す)。
+// task 250: 層優先 MoE の**トークンタイル版**。`tok0` 行目から `nt` 行だけを
+// 受ける (`nt_all` は置き場の全行数)。`emit_last` は層の末尾トークンの
+// router 記録 / 役割 RMS を出すか (最後のタイルだけ true)。
+//
+// `h` などの作業域はタイルの行数で取るので、14k でも 1.5 GB の連続確保が要らない。
+// task 257: dev MoE を諦めた理由 (診断。層ループの外で 1 行だけ出す)。
 #[cfg(feature = "cuda")]
 thread_local! {
     pub(crate) static LM_DECLINE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
@@ -4857,6 +4861,7 @@ impl Qwen4Exp {
     }
 
     /// [`Qwen4Exp::forward_prefill_batch_tapped`] のフック無し版 (テスト用)。
+    #[allow(dead_code)]
     pub(crate) fn forward_prefill_batch(&mut self, ctx: &[u32], chunk: usize) -> Result<Vec<f32>> {
         self.forward_prefill_batch_tapped(ctx, chunk, TapTokens::Last, None, None)
     }
@@ -6031,7 +6036,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         &mut self,
         ctx: &[u32],
         chunk: usize,
-        tokens: TapTokens,
+        _tokens: TapTokens,
         mut on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
         mut roles: Option<&mut RoleRms>,
         iv: IvView<'_>,

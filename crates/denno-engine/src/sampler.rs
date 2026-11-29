@@ -324,11 +324,11 @@ pub fn argmax_fast_enabled() -> bool {
     *ON.get_or_init(|| argmax_fast_from_value(std::env::var(ARGMAX_FAST_ENV).ok().as_deref()))
 }
 
-/// テスト用: 8 本経路に入った回数 (「緑 = 発動」ではないので数える)。
-///
-/// task 2452: プロセス共有の Atomic だと、同じテストバイナリで並列に走る他の
-/// テストの greedy がカウントを汚し、「ゲート off で 0 回」の検証が
-/// `--test-threads` 既定 (並列) のときだけ落ちる。スレッドローカルにする。
+// テスト用: 8 本経路に入った回数 (「緑 = 発動」ではないので数える)。
+//
+// task 2452: プロセス共有の Atomic だと、同じテストバイナリで並列に走る他の
+// テストの greedy がカウントを汚し、「ゲート off で 0 回」の検証が
+// `--test-threads` 既定 (並列) のときだけ落ちる。スレッドローカルにする。
 #[cfg(test)]
 thread_local! {
     static ARGMAX_FAST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -516,7 +516,7 @@ impl Sampler {
                 }
                 if cutoff < m {
                     // mass が M 内で収まった: 分布は上位 M への条件付きと一致
-                    let mut pr: Vec<f32> = probs[..cutoff].to_vec();
+                    let pr: Vec<f32> = probs[..cutoff].to_vec();
                     let total2: f32 = pr.iter().sum();
                     let mut u = self.rng.gen::<f32>() * total2;
                     let mut out = sub[cutoff - 1].1;

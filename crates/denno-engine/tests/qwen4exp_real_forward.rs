@@ -383,6 +383,7 @@ fn real_model_layer_timings() {
 
     let mut marks: Vec<std::time::Instant> = Vec::with_capacity(64);
     marks.push(std::time::Instant::now());
+    #[allow(unused_variables)]
     let t0 = std::time::Instant::now();
     let mut m2 = {
         let f2 = GgufFile::open_split(&parts).expect("再オープン");
@@ -803,6 +804,7 @@ fn real_model_prefill_timings() {
 }
 
 /// q4prof の累積を 1 行にする (層あたりに割る)。計測していなければ None。
+#[allow(dead_code)]
 fn prof_line(tag: &str) -> Option<String> {
     let (ple, mix, attn, moe, n) = denno_engine::model::qwen4exp::q4prof::dump();
     if n == 0 {

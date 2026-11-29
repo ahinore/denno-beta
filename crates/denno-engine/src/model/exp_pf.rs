@@ -1192,7 +1192,7 @@ pub const DEFAULT_GDN_WB_ASYNC: bool = false;
 pub fn gdn_wb_async_from_value(v: Option<&str>) -> bool {
     match v.map(str::trim) {
         Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-        None | Some("") => DEFAULT_GDN_WB_ASYNC,
+        None => DEFAULT_GDN_WB_ASYNC,
     }
 }
 

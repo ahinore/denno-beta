@@ -7427,6 +7427,7 @@ pub(crate) fn q4_mirror_note(st: &mut Q4MirrorState, li: usize, len: usize, gen:
 /// ミラーの使用バイト数 `cap 行 x kv_dim x 4 B x K/V x 使った層数`。
 /// 使っていない層 (ssm 層) は確保しないので、その分は数えない。
 /// task 174: 実確保は投機読みの余白 (`ATTN_MIRROR_GUARD_ROWS`) を含む。
+#[allow(dead_code)]
 pub(crate) fn q4_mirror_bytes(cap: usize, kv_dim: usize, used_layers: usize) -> usize {
     q4_mirror_alloc_rows(cap)
         .saturating_mul(kv_dim)

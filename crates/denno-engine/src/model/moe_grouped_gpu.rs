@@ -522,16 +522,19 @@ impl ScatterPlan {
     }
 
     /// 行数 (= Σ m)。
+    #[allow(dead_code)]
     pub(crate) fn n_rows(&self) -> usize {
         self.rows.len()
     }
 
     /// h の行 → (トークン, スロット)。
+    #[allow(dead_code)]
     pub(crate) fn rows(&self) -> &[(usize, usize)] {
         &self.rows
     }
 
     /// 足し込み順 (h の行番号)。
+    #[allow(dead_code)]
     pub(crate) fn order(&self) -> &[usize] {
         &self.order
     }
@@ -1338,13 +1341,13 @@ mod tests {
             a = p.to_vec();
             Ok(())
         })
-        .expect("層 1");
+        .expect("層 1").expect("with_packed の本体");
         let mut b = Vec::new();
         with_packed(2, &plan, [&gate_b, &up_b, &down_b], |p| -> Result<()> {
             b = p.to_vec();
             Ok(())
         })
-        .expect("層 2");
+        .expect("層 2").expect("with_packed の本体");
         // expert 集合は同じでも、層が変われば重みは別人。パックし直すこと。
         assert_eq!(plan.expert_ids, vec![0, 1, 3]);
         assert_ne!(a, b, "層が変わったらパックし直す (前の層の重みを使い回さない)");
@@ -1354,7 +1357,7 @@ mod tests {
             c = p.to_vec();
             Ok(())
         })
-        .expect("層 2 の 2 回目");
+        .expect("層 2 の 2 回目").expect("with_packed の本体");
         assert_eq!(b, c, "同じ層の 2 回目は同じパック");
     }
 

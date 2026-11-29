@@ -1058,6 +1058,7 @@ mod tests {
         }
         let c = plan_gpu_config(32_607, 64 * GB, 111_000_000_000, ModelQuant::Q4);
         let pairs = plan_env_pairs(&c);
+        #[allow(unused_variables)]
         let (applied, kept) = apply_env_pairs(&pairs);
         assert!(applied.contains(&"DENNO_MIX_GPU"));
         assert!(applied.contains(&"DENNO_ROUTER_GPU"));

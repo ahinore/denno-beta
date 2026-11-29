@@ -671,14 +671,14 @@ pub fn probe_line(tag: &str) -> Option<String> {
         return None;
     }
     let (minflt, majflt) = faults()?;
-    let (dm, dM) = {
+    let (dm, d_m) = {
         let mut g = LAST_FAULTS.lock().unwrap_or_else(|e| e.into_inner());
         let d = (minflt.saturating_sub(g.0), majflt.saturating_sub(g.1));
         *g = (minflt, majflt);
         d
     };
     let mut line = format!(
-        "[exp-ram-probe] {tag} minflt={dm} majflt={dM} memavail={}MiB",
+        "[exp-ram-probe] {tag} minflt={dm} majflt={d_m} memavail={}MiB",
         mem_available().map(|b| b >> 20).unwrap_or(0)
     );
     // task 514: ディスクから実際に読んだバイト (`/proc/self/io`)。

@@ -111,6 +111,7 @@ pub trait PreadAt: Send + Sync {
 
 /// 実ファイル版。unix は `FileExt::read_at`、それ以外は `seek` + `read_exact`。
 pub struct FileReader {
+    #[allow(dead_code)]
     path: PathBuf,
     file: File,
 }
@@ -1511,6 +1512,7 @@ mod tests {
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::Relaxed)
         }
+        #[allow(dead_code)]
         fn bytes(&self) -> u64 {
             self.bytes.load(std::sync::atomic::Ordering::Relaxed)
         }

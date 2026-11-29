@@ -409,6 +409,7 @@ mod tests {
 
     #[test]
     fn empty_and_degenerate_configs_return_empty_draft() {
+        #[allow(unused_mut)]
         let mut d = idx(3, 100, 4, 4);
         assert!(d.draft(&[], 4).is_empty(), "空トークン列");
         let mut zero = idx(0, 100, 4, 4);

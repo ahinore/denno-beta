@@ -65,6 +65,7 @@ fn align_up(v: usize, a: usize) -> usize {
 
 /// メタデータ 1 個分。
 #[derive(Clone)]
+#[allow(dead_code)]
 enum Kv {
     Str(&'static str),
     U32(u32),

@@ -948,7 +948,6 @@ impl CudaCtx {
                 match std::fs::read(&pf2_path) {
                     Ok(mut image) => {
                         image.push(0);
-                        unsafe {
                             let mut module2: CUmodule = std::ptr::null_mut();
                             let loaded = (lib.module_load_data)(
                                 &mut module2,
@@ -979,7 +978,6 @@ impl CudaCtx {
                                 eprintln!("[pf-attn2] PTX を読めない/入口が無い → 従来の attention へ");
                                 f_attn_pf2 = std::ptr::null_mut();
                             }
-                        }
                     }
                     Err(e) => {
                         eprintln!(
@@ -1004,7 +1002,6 @@ impl CudaCtx {
                 match std::fs::read(&pf3_path) {
                     Ok(mut image) => {
                         image.push(0);
-                        unsafe {
                             let mut module3: CUmodule = std::ptr::null_mut();
                             let loaded = (lib.module_load_data)(
                                 &mut module3,
@@ -1035,7 +1032,6 @@ impl CudaCtx {
                                 eprintln!("[pf-attn3] PTX を読めない/入口が無い → v2 / 従来へ");
                                 f_attn_pf3 = std::ptr::null_mut();
                             }
-                        }
                     }
                     Err(e) => {
                         eprintln!(
@@ -1714,7 +1710,7 @@ impl CudaCtx {
             Some(f) => f,
             None => return Ok(false),
         };
-        let (f, rb) = match ty {
+        let (_f, rb) = match ty {
             T::Q8_0 => (fs[0], (n_in / 32) * 34),
             T::Q5_1 => (fs[1], (n_in / 32) * 24),
             T::Q4K => (fs[2], (n_in / 256) * 144),
@@ -2647,9 +2643,7 @@ impl CudaCtx {
                 }
                 t0 += m;
             }
-            unsafe {
-                self.sync()?;
-            }
+            self.sync()?;
             let got: Vec<f32> = ob.to_vec(nt * n_out)?;
             if let Some(t) = t_sync {
                 crate::model::devprof::note_sync(t.elapsed().as_nanos() as u64);

@@ -399,7 +399,9 @@ pub(crate) struct GdnPtrs {
     z: CUdeviceptr,
     beta: CUdeviceptr,
     alpha: CUdeviceptr,
+    #[allow(dead_code)]
     conv_in: CUdeviceptr,
+    #[allow(dead_code)]
     ssm_in: CUdeviceptr,
     wc: CUdeviceptr,
     wa: CUdeviceptr,
@@ -566,6 +568,7 @@ pub(crate) struct GdnStateCache {
     /// task 1577: 連結プール (`DENNO_CUDA_GDN_POOL`, 既定 off)。Some のとき
     /// `conv` / `ssm` の各層はこのプールの**非所有ビュー**になる (drop で解放しない)。
     pool: Option<GdnPool>,
+    #[allow(dead_code)]
     srows: Option<DevBuffer>,    // [n, nv, dk, dv] hoist 経路の境界行
     srows_n: usize,              // srows がいま表現している n (0 = 未初期化)
     rows: usize,                 // 行数 (= nk*dk = vd)
@@ -622,6 +625,7 @@ pub(crate) fn gdn_pool_layout(
 }
 
 /// プールの総バイト数 (純関数)。
+#[allow(dead_code)]
 pub(crate) fn gdn_pool_bytes(
     layers: usize,
     conv_len: usize,
@@ -871,6 +875,7 @@ impl GdnStateCache {
         }
     }
     /// hoist 経路の境界行バッファ [n, nv, dk, dv] を確保 (n が同じなら再利用)。
+    #[allow(dead_code)]
     fn ensure_srows(&mut self, n: usize, rows: usize, cols: usize) -> Result<CUdeviceptr> {
         const F: usize = std::mem::size_of::<f32>();
         let bytes = n
@@ -2886,6 +2891,7 @@ fn gdn_pf_scan128_launch(
 pub(crate) const GDN_PF2_THREADS: usize = 256;
 
 /// v2 スキャンの 1 ブロックあたりの列数 (カーネルの PF2_COLS)。
+#[allow(dead_code)]
 pub(crate) const GDN_PF2_COLS: usize = 64;
 
 /// RMS norm カーネルのスレッド数 (カーネルの PF2_NORM_THREADS)。
@@ -3188,6 +3194,7 @@ mod gdn_pf2_tests {
 // 8 レーン)。
 
 /// v3 スキャンの 1 ブロックあたりの列数 (カーネルの PF3_COLS)。
+#[allow(dead_code)]
 pub(crate) const GDN_PF3_COLS: usize = 32;
 
 /// v3 スキャンのスレッド数 (カーネルの PF3_THREADS)。

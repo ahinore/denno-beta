@@ -43,6 +43,7 @@ pub(crate) fn exp_scratch_enabled() -> bool {
 /// P-MOE-G5: 選択 expert の寄与 `h_e` は互いに独立なので、`DENNO_MOE_PAR` (既定 1) が
 /// 有効で選択 expert が 2 個以上のときだけ rayon で並列に計算する。**重み付きの
 /// 足し込みは index 昇順の逐次**のままなので、丸めの順序は従来と変わらない。
+#[allow(dead_code)]
 pub(crate) fn moe_ffn_quant(
     p: &Qwen4ExpParams,
     lw: &LayerW,
@@ -1334,6 +1335,7 @@ pub(crate) struct RouterOut {
     pub sel: Vec<usize>,
     pub weights: Vec<f32>,
     /// P54 の router 活性 (実際に足し込む expert の確率和)。
+    #[allow(dead_code)]
     pub router_sum: f32,
 }
 
@@ -1343,6 +1345,7 @@ pub(crate) struct RouterOut {
 /// 順序・分岐・テレメトリの呼び出し位置を変えない。多トークン検証では層の
 /// 全トークンぶんを先に確定させ、expert を束ねてから寄与を計算する。
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_variables)]
 pub(crate) fn router_select(
     p: &Qwen4ExpParams,
     lw: &LayerW,
@@ -1581,7 +1584,9 @@ pub(crate) fn moe_ffn_quant_impl(
         }
     }
     let e = p.n_embd;
+    #[allow(unused_variables)]
     let ne = p.n_expert;
+    #[allow(unused_variables)]
     let k = p.n_expert_used;
     let ff = p.n_ff_exp;
 
@@ -1798,6 +1803,7 @@ pub(crate) fn moe_ffn_quant_impl(
             #[cfg(feature = "cuda")]
             let seg_mode = !iq_mode && crate::model::expert_batch::seg_layer_enabled();
             #[cfg(not(feature = "cuda"))]
+            #[allow(unused_variables)]
             let seg_mode = false;
 
             // task 190 (`DENNO_DEC_MISS_FAST`): ミスの上げ直しを**層の前**に移す。
@@ -1807,6 +1813,7 @@ pub(crate) fn moe_ffn_quant_impl(
             #[cfg(feature = "cuda")]
             let miss_fast_now = vram_mode && iq_mode && crate::model::exp_miss_up::fast_enabled();
             #[cfg(not(feature = "cuda"))]
+            #[allow(unused_variables)]
             let miss_fast_now = false;
             #[cfg(feature = "cuda")]
             if miss_fast_now {
@@ -1820,6 +1827,7 @@ pub(crate) fn moe_ffn_quant_impl(
             #[cfg(feature = "cuda")]
             let sumdev = dec_exp_sumdev_enabled();
             #[cfg(not(feature = "cuda"))]
+            #[allow(unused_variables)]
             let sumdev = {
                 let _ = ();
                 false
@@ -3812,6 +3820,7 @@ pub(crate) fn moe_scratch_release() {
 /// - タスク表は **m の降順** に並べるが、タスクは (expert, token チャンク, 行チャンク)
 ///   ごとに独立な領域を書くだけなので順序は値に影響しない (gather / scatter は eid 昇順)。
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_assignments)]
 pub(crate) fn moe_experts_flat(
     lw: &LayerW,
     by_expert: &[Vec<(usize, usize)>],
@@ -4278,7 +4287,7 @@ pub(crate) fn moe_experts_flat(
                 by_token[t].push((pos_u16, idx, j as u16));
             }
         }
-        let mut parts: Vec<&mut [f32]> = out.chunks_mut(e.max(1)).collect();
+        let parts: Vec<&mut [f32]> = out.chunks_mut(e.max(1)).collect();
         let scatter_one = |(t, o): (usize, &mut [f32])| {
             for &(pos, idx, j) in &by_token[t] {
                 let pos = pos as usize;

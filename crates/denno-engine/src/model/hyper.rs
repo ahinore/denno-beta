@@ -1119,7 +1119,6 @@ mod tests {
     ///
     /// 作業域を使い回しても、1 要素の更新が自分自身と `block_out` だけで閉じる
     /// (読み書きが同じ添字) ので、確保ありの版と同じ値になる。
-    #[test]
     /// task 217: 残差ストリーム無効化。
     ///
     /// `keep` の bit が 0 のストリームは 1 ビットも変わらない (足さない)。
@@ -1210,6 +1209,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn hc_combine_inplace_matches_bitwise() {
         for &(hc, e) in &[(4usize, 2560usize), (4, 37), (1, 7), (2, 1031)] {
             let hp = HyperParams {

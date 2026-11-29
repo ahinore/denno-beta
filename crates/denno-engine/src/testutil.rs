@@ -242,10 +242,12 @@ impl KvSensitiveModel {
 
     /// P4-4: 長文脈テストが「モデルが書いた行」を式から再計算して照合できるよう
     /// crate 内に公開する (挙動の変更ではない)。
+    #[allow(unused_variables)]
     pub(crate) fn kv_k(t: u32, pos: usize, d: usize, kv_dim: usize) -> f32 {
         (((t as usize + 2 * d + pos) % 11) as f32) / 3.0 + ((t as usize * (d + 1)) % 7) as f32
     }
 
+    #[allow(unused_variables)]
     pub(crate) fn kv_v(t: u32, pos: usize, d: usize, kv_dim: usize) -> f32 {
         (((t as usize + 3 * d + pos) % 13) as f32) / 5.0
     }

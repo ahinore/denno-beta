@@ -946,6 +946,7 @@ fn iter_sums_ms() -> (f64, f64, u64) {
 /// 最後のトークンを出し終えるまで)。
 ///
 /// 値は 1 トークンあたり。無効時は空 (出力ゼロ)。
+#[allow(unused_variables)]
 pub fn line(tok: usize, wall_ns: u64) -> Vec<String> {
     if !enabled() {
         return Vec::new();

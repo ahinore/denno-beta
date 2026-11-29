@@ -327,7 +327,7 @@ pub fn router_in_mix_on() -> bool {
 }
 
 
-/// task 364: テスト用のゲート強制 (None = env の解釈)。
+// task 364: テスト用のゲート強制 (None = env の解釈)。
 #[cfg(test)]
 thread_local! {
     pub(crate) static ROUTER_IN_MIX_FORCE: std::cell::Cell<Option<bool>> =
@@ -3166,7 +3166,7 @@ pub fn maybe_gpu_mix_bf16_chain2_into(
         dec_kprof::step("mix_h2d_pack", || {
             hx.as_mut_slice::<f32>()[..k1].copy_from_slice(x)
         });
-        let kp_cp = dec_kprof::op_begin(
+        let _kp_cp = dec_kprof::op_begin(
             || "H2D@a".to_string(),
             (0, 0, 0),
             (0, 0, 0),
@@ -3451,7 +3451,7 @@ pub fn mix_v5_shape(n_in: usize, n_out: usize) -> Option<(usize, usize, u32)> {
 /// 形の選び方 (lab の実測で決める): レーンが多いほど 1 行を 1 warp で読むので
 /// 行数が少ない down (n_out=320) は `lanes=32` / 2 行 1 ブロック (grid=n_out/2)。
 /// 行数が多い up (n_out=10,240) は `lanes=1` / 128 行 1 ブロック (grid=n_out/128)。
-pub fn mix_v5_plan(
+pub(crate) fn mix_v5_plan(
     ty: crate::kquant::GgmlType,
     n_in: usize,
     n_out: usize,
@@ -4735,7 +4735,7 @@ fn mix_up4_kernels() -> Option<&'static MixUp4Kernels> {
                 {
                     return None;
                 }
-                let mut get = |name: &str| -> Option<CUfunction> {
+                let get = |name: &str| -> Option<CUfunction> {
                     let mut cname = name.as_bytes().to_vec();
                     cname.push(0);
                     let mut f: CUfunction = std::ptr::null_mut();
@@ -4970,6 +4970,7 @@ thread_local! {
 
 /// テスト用: ゲートの強制 (`None` = env の解釈)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_upq8_set_for_test(v: Option<u8>) {
     MIX_UPQ8_FORCE.with(|c| c.set(v));
 }
@@ -5125,6 +5126,7 @@ thread_local! {
 
 /// テスト用: [`mix_zc_h2d_stream`] の強制 (`None` = env の解釈)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_zc_h2d_stream_set_for_test(v: Option<bool>) {
     MIX_ZC_H2S_FORCE.with(|c| c.set(v));
 }
@@ -5466,13 +5468,13 @@ pub fn maybe_gpu_mix_q_chain_into(
             (MixGemv::Dn5, _, _) if dn5_warps.is_some() => MixGemv::Dn5,
             (MixGemv::V5, _, _) if v5_down.is_some() => MixGemv::V5,
             (MixGemv::Blk, Some(k), Some(_)) if k.mix_rowblk.is_some() => MixGemv::Blk,
-            (MixGemv::Seg, Some(k), Some(_)) if moe_batch_slot(down_ty).is_some() => MixGemv::Seg,
+            (MixGemv::Seg, Some(_k), Some(_)) if moe_batch_slot(down_ty).is_some() => MixGemv::Seg,
             _ => MixGemv::Old,
         };
         let up_kind = match (want_up, kern, ru) {
             (MixGemv::V5, _, _) if v5_up.is_some() => MixGemv::V5,
             (MixGemv::R8, Some(k), Some(_)) if k.mix_r8.is_some() => MixGemv::R8,
-            (MixGemv::Seg, Some(k), Some(_)) if moe_batch_slot(up_ty).is_some() => MixGemv::Seg,
+            (MixGemv::Seg, Some(_k), Some(_)) if moe_batch_slot(up_ty).is_some() => MixGemv::Seg,
             _ => MixGemv::Old,
         };
         let fast_down = down_kind != MixGemv::Old;
@@ -6157,7 +6159,7 @@ pub(crate) fn mix_dec_dev_enabled() -> bool {
 }
 
 
-/// テスト用: ゲートの強制 (None = env の解釈)。
+// テスト用: ゲートの強制 (None = env の解釈)。
 #[cfg(test)]
 thread_local! {
     pub(crate) static MIX_DEC_DEV_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -6401,6 +6403,7 @@ fn dec_mix_dthr() -> usize {
 /// decode の mix の up と hc_mixed を 1 本に畳む版 (`kernels_mix_upmix.cu`) で
 /// 回すか。**既定 off** (明示的な真値だけ on)。on のときは up も uint4 版になる
 /// (融合カーネルが up を含むため)。
+#[allow(dead_code)]
 pub(crate) fn parse_dec_mix_upmix(raw: Option<&str>) -> bool {
     parse_dec_mix_upmix_ver(raw) != 0
 }
@@ -6447,6 +6450,7 @@ fn dec_mix_upmix_ver() -> u8 {
 
 
 /// task 216: up + hc_mixed の融合版で回すか (`DENNO_DEC_MIX_UPMIX`)。
+#[allow(dead_code)]
 fn dec_mix_upmix_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_dec_mix_upmix(std::env::var("DENNO_DEC_MIX_UPMIX").ok().as_deref()))
@@ -6678,6 +6682,7 @@ fn mix_fold_kernels() -> Option<&'static MixFoldKernels> {
 
 /// fold 版が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_fold_loaded() -> bool {
     mix_fold_kernels().is_some()
 }
@@ -6769,6 +6774,7 @@ fn mix_dev3_kernels() -> Option<&'static MixDev3Kernels> {
 
 /// down+inject 版が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_dev3_loaded() -> bool {
     mix_dev3_kernels().is_some()
 }
@@ -6970,6 +6976,7 @@ fn mix_up_kernels() -> Option<&'static MixUpKernels> {
 
 /// up 版が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_up_loaded() -> bool {
     mix_up_kernels().is_some()
 }
@@ -7071,6 +7078,7 @@ fn mix_down_kernels() -> Option<&'static MixDownKernels> {
 
 /// down 版が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_down_loaded() -> bool {
     mix_down_kernels().is_some()
 }
@@ -7171,6 +7179,7 @@ fn mix_upmix_kernels() -> Option<&'static MixUpmixKernels> {
 
 /// upmix 版が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_upmix_loaded() -> bool {
     mix_upmix_kernels().is_some()
 }
@@ -7244,6 +7253,7 @@ fn mix_upmix2_kernels() -> Option<&'static MixUpmix2Kernels> {
 
 /// ビット一致版が載っているか (テスト専用)。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn mix_upmix2_loaded() -> bool {
     mix_upmix2_kernels().is_some()
 }
@@ -7531,7 +7541,7 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
                 hx.as_mut_slice::<f32>()[..k1].copy_from_slice(x);
             }
         });
-        let kp_cp = dec_kprof::op_begin(
+        let _kp_cp = dec_kprof::op_begin(
             || "H2D@a".to_string(),
             (0, 0, 0),
             (0, 0, 0),
