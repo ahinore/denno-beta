@@ -1383,17 +1383,29 @@ impl Engine {
         exclude_last: usize,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<()> {
-        let n = sess.generated.len().saturating_sub(exclude_last);
-        let full = match self.tok.decode(&sess.generated[..n]) {
-            Ok(t) => t, // lossy (不正バイトは U+FFFD)
-            // decode 失敗時も holdback は必ず解放する (送出は確定済み分のみ)
-            Err(e) => {
-                if sess.sent_len < sess.text.len() {
-                    let start = sess.sent_len;
-                    sess.sent_len = sess.text.len();
-                    on_delta(&sess.text[start..]);
+        let mut n = sess.generated.len().saturating_sub(exclude_last);
+        // 差分ストリーミング (`emit_delta_and_check_stop`) と同じ holdback 規則:
+        // 末尾が U+FFFD (= 未完成 UTF-8 の置換) の間だけ末尾トークンを落として
+        // decode し直す。max_tokens / EOS がマルチバイト文字の途中に来ても、
+        // 未完成バイトを U+FFFD として本文へ漏らさない。
+        let full = loop {
+            match self.tok.decode(&sess.generated[..n]) {
+                Ok(t) => {
+                    if n > 0 && t.ends_with('\u{FFFD}') {
+                        n -= 1;
+                        continue;
+                    }
+                    break t; // lossy (不正バイトは U+FFFD)。末尾の未完成分は上で除外済み
                 }
-                return Err(e);
+                // decode 失敗時も holdback は必ず解放する (送出は確定済み分のみ)
+                Err(e) => {
+                    if sess.sent_len < sess.text.len() {
+                        let start = sess.sent_len;
+                        sess.sent_len = sess.text.len();
+                        on_delta(&sess.text[start..]);
+                    }
+                    return Err(e);
+                }
             }
         };
         // 既に確定済みの text (holdback 分も含む) に続きがあれば text へ取り込み
