@@ -174,6 +174,30 @@ pub fn reset() {
     }
 }
 
+/// `[dec-mt-exp]` の書式 (純関数。テストで固定する)。
+///
+/// `launches` は多列カーネルを撃った回数。`layers` だけだと「1 層で 1 回」を
+/// 前提にした数になるので、発火の証拠はこちらで読む (0 なら従来経路に落ちている)。
+fn format_line(
+    layers: u64,
+    unique: u64,
+    rows: u64,
+    dedup: u64,
+    saved: u64,
+    launches: u64,
+) -> String {
+    let pct = if rows == 0 {
+        0.0
+    } else {
+        100.0 * dedup as f64 / rows as f64
+    };
+    format!(
+        "[dec-mt-exp] layers={layers} unique_experts={unique} total_rows={rows} \
+         dedup_rows={dedup} dedup_pct={pct:.1} weight_saved_MB={:.2} launches={launches}",
+        saved as f64 / (1024.0 * 1024.0)
+    )
+}
+
 /// `[dec-mt-exp]` の 1 行 (積んでいなければ空)。呼ぶと積算は 0 に戻る。
 pub fn line() -> Option<String> {
     if !stats_on() {
@@ -187,17 +211,8 @@ pub fn line() -> Option<String> {
     let rows = MT_ROWS.swap(0, Ordering::Relaxed);
     let dedup = MT_DEDUP_ROWS.swap(0, Ordering::Relaxed);
     let saved = MT_SAVED_BYTES.swap(0, Ordering::Relaxed);
-    let _ = MT_LAUNCHES.swap(0, Ordering::Relaxed);
-    let pct = if rows == 0 {
-        0.0
-    } else {
-        100.0 * dedup as f64 / rows as f64
-    };
-    Some(format!(
-        "[dec-mt-exp] layers={layers} unique_experts={unique} total_rows={rows} \
-         dedup_rows={dedup} dedup_pct={pct:.1} weight_saved_MB={:.2}",
-        saved as f64 / (1024.0 * 1024.0)
-    ))
+    let launches = MT_LAUNCHES.swap(0, Ordering::Relaxed);
+    Some(format_line(layers, unique, rows, dedup, saved, launches))
 }
 
 // ---------------------------------------------------------------------------
@@ -244,10 +259,6 @@ fn sgn(mask: u32, j: usize) -> f32 {
     } else {
         1.0
     }
-}
-
-fn fold4(a0: f32, a1: f32, a2: f32, a3: f32) -> f32 {
-    (a0 + a1) + (a2 + a3)
 }
 
 /// warp の 16,8,4,2,1 の木 (lane 0 の値だけを使うので範囲外は無視できる)。
@@ -571,5 +582,20 @@ mod tests {
         }
         reset();
         assert_eq!(launches(), 0);
+    }
+
+    #[test]
+    fn ledger_line_reports_launches() {
+        // 発火の証拠: 撃った回数が台帳の行に出ること (旧版は swap して捨てていた)。
+        let s = format_line(4, 54, 90, 36, 73 * 1024 * 1024, 7);
+        assert_eq!(
+            s,
+            "[dec-mt-exp] layers=4 unique_experts=54 total_rows=90 dedup_rows=36 \
+             dedup_pct=40.0 weight_saved_MB=73.00 launches=7"
+        );
+        // 撃っていない (従来経路に落ちた) ときは 0。
+        assert!(format_line(1, 1, 1, 0, 0, 0).ends_with(" launches=0"));
+        // rows=0 でも割り算で落ちない。
+        assert!(format_line(1, 0, 0, 0, 0, 0).contains("dedup_pct=0.0"));
     }
 }

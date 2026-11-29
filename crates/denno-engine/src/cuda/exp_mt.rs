@@ -584,11 +584,6 @@ pub fn shared_ffn_mt(
     }
 }
 
-/// 診断: `[dec-mt-exp]` の 1 行 (ゲート on かつ stats が立っているときだけ)。
-pub fn exp_mt_line() -> Option<String> {
-    crate::model::qwen4exp::mt_exp::line()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
