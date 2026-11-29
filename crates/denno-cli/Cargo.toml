@@ -17,7 +17,6 @@ tokio.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = "2"
 # task 1046: doctor の拡張検査 (statvfs でディスク空き、getrlimit で
