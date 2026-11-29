@@ -9,9 +9,11 @@
 //! - 送信済みテキストは常に最終テキストの接頭辞 (巻き戻し・重複・欠落が無い)
 //! - 完成した文字までしか送らない (未完成バイト列は U+FFFD として漏れない)
 //! - CJK (3 バイト) / 絵文字 (4 バイト) / ZWJ 連結 / 結合文字がトークン境界で
-//!   分断されても、最終テキストは一括 decode と一致する
-//! - 無効バイトは 1 個の U+FFFD に潰れ、末尾で切れた不完全列は flush 時に
-//!   U+FFFD として確定する (lossy 契約)
+//!   分断されても、最終テキストは「完成した文字まで」の lossy decode と一致する
+//! - 無効バイトは 1 個の U+FFFD に潰れる。**末尾で切れた不完全列は終了時
+//!   (flush) に捨てる** (task 3066 の U+FFFD 非漏出契約)。本物の U+FFFD と
+//!   不正バイトは不完全列ではないので残す (task 3062)。切り位置の全走査と
+//!   フラッシュ境界は tests/detok_utf8_streaming_3062.rs が担う。
 //! - `piece_bytes` は decode 空間のバイト列と一致する (拘束デコードの前提)
 //!
 //! CPU-only・外部モデルファイル不要・決定的 (temperature 0 の greedy)。
@@ -170,9 +172,28 @@ fn complete_len(seq: &[u8], cut: usize) -> usize {
     }
 }
 
+/// 末尾の「完成し得るが終端で切れている」UTF-8 列の開始位置 (task 3062)。
+/// 不正バイトは読み飛ばす (lossy で U+FFFD として残る)。
+fn trailing_incomplete_start(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(_) => return None,
+            Err(e) => {
+                let valid = e.valid_up_to();
+                match e.error_len() {
+                    Some(n) => i += valid + n,
+                    None => return Some(i + valid),
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 1 バイト = 1 トークンの列をストリームし、不変条件を検証する。
 ///
-/// - 最終テキスト = バイト列の lossy decode (一括 decode と同一)
+/// - 最終テキスト = バイト列の lossy decode (末尾の未完成列だけ落とす。task 3066)
 /// - 各ステップ後の送出テキストは最終テキストの接頭辞
 /// - 各ステップ後の送出テキストは「完成した文字まで」(holdback 遅延は許す)
 /// - `expect_no_holdback` なら停止マーカー由来の holdback 遅延も無いこと
@@ -217,8 +238,9 @@ fn cjk_three_byte_chars_stream_without_loss() {
 }
 
 #[test]
-fn cjk_final_text_equals_bulk_decode_for_every_cut() {
-    // すべての切り位置で「一括 decode」と「ストリーム結果」が一致する。
+fn cjk_final_text_equals_lossy_decode_of_complete_prefix_for_every_cut() {
+    // すべての切り位置で「ストリーム結果」=「完成した文字までの lossy decode」。
+    // 未完成の末尾は終了時に捨てる (task 3066)。不正バイトは lossy で残る。
     let seq = "あ日!".as_bytes();
     let (json, ids) = vocab_json(&[seq]);
     let idv = &ids[0];
@@ -226,8 +248,8 @@ fn cjk_final_text_equals_bulk_decode_for_every_cut() {
         let (streamed, _) = run_stream(tok_of(&json), &idv[..cut]);
         assert_eq!(
             streamed,
-            String::from_utf8_lossy(&seq[..cut]),
-            "cut {cut} のストリーム結果が lossy decode と違う"
+            String::from_utf8_lossy(&seq[..complete_len(seq, cut)]),
+            "cut {cut} のストリーム結果が完成分の lossy decode と違う"
         );
     }
 }
@@ -290,13 +312,14 @@ fn invalid_byte_becomes_single_replacement_char() {
 }
 
 #[test]
-fn truncated_tail_is_held_until_flush_then_lossy() {
-    // 「あ」の先頭 2 バイトで終わる列: 途中では何も送らず、flush で U+FFFD。
+fn truncated_tail_is_held_until_flush_then_dropped() {
+    // 「あ」の先頭 2 バイトで終わる列: 途中でも flush でも何も送らない
+    // (task 3066: 終了時に未完成バイトを U+FFFD として漏らさない)。
     let seq = &"あ".as_bytes()[..2];
     let (tok, ids) = byte_tokenizer(&[seq]);
     let (streamed, steps) = run_stream(tok, &ids[0]);
-    assert_eq!(streamed, "\u{FFFD}");
-    for (k, s) in steps.iter().enumerate().take(steps.len() - 1) {
+    assert_eq!(streamed, "");
+    for (k, s) in steps.iter().enumerate() {
         assert_eq!(s, "", "ステップ {k} で未完成列を送った: {s:?}");
     }
 }
@@ -373,7 +396,11 @@ fn random_byte_streams_are_prefix_monotone_and_lossless() {
         let refs: [&[u8]; 1] = [&seq];
         let (tok, ids) = byte_tokenizer(&refs);
         let (streamed, steps) = run_stream(tok, &ids[0]);
-        let want = String::from_utf8_lossy(&seq).into_owned();
+        // 終了時は末尾の未完成 UTF-8 列だけを落とす (task 3066/3062)。
+        let want = match trailing_incomplete_start(&seq) {
+            Some(cut) => String::from_utf8_lossy(&seq[..cut]).into_owned(),
+            None => String::from_utf8_lossy(&seq).into_owned(),
+        };
         assert_eq!(streamed, want, "case {case}: {seq:?}");
         for (k, s) in steps.iter().enumerate() {
             assert!(
