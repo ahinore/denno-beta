@@ -83,6 +83,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_UP_PTX",
         on: crate::cuda::dec_mix_upw_on,
     },
+    // task 2510: inject を down の**追加ブロック**で回す版 (既定 on、task 327)。
+    // ホストは PTX が読めない / 引数が 10 本でない / entry が無いと epilogue 版へ
+    // 静かに落ちる (値はビット一致なので気づけない)。台帳に載せて起動時に WARN を出す。
+    GatePtx {
+        env: "DENNO_DEC_MIX_INJSEP",
+        ptx: "kernels_mix_inj3.ptx",
+        entries: &["dno_mix_down_bf16_inj3"],
+        path_env: "DENNO_MIX_INJ3_PTX",
+        on: crate::cuda::mix_injsep_on,
+    },
     GatePtx {
         env: "DENNO_GDN_BA_GPU",
         ptx: "kernels_elem.ptx",

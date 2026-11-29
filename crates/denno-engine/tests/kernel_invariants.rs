@@ -17560,3 +17560,257 @@ fn t2155_unreferenced_ptx_entries_are_suffix_composed() {
         dead.len()
     );
 }
+
+// ---------------------------------------------------------------------------
+// task 2510: カーネル被覆の台帳 (どの .cu を誰が固定しているか)
+// ---------------------------------------------------------------------------
+//
+// P1600-P2505 の ncu / nsys 監査を通したあとで、専用の静的不変条件テストを
+// 持たない `.cu` が 2 本だけ残っていた (`kernels_pf.cu` と
+// `kernels_mix_inj3.cu`)。ここでその 2 本を固定し、さらに「新しい `.cu` を
+// 足してテストを書かない」事故を落とせるように被覆の例外表を 1 箇所に持つ。
+//
+// `.cu` と `.ptx` の ABI (entry 集合・`.param` 数・孤児) は task 970 の
+// `all_ptx_entries_and_argcounts_match_cu_sources` が全 target について見る。
+// この節はその上で「意味の不変条件」側の抜けを塞ぐ。
+
+/// `prefix` の直後にある `{ ... }` の中身を空白正規化して返す。
+fn t2510_braced_init(src: &str, prefix: &str) -> String {
+    let at = src
+        .find(prefix)
+        .unwrap_or_else(|| panic!("{prefix} がソースに無い"));
+    let open = src[at..].find('{').expect("初期化子の `{` が無い") + at;
+    let close = src[open..].find('}').expect("初期化子の `}` が無い") + open;
+    src[open + 1..close]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `prefix = <expr>;` の右辺を空白正規化して返す (スカラー定数用)。
+fn t2510_scalar_init(src: &str, prefix: &str) -> String {
+    let at = src
+        .find(prefix)
+        .unwrap_or_else(|| panic!("{prefix} がソースに無い"));
+    let eq = src[at..].find('=').expect("`=` が無い") + at;
+    let end = src[eq..].find(';').expect("`;` が無い") + eq;
+    src[eq + 1..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// prefill の hc mix 要素カーネル (`kernels_pf.cu`) の数値契約。
+///
+/// このカーネル群は CPU (`hyper::*_batch_into` / `hc_combine_batch`) と同じ
+/// 丸め順を使う契約で、その要は glibc `expf` のビット一致複製。表・多項式・
+/// 定数が `kernels_elem.cu` と片側だけずれると prefill の md5 が静かに変わる。
+/// 二乗和を 1 スレッドが i 昇順に足す形と、mixed が s 昇順に足す形も固定する。
+#[test]
+fn t2510_pf_expf_replica_matches_elem() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pf = std::fs::read_to_string(manifest.join("kernels/kernels_pf.cu"))
+        .expect("kernels_pf.cu が読めない");
+    let elem = std::fs::read_to_string(manifest.join("kernels/kernels_elem.cu"))
+        .expect("kernels_elem.cu が読めない");
+
+    for (a, b) in [
+        ("DNO_PF_EXP2_TAB[32]", "DNO_EXP2_TAB[32]"),
+        ("DNO_PF_EXP_POLY[3]", "DNO_EXP_POLY[3]"),
+    ] {
+        assert_eq!(
+            t2510_braced_init(&pf, a),
+            t2510_braced_init(&elem, b),
+            "{a} が kernels_elem.cu の {b} と違う (expf のビット一致複製が崩れた)"
+        );
+    }
+    for (a, b) in [
+        ("DNO_PF_EXP_INVLN2N", "DNO_EXP_INVLN2N"),
+        ("DNO_PF_EXP_SHIFT", "DNO_EXP_SHIFT"),
+    ] {
+        assert_eq!(
+            t2510_scalar_init(&pf, a),
+            t2510_scalar_init(&elem, b),
+            "{a} が kernels_elem.cu の {b} と違う"
+        );
+    }
+
+    // 丸め順の契約 (CPU の 1 演算 1 丸めと同じ)。
+    for s in [
+        "for (int i = 0; i < e; ++i)",
+        "__fadd_rn(ss, __fmul_rn(v, v))",
+        "ss = __fdiv_rn(ss, (float)e);",
+        "s_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(ss, eps)));",
+        "for (int s = 1; s < hc; ++s)",
+        "out[t * (size_t)e + (size_t)d] = __fmul_rn(acc, inv_hc);",
+    ] {
+        assert!(
+            pf.contains(s),
+            "kernels_pf.cu に {s:?} が無い (CPU と同じ逐次和・同じ丸めの契約が崩れた)"
+        );
+    }
+
+    // 入口の名前と引数の本数 (ホストは `PTX_PF` を include して名前で引く)。
+    let ptx = std::fs::read_to_string(manifest.join("kernels/kernels_pf.ptx"))
+        .expect("kernels_pf.ptx が読めない");
+    let entries = ptx_kernels(&ptx);
+    for (name, nargs) in [
+        ("dno_pf_rmsgroup", 7usize),
+        ("dno_pf_lo", 3),
+        ("dno_pf_mixed", 6),
+        ("dno_pf_inj", 3),
+        ("dno_pf_combine", 5),
+    ] {
+        assert!(
+            pf.contains(&format!("__global__ void {name}(")),
+            "kernels_pf.cu に {name} が無い"
+        );
+        assert_eq!(
+            entries.get(name),
+            Some(&nargs),
+            "kernels_pf.ptx の {name} の引数が {nargs} 本でない (PTX 再生成が要る)"
+        );
+    }
+}
+
+/// `kernels_mix_inj3.cu` は inject を down の**追加ブロック**で回す。
+///
+/// grid は `n + hc`。`blockIdx.x < n` が down の 1 行、`>= n` が inject の 1 行で、
+/// down の出力を 1 つも読まない inject を down と同じ時刻に始める。値は epilogue
+/// 版 (`dno_mix_down_bf16_inj`) とビット一致 (同じ木・同じ刻み、行の割り当てだけ
+/// が違う)。ホストが `n + hc` を撃たない / PTX の引数が 10 本でないと、黙って
+/// epilogue 版へ落ちる (値は変わらないが狙った短縮が消える)。
+#[test]
+fn t2510_mix_inj3_appends_inject_blocks_to_the_down_grid() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cu = std::fs::read_to_string(manifest.join("kernels/kernels_mix_inj3.cu"))
+        .expect("kernels_mix_inj3.cu が読めない");
+    let mix = std::fs::read_to_string(manifest.join("src/cuda/mix.rs"))
+        .expect("src/cuda/mix.rs が読めない");
+
+    // ホスト: grid = n + hc で撃ち、PTX が 10 引数でなければ epilogue 版へ落ちる。
+    assert!(
+        mix.contains("(f3, n1 as u32 + hc as u32)"),
+        "mix.rs が inject 版を grid = n + hc で撃っていない"
+    );
+    assert!(
+        mix.contains("pub(crate) const MIX_INJ3_NARGS: usize = 10;"),
+        "MIX_INJ3_NARGS が 10 でない (引数が増減したら .cu と一緒に直す)"
+    );
+    assert!(
+        mix.contains("MIX_INJ3_KERNEL_NAME: &str = \"dno_mix_down_bf16_inj3\""),
+        "入口の名前が変わった"
+    );
+
+    // カーネル: inject 側の行番号と門番、256 スレッド木の作業域。
+    for s in [
+        "const int g = j - n;",
+        "if (wi == 0 || inj == 0 || g >= hc)",
+        "__shared__ float ired[16];",
+        "for (int i = tid; i < ki; i += 256)",
+    ] {
+        assert!(cu.contains(s), "kernels_mix_inj3.cu に {s:?} が無い");
+    }
+    // down の行は 8 要素を固定順で `__fadd_rn` / `__fmul_rn` だけで畳む
+    // (FMA 融合を許すと CPU とビット一致しなくなる)。
+    assert_eq!(
+        cu.matches("acc = __fadd_rn(acc, __fmul_rn(dno_mixdn_bf16(")
+            .count(),
+        8,
+        "down の行の 8 要素の畳み方が変わった (ビット一致の契約)"
+    );
+
+    let ptx = std::fs::read_to_string(manifest.join("kernels/kernels_mix_inj3.ptx"))
+        .expect("kernels_mix_inj3.ptx が読めない");
+    assert_eq!(
+        ptx_kernels(&ptx).get("dno_mix_down_bf16_inj3"),
+        Some(&10),
+        "kernels_mix_inj3.ptx の引数が 10 本でない (PTX 再生成が要る)"
+    );
+}
+
+/// 専用テストを持たない `.cu` の台帳 (拡張子なしの語幹 -> `src/cuda/tests.rs`
+/// 側で固定しているテスト関数名)。
+///
+/// 語幹で持つのは、`kernel_invariants.rs` の本文に完全名が現れると
+/// 「名前で参照されている」判定が常に真になるため。ここに載っていない `.cu` は
+/// このファイルから名前で参照されていること。
+///
+/// どれも task 970 の ABI 監査 (`all_ptx_entries_and_argcounts_match_cu_sources`)
+/// と s104 の共有メモリ / 4 バイトキャスト走査の対象ではある。ここで足りないのは
+/// 「そのカーネル固有の意味」を見るテストで、以下はそれを `src/cuda/tests.rs` が
+/// 持っているという記録。
+const T2510_CU_COVERED_IN_SRC_TESTS: &[(&str, &str)] = &[
+    ("exp_iq_tc", "f16_cvt_sources_use_hardware_cvt"),
+    ("exp_k_pf", "f16_cvt_sources_use_hardware_cvt"),
+    ("gemm_grouped", "f16_cvt_sources_use_hardware_cvt"),
+    ("mix_upmix_q8", "f16_cvt_sources_use_hardware_cvt"),
+    ("moe", "f16_cvt_sources_use_hardware_cvt"),
+    ("moe_batch", "f16_cvt_sources_use_hardware_cvt"),
+    ("moe_fp16", "f16_cvt_sources_use_hardware_cvt"),
+    ("moe_v2", "f16_cvt_sources_use_hardware_cvt"),
+    ("moe_v3", "f16_cvt_sources_use_hardware_cvt"),
+    ("moe_v4", "f16_cvt_sources_use_hardware_cvt"),
+    ("sh_gu", "sh_gu_fusion_is_wired"),
+];
+
+/// `kernels/*.cu` は全数がどれかのテストから名前で参照されている。
+///
+/// 新しい `.cu` を足してテストを書かないとここで落ちる。専用テストを
+/// `kernel_invariants.rs` に書くのが基本で、`src/cuda/tests.rs` 側に書いた
+/// ときだけ [`T2510_CU_COVERED_IN_SRC_TESTS`] に 1 行足す。
+#[test]
+fn t2510_every_cu_is_referenced_by_a_test() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let own = std::fs::read_to_string(manifest.join("tests/kernel_invariants.rs"))
+        .expect("自分自身が読めない");
+    let src_tests = std::fs::read_to_string(manifest.join("src/cuda/tests.rs"))
+        .expect("src/cuda/tests.rs が読めない");
+    let cus = kernel_sources();
+    assert!(
+        cus.len() >= 78,
+        "kernels/*.cu が {} 本しか見つからない (走査が壊れた)",
+        cus.len()
+    );
+
+    let mut unlisted = Vec::new();
+    for (name, _) in &cus {
+        if own.contains(name.as_str()) {
+            continue;
+        }
+        match T2510_CU_COVERED_IN_SRC_TESTS
+            .iter()
+            .find(|(stem, _)| format!("kernels_{stem}.cu") == *name)
+        {
+            None => unlisted.push(name.clone()),
+            Some((_, tfn)) => {
+                assert!(
+                    src_tests.contains(&format!("fn {tfn}(")),
+                    "{name}: 台帳の {tfn} が src/cuda/tests.rs に無い"
+                );
+                assert!(
+                    src_tests.contains(name.as_str()),
+                    "{name}: {tfn} がこの .cu を参照していない"
+                );
+            }
+        }
+    }
+    assert!(
+        unlisted.is_empty(),
+        "専用テストも台帳も無い .cu がある (テストを書くか台帳へ 1 行足す): {unlisted:?}"
+    );
+
+    // 台帳の古い行 (専用テストが付いた / ファイルが消えた) も落とす。
+    let stale: Vec<&str> = T2510_CU_COVERED_IN_SRC_TESTS
+        .iter()
+        .map(|(stem, _)| *stem)
+        .filter(|stem| {
+            let name = format!("kernels_{stem}.cu");
+            own.contains(&name) || !cus.iter().any(|(n, _)| *n == name)
+        })
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "台帳が古い (.cu が消えた / 専用テストが付いた): {stale:?}"
+    );
+}
