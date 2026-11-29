@@ -43,7 +43,8 @@ pub use lifecycle::{
 };
 pub use logging::{
     access_log_json, access_log_line, init_serve_logging, is_sensitive_query_name,
-    redact_path_and_query, redact_query, set_access_log_json, NonBlockingStdout,
+    redact_path_and_query, redact_query, sanitize_log_field, set_access_log_json,
+    NonBlockingStdout,
 };
 pub use scheduler::{
     AdmitFailure, AdmitKind, Job, Limits, RunStatsSnapshot, MAX_ACTIVE_SESSIONS,
@@ -2155,7 +2156,14 @@ async fn log_requests(
     if logging::access_log_json() {
         // JSON 形式は 1 リクエスト 1 行 (応答後にまとめて出す)。
     } else {
-        tracing::info!("{} {} rid={}", method, log_path, request_id);
+        // task 3151: テキスト形式でも制御文字は可視エスケープにして 1 行に保つ
+        // (パス/クエリ経由のログ注入を防ぐ)。通常のパスは無加工。
+        tracing::info!(
+            "{} {} rid={}",
+            method,
+            logging::sanitize_log_field(&log_path),
+            request_id
+        );
     }
     let mut resp = next.run(req).await;
     let status = resp.status();

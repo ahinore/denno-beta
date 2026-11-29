@@ -245,6 +245,29 @@ pub fn redact_path_and_query(path: &str) -> String {
     redact_credential_tokens(&redacted)
 }
 
+/// ログ行へ埋め込む文字列を 1 行に保つ (task 3151)。
+///
+/// CR / LF / TAB とその他の制御文字を可視のエスケープ (`\\n` / `\\r` / `\\t` /
+/// `\\u{..}`) へ置き換える。これにより、パス・クエリ・相関 ID・エラー詳細に
+/// 改行を混ぜた **ログ注入** (1 イベントを複数行に割る) が起きない。
+/// 印字可能な文字は 1 文字も変えない (通常の識別子は無加工)。
+pub fn sanitize_log_field(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 1 リクエストぶんの JSON アクセスログ行 (`--log-format json`)。
 /// `log_requests` ミドルウェアが応答後に 1 行だけ出す。
 ///
