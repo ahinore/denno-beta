@@ -140,6 +140,10 @@ pub fn load(path: &Path) -> Result<FileConfig, String> {
 
 /// 文字列から解析する。`origin` はエラー表示に使う (通常はパス)。
 pub fn parse_str(text: &str, origin: &str) -> Result<FileConfig, String> {
+    // task 3024: Windows のエディタが付ける BOM (U+FEFF) は先頭 1 個だけ読み飛ばす。
+    // 読み飛ばさないと 1 行目のキーが `\u{feff}dir` になり、原因の分かりにくい
+    // 「キーに使える文字は…」エラーになる。行番号は変わらない。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut entries: BTreeMap<String, Value> = BTreeMap::new();
     let mut seen_lines: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -241,13 +245,24 @@ fn secret_name_for_key(key: &str) -> &str {
     env_var(key).unwrap_or(key)
 }
 
+/// エラー文に載せる文字列を短くする。1 行が数 MB ある設定ファイルでも
+/// エラーメッセージが端末やログを埋めないよう、先頭 120 文字 + `...` に切る
+/// (task 3024: 巨大行の監査)。秘密の判定は切る前の全文で行う。
+fn clip_for_error(text: &str) -> String {
+    const LIMIT: usize = 120;
+    match text.char_indices().nth(LIMIT) {
+        Some((i, _)) => format!("{}...", &text[..i]),
+        None => text.to_string(),
+    }
+}
+
 /// エラー文に載せてよい値。秘密名のキーなら常に伏せる (`diag::is_secret_name`
 /// と同じ規約。名前だけで判定し、値は見ない)。
 fn show_config_value(key: &str, text: &str) -> String {
     if diag::is_secret_name(secret_name_for_key(key)) {
         "<redacted>".to_string()
     } else {
-        format!("`{text}`")
+        format!("`{}`", clip_for_error(text))
     }
 }
 
@@ -263,7 +278,7 @@ fn show_config_line(line: &str) -> String {
     if looks_secret {
         "<redacted>".to_string()
     } else {
-        format!("`{line}`")
+        format!("`{}`", clip_for_error(line))
     }
 }
 
