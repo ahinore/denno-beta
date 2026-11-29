@@ -7,7 +7,37 @@
 //! ここはネットワークも env も触らないので、テストから `#[path]` で
 //! 実物を取り込んで直接叩ける (`serve_flash_env.rs` などと同じ流儀)。
 
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
+
+/// task 3176: bind 用の `host:port` 文字列を組む。
+///
+/// 以前は `format!("{host}:{port}")` だった。`--host ::1` でも
+/// `TcpListener::bind` は `ToSocketAddrs` の「最後の ':' でホストとポートに
+/// 割る」フォールバックで**たまたま**通っていたが、診断に出る文字列は
+/// `::1:8098` のままで、アドレスリテラルとしても URL としても不正だった
+/// (角括弧を手で書いた `--host [::1]` と挙動が揃わない)。
+/// ここで明示的に組み立てる。
+///
+/// - `::1` / `::` / `fe80::1` → `[::1]:8098` など
+/// - `[::1]` (既に角括弧) → 二重に包まない
+/// - `127.0.0.1` / `localhost` / `0.0.0.0` → そのまま
+/// - 前後の空白は落とす (env / 設定ファイルの写し間違いを「解決できない
+///   ホスト」にしない)。空白を落としても解釈できない値は、そのまま
+///   アドレスとして失敗し、`run()` が `... を listen できない` で返す。
+///
+/// IPv6 の zone id (`fe80::1%eth0`) は `Ipv6Addr` として読めないので
+/// 角括弧を付けない (= 従来どおり失敗する。zone 付きは未対応のまま)。
+pub fn bind_addr(host: &str, port: u16) -> String {
+    let h = host.trim();
+    let bare = h
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(h);
+    match bare.parse::<Ipv6Addr>() {
+        Ok(_) => format!("[{bare}]:{port}"),
+        Err(_) => format!("{h}:{port}"),
+    }
+}
 
 /// 起動サマリに出す待ち受けアドレス。
 ///

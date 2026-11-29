@@ -4350,7 +4350,9 @@ pub fn run(cfg: FlashConfig) -> Result<()> {
     // していたため、ポート衝突や解決できない --host が「27B の読み込みと
     // 起動時ロード (数十秒) の後」に分かっていた。ここで失敗させれば、
     // 何も確保せずに非ゼロ終了し、原因 (host / port) がそのまま出る。
-    let addr = format!("{}:{}", cfg.host, cfg.port);
+    // task 3176: bind 用アドレスは明示的に組み立てる。IPv6 リテラルは角括弧で
+    // 包み、前後の空白は落とす (診断に出るアドレスを正しいリテラルにする)。
+    let addr = crate::serve_flash_bind::bind_addr(&cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).with_context(|| {
         format!(
             "{addr} を listen できない (--host / --port を確認する: \
