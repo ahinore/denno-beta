@@ -3037,6 +3037,17 @@ impl ArenaPlan {
         let want = per_row.saturating_mul(rows).saturating_mul(11) / 10;
         want.saturating_add(ARENA_CHUNK - 1) & !(ARENA_CHUNK - 1)
     }
+
+    /// task 2505: リクエスト境界でチャンクを残すか (純関数)。
+    ///
+    /// `pf_scratch_begin` の判定そのもの。推定が今の容量に収まり、かつ
+    /// 容量の 2 倍以上あれば (`target * 2 >= cap`) 解放せずにオフセットだけ
+    /// 戻す。推定が容量に比べて小さすぎる (半分未満) ときは解放して作り直す
+    /// (小さいリクエストのために大きいチャンクを抱えない)。
+    pub(crate) fn keep_chunks(prev_rows: usize, prev_high: usize, rows: usize, cap: usize) -> bool {
+        let target = Self::target_for(prev_rows, prev_high, rows);
+        cap > 0 && target <= cap && target.saturating_mul(2) >= cap
+    }
 }
 
 

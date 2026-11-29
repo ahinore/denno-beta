@@ -1644,7 +1644,7 @@ pub fn pf_scratch_begin(rows: usize) {
     let prev_high = g.plan.high_water;
     let target = ArenaPlan::target_for(prev_rows, prev_high, rows);
     let cap = g.plan.capacity();
-    let keep = cap > 0 && target <= cap && target.saturating_mul(2) >= cap;
+    let keep = ArenaPlan::keep_chunks(prev_rows, prev_high, rows, cap);
     let (freed, alloc) = if keep {
         g.plan.reset_keep_chunks();
         (0usize, 0usize)

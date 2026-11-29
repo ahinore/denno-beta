@@ -94,13 +94,37 @@ fn modules() -> &'static Mutex<Vec<(&'static str, usize)>> {
 }
 
 /// `DENNO_Q4_PROFILE` があるか (値は見ない。q4ledger と同じ解釈)。
+///
+/// task 2505: `DENNO_MEM_INVARIANT` も台帳を必要とする (境界の差分を出すため)。
 pub fn audit_on() -> bool {
     #[cfg(test)]
     if let Some(v) = tests::force_enabled() {
         return v;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DENNO_Q4_PROFILE").is_some())
+    *ON.get_or_init(|| std::env::var_os("DENNO_Q4_PROFILE").is_some() || invariant_on())
+}
+
+/// task 2505: `DENNO_MEM_INVARIANT` — リクエスト境界で台帳の前回差分を 1 行出す。
+///
+/// 計測専用で、確保・解放・数値・発行順には触らない。連続リクエストで
+/// 「前の境界から増えた分」を合計・expert・作業域タグ別に出すので、
+/// リーク (増え続ける) と定常状態 (毎回 0 に戻る) をログで区別できる。
+/// 既定 off (明示的な真値だけ on)。on のときはタグ別の台帳も更新する。
+pub const MEM_INVARIANT_ENV: &str = "DENNO_MEM_INVARIANT";
+
+/// [`MEM_INVARIANT_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+pub fn parse_mem_invariant(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// `DENNO_MEM_INVARIANT` が有効か (プロセスで 1 回読む)。
+pub fn invariant_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_mem_invariant(std::env::var(MEM_INVARIANT_ENV).ok().as_deref()))
 }
 
 /// 合計に足す (飽和)。`fetch_add` は `usize` の上限で黙って回り込むので、
@@ -517,6 +541,8 @@ pub fn request_boundary(ctx_tokens: usize, long_ctx: usize) {
         // task 152: 次のリクエストのカード予算は新しい値を出す (キャッシュを捨てる)。
         crate::cuda::dev_mem_refresh();
         crate::cuda::pf_scratch_release();
+        // task 2505: 解放の後に台帳の差分を出す (DENNO_MEM_INVARIANT のときだけ)。
+        invariant_boundary(ctx_tokens);
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -583,6 +609,140 @@ pub fn request_end(ctx_tokens: usize, _long_ctx: usize, dev: Option<(usize, usiz
         format!("request #{n} の後 (ctx={ctx_tokens})")
     };
     print_table(&reason, dev);
+}
+
+// ---------------------------------------------------------------------------
+// task 2505: リクエスト境界の台帳不変量 (リーク監査)
+// ---------------------------------------------------------------------------
+
+/// リクエスト境界で 0 に戻るべき作業域のタグ。
+///
+/// 常駐する重み・ミラー・expert LRU は含めない。`scratch arena` は
+/// `DENNO_SCRATCH_FREE=1` のときだけ境界で解放される (既定は容量を保持) ので、
+/// 既定では「定常状態で増えない」ことを見る。
+pub const SCRATCH_TAGS: [&str; 8] = [
+    TAG_GROUPED,
+    TAG_SEG,
+    TAG_PF_STAGE,
+    TAG_GEMV,
+    TAG_GDN_SC,
+    TAG_ARENA,
+    TAG_CHAIN,
+    TAG_GEMM,
+];
+
+/// タグが作業域 (リクエスト境界で解放されるべきもの) か (純関数)。
+pub fn is_scratch_tag(tag: &str) -> bool {
+    SCRATCH_TAGS.contains(&tag)
+}
+
+/// 台帳の 1 時点。差分の計算だけをする (確保・解放には触らない)。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InvariantSnap {
+    /// 全タグ合計 (バイト)。
+    pub live: usize,
+    /// expert LRU の分 (バイト)。
+    pub experts: usize,
+    /// 作業域タグ (`SCRATCH_TAGS`) の合計 (バイト)。
+    pub scratch: usize,
+    /// 作業域タグごとのバイト数 (`SCRATCH_TAGS` と同じ並び)。
+    pub scratch_tags: [usize; SCRATCH_TAGS.len()],
+}
+
+impl InvariantSnap {
+    /// 台帳の行 (`ledger_rows` の形: タグ, 本数, バイト) から作る。
+    pub fn from_rows(live: usize, experts: usize, rows: &[(&'static str, usize, usize)]) -> Self {
+        let mut s = Self {
+            live,
+            experts,
+            scratch: 0,
+            scratch_tags: [0; SCRATCH_TAGS.len()],
+        };
+        for &(tag, _count, bytes) in rows {
+            if let Some(i) = SCRATCH_TAGS.iter().position(|t| *t == tag) {
+                s.scratch_tags[i] = s.scratch_tags[i].saturating_add(bytes);
+                s.scratch = s.scratch.saturating_add(bytes);
+            }
+        }
+        s
+    }
+
+    /// 作業域の合計 (バイト)。
+    pub fn scratch_total(&self) -> usize {
+        self.scratch
+    }
+}
+
+/// 符号付き差分 (バイト)。`cur - prev`。テストしやすいよう i64 で返す。
+pub fn signed_delta(cur: usize, prev: usize) -> i64 {
+    cur as i64 - prev as i64
+}
+
+/// 台帳差分の 1 行を組む (純関数)。`prev` が無い最初の境界は `None`。
+///
+/// 形式: `[mem-invariant] req=3 ctx=21 live=12345.6MiB d_live=+0.0MiB ...`
+/// 作業域タグは差分が 0 でないものだけ `scratch_tags=[arena +1024.0MiB]` に出す。
+pub fn invariant_line(
+    req: usize,
+    ctx: usize,
+    prev: Option<InvariantSnap>,
+    cur: InvariantSnap,
+) -> String {
+    let mib = |b: i64| b as f64 / (1u64 << 20) as f64;
+    let (d_live, d_exp, d_scr) = match prev {
+        Some(p) => (
+            signed_delta(cur.live, p.live),
+            signed_delta(cur.experts, p.experts),
+            signed_delta(cur.scratch, p.scratch),
+        ),
+        None => (0, 0, 0),
+    };
+    let mut tags = String::new();
+    if let Some(p) = prev {
+        for (i, tag) in SCRATCH_TAGS.iter().enumerate() {
+            let d = signed_delta(cur.scratch_tags[i], p.scratch_tags[i]);
+            if d != 0 {
+                if !tags.is_empty() {
+                    tags.push(' ');
+                }
+                tags.push_str(&format!("{tag} {:+.1}MiB", mib(d)));
+            }
+        }
+    }
+    format!(
+        "[mem-invariant] req={req} ctx={ctx} live={:.1}MiB d_live={:+.1}MiB experts={:.1}MiB d_experts={:+.1}MiB scratch={:.1}MiB d_scratch={:+.1}MiB scratch_tags=[{tags}]",
+        mib(cur.live as i64),
+        mib(d_live),
+        mib(cur.experts as i64),
+        mib(d_exp),
+        mib(cur.scratch as i64),
+        mib(d_scr),
+    )
+}
+
+static INV_REQ_N: AtomicUsize = AtomicUsize::new(0);
+static INV_PREV: OnceLock<Mutex<Option<InvariantSnap>>> = OnceLock::new();
+
+fn inv_prev() -> &'static Mutex<Option<InvariantSnap>> {
+    INV_PREV.get_or_init(|| Mutex::new(None))
+}
+
+/// リクエスト境界で台帳のスナップショットを取り、前回との差分を 1 行出す。
+///
+/// `DENNO_MEM_INVARIANT` が off なら即 return (atomic 1 回)。数値には触らない。
+/// `request_boundary` から作業域の解放 (`pf_scratch_release`) の**後**に呼ぶ。
+pub fn invariant_boundary(ctx_tokens: usize) {
+    if !invariant_on() {
+        return;
+    }
+    let rows = ledger_rows();
+    let cur = InvariantSnap::from_rows(live_bytes(), experts_live_bytes(), &rows);
+    let req = INV_REQ_N.fetch_add(1, Ordering::Relaxed) + 1;
+    let prev = inv_prev().lock().ok().and_then(|g| *g);
+    tracing::info!("{}", invariant_line(req, ctx_tokens, prev, cur));
+    if let Ok(mut g) = inv_prev().lock() {
+        *g = Some(cur);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,6 +1210,131 @@ mod tests {
         );
         drop(w);
         assert_eq!(peak_test_live(), None, "窓を閉じたら控えは消える");
+        set_force(None);
+    }
+
+    // ----------------------------------------------------------------------
+    // task 2505: 境界不変量 (リーク監査) の純関数と定常状態
+    // ----------------------------------------------------------------------
+
+    /// `DENNO_MEM_INVARIANT` は明示的な真値だけ on (既定 off)。
+    #[test]
+    fn mem_invariant_env_truth_table() {
+        assert!(!parse_mem_invariant(None));
+        assert!(!parse_mem_invariant(Some("")));
+        assert!(!parse_mem_invariant(Some("0")));
+        assert!(!parse_mem_invariant(Some("off")));
+        assert!(!parse_mem_invariant(Some("false")));
+        assert!(!parse_mem_invariant(Some("no")));
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert!(parse_mem_invariant(Some(on)), "{on:?}");
+        }
+    }
+
+    /// 作業域タグだけを数え、常駐 (重み・expert・ミラー) は数えない。
+    #[test]
+    fn invariant_snapshot_counts_only_scratch_tags() {
+        let rows = vec![
+            (TAG_WEIGHTS, 1usize, 1000usize),
+            (TAG_EXPERTS, 2, 2000),
+            (TAG_ARENA, 1, 4096),
+            (TAG_SEG, 3, 512),
+            (TAG_KV_MIRROR, 1, 8192),
+        ];
+        let s = InvariantSnap::from_rows(15_808, 2000, &rows);
+        assert_eq!(s.live, 15_808);
+        assert_eq!(s.experts, 2000);
+        assert_eq!(s.scratch, 4096 + 512, "作業域だけ: {s:?}");
+        assert_eq!(s.scratch_total(), s.scratch);
+        // 並びは SCRATCH_TAGS と同じ。
+        let ia = SCRATCH_TAGS.iter().position(|t| *t == TAG_ARENA).unwrap();
+        let is = SCRATCH_TAGS.iter().position(|t| *t == TAG_SEG).unwrap();
+        assert_eq!(s.scratch_tags[ia], 4096);
+        assert_eq!(s.scratch_tags[is], 512);
+        assert!(is_scratch_tag(TAG_ARENA) && is_scratch_tag(TAG_GEMV));
+        assert!(!is_scratch_tag(TAG_WEIGHTS) && !is_scratch_tag(TAG_EXPERTS));
+    }
+
+    /// 1 行は符号付きの差分を MiB で出し、最初の境界 (prev 無し) は差分 0。
+    #[test]
+    fn invariant_line_reports_signed_deltas() {
+        let mib = 1usize << 20;
+        let base = InvariantSnap::from_rows(100 * mib, 40 * mib, &[(TAG_ARENA, 1, 10 * mib)]);
+        let first = invariant_line(1, 28, None, base);
+        assert!(first.contains("req=1 ctx=28"), "{first}");
+        assert!(first.contains("d_live=+0.0MiB"), "{first}");
+        assert!(first.contains("d_scratch=+0.0MiB"), "{first}");
+        assert!(first.contains("scratch_tags=[]"), "{first}");
+
+        let cur = InvariantSnap::from_rows(101 * mib, 40 * mib, &[(TAG_ARENA, 1, 11 * mib)]);
+        let line = invariant_line(2, 2048, Some(base), cur);
+        assert!(line.contains("d_live=+1.0MiB"), "{line}");
+        assert!(line.contains("d_scratch=+1.0MiB"), "{line}");
+        assert!(line.contains("scratch arena +1.0MiB"), "{line}");
+
+        // 減ったときは負 (解放) として出る。
+        let back = invariant_line(3, 2048, Some(cur), base);
+        assert!(back.contains("d_live=-1.0MiB"), "{back}");
+        assert!(back.contains("scratch arena -1.0MiB"), "{back}");
+        assert_eq!(signed_delta(10, 4), 6);
+        assert_eq!(signed_delta(4, 10), -6);
+    }
+
+    /// 100 リクエスト相当の確保→解放で、境界の合計が定常 (差分 0) に戻る。
+    ///
+    /// 各リクエストは作業域を 3 本確保して全部返す。常駐 (重み) は最初に 1 回だけ。
+    /// 2 本目以降の差分が 0 であること = 「返し忘れが無い」を固定する。
+    #[test]
+    fn hundred_request_boundaries_return_to_steady_state() {
+        let _g = fresh();
+        set_force(Some(true));
+        let mib = 1usize << 20;
+        note_alloc(TAG_WEIGHTS, 100 * mib);
+        let resident = InvariantSnap::from_rows(live_bytes(), experts_live_bytes(), &ledger_rows());
+        let mut prev = resident;
+        let mut max_live = resident.live;
+        for req in 1..=100usize {
+            // 形は short / 2K / 8K を回す (確保バイトだけが違う)。
+            let scale = match req % 3 {
+                0 => 1usize,
+                1 => 8,
+                _ => 32,
+            };
+            note_alloc(TAG_ARENA, scale * mib);
+            note_alloc(TAG_GEMV, mib);
+            note_alloc(TAG_SEG, scale * mib / 4);
+            let live = live_bytes();
+            max_live = max_live.max(live);
+            // 境界: 3 本を全部返す。
+            note_free(TAG_ARENA, scale * mib);
+            note_free(TAG_GEMV, mib);
+            note_free(TAG_SEG, scale * mib / 4);
+            let cur = InvariantSnap::from_rows(live_bytes(), experts_live_bytes(), &ledger_rows());
+            assert_eq!(cur.live, resident.live, "req={req}: 合計が戻っていない");
+            assert_eq!(cur.scratch_total(), 0, "req={req}: 作業域が残った {cur:?}");
+            assert_eq!(
+                signed_delta(cur.live, prev.live),
+                0,
+                "req={req}: 前の境界から増減した"
+            );
+            prev = cur;
+        }
+        assert_eq!(live_bytes(), 100 * mib, "常駐の重みだけが残る");
+        assert!(
+            max_live > resident.live,
+            "作業域を確保していない (テストが空回り)"
+        );
+        set_force(None);
+    }
+
+    /// 境界の関数は off では何もしない (パニックせず、スナップショットも作らない)。
+    #[test]
+    fn invariant_boundary_is_silent_when_off() {
+        let _g = fresh();
+        set_force(Some(false));
+        note_alloc(TAG_WEIGHTS, 1 << 20);
+        invariant_boundary(28);
+        assert!(inv_prev().lock().map(|g| g.is_none()).unwrap_or(false));
         set_force(None);
     }
 }
