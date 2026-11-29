@@ -1720,6 +1720,129 @@ pub(crate) fn set_ple_batch_for_test(v: Option<bool>) {
 /// (`a1=0f63edea` / `a2=f0a01ec1`)。この形なら CPU だけの経路とビット一致する。
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
+/// task 3025: 多トークン検証の expert 段を多列カーネル (`kernels_exp_mt`) で回す。
+///
+/// `moe_experts_iq_pf_batch` と同じ「expert ごとの行束」を使う。1 行ぶんの
+/// 演算列は **pf カーネルと同一** (1 本のアキュムレータ + j 昇順、IQ4_NL は
+/// 32 レーンのブロック割り) なので、寄与は pf 経路とビット一致する。
+/// 全 expert が VRAM に載っている層だけ使い、1 本でも欠ければ `None` を返して
+/// 呼び出し側が従来経路へ落ちる (fail closed)。ゲート `DENNO_CUDA_DEC_MT_EXP`
+/// は既定 off。
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_experts_iq_mt_batch(
+    p: &Qwen4ExpParams,
+    lw: &LayerW,
+    by_expert: &[Vec<(usize, usize)>],
+    weights: &[f32],
+    k: usize,
+    xs: &[f32],
+    nt: usize,
+    e: usize,
+    ff: usize,
+    out: &mut [f32],
+) -> Result<Option<u32>> {
+    use crate::model::expert_cache::{ExpertKey, ExpertMatrix};
+    use crate::model::expert_vram::ExpertShape;
+    use crate::model::qwen4exp::mt_exp;
+    let _ = p;
+    if !mt_exp::dec_mt_exp_use(mt_exp::dec_mt_exp_enabled(), nt) {
+        return Ok(None);
+    }
+    let ty = [lw.gate_exps.ty, lw.up_exps.ty, lw.down_exps.ty];
+    if ty.iter().any(|&t| !crate::cuda::exp_mt::exp_mt_ty_ok(t))
+        || !crate::cuda::exp_mt::exp_mt_loaded()
+    {
+        return Ok(None);
+    }
+    if xs.len() != nt * e || out.len() < nt * e {
+        return Ok(None);
+    }
+    let shapes = [
+        ExpertShape { ty: ty[0], k: e, n: ff },
+        ExpertShape { ty: ty[1], k: e, n: ff },
+        ExpertShape { ty: ty[2], k: ff, n: e },
+    ];
+    // 行のある expert だけ参照する。1 束が MT_MAX_M 行を超えるなら使わない。
+    let mut keys: Vec<ExpertKey> = Vec::with_capacity(by_expert.len());
+    let mut ids: Vec<usize> = Vec::with_capacity(by_expert.len());
+    for (ei, picks) in by_expert.iter().enumerate() {
+        if picks.is_empty() {
+            continue;
+        }
+        if picks.len() > mt_exp::MT_MAX_M {
+            return Ok(None);
+        }
+        keys.push(ExpertKey {
+            layer: lw.il as u16,
+            expert: ei as u16,
+        });
+        ids.push(ei);
+    }
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    // **触らない**参照 (pf 経路と同じ)。載っていない expert が 1 本でもあれば従来経路へ。
+    let got = crate::model::expert_vram::peek_many(&keys, shapes)
+        .map_err(|err| one(format!("層 {}: expert VRAM 参照: {err:#}", lw.il)))?;
+    if got.iter().any(|g| g.is_none()) {
+        return Ok(None);
+    }
+    let mut ptrs = Vec::with_capacity(keys.len());
+    for g in got.iter() {
+        let Some(d) = g.as_ref() else {
+            return Ok(None);
+        };
+        ptrs.push((
+            d.ptr(ExpertMatrix::Gate),
+            d.ptr(ExpertMatrix::Up),
+            d.ptr(ExpertMatrix::Down),
+        ));
+    }
+    let mut segs = Vec::with_capacity(keys.len());
+    let mut rows: Vec<u32> = Vec::new();
+    let mut off = 0usize;
+    for &ei in ids.iter() {
+        let picks = &by_expert[ei];
+        segs.push((off, picks.len()));
+        for &(t, _) in picks.iter() {
+            rows.push(t as u32);
+        }
+        off += picks.len();
+    }
+    let total_rows = rows.len();
+    let mut h = vec![0.0f32; total_rows * e];
+    let xs_refs: Vec<&[f32]> = (0..nt).map(|t| &xs[t * e..(t + 1) * e]).collect();
+    let ran = crate::cuda::exp_mt::exp_mt_layer(ty, &ptrs, &segs, &rows, &xs_refs, e, ff, e, &mut h)
+        .map_err(|err| one(format!("層 {}: 多トークン expert GEMV: {err:#}", lw.il)))?;
+    if !ran {
+        return Ok(None);
+    }
+    // 足し込みはトークンごとに index 昇順 (`moe_experts_flat` と同じ順序)。
+    let (rb_g, rb_d) = (
+        crate::model::exp_iq::row_bytes(ty[0], e).unwrap_or(0),
+        crate::model::exp_iq::row_bytes(ty[2], ff).unwrap_or(0),
+    );
+    let one = ff * rb_g * 2 + e * rb_d;
+    let mut saved = 0usize;
+    let mut base = 0usize;
+    for &ei in ids.iter() {
+        let picks = &by_expert[ei];
+        for (r, &(t, j)) in picks.iter().enumerate() {
+            let pe = weights[t * k + j];
+            let src = &h[(base + r) * e..(base + r + 1) * e];
+            for d in 0..e {
+                out[t * e + d] += pe * src[d];
+            }
+        }
+        saved += (picks.len() - 1) * one;
+        base += picks.len();
+    }
+    mt_exp::note_layer(ids.len(), total_rows, saved);
+    Ok(Some(total_rows as u32))
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn moe_experts_iq_pf_batch(
     p: &Qwen4ExpParams,
     lw: &LayerW,
@@ -2967,6 +3090,23 @@ pub(crate) fn moe_ffn_quant_batch_full(
     }
     let mut out = Vec::with_capacity(nt * e);
     if let Some(c) = cache {
+        // task 3025: 多トークン MoE (expert の重複除去。`DENNO_CUDA_DEC_MT_EXP`、
+        // 既定 off)。値はトークン逐次とビット一致する層だけ使う (fail closed)。
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(v) = super::moe::moe_ffn_quant_mt_batch(
+                p,
+                lw,
+                xs,
+                nt,
+                Some(c),
+                roles.as_deref_mut(),
+                emit_router,
+                iv,
+            )? {
+                return Ok(v);
+            }
+        }
         // P56: RouterTopK はチャンク末尾の 1 トークンだけ送る (キャッシュ経路は
         // トークンごとに逐次版へ落ちるので、末尾以外は emit_router=false)。
         for t in 0..nt {
@@ -3265,6 +3405,16 @@ pub(crate) fn moe_ffn_quant_batch_full(
         // (`DENNO_EXPERT_IQ_GPU=1` と `DENNO_EXPERT_IQ_GPU_PF=1` の両方が on のときだけ)。
         // ヒットだけ GPU、ミスはこの下の flat (CPU)。GPU を使わない/失敗したら `None`
         // が返り、`out` は触られていないので従来の経路がそのまま走る (fail closed)。
+        // task 3025: 多トークン expert の重複除去 (`DENNO_CUDA_DEC_MT_EXP`、既定 off)。
+        // 値は pf 経路とビット一致するので、発火しても数値は変わらない。
+        #[cfg(feature = "cuda")]
+        if !experts_done {
+            match moe_experts_iq_mt_batch(p, lw, &by_expert, &weights, k, xs, nt, e, ff, &mut out) {
+                Ok(Some(_)) => experts_done = true,
+                Ok(None) => {}
+                Err(err) => return Err(err),
+            }
+        }
         #[cfg(feature = "cuda")]
         if !experts_done {
             match moe_experts_iq_pf_batch(p, lw, &by_expert, &weights, k, xs, nt, e, ff, &mut out) {

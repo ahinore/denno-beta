@@ -59,6 +59,8 @@ use crate::tensor::{silu_inplace, softmax};
 // 下の `pub use ...::*` で従来どおり解決する。
 mod mix;
 mod moe;
+/// task 3025: 多トークン検証の MoE 段 (expert の重複除去。`DENNO_CUDA_DEC_MT_EXP`、既定 off)。
+pub mod mt_exp;
 /// task 874: cold prefill の選択 expert の f32 展開を使い回すキャッシュ (既定 off)。
 mod pf_dq_cache;
 mod prefill;

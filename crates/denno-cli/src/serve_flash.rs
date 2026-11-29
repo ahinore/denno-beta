@@ -908,6 +908,10 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     if let Some(line) = denno_engine::model::exp_iq::stats_line() {
         eprintln!("{line}");
     }
+    // task 3025: 多トークン expert の重複除去の台帳 (`DENNO_MTP_STATS=1` のときだけ)。
+    if let Some(line) = denno_engine::model::qwen4exp::mt_exp::line() {
+        eprintln!("{line}");
+    }
     // task 794: VRAM expert キャッシュの載せ替え方針と頻度ゲートの発火数
     // (`DENNO_EXPERT_CACHE_POLICY=tinylfu` のときだけ 1 行)。
     if let Some(line) = denno_engine::model::expert_vram::policy_line() {
