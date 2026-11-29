@@ -51,6 +51,8 @@ use crate::quant::Quant8Linear;
 
 mod attn;
 mod ctx;
+// task 3015: 多トークン検証の多列 (m = 2..=4) Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。
+mod dec_mt_mcol;
 mod gdn;
 mod gemm;
 pub(crate) mod h2d;
@@ -68,6 +70,7 @@ mod qkv_post;
 #[cfg(test)] mod tests;
 
 pub use self::attn::*;
+pub use self::dec_mt_mcol::*;
 pub use self::gdn::*;
 pub use self::gemm::*;
 pub use self::mix::*;
@@ -9786,6 +9789,18 @@ pub(crate) fn gguf_gemm_dev_launch(
     use crate::kquant::GgmlType as T;
     const ROWS: usize = 16; // kernels_gemm.cu の GEMM_ROWS
     const NTG_MAX: usize = 8; // kernels_gemm.cu の GEMM_NTG_MAX
+    // task 2435: MTP 検証の多列 (m = 2..=4) を重み 1 回読みで回す
+    // (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。1 列ぶんの値は dn8 とビット一致。
+    // PTX が無い / 形が合わないときは下の従来経路へ静かに落ちる。
+    if let Some(rb) = gguf_row_bytes(ty, n_in) {
+        if let Some((plan, _m)) = mix_mcol_pick(ty, nt, n_in, n_out, rb) {
+            if mix_mcol_kernels().is_some() {
+                launch_mix_mcol(ctx, &plan, wptr, xptr, optr, n_in, n_out, rb)?;
+                mix_mcol_note();
+                return Ok(true);
+            }
+        }
+    }
     // task 176: v2 カーネル (Q8_0 / Q4_K / Q5_K・出力行 128・2 段プリフェッチ)。
     // task 407: `prefer_tc1` のときは飛ばす (br169 の方が速い形がある)。
     if !prefer_tc1 && pf_tc2_gemm_on() && pf_tc2_eligible(ty, nt, n_in, n_out, pf_tc_min_m()) {

@@ -4720,6 +4720,47 @@
             moe_expert::set_vnni_for_test(None);
         }
 
+        /// task 3015: `forward_verify_m` は `forward_verify` と同じ経路で、
+        /// 同じ ctx に対して**ビット一致**する (m 本まとめて食う入口)。
+        #[test]
+        fn task3015_forward_verify_m_matches_verify() {
+            let _g = moe_test_guard();
+            moe_expert::set_vnni_for_test(Some(false));
+            let dir = TempDir::new("verify_m");
+            let path = build(&dir);
+            let f = GgufFile::open(&path).expect("合成モデルを開けない");
+            let (n_hist, m) = (4usize, 3usize);
+            let ctx: Vec<u32> = (0..(n_hist + m) as u32)
+                .map(|i| i % VOCAB as u32)
+                .collect();
+            let mut a = Qwen4Exp::new(&f).expect("Qwen4Exp::new");
+            let va = a.forward_verify(&ctx, n_hist).expect("forward_verify");
+            let mut b = Qwen4Exp::new(&f).expect("Qwen4Exp::new");
+            let vb = b
+                .forward_verify_m(&ctx, n_hist, m)
+                .expect("forward_verify_m");
+            assert_eq!(va.len(), m, "forward_verify の本数");
+            assert_eq!(vb.len(), m, "forward_verify_m の本数");
+            for (i, (x, y)) in va.iter().zip(vb.iter()).enumerate() {
+                assert_eq!(x.len(), y.len(), "位置 {i} の幅");
+                for (j, (p, q)) in x.iter().zip(y.iter()).enumerate() {
+                    assert_eq!(
+                        p.to_bits(),
+                        q.to_bits(),
+                        "位置 {i} 要素 {j} が違う ({p} vs {q})"
+                    );
+                }
+            }
+            // m の門番: 0 本 / 本数違いはエラー (黙って別の列を食わない)。
+            let mut c = Qwen4Exp::new(&f).expect("Qwen4Exp::new");
+            assert!(c.forward_verify_m(&ctx, n_hist, 0).is_err(), "m=0 が通った");
+            assert!(
+                c.forward_verify_m(&ctx, n_hist, m + 1).is_err(),
+                "m の不一致が通った"
+            );
+            moe_expert::set_vnni_for_test(None);
+        }
+
         /// P78: `DENNO_PRE_KPROF` の区間計測が prefill で実際に積まれ、
         /// decode (同じ `forward_token_at` を通る) では積まれないこと。
         #[test]

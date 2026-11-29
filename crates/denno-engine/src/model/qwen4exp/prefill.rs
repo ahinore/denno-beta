@@ -4706,6 +4706,34 @@ impl Qwen4Exp {
         }
     }
 
+    /// task 3015: 検証列を **m 本まとめて** 食う多トークン検証 forward。
+    ///
+    /// [`Self::forward_verify`] と同じ本体 (層優先バッチ。`layer_major_safe` でない
+    /// 実装は逐次) を、`ctx.len() - n_hist == m` を確かめてから回すだけの入口。
+    /// 戻り値は [`Self::forward_verify`] と同じく検証トークンごとの logits。
+    ///
+    /// 数値: [`Self::forward_verify`] と同一の経路・同一の順序なので、同じ `ctx` に
+    /// 対して**ビット一致**する (テスト `task3015_forward_verify_m_matches_verify`)。
+    ///
+    /// 多列化: 層優先バッチの nt = 2..=4 の射影は `gemv_batch` → `gemm_try` →
+    /// [`crate::cuda::CudaCtx::moe_gemm_dev`] に流れるので、
+    /// `DENNO_CUDA_DEC_MT_MCOL=1` のときだけ SSM / HC-mix の Q8_0 射影が
+    /// 重み 1 回読みの多列 GEMV ([`crate::cuda::dec_mt_mcol_pick`]) になる。
+    /// 既定 off では従来の GEMM のまま。
+    pub fn forward_verify_m(&mut self, ctx: &[u32], n_hist: usize, m: usize) -> Result<Vec<Vec<f32>>> {
+        if m == 0 {
+            return Err(one("forward_verify_m: m が 0 (検証するトークンが無い)"));
+        }
+        let nt = ctx.len().saturating_sub(n_hist);
+        if nt != m {
+            return Err(one(format!(
+                "forward_verify_m: 検証列が m 本でない (ctx {} - 履歴 {n_hist} = {nt}, m = {m})",
+                ctx.len()
+            )));
+        }
+        self.forward_verify(ctx, n_hist)
+    }
+
 /// task 154: 常駐経路を使う最小トークン数 (これ未満は従来の CPU バッチ)。
 ///
 /// 28 トークンの prefill は mix の要素演算が数百 us で、GEMM 7 発 + 1 同期 +

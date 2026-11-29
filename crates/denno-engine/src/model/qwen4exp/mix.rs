@@ -203,6 +203,42 @@ pub(crate) static MIX_QCHAIN_CALLS: std::sync::atomic::AtomicUsize =
 pub(crate) static MIX_QCHAIN_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// task 2435: `[mix-mcol]` の 1 行 (ゲート on のときだけ = 発火の証拠)。
+pub fn mix_mcol_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::mix_mcol_line()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        None
+    }
+}
+
+/// task 2435: mcol の集計を 0 に戻す (リクエスト終端)。
+pub fn mix_mcol_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::mix_mcol_reset();
+}
+
+/// task 3015: `[dec-mt-mcol]` の 1 行 (ゲート on のときだけ = 発火の証拠)。
+pub fn dec_mt_mcol_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::dec_mt_mcol_line()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        None
+    }
+}
+
+/// task 3015: 多列 GEMV (多トークン検証) の集計を 0 に戻す (リクエスト終端)。
+pub fn dec_mt_mcol_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_mt_mcol_reset();
+}
+
 /// task 266: `[mix-qchain]` の 1 行。ゲート off / 0 回なら `None`。
 pub fn mix_qchain_line() -> Option<String> {
     if !mix_qchain_enabled() {
