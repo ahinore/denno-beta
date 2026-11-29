@@ -9385,8 +9385,11 @@ fn dec_router_early_splits_begin_and_finish() {
     let early = f.find("maybe_gpu_router_gemv_begin(").expect("begin の呼び出しが無い");
     let shed = f.find("SharedExpertOverlap::begin(lw, x)").expect("shared の enqueue が無い");
     assert!(early < shed, "ルータの begin が共有 expert の後ろにある");
+    // task 3025: ルータは `router_select` へ切り出した (中身は移動のみ) ので、
+    // finish はそちらにある。
+    let rs = fn_body(qwen4exp_src(), "fn router_select(");
     assert!(
-        f.contains("maybe_gpu_router_gemv_finish(&mut probs)"),
+        rs.contains("maybe_gpu_router_gemv_finish(&mut probs)"),
         "finish の呼び出しが無い"
     );
     assert!(
@@ -17815,5 +17818,81 @@ fn t2510_every_cu_is_referenced_by_a_test() {
     assert!(
         stale.is_empty(),
         "台帳が古い (.cu が消えた / 専用テストが付いた): {stale:?}"
+    );
+}
+
+// ===========================================================================
+// task 3025: 多トークン検証の expert 重複除去カーネル (`DENNO_CUDA_DEC_MT_EXP`)。
+// 1 行ぶんの演算列は検証列のベースラインである pf カーネル
+// (`kernels_exp_iq_pf.cu`) と同一 = 1 本のアキュムレータ + j 昇順。
+// ===========================================================================
+
+const EXP_MT_SRC: &str = include_str!("../kernels/kernels_exp_mt.cu");
+
+#[test]
+fn task3025_exp_mt_kernels_are_wired() {
+    for name in [
+        "dno_exp_gemv_mt_iq2s",
+        "dno_exp_gemv_mt_iq3xxs",
+        "dno_exp_gemv_mt_iq4xs",
+        "dno_exp_gemv_mt_iq4nl",
+    ] {
+        let p = kernel_params(EXP_MT_SRC, name);
+        assert_eq!(
+            p,
+            vec![
+                "wptrs", "xbase", "obase", "seg", "rows", "nseg", "n_in", "n_out", "row_bytes"
+            ],
+            "{name} の引数が想定と違う: {p:?}"
+        );
+        assert!(
+            EXP_MT_SRC.contains(&format!("extern \"C\" __global__ void {name}(")),
+            "{name} が extern \"C\" で宣言されていない"
+        );
+    }
+    // 起動形 (4 行 / ブロック) と列数の上限は .cu と Rust で一致させる。
+    assert!(EXP_MT_SRC.contains("#define MT_ROWS 4"));
+    assert!(EXP_MT_SRC.contains("#define MT_MAX_M 4"));
+    // pf と同じ **1 本** のアキュムレータ (v2 の 4 本 + fold4 ではない)。
+    assert!(
+        EXP_MT_SRC.contains("float acc[MT_MAX_M];"),
+        "単一アキュムレータでない (pf と丸め順が違う)"
+    );
+    assert!(
+        !EXP_MT_SRC.contains("mt_fold4(acc[rr]"),
+        "fold4 で畳んでいる (pf は 1 本のアキュムレータ)"
+    );
+    assert!(
+        EXP_MT_SRC.contains("const float a = mt_reduce(acc[rr]);"),
+        "最終の木が mt_reduce(acc[rr]) でない"
+    );
+    // 行のループはコンパイル時に開く (実行時の添字だとアキュムレータが
+    // ローカルメモリへ落ちる)。MT_MAX_M まで回して c 未満だけ使う。
+    assert!(EXP_MT_SRC.contains("for (int rr = 0; rr < MT_MAX_M; ++rr)"));
+    assert!(EXP_MT_SRC.contains("if (rr >= c) continue;"));
+    assert!(EXP_MT_SRC.contains("acc += __shfl_down_sync(0xffffffffu, acc, 16);"));
+    // IQ4_NL は pf と同じ 32 レーンのブロック割り (b = lane, lane+32, ...)。
+    assert!(
+        EXP_MT_SRC.contains("for (int b = lane; b < nb; b += 32)"),
+        "IQ4_NL のレーン割りが pf と違う"
+    );
+    // 重みブロックの前置きは 1 回だけ (行のループの中に無い)。
+    assert!(
+        EXP_MT_SRC.contains("MtIq2s cur = mt_prep_iq2s(rowp, sh, lane, ib32, l4);"),
+        "IQ2_S の前置きがブロックの外に無い"
+    );
+    // build_ptx.sh: fmad (pf と同じ FMA) で targets_all に入っている。
+    assert!(
+        BUILD_PTX_SH.contains("exp_mt)       echo \"kernels_exp_mt.cu|fmad\""),
+        "build_ptx.sh の exp_mt が fmad でない"
+    );
+    let targets = BUILD_PTX_SH
+        .lines()
+        .find(|l| l.starts_with("targets_all="))
+        .unwrap_or("");
+    assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
+    assert!(
+        targets.trim_end().ends_with("attn_kvq8)"),
+        "targets_all の末尾が動いた"
     );
 }

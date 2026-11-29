@@ -471,6 +471,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_DEC_MT_ATTN",
         parse: crate::cuda::dec_mt_attn_from_value,
     },
+    // task 3025: 多トークン検証の MoE 段を多列 expert カーネルで回す
+    // (1 行の演算列は pf と同一)。既定 off。
+    OffGate {
+        env: "DENNO_CUDA_DEC_MT_EXP",
+        parse: crate::cuda::exp_mt::dec_mt_exp_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。
@@ -505,6 +511,7 @@ pub const VALUE_ENVS: &[&str] = &[
     "DENNO_CUDA_KV_Q8_MB",
     "DENNO_CUDA_KV_Q8_PTX",
     "DENNO_MTP_PATH",
+    "DENNO_MTP_STATS",
     "DENNO_MTP_KV_MAX_POS",
     "DENNO_MTP_KV_MB",
 ];

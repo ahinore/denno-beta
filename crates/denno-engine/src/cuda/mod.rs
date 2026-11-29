@@ -53,6 +53,8 @@ mod attn;
 mod ctx;
 // task 3015: 多トークン検証の多列 (m = 2..=4) Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。
 mod dec_mt_mcol;
+/// task 3025: 多トークン検証の expert 重複除去カーネル (`kernels_exp_mt.ptx`)。
+pub(crate) mod exp_mt;
 mod gdn;
 mod gemm;
 pub(crate) mod h2d;

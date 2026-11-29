@@ -3055,9 +3055,9 @@
         let x = cache_test_x(p.n_embd);
 
         let before = FLAT_DECODE_REGIONS.load(std::sync::atomic::Ordering::Relaxed);
-        let old = moe_ffn_quant_impl(&p, &lw, &x, None, true, Route::Cpu, None, true, false, false, IvView::none())
+        let old = moe_ffn_quant_impl(&p, &lw, &x, None, true, Route::Cpu, None, true, false, false, IvView::none(), None)
             .expect("従来 (expert 並列)");
-        let new = moe_ffn_quant_impl(&p, &lw, &x, None, true, Route::Cpu, None, true, false, true, IvView::none())
+        let new = moe_ffn_quant_impl(&p, &lw, &x, None, true, Route::Cpu, None, true, false, true, IvView::none(), None)
             .expect("新 (expert 横断平坦化)");
         assert!(
             old.iter().any(|v| *v != 0.0),
@@ -3098,8 +3098,7 @@
             true,
             false,
             false,
-            IvView::none(),
-        )
+            IvView::none(), None)
         .expect("select_nth 版");
         let mid = DEC_ROUTER_TOPK_FAST_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(mid, before, "off なのに挿入法の分岐が通った");
@@ -3116,8 +3115,7 @@
             true,
             false,
             false,
-            IvView::none(),
-        )
+            IvView::none(), None)
         .expect("挿入法");
         assert!(
             DEC_ROUTER_TOPK_FAST_CALLS.load(std::sync::atomic::Ordering::Relaxed) > mid,
@@ -3290,13 +3288,11 @@
             pool.install(|| {
                 out_old = moe_ffn_quant_impl(
                     &p, &lw, &x, None, true, Route::Cpu, None, true, false, false,
-                    IvView::none(),
-                )
+                    IvView::none(), None)
                 .expect("層 従来");
                 out_new = moe_ffn_quant_impl(
                     &p, &lw, &x, None, true, Route::Cpu, None, true, false, true,
-                    IvView::none(),
-                )
+                    IvView::none(), None)
                 .expect("層 平坦化");
             });
             assert_bitwise_eq(&out_old, &out_new, "層 1 回 (ルータ+expert+shared)");
@@ -3310,14 +3306,12 @@
                             if vi == 0 {
                                 out_old = moe_ffn_quant_impl(
                                     &p, &lw, &x, None, true, Route::Cpu, None, true, false, false,
-                                    IvView::none(),
-                                )
+                                    IvView::none(), None)
                                 .expect("層 従来");
                             } else {
                                 out_new = moe_ffn_quant_impl(
                                     &p, &lw, &x, None, true, Route::Cpu, None, true, false, true,
-                                    IvView::none(),
-                                )
+                                    IvView::none(), None)
                                 .expect("層 平坦化");
                             }
                         }
@@ -3462,8 +3456,7 @@
                 .install(|| {
                     moe_ffn_quant_impl(
                         &p, &lw, &x, None, true, Route::Cpu, None, false, false, true,
-                        IvView::none(),
-                    )
+                        IvView::none(), None)
                 })
                 .expect("層 1 回");
             (out, if on { kp::line() } else { None })
@@ -3513,7 +3506,7 @@
         lw.gate_inp = gate_inp_for(&x, ne);
 
         let run = |flat: bool| {
-            moe_ffn_quant_impl(&p, &lw, &x, None, true, Route::Cpu, None, false, false, flat, IvView::none())
+            moe_ffn_quant_impl(&p, &lw, &x, None, true, Route::Cpu, None, false, false, flat, IvView::none(), None)
                 .expect("層 1 回")
         };
         // 既定 (prof off) の基準

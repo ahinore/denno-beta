@@ -959,7 +959,271 @@ pub(crate) fn moe_ffn_quant_full_opts(
         loop_on,
         expert_flat_decode_enabled(),
         iv,
+        None,
     )
+}
+
+/// task 3025: 多トークン検証の 1 トークンぶん。
+///
+/// ルータの結果と routed expert の寄与は、呼び出し側が層の全トークンぶん
+/// まとめて計算済みのものを [`MtPre`] で渡す (expert の重複除去)。shared
+/// expert はここで従来どおり計算する (数値経路は `moe_ffn_quant_tapped` と同一)。
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_ffn_quant_mt(
+    p: &Qwen4ExpParams,
+    lw: &LayerW,
+    x: &[f32],
+    cache: Option<&ExpertCacheSet>,
+    pre: &MtPre<'_>,
+    roles: Option<&mut RoleRms>,
+    emit_router: bool,
+    iv: IvView<'_>,
+) -> Result<Vec<f32>> {
+    moe_ffn_quant_impl(
+        p,
+        lw,
+        x,
+        cache,
+        moe_par_enabled(),
+        expert_route(),
+        roles,
+        emit_router,
+        expert_loop_enabled(),
+        expert_flat_decode_enabled(),
+        iv,
+        Some(pre),
+    )
+}
+
+/// task 3025: 多トークン検証の 1 層ぶんの MoE (expert の重複除去)。
+///
+/// # 数値の契約 (md5 SAME の根拠)
+///
+/// 使うのは「その層で選ばれた expert が **全トークンぶんすでに VRAM に載っている**
+/// 層」だけ (下の `lookup` の事前検査)。この条件ではベースラインの
+/// `moe_experts_iq_gpu_batched` も全ヒット = H2D も追い出しも起きないので、
+/// 常駐の遷移は 1 ビットも変わらない。あとは 1 行ぶんの演算列が単行カーネルと
+/// 同一 ([`crate::cuda::exp_mt`] の契約) なので、寄与はベースラインとビット一致する。
+/// 足し込みも「トークンごとに expert の index 昇順」でベースラインと同じ順序。
+///
+/// 条件が 1 つでも欠けたら `Ok(None)` を返し、呼び出し側は従来のトークン逐次へ
+/// 落ちる (fail closed)。LRU の touch は事前検査でベースラインと同じ順序で行う
+/// ので、落ちても状態は変わらない (同じ鍵を後で触り直しても順序は同じ)。
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_ffn_quant_mt_batch(
+    p: &Qwen4ExpParams,
+    lw: &LayerW,
+    xs: &[f32],
+    nt: usize,
+    cache: Option<&ExpertCacheSet>,
+    mut roles: Option<&mut RoleRms>,
+    emit_router: bool,
+    iv: IvView<'_>,
+) -> Result<Option<Vec<f32>>> {
+    use crate::model::expert_vram::ExpertShape;
+    use crate::model::qwen4exp::mt_exp;
+    let m = nt;
+    if !mt_exp::dec_mt_exp_use(mt_exp::dec_mt_exp_enabled(), m) {
+        return Ok(None);
+    }
+    if expert_route() != Route::Vram {
+        return Ok(None);
+    }
+    if iv.block_off(lw.il, IvBlock::Moe) || iv.block_off(lw.il, IvBlock::Shared) {
+        return Ok(None);
+    }
+    // ゲートがトークン単位で CPU へ降格しうる設定では使わない (判定の副作用を
+    // 二重に起こさないため)。TinyLFU の迂回 (既定) か `MIN_HIT=0` のときだけ
+    // 「常に GPU」なので、ベースラインと同じ判定になる。
+    let min_hit = expert_min_hit();
+    let bypass = crate::model::expert_vram::gate_bypass(
+        min_hit,
+        crate::model::cache_policy::policy_from_env(),
+        std::env::var(crate::model::expert_vram::EXPERT_GATE_TINYLFU_ENV)
+            .ok()
+            .as_deref(),
+    );
+    if !bypass && min_hit > 0.0 {
+        return Ok(None);
+    }
+    let ty = [lw.gate_exps.ty, lw.up_exps.ty, lw.down_exps.ty];
+    if ty.iter().any(|&t| !crate::cuda::exp_mt::exp_mt_ty_ok(t))
+        || !crate::cuda::exp_mt::exp_mt_loaded()
+    {
+        return Ok(None);
+    }
+    let e = p.n_embd;
+    let ff = p.n_ff_exp;
+    if xs.len() != nt * e {
+        return Ok(None);
+    }
+
+    // 1. ルータを m 本ぶん確定させる (1 トークンぶんは従来と同一の関数)。
+    let mut routs = Vec::with_capacity(m);
+    for t in 0..m {
+        let r = router_select(
+            p,
+            lw,
+            &xs[t * e..(t + 1) * e],
+            iv,
+            false,
+            None,
+            false,
+        )?;
+        routs.push(r);
+    }
+
+    // 2. 事前検査: 層の全 (トークン, expert) が VRAM に載っているか。
+    //    `lookup` は載っている鍵を LRU の先頭へ移すので、順序はベースラインの
+    //    `acquire_expert` の走査 (トークン昇順・sel 昇順) と同一になる。
+    let shapes = [
+        ExpertShape { ty: ty[0], k: e, n: ff },
+        ExpertShape { ty: ty[1], k: e, n: ff },
+        ExpertShape { ty: ty[2], k: ff, n: e },
+    ];
+    let mut devs: Vec<Vec<std::sync::Arc<crate::model::expert_vram::ExpertDev>>> =
+        Vec::with_capacity(m);
+    let mut all_hit = true;
+    for t in 0..m {
+        let mut row = Vec::with_capacity(routs[t].sel.len());
+        for &ei in routs[t].sel.iter() {
+            let key = ExpertKey {
+                layer: lw.il as u16,
+                expert: ei as u16,
+            };
+            match crate::model::expert_vram::lookup(key, shapes)
+                .map_err(|err| one(format!("層 {}: expert {ei}: VRAM 参照: {err:#}", lw.il)))?
+            {
+                Some(dev) => row.push(dev),
+                None => {
+                    all_hit = false;
+                    break;
+                }
+            }
+        }
+        if !all_hit {
+            break;
+        }
+        devs.push(row);
+    }
+    if !all_hit || devs.len() != m {
+        return Ok(None);
+    }
+
+    // 3. ベースラインと同じ副作用をトークン順に写す (全ヒット)。
+    for t in 0..m {
+        let sel = &routs[t].sel;
+        let per = expert_h2d_bytes_one(lw, e, ff);
+        if !expert_gate_decide(lw.il, sel.len(), per).uses_gpu() {
+            return Ok(None);
+        }
+        crate::model::exp_iq::note_lookup(sel.len() as u32, sel.len() as u32);
+        crate::model::exp_iq::note_batch_ok();
+        expert_gate_record(sel.len() as u32, sel.len() as u32);
+    }
+
+    // 4. (トークン, expert) を束ねる (expert 昇順、束の中はトークン昇順)。
+    let mut entries: Vec<(usize, usize)> = Vec::with_capacity(m * p.n_expert_used);
+    for (t, r) in routs.iter().enumerate() {
+        for &ei in r.sel.iter() {
+            entries.push((t, ei));
+        }
+    }
+    let groups = mt_exp::group_entries(&entries);
+    if groups.is_empty() || groups.iter().any(|g| g.rows.len() > mt_exp::MT_MAX_M) {
+        return Ok(None);
+    }
+    let mut ptrs = Vec::with_capacity(groups.len());
+    for g in groups.iter() {
+        // 束の行はすべて同じ expert。最初の行の Arc を使う (drop まで VRAM は生きる)。
+        let (t0, pos) = entries
+            .iter()
+            .position(|&(t, ei)| t == g.rows[0] && ei == g.expert)
+            .map(|_| (g.rows[0], 0usize))
+            .unwrap_or((g.rows[0], 0));
+        let _ = pos;
+        let ppos = routs[t0]
+            .sel
+            .iter()
+            .position(|&x| x == g.expert)
+            .unwrap_or(0);
+        let dev = &devs[t0][ppos];
+        ptrs.push((
+            dev.ptr(ExpertMatrix::Gate),
+            dev.ptr(ExpertMatrix::Up),
+            dev.ptr(ExpertMatrix::Down),
+        ));
+    }
+    let total_rows: usize = groups.iter().map(|g| g.rows.len()).sum();
+    let mut segs = Vec::with_capacity(groups.len());
+    let mut rows: Vec<u32> = Vec::with_capacity(total_rows);
+    let mut off = 0usize;
+    for g in groups.iter() {
+        segs.push((off, g.rows.len()));
+        for &t in g.rows.iter() {
+            rows.push(t as u32);
+        }
+        off += g.rows.len();
+    }
+    let xs_refs: Vec<&[f32]> = (0..m).map(|t| &xs[t * e..(t + 1) * e]).collect();
+    let mut h = vec![0.0f32; total_rows * e];
+    let ran = crate::cuda::exp_mt::exp_mt_layer(ty, &ptrs, &segs, &rows, &xs_refs, e, ff, e, &mut h)
+        .map_err(|err| one(format!("層 {}: 多トークン expert GEMV: {err:#}", lw.il)))?;
+    if !ran {
+        return Ok(None);
+    }
+
+    // 5. トークンごとに expert 昇順で足し込む (逐次の `out[j] += w * h[j]`)。
+    let mut outs = vec![vec![0.0f32; e]; m];
+    let mut base = 0usize;
+    for g in groups.iter() {
+        for (r, &t) in g.rows.iter().enumerate() {
+            let Some(pos) = routs[t].sel.iter().position(|&x| x == g.expert) else {
+                return Ok(None);
+            };
+            let w = routs[t].weights[pos];
+            let src = &h[(base + r) * e..(base + r + 1) * e];
+            for j in 0..e {
+                outs[t][j] += w * src[j];
+            }
+        }
+        base += g.rows.len();
+    }
+
+    // 6. トークンごとに shared expert を従来経路で足す (expert の寄与は渡す)。
+    //    足し込みの順序 (routed -> shared) はベースラインと同一。
+    let mut out = Vec::with_capacity(nt * e);
+    for t in 0..m {
+        let rr: Option<&mut RoleRms> = if t + 1 == m { roles.as_deref_mut() } else { None };
+        let er = emit_router && t + 1 == m;
+        let pre = MtPre {
+            sel: &routs[t].sel,
+            weights: &routs[t].weights,
+            experts: &outs[t],
+        };
+        out.extend_from_slice(&moe_ffn_quant_mt(
+            p,
+            lw,
+            &xs[t * e..(t + 1) * e],
+            cache,
+            &pre,
+            rr,
+            er,
+            iv,
+        )?);
+    }
+
+    // 7. 台帳 (`[dec-mt-exp]`)。節約ぶんは「c 本が読み直さずに済んだ重み」。
+    let (rb_g, rb_d) = (
+        crate::model::exp_iq::row_bytes(ty[0], e).unwrap_or(0),
+        crate::model::exp_iq::row_bytes(ty[2], ff).unwrap_or(0),
+    );
+    let one_expert = ff * rb_g * 2 + e * rb_d;
+    let saved: usize = groups.iter().map(|g| (g.rows.len() - 1) * one_expert).sum();
+    mt_exp::note_layer(groups.len(), total_rows, saved);
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,65 +1317,43 @@ pub(crate) struct SharedDownOverlap {
 ///
 /// **`flat_decode == false` のときの経路は従来と同一** (下の `if flat_new` が
 /// 丸ごと飛ばされるだけで、`else if parallel` 以降の文は 1 行も変えていない)。
+/// task 3025: 多トークン検証で「ルータの結果」と「expert の寄与」を
+/// 呼び出し側から与えるための束。
+///
+/// `sel` / `weights` は [`router_select`] の戻り値、`experts` は
+/// `moe_ffn_quant` が計算する routed expert の寄与 (`out` の初期値) と同じ長さ
+/// (`n_embd`) のベクトル。与えたときは該当区間の計算を丸ごと飛ばす。
+pub(crate) struct MtPre<'a> {
+    pub sel: &'a [usize],
+    pub weights: &'a [f32],
+    pub experts: &'a [f32],
+}
+
+/// task 3025: 多トークン検証で層の全トークンぶんのルータを先に確定させるための束。
+pub(crate) struct RouterOut {
+    pub sel: Vec<usize>,
+    pub weights: Vec<f32>,
+    /// P54 の router 活性 (実際に足し込む expert の確率和)。
+    pub router_sum: f32,
+}
+
+/// task 3025: 1 トークンぶんのルータ (softmax -> top-k -> 剪定 -> 再正規化)。
+///
+/// [`moe_ffn_quant_impl`] から切り出したもの。**中身は切り出し前と同一**で、
+/// 順序・分岐・テレメトリの呼び出し位置を変えない。多トークン検証では層の
+/// 全トークンぶんを先に確定させ、expert を束ねてから寄与を計算する。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn moe_ffn_quant_impl(
+pub(crate) fn router_select(
     p: &Qwen4ExpParams,
     lw: &LayerW,
     x: &[f32],
-    cache: Option<&ExpertCacheSet>,
-    par: bool,
-    route: Route,
-    mut roles: Option<&mut RoleRms>,
-    emit_router: bool,
-    loop_on: bool,
-    flat_decode: bool,
     iv: IvView<'_>,
-) -> Result<Vec<f32>> {
-    let t_router = std::time::Instant::now();
-    // task 278: 層 0 の入口 = トークンの境目。`DENNO_SEG_PROF` の積算を 1 行で出す
-    // (off は分岐 1 回で `enabled()` の atomic load だけ)。
-    if lw.il == 0 {
-        if let Some(line) = crate::model::seg_prof::flush() {
-            eprintln!("{line}");
-        }
-    }
-    let e = p.n_embd;
+    emit_router: bool,
+    mut roles: Option<&mut RoleRms>,
+    router_early: bool,
+) -> Result<RouterOut> {
     let ne = p.n_expert;
     let k = p.n_expert_used;
-    let ff = p.n_ff_exp;
-
-    // task 192: `DENNO_DEC_ROUTER_EARLY` — ルータ GEMV を共有 expert の enqueue
-    // より**先に**積む。ルータの同期は自分の GEMV の完了待ち (lab t187c で
-    // 1 層 12.7 us) なので、積むのが早いほど待ちが短くなる。数値は 1 ビットも
-    // 変わらない (同じカーネル・同じ引数・同じ入力)。
-    // decode だけに効かせる (prefill は `gdn_gpu_win` が閉じている)。
-    #[cfg(feature = "cuda")]
-    let router_early = crate::cuda::dec_router_early_on()
-        && gdn_gpu_win::active()
-        && lw.gate_inp.router_gpu_ok()
-        && crate::cuda::maybe_gpu_router_gemv_begin(
-            lw.gate_inp.uid(),
-            lw.gate_inp.blocks().as_slice(),
-            lw.gate_inp.k(),
-            lw.gate_inp.n(),
-            x,
-        );
-    #[cfg(not(feature = "cuda"))]
-    let router_early = false;
-
-    // task 124: shared expert の gate/up は `x` だけで決まるので、router と
-    // 選択 expert の CPU 仕事を始める前に GPU へ積む (join は下の 5. で 1 回)。
-    // task 138: この発行は台帳では shared に数える。
-    // task 217: shared expert を切った層では gate/up の先積みもしない。
-    let mut shed_ov = if iv.block_off(lw.il, IvBlock::Shared) {
-        SharedExpertOverlap::none()
-    } else {
-        let _l = q4ledger::enter(q4ledger::SHARED);
-        // task 187: 台帳の副区間 (shared gate/up の enqueue)。
-        let _s = q4ledger::sub(q4ledger::SUB_SH_BEGIN);
-        SharedExpertOverlap::begin(lw, x)
-    };
-
     // task 138: 台帳の区間 (router)。gate_inp の GEMV から top-k の確定まで。
     let _l_router = q4ledger::enter(q4ledger::ROUTER);
     // task 192: router 1 回の操作別内訳 (`DENNO_GDN_DEC_KPROF` の平均表)。
@@ -1308,6 +1550,81 @@ pub(crate) fn moe_ffn_quant_impl(
     // task 192: kprof の窓もここで閉じる (expert 段の操作を混ぜない)。
     #[cfg(feature = "cuda")]
     drop(_kp_router);
+    Ok(RouterOut {
+        sel,
+        weights,
+        router_sum,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_ffn_quant_impl(
+    p: &Qwen4ExpParams,
+    lw: &LayerW,
+    x: &[f32],
+    cache: Option<&ExpertCacheSet>,
+    par: bool,
+    route: Route,
+    mut roles: Option<&mut RoleRms>,
+    emit_router: bool,
+    loop_on: bool,
+    flat_decode: bool,
+    iv: IvView<'_>,
+    mt: Option<&MtPre<'_>>,
+) -> Result<Vec<f32>> {
+    let t_router = std::time::Instant::now();
+    // task 278: 層 0 の入口 = トークンの境目。`DENNO_SEG_PROF` の積算を 1 行で出す
+    // (off は分岐 1 回で `enabled()` の atomic load だけ)。
+    if lw.il == 0 {
+        if let Some(line) = crate::model::seg_prof::flush() {
+            eprintln!("{line}");
+        }
+    }
+    let e = p.n_embd;
+    let ne = p.n_expert;
+    let k = p.n_expert_used;
+    let ff = p.n_ff_exp;
+
+    // task 192: `DENNO_DEC_ROUTER_EARLY` — ルータ GEMV を共有 expert の enqueue
+    // より**先に**積む。ルータの同期は自分の GEMV の完了待ち (lab t187c で
+    // 1 層 12.7 us) なので、積むのが早いほど待ちが短くなる。数値は 1 ビットも
+    // 変わらない (同じカーネル・同じ引数・同じ入力)。
+    // decode だけに効かせる (prefill は `gdn_gpu_win` が閉じている)。
+    #[cfg(feature = "cuda")]
+    let router_early = crate::cuda::dec_router_early_on()
+        && gdn_gpu_win::active()
+        && lw.gate_inp.router_gpu_ok()
+        && crate::cuda::maybe_gpu_router_gemv_begin(
+            lw.gate_inp.uid(),
+            lw.gate_inp.blocks().as_slice(),
+            lw.gate_inp.k(),
+            lw.gate_inp.n(),
+            x,
+        );
+    #[cfg(not(feature = "cuda"))]
+    let router_early = false;
+
+    // task 124: shared expert の gate/up は `x` だけで決まるので、router と
+    // 選択 expert の CPU 仕事を始める前に GPU へ積む (join は下の 5. で 1 回)。
+    // task 138: この発行は台帳では shared に数える。
+    // task 217: shared expert を切った層では gate/up の先積みもしない。
+    let mut shed_ov = if iv.block_off(lw.il, IvBlock::Shared) {
+        SharedExpertOverlap::none()
+    } else {
+        let _l = q4ledger::enter(q4ledger::SHARED);
+        // task 187: 台帳の副区間 (shared gate/up の enqueue)。
+        let _s = q4ledger::sub(q4ledger::SUB_SH_BEGIN);
+        SharedExpertOverlap::begin(lw, x)
+    };
+
+    // 1. ルータ (多トークン経路では層の全トークンぶんを先に確定させたものを渡す)。
+    let (sel, weights) = match mt {
+        Some(m) => (m.sel.to_vec(), m.weights.to_vec()),
+        None => {
+            let r = router_select(p, lw, x, iv, emit_router, roles.as_deref_mut(), router_early)?;
+            (r.sel, r.weights)
+        }
+    };
 
     // task 155: router と experts の間の下ごしらえ (使用回数の記録 / ゲート判定 /
     // 出力の確保 / 経路フラグ) を台帳の `loop` 行に分ける。以前は `step` の残差に
@@ -1325,7 +1642,11 @@ pub(crate) fn moe_ffn_quant_impl(
     let t_experts = std::time::Instant::now();
     // task 145: 台帳の区間 (experts)。選択 expert の寄与計算だけ。
     let _l_experts = q4ledger::enter(q4ledger::EXPERTS);
-    if !iv.block_off(lw.il, IvBlock::Moe) {
+    if let Some(m) = mt {
+        // task 3025: 寄与は呼び出し側が層の全トークンぶんまとめて計算済み
+        // (expert の重複除去)。足し込みの順序は呼び出し側が index 昇順で作る。
+        out.copy_from_slice(&m.experts[..e]);
+    } else if !iv.block_off(lw.il, IvBlock::Moe) {
         // 3.5 選択 expert の重みを先に読み始める (I/O と計算を重ねる)。
         //     1 トークンで 48 層 × 11 行列 × 921 KB を触るので、フォルト待ちが支配的になる。
         //     キャッシュ経路は pread で必要ぶんだけ読むので、mmap のページフォルトを
