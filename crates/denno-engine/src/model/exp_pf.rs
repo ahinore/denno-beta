@@ -372,6 +372,55 @@ pub fn chunk_balance_long() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// task 2490: prefill の (チャンク, タイル) の自動選択を expert 経路に合わせる
+// ---------------------------------------------------------------------------
+//
+// 層優先 prefill の `DENNO_PF_POOL_BIG` (既定 on) は、VRAM を借りてタイルを
+// 全トークン (= 1 パス) まで上げる。これは dev MoE (GPU の expert カーネル) が
+// 回るときの最適で、lab t279c では 14k cold が -39/-50% だった。
+//
+// ところが dev MoE のゲートが落ちるモデルでは、1 パスの**ホスト** MoE が
+// ページフォールトで遅い。既定モデル (UD-IQ3_XXS、expert は IQ3_XXS / IQ2_S /
+// IQ4_NL / IQ4_XS / type 42 の混在) は lab t2490a で全層 `理由: gate` により
+// CPU へ落ち、同一 run・同一 chunk 512 で:
+//
+// | 形 | 14k cold | minflt | peak VRAM |
+// | --- | ---: | ---: | ---: |
+// | 1 パス (タイル 14,018、プール 4,094 MiB) | 205.70 s | 47.6M | 11,461 MiB |
+// | 3 パス (タイル 5,120、プール 2,317 MiB) | 142.96 s | 5.9M | 9,159 MiB |
+//
+// タイルを上げる計画は、GPU の expert 経路が使えるときだけ効く。on では
+// **dev MoE のゲートが落ちると分かっているとき**に大きい形を採らない。
+// `DENNO_PF_ONEPASS=1` の明示指定は従来どおり優先する (実験の切り札)。
+
+/// `DENNO_CUDA_PF_CHUNK_AUTO`: prefill の形 (チャンク / タイル) の自動選択を、
+/// そのモデルで実際に走る expert 経路に合わせる (task 2490、既定 off)。
+pub const CHUNK_AUTO_ENV: &str = "DENNO_CUDA_PF_CHUNK_AUTO";
+
+/// [`CHUNK_AUTO_ENV`] の既定 (off = 従来どおりプールの大きい形を試す)。
+pub const DEFAULT_CHUNK_AUTO: bool = false;
+
+/// [`CHUNK_AUTO_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+pub fn chunk_auto_from_value(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        None => DEFAULT_CHUNK_AUTO,
+    }
+}
+
+/// 自動選択を使うか (プロセスで 1 回だけ env を読む)。
+pub fn chunk_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| chunk_auto_from_value(std::env::var(CHUNK_AUTO_ENV).ok().as_deref()))
+}
+
+/// [`CHUNK_AUTO_ENV`] の判定 (純関数): プールの大きい形 (タイルを上げる計画) を
+/// 採ってよいか。`auto` off なら常に true (従来)、on なら dev MoE が回るときだけ。
+pub fn pf_pool_big_allowed(auto: bool, dev_moe_ok: bool) -> bool {
+    !auto || dev_moe_ok
+}
+
+// ---------------------------------------------------------------------------
 // task 246: prefill 終端で decode の作業集合を LRU の先頭へ寄せる
 // ---------------------------------------------------------------------------
 //
@@ -7267,6 +7316,37 @@ mod tests {
     #[test]
     fn upload_budget_is_bytes_over_expert_size() {
         assert_eq!(upload_budget_experts(), (upload_mb() << 20) / 2_048_000);
+    }
+
+    /// task 2490: `DENNO_CUDA_PF_CHUNK_AUTO` の解釈と、プールの大きい形を
+    /// 採ってよいかの判定。
+    #[test]
+    fn chunk_auto_gate_truth_table() {
+        assert!(!DEFAULT_CHUNK_AUTO, "task 2490 の採否前は既定 off");
+        assert_eq!(CHUNK_AUTO_ENV, "DENNO_CUDA_PF_CHUNK_AUTO");
+        // 明示的な真値だけ on (空・解析不能・偽値は off)。
+        for v in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("off"),
+            Some("x"),
+        ] {
+            assert!(!chunk_auto_from_value(v), "{v:?} は off");
+        }
+        for v in [Some("1"), Some("on"), Some("true"), Some(" yes ")] {
+            assert!(chunk_auto_from_value(v), "{v:?} は on");
+        }
+        // auto off は従来どおり (dev MoE が落ちていても大きい形を試す)。
+        assert!(pf_pool_big_allowed(false, true));
+        assert!(pf_pool_big_allowed(false, false));
+        // auto on は dev MoE が回るときだけ大きい形を採る。
+        assert!(pf_pool_big_allowed(true, true));
+        assert!(
+            !pf_pool_big_allowed(true, false),
+            "CPU expert 経路でタイルを上げてしまう"
+        );
     }
 
     /// task 239: 均等割りの**発火**条件。
