@@ -535,14 +535,32 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 全応答に付ける CSP (task 2111)。同梱アセット (`'self'`) だけを許可し、
-/// 外部ホスト・ワイルドカード・eval を使わない。各ページはインラインの
-/// `<script>` / `style` を持つので、その 2 種類だけ `'unsafe-inline'` を許す。
+/// 全応答に付ける CSP (task 2111 / task 3161)。同梱アセット (`'self'`) だけを
+/// 許可し、外部ホスト・ワイルドカード・eval を使わない。
+///
+/// task 3161: 4 ページのインライン `<script>` は重複を除いて 8 種しかないので、
+/// `script-src` から `'unsafe-inline'` を外し、各ブロックの SHA-256 ハッシュで
+/// 個別に許可する。ハッシュは開始タグと終了タグの間の生バイト列 (UTF-8) に
+/// 対する SHA-256 の base64 で、ブラウザが計算する値と同じ。
+/// ページの JS を書き換えたらこの一覧も更新すること
+/// (`tests/view_csp_assets_3161.rs` が配信バイト列から再計算して一致を強制する)。
+/// 一方 `style-src` はインライン属性 (`style="..."`) を多用しているため
+/// `'unsafe-inline'` のまま。属性はハッシュで許可できず `'unsafe-hashes'` が
+/// 要るので、ここだけは緩める。
 /// fetch / WebSocket は default-src 'self' (同一ホスト・同一ポート) で賄う。
 /// 注: 既存の 405 検査が「ヘッダ値にメソッド名 (CONNECT) が反射していないか」を
 /// 部分一致で見るため、connect-src は明示しない (default-src で足りる)。
 const CSP_POLICY: &str = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; \
-     object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+     object-src 'none'; script-src 'self' \
+     'sha256-Nhb19X1reCLOO/jEJYHmShGmrjiFimzLznbm6NzYyHY=' \
+     'sha256-Wxea6xEQHb30lSIIbQrKjjJ4RVgj0Llrjuqve0uhlSU=' \
+     'sha256-Z9jCzNCuwOK7f3Ke6YIGC8Yi9x36E8CArsTJzZX9dUU=' \
+     'sha256-fupO30f08BjaQfHk2UTt2wN3GUriJu1qaRV/FecJKeg=' \
+     'sha256-lwS2ILbKjyniafdrJkuBGDaADizKDsLbUP7n/Jg/efo=' \
+     'sha256-rU/AN4Fb9XkFBhCExGeTkkeMGqt7JjnWM1mhZUNXZJU=' \
+     'sha256-syvuY+jSZ/55pUJcLLpAmgBb4iJk132cU1K8RuPgDcM=' \
+     'sha256-yWuRUXNdH7KPm77QXSxtplK+NuDRMeuHAZHPfb5H7G8='; \
+     style-src 'self' 'unsafe-inline'; \
      img-src 'self' data: blob:; font-src 'self'; form-action 'self'";
 
 /// task 3084: 全応答に付ける Referrer-Policy。参照元 URL (クエリ・パスを含む) を
