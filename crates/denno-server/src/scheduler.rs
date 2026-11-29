@@ -86,6 +86,16 @@
 //!   `aborted_timeout` として打ち切る (KV スロットとキュー許可は解放)。送信期限は
 //!   イベント 1 本ごとに評価するので、遅くても前進する読み手は打ち切られない。
 //!   検証は `crates/denno-server/tests/sse_backpressure_audit_2451.rs`。
+//!
+//! - task 3041: 突然の切断 (prefill 途中 / 待ち行列中 / SSE 途中) の回収監査
+//!   (実装は変えず、不変条件をテストで固定)。prefill はエンジンロックを握った
+//!   1 forward なので、prefill 途中の切断検知はその forward が返るまで遅れる —
+//!   返った直後のステップ境界スイープが Run を打ち切り、KV スロットを解放する
+//!   (打ち切り後に forward は 1 回も増えない)。待ち行列中 (pull 前) の切断は
+//!   pull 時の `admit` の送信失敗で拾い、1 本ずつ `aborted_disconnected` に数える。
+//!   `/metrics` の `denno_requests_in_flight` / `denno_requests_queued` は現在値に
+//!   一致し、切断後は 0、`completed_total` は切断では増えない。検証は
+//!   `crates/denno-server/tests/client_disconnect_reclaim_3041.rs`。
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
