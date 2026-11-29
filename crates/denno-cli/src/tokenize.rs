@@ -157,6 +157,29 @@ pub fn gguf_paths(dir: &Path) -> std::result::Result<Vec<PathBuf>, TokenizeError
 pub fn load_tokenizer(paths: &[PathBuf]) -> std::result::Result<GgufTokenizer, TokenizeError> {
     let f = GgufFile::open_split(paths)
         .map_err(|e| TokenizeError::load(format!("GGUF を開けない: {}", e.0)))?;
+    // task 3171: 分割 GGUF のパートが欠けていないかを確認する。
+    //
+    // `GgufFile::open_split` はパスが 1 本のとき単一ファイルとして開くため、
+    // ディレクトリに一部のパートだけが残っていると、`split.count` の宣言を
+    // 見ずに静かに成功していた (欠けたパートのテンソルは読まれないまま)。
+    // パスが複数あるときは `open_split` 自身が `split.count` と件数の一致を
+    // 検査するので、ここで足りないのは 1 本のときだけ。宣言されたパート数を
+    // 実際に開けた数と比べ、欠けていれば名指しして止める。
+    if let Some(declared) = f.metadata.get("split.count").and_then(|v| v.as_u64()) {
+        let opened = f.part_count() as u64;
+        if declared > opened {
+            let list = paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(TokenizeError::load(format!(
+                "分割 GGUF のパートが欠けている: split.count={declared} だが開けたのは {opened} 本 \
+                 ({list})。ディレクトリ内の全パート (*-NNNNN-of-NNNNN.gguf) をそろえる \
+                 (`denno doctor --dir <dir>` で欠けを確認できる)"
+            )));
+        }
+    }
     GgufTokenizer::from_gguf(&f)
         .map_err(|e| TokenizeError::load(format!("トークナイザを組めない: {e:#}")))
 }
