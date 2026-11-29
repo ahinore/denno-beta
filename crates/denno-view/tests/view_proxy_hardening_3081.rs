@@ -31,6 +31,25 @@ use std::time::{Duration, Instant};
 
 // ───────────────────────── 生 HTTP クライアント ─────────────────────────
 
+/// CSP の `'sha256-...'` ハッシュトークンを取り除く。
+/// ハッシュは script の内容から決まる定数で、要求メソッドを反射したものでは
+/// ない。base64 が偶然メソッド名の部分列を含むことがあるため、反射検査の
+/// 前だけ落とす (task 3161)。
+fn strip_csp_hashes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(p) = rest.find("'sha256-") {
+        out.push_str(&rest[..p]);
+        // 開始クォートの次から閉じクォートまでを捨てる。
+        match rest[p + 1..].find('\'') {
+            Some(end) => rest = &rest[p + 1 + end + 1..],
+            None => rest = "",
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 生の HTTP 応答。ヘッダ名は小文字、値は trim 済み。
 struct Raw {
     status: u16,
@@ -538,8 +557,15 @@ fn api_proxy_relays_only_allowlisted_methods() {
             if k == "allow" {
                 continue;
             }
+            // task 3161: CSP の script-src にはインライン script の内容から
+            // 決まる base64 ハッシュが並ぶ。ハッシュはリクエストと無関係な
+            // 定数で、偶然メソッド名の部分列 (例: "GET") を含み得るため、
+            // 反射検査の対象からハッシュだけを除く。
+            let scanned = strip_csp_hashes(val);
             assert!(
-                !val.to_ascii_uppercase().contains(&method.to_ascii_uppercase()),
+                !scanned
+                    .to_ascii_uppercase()
+                    .contains(&method.to_ascii_uppercase()),
                 "{method} /api/... の {k} にメソッド名が反射している: {val:?}"
             );
         }
