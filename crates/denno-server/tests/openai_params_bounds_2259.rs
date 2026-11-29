@@ -12,8 +12,8 @@
 //!   検証で param 付き 400
 //! - `max_tokens` / `max_completion_tokens` / `n` は i64 を超えると
 //!   body パース段階の 400 (`param = null`)。`seed` だけは deserializer が
-//!   フィールド名を返すので `param = "seed"` (chat のみ。completions の
-//!   `seed` は未知フィールド)
+//!   フィールド名を返すので `param = "seed"` (chat / completions 共通。
+//!   task 3016 で旧 Completions も `seed` を受理するようになった)
 //! - f32 丸め後の境界: `temperature` は 2.0 の 1/2 ulp 未満の超過を受理、
 //!   `top_p` は 1.0 の 1/2 ulp 未満の超過を受理する
 //! - `max_tokens: 0` は受理され生成 0 トークン、`-0` は浮動小数として
@@ -278,11 +278,12 @@ async fn f64_overflow_is_a_parse_error_but_f32_overflow_is_param_specific() {
         }
     }
 
-    // seed は chat だけ DTO にあり、deserializer が数値化するので 400。
-    // completions の seed は未知フィールドとして skip されるため 200。
+    // seed は chat / completions の両 DTO にあり、deserializer が数値化するので
+    // 400。1e400 は数値として解釈できないため body パース段階のエラーで param は
+    // 分からない (task 3016 で completions も同じ挙動になった)。
     let [c, p] = post_both_raw(&app, "\"max_tokens\":4,\"seed\":1e400").await;
     assert_invalid(&c, None, "chat seed=1e400");
-    assert_ok(&p, "completions seed=1e400 (未知フィールド)");
+    assert_invalid(&p, None, "completions seed=1e400");
 
     // 未知フィールドは数値化されないので、1e400 でも 200。
     for field in ["presence_penalty", "frequency_penalty", "future_budget"] {
@@ -325,13 +326,13 @@ async fn integers_beyond_i64_are_rejected_with_the_right_param_scope() {
         }
     }
 
-    // seed は deserializer がフィールド名を返すので param = "seed"。
+    // seed は deserializer がフィールド名を返すので param = "seed"
+    // (task 3016 で completions も chat と同じ param スコープ)。
     for lit in ["9223372036854775808", "-9223372036854775809"] {
         let extra = format!("\"max_tokens\":4,\"seed\":{lit}");
         let [c, p] = post_both_raw(&app, &extra).await;
-        // completions の DTO に seed は無く未知フィールドとして無視される。
         assert_invalid(&c, Some("seed"), &format!("chat seed={lit}"));
-        assert_ok(&p, &format!("completions seed={lit} (未知フィールド)"));
+        assert_invalid(&p, Some("seed"), &format!("completions seed={lit}"));
     }
 }
 
@@ -499,7 +500,8 @@ async fn seed_covers_the_full_i64_range_on_chat() {
         assert_eq!(completion_tokens(&c.json), 4, "seed={seed}: {}", c.raw);
     }
 
-    // completions の DTO に seed は無いので未知フィールドとして無視される。
+    // 型違いは chat と同じく param = "seed" の 400 (task 3016 で completions の
+    // DTO にも `de_opt_seed` が付いた)。null / 未指定は従来どおり 200。
     for frag in [
         "\"seed\":\"42\"",
         "\"seed\":1.5",
@@ -508,8 +510,7 @@ async fn seed_covers_the_full_i64_range_on_chat() {
     ] {
         let extra = format!("\"max_tokens\":4,\"temperature\":0,{frag}");
         let p = send(&app, CMPL, cmpl_raw(&extra)).await;
-        assert_ok(&p, &format!("completions {frag}"));
-        assert_eq!(completion_tokens(&p.json), 4, "{frag}: {}", p.raw);
+        assert_invalid(&p, Some("seed"), &format!("completions {frag}"));
     }
 }
 

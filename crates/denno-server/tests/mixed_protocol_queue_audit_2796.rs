@@ -595,8 +595,17 @@ fn response_text(r: &Resp) -> String {
 // 1. 決定的な飽和 → 6 種すべてがプロトコル別封筒で拒否され、計数が単調増加
 // ---------------------------------------------------------------------------
 
+/// このバイナリのテストはプロセス全体で共有される Prometheus カウンタ
+/// (`metrics.rs` の static) の差分を検証する。並列実行すると他のテストの要求が
+/// 同じ series を進めて差分がぶれるため、3 本を直列化する。
+fn serial() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn saturation_rejects_all_protocols_with_exact_envelopes_and_monotonic_counters() {
+    let _serial = serial().lock().await;
     let stop = Arc::new(AtomicBool::new(false));
     let state = state_with(
         Box::new(GateModel { stop: stop.clone(), delay: Duration::from_millis(DELAY_MS) }),
@@ -720,6 +729,7 @@ async fn saturation_rejects_all_protocols_with_exact_envelopes_and_monotonic_cou
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn request_timeout_rejects_all_protocols_with_exact_envelopes() {
+    let _serial = serial().lock().await;
     let stop = Arc::new(AtomicBool::new(false));
     let limits = Limits {
         request: Duration::from_millis(150),
@@ -794,6 +804,7 @@ async fn request_timeout_rejects_all_protocols_with_exact_envelopes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn mixed_concurrent_success_has_no_cross_request_leakage() {
+    let _serial = serial().lock().await;
     let stop = Arc::new(AtomicBool::new(false));
     let state = state_with(
         Box::new(GateModel { stop, delay: Duration::from_millis(DELAY_MS) }),
