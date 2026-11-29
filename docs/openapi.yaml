@@ -1764,6 +1764,24 @@ components:
           type: string
         system:
           type: string
+        suffix:
+          type: string
+          description: >-
+            Accepted and ignored (fill-in-the-middle is not implemented); a
+            non-string value is a 400.
+        template:
+          type: string
+          description: >-
+            Accepted and ignored (the chat template is fixed in the engine); a
+            non-string value is a 400.
+        context:
+          type: array
+          items:
+            type: integer
+          description: >-
+            Accepted and ignored (the engine does not expose token ids, so it
+            cannot continue a conversation and does not replace `prompt`); a
+            value that is not an array of integers is a 400.
         raw:
           type: boolean
           default: false

@@ -283,7 +283,13 @@ registered alias; anything else is a `404` in the OpenAI envelope.
 
 Request fields (`/api/chat`): `model`, `messages`, `stream`, `options`,
 `format`, `think`, `tools`, `keep_alive`.
-`/api/generate` additionally accepts `prompt`, `system`, and `raw`.
+`/api/generate` additionally accepts `prompt`, `system`, `raw`, and the Ollama
+`context` / `template` / `suffix` fields. The latter three are type-checked
+(`[]int` / `string` / `string`, a wrong type is a `400`) and otherwise ignored:
+the engine does not expose token ids, so `context` cannot continue a
+conversation (an empty `prompt` is still a `400`), the chat template is fixed in
+the engine, and fill-in-the-middle is not implemented. Responses carry no
+`context` key for the same reason.
 
 Key differences from the other two protocols:
 
