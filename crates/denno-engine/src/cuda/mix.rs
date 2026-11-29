@@ -6557,7 +6557,7 @@ pub(crate) fn parse_dec_mix_injsep(raw: Option<&str>) -> bool {
 
 
 /// task 327: inject を追加ブロックで回すか (`DENNO_DEC_MIX_INJSEP`・既定 on)。
-fn mix_injsep_on() -> bool {
+pub(crate) fn mix_injsep_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_dec_mix_injsep(std::env::var("DENNO_DEC_MIX_INJSEP").ok().as_deref()))
 }
