@@ -32,6 +32,11 @@
 //!   (= 旧フル安定ソートとのビット一致) が壊れていた
 //!   (テスト: tests/sampler_penalties_audit_2642.rs)。
 //! - penalty の負 logits / 空文脈 / 巨大文脈 / ±inf 飽和での挙動を監査し固定。
+//!
+//! P3072 (2026-11-29): penalty 窓・1.0 no-op・符号・greedy/seed 決定論の監査。
+//! - `argmax_first` (ARGMAX_FAST の 8 本経路) が「全要素 -inf/NaN」のとき
+//!   旧比較鎖と違う添字を返すバグを修正 (NaN が -inf より前だと 1 を返していた)。
+//!   有限 logits の結果は不変 (テスト: tests/sampler_penalties_3072.rs)。
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -372,6 +377,14 @@ pub fn argmax_first(v: &[f32]) -> usize {
         if m[k] > best {
             best = m[k];
         }
+    }
+    // P3072: 最大が -inf のまま (= 全要素が -inf か NaN) のときは旧実装
+    // (`best_v` を -inf で初期化した比較鎖) と同じく添字 0 を返す。
+    // ここで一致探索に進むと、NaN が -inf より前に来る入力
+    // (例 `[NaN, -inf]`) で「最初の -inf」を返してしまい、ARGMAX_FAST の
+    // on/off で添字が食い違っていた (task 3072 の監査で発見)。
+    if best == f32::NEG_INFINITY {
+        return 0;
     }
     for (i, &x) in v.iter().enumerate() {
         if x == best {
