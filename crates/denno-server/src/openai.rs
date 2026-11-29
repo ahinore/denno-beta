@@ -38,7 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -289,6 +290,31 @@ pub(crate) fn model_object(state: &AppState) -> Value {
     })
 }
 
+/// `GET /v1/models/:id` の `:id` (task 3061)。
+///
+/// `Path<String>` を直に取ると、`%FF` / `%C0%AF` のような不正な UTF-8 に
+/// 復号されるパーセント表記で axum の抽出器が `400 text/plain`
+/// (`Invalid URL: Invalid UTF-8 in \`id\``) を返し、この経路の他のエラー
+/// (JSON の 4 フィールド封筒) と形が揃わない。抽出失敗を [`OaError`] に
+/// 写して、400 も同じ JSON 封筒にする。
+pub(crate) struct ModelId(pub String);
+
+#[axum::async_trait]
+impl<S> FromRequestParts<S> for ModelId
+where
+    S: Send + Sync,
+{
+    type Rejection = OaError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(id)) => Ok(ModelId(id)),
+            // パラメータ欠落はルート定義上起きない。実質は不正 UTF-8。
+            Err(_) => Err(OaError::invalid("model id is not valid UTF-8")),
+        }
+    }
+}
+
 /// `GET /v1/models/:id`。canonical 名または登録別名なら model object を返し、
 /// それ以外は OpenAI 形式の 404 を返す。
 ///
@@ -297,7 +323,7 @@ pub(crate) fn model_object(state: &AppState) -> Value {
 /// `GET /v1/models/{id}` と 1:1 で対応する。
 pub(crate) async fn model_by_id(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ModelId(id): ModelId,
     headers: HeaderMap,
 ) -> Result<Json<Value>, OaError> {
     check_auth(&state, &headers).map_err(OaError::from)?;
