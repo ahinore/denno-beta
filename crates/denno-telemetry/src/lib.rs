@@ -59,7 +59,9 @@ pub mod kind {
     pub const EXPERT_SKIP: u8 = 17;
 }
 
+/// DNTL フレームの先頭 4 バイト (`b"DNTL"`)。
 pub const MAGIC: [u8; 4] = *b"DNTL";
+/// DNTL フレーム形式のバージョン番号。
 pub const VERSION: u8 = 1;
 
 /// 1 フレームの最大バイト数 (P2769)。
@@ -183,6 +185,7 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
 
 // ---------- varint (LEB128) ----------
 
+/// `u32` を LEB128 可変長整数として `out` へ追記する。
 pub fn put_varint_u32(out: &mut Vec<u8>, mut v: u32) {
     loop {
         let b = (v & 0x7f) as u8;
@@ -195,6 +198,7 @@ pub fn put_varint_u32(out: &mut Vec<u8>, mut v: u32) {
     }
 }
 
+/// `u64` を LEB128 可変長整数として `out` へ追記する。
 pub fn put_varint_u64(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
@@ -224,6 +228,8 @@ pub fn get_varint_u64(buf: &[u8]) -> Result<(u64, usize), String> {
     Err("varint truncated".into())
 }
 
+/// `buf` 先頭の LEB128 可変長整数を `u32` として読む。
+/// 戻り値は (値, 消費バイト数)。切り詰め・`u32` 超過は `Err`。
 pub fn get_varint_u32(buf: &[u8]) -> Result<(u32, usize), String> {
     let (v, n) = get_varint_u64(buf)?;
     if v > u32::MAX as u64 {
@@ -234,6 +240,7 @@ pub fn get_varint_u32(buf: &[u8]) -> Result<(u32, usize), String> {
 
 // ---------- フレーム ----------
 
+/// DNTL の 1 フレーム。`kind` ごとにペイロードの形が変わる。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
     /// WS 接続時のサーバー情報
@@ -1832,6 +1839,7 @@ static OP_NS: [AtomicU64; N_OPS] = {
 /// 4096 で最大 ~1MB 程度。溢れた分はドロップして Gap で報告する。
 const CHANNEL_CAP: usize = 4096;
 
+/// テレメトリ送出が有効か。`DENNO_TELEMETRY` 未設定時は無効。
 pub fn enabled() -> bool {
     match ON.load(Ordering::Relaxed) {
         0 => false,
@@ -2018,6 +2026,7 @@ pub fn channel_cap() -> usize {
     CHANNEL_CAP
 }
 
+/// チャネル溢れでドロップした累計フレーム数。
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
@@ -2542,6 +2551,7 @@ pub fn set_topk_telemetry_for_tests(v: bool) {
     TOPK_ON.store(if v { 1 } else { 0 }, Ordering::Relaxed);
 }
 
+/// ルータの top-k 選択結果 (選ばれた expert 数・分布エントロピー・上位 entries)。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopK {
     pub chosen: u32,
