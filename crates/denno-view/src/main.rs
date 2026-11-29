@@ -43,6 +43,9 @@ struct AppState {
     /// 上流の応答を待つ上限 (None = 無期限)。VIEW_API_TIMEOUT_MS で設定する。
     /// 上流が接続だけして黙り込んだときに 504 を返すためのもの (task 2651)。
     api_timeout: Option<std::time::Duration>,
+    /// `/api/*` と `/chat` が受け取る要求本文の上限 (バイト)。0 は無制限。
+    /// VIEW_PROXY_MAX_BODY で設定する (task 3081)。
+    body_limit: usize,
 }
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -481,6 +484,12 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(10_000);
     let api_timeout =
         (api_timeout_ms > 0).then(|| std::time::Duration::from_millis(api_timeout_ms));
+    // task 3081: プロキシ (/api/*, /chat) の要求本文の上限 (バイト)。既定 8 MiB。
+    // VIEW_PROXY_MAX_BODY=0 で無制限 (旧挙動に戻せる)。
+    let body_limit: usize = std::env::var("VIEW_PROXY_MAX_BODY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(PROXY_BODY_LIMIT_DEFAULT);
     let app = AppState {
         bcast: bcast.clone(),
         srv: Arc::new(std::sync::RwLock::new(None)),
@@ -488,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
         api: Arc::new(api),
         http: proxy_client(),
         api_timeout,
+        body_limit,
     };
 
     // 上流接続 (再試行付き) → broadcast へ流す pump
@@ -664,6 +674,96 @@ fn proxy_client() -> reqwest::Client {
         .expect("build reqwest client")
 }
 
+/// task 3081: プロキシが受け取る要求本文の既定上限 (8 MiB)。
+/// axum の既定 2 MiB は長いプロンプトを切り、413 も JSON でないため自前に持つ。
+const PROXY_BODY_LIMIT_DEFAULT: usize = 8 * 1024 * 1024;
+
+/// task 3081: `/api/*` で上流へ中継してよいメソッド。上流 REST が実際に使う
+/// 7 種だけを通す。TRACE / CONNECT や拡張メソッドは手前で 405 に落とし、
+/// 中継プロキシを任意メソッドの反射器にしない (メソッド名は大文字小文字を
+/// 区別する — RFC 9110 のメソッドは case-sensitive)。
+const PROXY_ALLOWED_METHODS: [&str; 7] = [
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+];
+/// 上の allowlist を `Allow` ヘッダの形にしたもの。
+const PROXY_ALLOW: &str = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
+
+fn api_method_allowed(method: &axum::http::Method) -> bool {
+    PROXY_ALLOWED_METHODS.iter().any(|m| method.as_str() == *m)
+}
+
+/// task 3081: 上流へ渡す要求ヘッダは allowlist の 1 本だけ。他のヘッダは
+/// 転送しない (ブラウザの Cookie / Authorization / ホップ単位ヘッダを
+/// 上流へ流さない)。
+const FORWARD_REQUEST_HEADERS: [&str; 1] = ["content-type"];
+
+/// task 3081: 中継してはいけないホップ単位ヘッダ (RFC 9110 §7.6.1)。
+/// 上流が返しても、こちらが受けても、次のホップへ持ち越さない。
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// 405 の JSON ではない空本文応答 (axum 既定の 405 と同じ形)。
+fn method_not_allowed(allow: &'static str) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(405)
+        .header("allow", allow)
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+/// 413 の JSON (上流 URL などの内部情報を含めない)。
+fn payload_too_large() -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(413)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(
+            "{\"error\":{\"message\":\"request body too large\",\"type\":\"invalid_request_error\"}}",
+        ))
+        .unwrap()
+}
+
+/// task 3081: 本文を上限つきで読む。`Content-Length` が上限を超えていれば
+/// 読まずに 413。宣言より実体が長い場合も `to_bytes` の上限で 413 にする。
+async fn read_proxy_body(
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<axum::body::Bytes, axum::response::Response> {
+    if limit > 0 {
+        if let Some(len) = headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            if len > limit as u64 {
+                return Err(payload_too_large());
+            }
+        }
+    }
+    let cap = if limit == 0 { usize::MAX } else { limit };
+    match axum::body::to_bytes(body, cap).await {
+        Ok(b) => Ok(b),
+        // 上限超過は http_body_util::LengthLimitError が "length limit exceeded"
+        // を返す。それ以外はクライアント側の切断などなので 400 にする。
+        Err(e) if e.to_string().contains("length limit") => Err(payload_too_large()),
+        Err(_) => Err(bad_request("invalid request body")),
+    }
+}
+
 /// ANY /api/* — 上流 (8098) の REST API をそのまま中継する。
 /// `/api/v1/model/shape` → `{api}/v1/model/shape`。GET / POST / DELETE の
 /// ステータスと本文を素通しする (ビューワは 404 を見てモックに落ちる)。
@@ -672,20 +772,39 @@ async fn api_proxy(
     method: axum::http::Method,
     uri: axum::extract::OriginalUri,
     headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> axum::response::Response {
+    // task 3081: TRACE / CONNECT / 拡張メソッドは上流へ流さない。
+    if !api_method_allowed(&method) {
+        return method_not_allowed(PROXY_ALLOW);
+    }
     let path = uri.path().strip_prefix("/api").unwrap_or(uri.path());
     // 壊れたパーセント列は上流へ流す前に 400 (内部 URL を本文に漏らさない)。
     if !valid_percent_encoding(path) || !valid_percent_encoding(uri.query().unwrap_or("")) {
         return bad_request("invalid request target");
     }
+    // task 3081: 本文は上限つきで読む (超過は 413、上流へは送らない)。
+    let body = match read_proxy_body(&headers, body, app.body_limit).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let url = api_url(&app.api, path, uri.query());
     let rmethod = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
     let mut req = app.http.request(rmethod.clone(), &url);
-    if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
-        req = req.header("content-type", ct);
-    } else if rmethod == reqwest::Method::POST {
+    // task 3081: 転送する要求ヘッダは allowlist だけ。ホップ単位ヘッダは
+    // 仮に allowlist に入っても渡さない (多層防御)。
+    let mut forwarded_ct = false;
+    for name in FORWARD_REQUEST_HEADERS {
+        if is_hop_by_hop(name) {
+            continue;
+        }
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            req = req.header(name, v);
+            forwarded_ct |= name == "content-type";
+        }
+    }
+    if !forwarded_ct && rmethod == reqwest::Method::POST {
         req = req.header("content-type", "application/json");
     }
     if !body.is_empty() {
@@ -878,8 +997,14 @@ async fn pump_upstream(
 /// ステータス込みで素通しする。テレメトリは通常経路で流れるのでアニメーションが連動する。
 async fn chat_proxy(
     axum::extract::State(app): axum::extract::State<AppState>,
-    body: axum::body::Bytes,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> axum::response::Response {
+    // task 3081: 本文は上限つきで読む (超過は 413、上流へは送らない)。
+    let body = match read_proxy_body(&headers, body, app.body_limit).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let url = format!("{}/v1/messages", app.api);
     let send = app
         .http
@@ -1320,6 +1445,7 @@ mod tests {
             api: Arc::new(api.trim_end_matches('/').to_string()),
             http: super::proxy_client(),
             api_timeout: None,
+            body_limit: super::PROXY_BODY_LIMIT_DEFAULT,
         }
     }
 
@@ -1386,6 +1512,41 @@ mod tests {
         }
         for bad in ["x=%zz", "x=%", "x=%2", "%g0", "a=%41&b=%4", "q=%E0%A4%A"] {
             assert!(!valid_percent_encoding(bad), "{bad:?} は弾くべき");
+        }
+    }
+
+    /// task 3081: `/api/*` のメソッド allowlist とホップ単位ヘッダの判定。
+    #[test]
+    fn proxy_method_and_hop_by_hop_helpers() {
+        use super::{api_method_allowed, is_hop_by_hop};
+        use axum::http::Method;
+        for m in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            assert!(
+                api_method_allowed(&Method::from_bytes(m.as_bytes()).unwrap()),
+                "{m} は通すべき"
+            );
+        }
+        for m in ["TRACE", "CONNECT", "get", "Post", "FOO", "PROPFIND"] {
+            assert!(
+                !api_method_allowed(&Method::from_bytes(m.as_bytes()).unwrap()),
+                "{m} は弾くべき"
+            );
+        }
+        for h in [
+            "connection",
+            "Keep-Alive",
+            "TE",
+            "Transfer-Encoding",
+            "Upgrade",
+            "Trailer",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "Proxy-Connection",
+        ] {
+            assert!(is_hop_by_hop(h), "{h} はホップ単位ヘッダ");
+        }
+        for h in ["content-type", "content-length", "host", "cookie", "authorization"] {
+            assert!(!is_hop_by_hop(h), "{h} はホップ単位ヘッダではない");
         }
     }
 
