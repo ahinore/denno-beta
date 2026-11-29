@@ -545,6 +545,11 @@ const CSP_POLICY: &str = "default-src 'self'; base-uri 'none'; frame-ancestors '
      object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
      img-src 'self' data: blob:; font-src 'self'; form-action 'self'";
 
+/// task 3084: 全応答に付ける Referrer-Policy。参照元 URL (クエリ・パスを含む) を
+/// 外部へ一切送らない。ビューは同一オリジンのアセットしか読まないので
+/// `no-referrer` で困らない。
+const REFERRER_POLICY: &str = "no-referrer";
+
 /// 全応答 (200 / 404 / 405 / 400 / 502 を含む) に共通のセキュリティヘッダを足す。
 /// Router の外側に掛けるので、axum が自前で作る 404 / 405 にも付く。
 ///
@@ -571,6 +576,10 @@ async fn security_headers(
     headers.insert(
         "x-content-type-options",
         axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static(REFERRER_POLICY),
     );
     res
 }
