@@ -981,7 +981,7 @@ fn resolve_flash_config(
         mtp_path: resolved.path("mtp_path"),
         kv_slots,
         steer_recipe: resolved.path("steer_recipe"),
-        vram_budget: resolved.string("vram_budget"),
+        vram_budget: config::runtime_vram_budget(&resolved),
     }))
 }
 

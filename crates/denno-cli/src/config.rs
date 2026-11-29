@@ -572,6 +572,23 @@ impl Resolved {
     }
 }
 
+/// task 3169: 実行時の `vram_budget` (serve_flash::FlashConfig) に使う値。
+///
+/// **env (`DENNO_AUTO_CONFIG`) は含めない。** env は `serve_flash` が
+/// `auto_config::auto_requested(.., env)` で真偽値として読み、`1` / `true` /
+/// `yes` / `on` を「auto 計画」として扱う。以前は解決済みの値をそのまま
+/// `FlashConfig::vram_budget` に入れていたため、`DENNO_AUTO_CONFIG=1` が
+/// 「1 MiB の固定予算」に化け、`true` / `yes` は auto にならなかった。
+/// 数値の MiB を env で渡す経路は無い (`--vram-budget` を使う。診断もそう案内する)。
+///
+/// CLI 明示値と設定ファイルの `vram_budget` だけを実行時の予算として返す。
+pub fn runtime_vram_budget(r: &Resolved) -> Option<String> {
+    match r.slot("vram_budget") {
+        Some(s) if matches!(s.source, Source::Cli | Source::Config) => Some(s.value.clone()),
+        _ => None,
+    }
+}
+
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
