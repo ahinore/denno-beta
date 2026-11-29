@@ -236,6 +236,11 @@ static TRACE_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::O
 /// ガード。1 MiB を超える行を含むファイルは配信しない。
 const TRACE_MAX_LINE: usize = 1 << 20;
 
+/// トレース 1 ファイルの上限 (バイト)。行長ガードは行ごとにしか効かないので、
+/// 小さい行を大量に並べた巨大ファイルは丸ごとメモリに載ってしまう。読み出す前に
+/// メタデータのサイズで弾き、読み出し後に伸びていた場合も同じ上限で断る。
+const TRACE_MAX_FILE: u64 = 64 << 20;
+
 /// トレース名の上限 (バイト)。
 const TRACE_NAME_MAX: usize = 128;
 
@@ -352,13 +357,31 @@ fn trace_read(
         return (400, JSON, trace_error("invalid trace name", "invalid_request_error"));
     }
     match std::fs::metadata(&file_canon) {
-        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_file() => {
+            // 行長ガードは行ごとにしか効かない。小さい行を大量に並べた巨大
+            // ファイルを丸ごと読まないよう、読み出す前に全体サイズで断る。
+            if m.len() > TRACE_MAX_FILE {
+                return (
+                    413,
+                    JSON,
+                    trace_error("trace file exceeds 64 MiB limit", "invalid_request_error"),
+                );
+            }
+        }
         _ => return (404, JSON, trace_error("trace not found", "not_found_error")),
     }
     let bytes = match std::fs::read(&file_canon) {
         Ok(b) => b,
         Err(_) => return (404, JSON, trace_error("trace not found", "not_found_error")),
     };
+    // metadata と read の間に伸びた場合も同じ上限で断る。
+    if bytes.len() as u64 > TRACE_MAX_FILE {
+        return (
+            413,
+            JSON,
+            trace_error("trace file exceeds 64 MiB limit", "invalid_request_error"),
+        );
+    }
     if std::str::from_utf8(&bytes).is_err() {
         return (
             400,
