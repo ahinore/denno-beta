@@ -948,7 +948,10 @@ fn parse_fields(b: &[u8]) -> Result<ParsedFields, GgufError> {
 
     let magic = rd_u32(b, &mut p)?;
     if magic != 0x46554747 {
-        return err(format!("bad magic {magic:#x} (not GGUF)"));
+        // task 2872: magic の生値 (先頭 4 バイト) は出さない。誤って鍵ファイル等を
+        // 渡したときに、その先頭バイトがログに載るのを避ける。「GGUF でない」
+        // ことだけを伝える。
+        return err("bad magic (not GGUF)");
     }
     let version = rd_u32(b, &mut p)?;
     if version < 2 || version > 3 {
