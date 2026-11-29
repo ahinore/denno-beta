@@ -56,7 +56,9 @@ mod gemm;
 pub(crate) mod h2d;
 // task 1577: task 1372 の L2 persisting cache (br1372 から移植)。既定 off。
 pub(crate) mod l2;
-pub(crate) mod kv_q8;
+// task 3027: 数値部 (pack/dequant/row_bytes/Q8_K) を統合テストから監査できるよう
+// モジュールごと公開する。ゲート・PTX 読み込み・カウンタは従来どおり pub(crate)。
+pub mod kv_q8;
 mod mix;
 mod moe_dec;
 pub(crate) mod moe_pf;
