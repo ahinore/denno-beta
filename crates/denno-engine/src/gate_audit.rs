@@ -464,6 +464,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_DEC_MT_MCOL",
         parse: crate::cuda::dec_mt_mcol_from_value,
     },
+    // task 3020: 多トークン検証 (`forward_verify_m`、m = 2..=4) の full attention
+    // 層を、pf のデバイス連鎖 (qkv 射影 + qk-norm + rope + KV 追記 + 因果
+    // multi-query attention + 出力射影) で閉じる。既定 off。
+    OffGate {
+        env: "DENNO_CUDA_DEC_MT_ATTN",
+        parse: crate::cuda::dec_mt_attn_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

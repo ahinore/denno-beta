@@ -8670,6 +8670,67 @@ pub fn pf_steer_reset_for_test() {
 /// 従来経路のほうが速いので切り替えない。
 pub(crate) const PF2_MIN_ROWS: usize = 64;
 
+/// task 3020: 多トークン検証 (`forward_verify_m`) の行数の範囲。
+pub(crate) const DEC_MT_ATTN_MIN_M: usize = 2;
+pub(crate) const DEC_MT_ATTN_MAX_M: usize = 4;
+
+/// task 3020: `DENNO_CUDA_DEC_MT_ATTN` の解釈 (純関数)。明示的な真値だけ on。
+///
+/// 既定 off。未設定は false (pf_on_from_value は未設定を on にするので使わない)。
+pub(crate) fn dec_mt_attn_from_value(v: Option<&str>) -> bool {
+    match v {
+        Some(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        ),
+        None => false,
+    }
+}
+
+/// task 3020: 多トークン検証の full 層をデバイス連鎖で閉じるゲートが on か。
+///
+/// `DENNO_CUDA_DEC_MT_ATTN` (既定 off)。cuda 無しのビルドでも呼べるよう、
+/// ゲートの解釈は model 側に置いてある。
+pub(crate) fn dec_mt_attn_gate() -> bool {
+    crate::model::qwen4exp::dec_mt_attn_on()
+}
+
+/// task 3020: full 層のデバイス連鎖が `nt` 行を受けるか。
+///
+/// 既定は `PF2_MIN_ROWS` = 64 行以上だけ。`DENNO_CUDA_DEC_MT_ATTN` が on の
+/// ときだけ、検証列の m = 2..=4 行も受ける (それ以外の小さい nt は従来どおり
+/// 断る = ゲートを広げすぎない)。
+pub(crate) fn pf2_rows_ok(nt: usize) -> bool {
+    nt >= PF2_MIN_ROWS
+        || (dec_mt_attn_gate() && (DEC_MT_ATTN_MIN_M..=DEC_MT_ATTN_MAX_M).contains(&nt))
+}
+
+/// task 3020: full 層 attention カーネルの最小行数。
+///
+/// 検証列の 2..=4 行をデバイスで受けるときだけ 2 まで下げる
+/// (それ以外は `ATTN_Q4_PF_MIN_ROWS` = 8)。
+pub(crate) fn pf2_attn_min_rows(nt: usize) -> usize {
+    if dec_mt_attn_gate() && (DEC_MT_ATTN_MIN_M..=DEC_MT_ATTN_MAX_M).contains(&nt) {
+        DEC_MT_ATTN_MIN_M
+    } else {
+        crate::cuda::attn::ATTN_Q4_PF_MIN_ROWS
+    }
+}
+
+/// task 3020: 多トークン検証の full 層がデバイス連鎖で閉じた回数。
+pub static DEC_MT_ATTN_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+
+/// task 3020: 発火を 1 回だけログに出す (lab のログで分岐の証拠にする)。
+pub(crate) fn dec_mt_attn_note(nt: usize) {
+    DEC_MT_ATTN_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[dec-mt-attn] 多トークン検証の full 層をデバイス連鎖で閉じる (nt={nt}、DENNO_CUDA_DEC_MT_ATTN)"
+        );
+    }
+}
+
 
 /// 連鎖が動かなかった理由を 1 行だけ出す (プロセスで 1 回)。
 pub(crate) static PF2_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

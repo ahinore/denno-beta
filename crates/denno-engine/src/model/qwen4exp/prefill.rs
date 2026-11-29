@@ -1168,6 +1168,76 @@ pub(crate) fn pf2_forced(which: usize) -> Option<bool> {
     }
 }
 
+/// task 3020: `DENNO_CUDA_DEC_MT_ATTN` の解釈 (純関数)。明示的な真値だけ on。
+///
+/// 多トークン検証 (`forward_verify_m`、m = 2..=4) の full attention 層を、
+/// 既存の pf デバイス連鎖 (`pf_full_qkv` / `pf_full_out` の
+/// qkv 射影 + per-head RMSNorm + partial NeoX rope + KV 追記 + 因果
+/// multi-query attention + 出力射影) で閉じる。連鎖はもともと
+/// `PF2_MIN_ROWS` = 64 行未満を断っていた (小さい m は CPU のほうが速い前提)
+/// ので、このゲートは「検証列の 2..=4 行だけ下限を下げる」働きをする。
+/// 既定 off では 1 バイトも変えない。
+pub(crate) fn dec_mt_attn_from_value(v: Option<&str>) -> bool {
+    // 解釈は cuda 側に 1 本だけ置く (台帳 t2155 が src/cuda を読む)。
+    // cuda feature 無しではデバイス経路が無いので常に false。
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::dec_mt_attn_from_value(v)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = v;
+        false
+    }
+}
+
+/// task 3020: 多トークン検証の full attention をデバイス連鎖で閉じるか
+/// (`DENNO_CUDA_DEC_MT_ATTN`、既定 off)。
+pub fn dec_mt_attn_on() -> bool {
+    #[cfg(test)]
+    {
+        match DEC_MT_ATTN_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        dec_mt_attn_from_value(std::env::var("DENNO_CUDA_DEC_MT_ATTN").ok().as_deref())
+    })
+}
+
+/// task 3020: 多トークン検証の full 層がデバイス連鎖で閉じた回数。
+///
+/// cuda feature 無しでは常に 0 (cuda 側の計器を持たない)。
+pub fn dec_mt_attn_launches() -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::DEC_MT_ATTN_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        0
+    }
+}
+
+#[cfg(test)]
+pub(crate) static DEC_MT_ATTN_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_dec_mt_attn_for_test(v: Option<bool>) {
+    DEC_MT_ATTN_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// task 172: `DENNO_PF_FULL_DEV` の解釈 (純関数)。明示的な真値だけ on。
 pub(crate) fn pf_full_dev_from_value(v: Option<&str>) -> bool {
     pf_on_from_value(v)

@@ -17747,6 +17747,7 @@ const T2510_CU_COVERED_IN_SRC_TESTS: &[(&str, &str)] = &[
     ("exp_k_pf", "f16_cvt_sources_use_hardware_cvt"),
     ("gemm_grouped", "f16_cvt_sources_use_hardware_cvt"),
     ("mix_upmix_q8", "f16_cvt_sources_use_hardware_cvt"),
+    ("mix_mcol", "build_ptx_has_mix_mcol_target"),
     ("moe", "f16_cvt_sources_use_hardware_cvt"),
     ("moe_batch", "f16_cvt_sources_use_hardware_cvt"),
     ("moe_fp16", "f16_cvt_sources_use_hardware_cvt"),

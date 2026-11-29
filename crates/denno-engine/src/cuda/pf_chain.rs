@@ -4221,7 +4221,7 @@ pub fn pf_full_qkv(
     pf2_set_nt(nt);
     let qd = heads * dh;
     let kv = kv_heads * dh;
-    let ok_shape = nt >= PF2_MIN_ROWS
+    let ok_shape = pf2_rows_ok(nt)
         && e > 0
         && dh >= ATTN_PF_BQ
         && dh <= 1024
@@ -4244,7 +4244,7 @@ pub fn pf_full_qkv(
         pf2_note(1);
         return false;
     }
-    if !attn_prefill_shape_ok(nt, dh, t_total, ATTN_Q4_PF_MIN_ROWS) {
+    if !attn_prefill_shape_ok(nt, dh, t_total, pf2_attn_min_rows(nt)) {
         pf2_note(1);
         return false;
     }
@@ -4562,7 +4562,7 @@ pub fn pf_full_qkv_fused(
     let qd = heads * dh;
     let kv = kv_heads * dh;
     let n_all = w.n;
-    let ok_shape = nt >= PF2_MIN_ROWS
+    let ok_shape = pf2_rows_ok(nt)
         && e > 0
         && dh >= ATTN_PF_BQ
         && dh <= 1024
@@ -4587,7 +4587,7 @@ pub fn pf_full_qkv_fused(
         pf2_note(1);
         return false;
     }
-    if !attn_prefill_shape_ok(nt, dh, t_total, ATTN_Q4_PF_MIN_ROWS) {
+    if !attn_prefill_shape_ok(nt, dh, t_total, pf2_attn_min_rows(nt)) {
         pf2_note(1);
         return false;
     }
@@ -5161,7 +5161,7 @@ pub fn pf_full_out(
         staged_mir,
         Some((cid, li, g, tt)) if cid == cache_id && li == layer && g == gen && tt == t_total
     );
-    let ok_shape = nt >= PF2_MIN_ROWS
+    let ok_shape = pf2_rows_ok(nt)
         && dh >= ATTN_PF_BQ
         && dh <= 1024
         && heads > 0
@@ -5178,7 +5178,7 @@ pub fn pf_full_out(
         pf2_note(1);
         return false;
     }
-    if !attn_prefill_shape_ok(nt, dh, t_total, ATTN_Q4_PF_MIN_ROWS) {
+    if !attn_prefill_shape_ok(nt, dh, t_total, pf2_attn_min_rows(nt)) {
         pf2_note(1);
         return false;
     }
@@ -5409,6 +5409,10 @@ pub fn pf_full_out(
     match r {
         Ok(()) => {
             pf2_note(0);
+            // task 3020: 検証列 (m = 2..=4) をデバイス連鎖で閉じた証拠を残す。
+            if dec_mt_attn_gate() && (DEC_MT_ATTN_MIN_M..=DEC_MT_ATTN_MAX_M).contains(&nt) {
+                dec_mt_attn_note(nt);
+            }
             true
         }
         Err(e) => {
