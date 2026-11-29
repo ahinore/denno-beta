@@ -551,6 +551,15 @@ fn decode(bytes: &[u8]) -> Result<Decoded, SnapshotError> {
             "header_len {header_len} != {HEADER_LEN}"
         )));
     }
+    // task 3052: 予約フィールドは形式 v1 では 0 固定。ヘッダは payload checksum の
+    // 対象外なので、ここを見ないとこの 4 バイトだけが無検査で通ってしまう
+    // (将来の形式で別の意味を持つ前に、v1 のうちに 0 以外を弾く)。
+    let reserved = u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
+    if reserved != 0 {
+        return Err(SnapshotError::ShapeMismatch(format!(
+            "reserved {reserved:#x} != 0 (形式 v{VERSION} では未使用)"
+        )));
+    }
     let model_fingerprint = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
     let prompt_digest = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
     let n_tokens = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
