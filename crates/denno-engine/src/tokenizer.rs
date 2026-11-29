@@ -132,6 +132,54 @@ impl DennoTokenizer {
         }
     }
 
+    /// task 3062: 生成終了時 (flush) 用の decode。**末尾が「多バイト文字の途中で
+    /// 切れた未完成 UTF-8 列」のときだけ** その分を落とし、それ以外は lossy に
+    /// デコードする (不正バイトは 1 個の U+FFFD、本文中の本物の U+FFFD はそのまま)。
+    ///
+    /// 差分ストリーミングの holdback は「文字列が U+FFFD で終わるか」で判定する
+    /// ため、本物の U+FFFD と未完成列を区別できない (1 トークン遅れるだけなので
+    /// 途中では問題ない)。終了時はその曖昧さが「末尾の本物 U+FFFD / 不正バイトを
+    /// 黙って捨てる」データ欠落になるので、byte-level 語彙では生バイトの UTF-8
+    /// 完成度で判定する (`piece_bytes` の連結 = decode 空間のバイト列)。
+    /// 非 byte-level 語彙や未知 id を含む場合は従来の「末尾 U+FFFD の間だけ
+    /// 末尾 id を落とす」規則にフォールバックする (SPM の Metaspace 等は
+    /// piece_bytes の連結が decode 結果と一致しない)。
+    pub(crate) fn decode_complete_prefix(&self, ids: &[u32]) -> Result<String> {
+        if self.byte_level && !ids.is_empty() {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut all_known = true;
+            for &id in ids {
+                match self.piece_bytes(id) {
+                    Some(b) => bytes.extend_from_slice(&b),
+                    None => {
+                        all_known = false;
+                        break;
+                    }
+                }
+            }
+            if all_known {
+                // decode 空間と生バイト連結が一致することを確かめてから使う
+                // (added/special token を含む列は decode が特殊トークンを落とす
+                // ため一致しない → 従来規則へフォールバック)。
+                let lossy = String::from_utf8_lossy(&bytes);
+                let decoded = self.decode(ids)?;
+                if decoded == lossy {
+                    return Ok(match trailing_incomplete_utf8_start(&bytes) {
+                        Some(cut) => String::from_utf8_lossy(&bytes[..cut]).into_owned(),
+                        None => decoded,
+                    });
+                }
+            }
+        }
+        let mut n = ids.len();
+        let mut full = self.decode(&ids[..n])?;
+        while n > 0 && full.ends_with('\u{FFFD}') {
+            n -= 1;
+            full = self.decode(&ids[..n])?;
+        }
+        Ok(full)
+    }
+
     /// テスト用: トークン id の表示文字列 (in-crate テストからのみ使用。
     /// test-utils 有効の統合テスト用コンパイルでは未使用になるため cfg(test) 限定)。
     #[cfg(test)]
@@ -379,6 +427,27 @@ fn byte_level_unescape(s: &str) -> Vec<u8> {
     } else {
         s.bytes().collect()
     }
+}
+
+/// task 3062: バイト列の末尾が「完成し得るが終端で切れている」UTF-8 列のとき、
+/// その開始位置を返す。不正バイト (`Utf8Error::error_len() == Some`) は
+/// 「切れている」ではなく lossy 変換で U+FFFD になるべきものなので読み飛ばす。
+/// 末尾まで不正バイトだけ / 全体が妥当なら None。
+fn trailing_incomplete_utf8_start(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(_) => return None,
+            Err(e) => {
+                let valid = e.valid_up_to();
+                match e.error_len() {
+                    Some(n) => i += valid + n,
+                    None => return Some(i + valid),
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
