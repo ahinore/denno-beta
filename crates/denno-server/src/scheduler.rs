@@ -1416,7 +1416,8 @@ fn send_error(run: &mut Run, e: anyhow::Error, send_timeout: Duration) {
         .downcast_ref::<AdmitFailure>()
         .map(|f| f.kind().error_type())
         .unwrap_or("api_error");
-    tracing::error!("chat failed: {detail}");
+    // task 3151: エンジン原文に改行が混ざってもログ行を割らない (ログ注入防止)。
+    tracing::error!("chat failed: {}", crate::logging::sanitize_log_field(&detail));
     // s151 (B12): 失敗で終わるリクエストも壁時計を 1 本だけ閉じる
     // (`request_end` は `take()` 済みなら no-op。完了経路と二重計上しない)。
     prof::request_end(run.req_mark.take());
