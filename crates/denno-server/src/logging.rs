@@ -36,6 +36,8 @@ use std::time::Duration;
 
 use tracing_subscriber::fmt::MakeWriter;
 
+use crate::redact_credential_tokens;
+
 /// キュー容量 (行数)。凍結中に破棄を始めるまでのバッファ。
 /// 典型的な行 ~数百 byte を仮定した上限 ~数 MB 相当。
 const QUEUE_CAPACITY: usize = 4096;
@@ -228,13 +230,19 @@ pub fn redact_query(query: &str) -> String {
 }
 
 /// パス (+ クエリ) からアクセスログ用の文字列を作る。
+///
 /// クエリが無ければそのまま、あれば秘匿対象の値だけを伏せる。
+/// さらに、**パスセグメントや非機密名のクエリ値に資格情報の形をした
+/// トークンが紛れ込んだ場合**も [`redact_credential_tokens`] で伏せる
+/// (task 3111)。`/v1/models/sk-...` のような取り違えがログに残らないように
+/// するための層で、通常の識別子は 1 文字も変えない。
 /// 冪等 (伏せた後の `REDACTED` は再適用しても変わらない)。
 pub fn redact_path_and_query(path: &str) -> String {
-    match path.split_once('?') {
+    let redacted = match path.split_once('?') {
         Some((p, q)) => format!("{p}?{}", redact_query(q)),
         None => path.to_string(),
-    }
+    };
+    redact_credential_tokens(&redacted)
 }
 
 /// 1 リクエストぶんの JSON アクセスログ行 (`--log-format json`)。
