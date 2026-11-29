@@ -701,7 +701,7 @@ GDN スキャンの GPU カーネル(`kernels/gdn.cu` + `kernels_gdn.ptx`)は **
 - **decode(n==1)**: 単発カーネル `dno_gdn_scan` 1 launch。prefill バッチと同一カーネル・同一 launch 構成のため、GPU 上ではトークン逐次とバッチの GDN 出力が bit 一致になる
 - **prefill(1 < n < 2048)**: 同じ単発カーネルを 1 launch(トークン逐次スキャン)
 - **長 prefill(n ≥ 2048)**: 3-pass **chunked scan**(`dno_gdn_chunk_pre` / `dno_gdn_chunk_state` / `dno_gdn_chunk_scan`):
-  1. K1(chunk 並列): 各 chunk のローカル遷移 W[ci](S=0 起点のローカル AR 終状態)と M[ci](恒等行列から列ごとに伝播した遷移行列)
+  1. K1(chunk 並列): 各 chunk のローカル遷移 W[ci] (S=0 起点のローカル AR 終状態) と M[ci] (恒等行列から列ごとに伝播した遷移行列)
   2. K2(chunk 直列): chunk 先頭状態 Sinit の直列伝播(Sinit[0]=S_in・Sinit[ci+1] = M[ci]·Sinit[ci] + W[ci])
   3. K3(chunk 並列): Sinit[ci] から chunk 内を逐次 AR スキャン → y と最終状態
 

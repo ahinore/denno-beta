@@ -84,7 +84,7 @@ GGML の量子型ごとに、どの段 (stage) が GPU カーネルを持ち、�
 | --- | --- | --- |
 | dense prefill GEMM | `DENNO_GPU_GEMM` | on (`0` で CPU) |
 | dense prefill TC GEMM (Q8_0 / Q4_K / Q5_K) | `DENNO_PF_TC_GEMM` / `DENNO_PF_TC_GEMM2` / `DENNO_PF_TC_SMALLN` | on |
-| dense decode GEMV カーネル | `DENNO_GEMV_V3` / `DENNO_GEMV_V5` / `DENNO_GEMV_FP16` | v5 既定 on、fp16 off |
+| dense decode GEMV カーネル | `DENNO_GEMV_V3` / `DENNO_GEMV_FP16` (v5 は head GEMV の内部経路で env ゲートなし) | 既定 v2、fp16 off。v5 の調整は `DENNO_GEMV_V5_LANES` / `DENNO_GEMV_V5_PTX` |
 | expert decode K 系 (VRAM 常駐) | `DENNO_EXPERT_GPU=1` + `DENNO_EXPERT_VRAM_MB>0` | off |
 | expert decode IQ 系 | `DENNO_EXPERT_IQ_GPU=1` | off |
 | expert prefill IQ TC | `DENNO_PF_TC_EXP` | on |
