@@ -8254,6 +8254,105 @@ mod p58_scratch_arena_tests {
         assert_eq!(ArenaPlan::target_for(2000, prev_high, 0), 0);
     }
 
+    /// task 2505: short / 2K / 8K を 100 リクエスト回しても arena のチャンクが
+    /// 積み上がらない (容量はその要求の推定で決まり、前の要求を持ち越さない)。
+    ///
+    /// `pf_scratch_begin` と同じ手順 (推定 → 残す/解放 → 確保 → 切り出し) を
+    /// GPU 無しで回す。カードの確保失敗 (推定が大きすぎる) も模す。
+    #[test]
+    fn arena_plan_hundred_mixed_requests_do_not_accumulate() {
+        /// 実機の空き (~30 GiB) より十分小さい模擬の上限。推定がこれを超えたら
+        /// 事前確保は失敗する (`pf_scratch_begin` の alloc 失敗と同じ)。
+        const CARD: usize = 8 * ARENA_CHUNK;
+
+        fn drive(plan: &mut ArenaPlan, last_rows: &mut usize, rows: usize) -> usize {
+            let prev_rows = *last_rows;
+            let prev_high = plan.high_water;
+            let target = ArenaPlan::target_for(prev_rows, prev_high, rows);
+            let cap = plan.capacity();
+            if ArenaPlan::keep_chunks(prev_rows, prev_high, rows, cap) {
+                plan.reset_keep_chunks();
+            } else {
+                plan.reset();
+                if target > 0 && target <= CARD {
+                    plan.add_chunk(target);
+                }
+            }
+            *last_rows = rows;
+            for (i, b) in chain_slot_bytes(rows).iter().enumerate() {
+                loop {
+                    match plan.reserve(0, ARENA_KEY_CHAIN + i as u32, *b) {
+                        Ok(_) => break,
+                        Err(chunk) => plan.add_chunk(chunk),
+                    }
+                }
+            }
+            plan.capacity()
+        }
+
+        let cycle = [128usize, 2048, 8192];
+        let mut plan = ArenaPlan::default();
+        let mut last = 0usize;
+        let mut caps = Vec::new();
+        let mut keeps = 0usize;
+        for i in 0..102usize {
+            let rows = cycle[i % cycle.len()];
+            if ArenaPlan::keep_chunks(last, plan.high_water, rows, plan.capacity()) {
+                keeps += 1;
+            }
+            let cap = drive(&mut plan, &mut last, rows);
+            let need: usize = chain_slot_bytes(rows).iter().sum();
+            assert!(
+                cap <= need + ARENA_CHUNK,
+                "req={i} rows={rows}: 容量 {cap} が要求 {need} + 1 GiB を超えた"
+            );
+            assert!(
+                plan.chunks.len() <= 3,
+                "req={i}: チャンクが積み上がった ({})",
+                plan.chunks.len()
+            );
+            // 予約はチャンク内で重ならず、チャンクの容量に収まる。
+            let mut spans: Vec<(usize, usize, usize)> = plan
+                .slots
+                .values()
+                .map(|&(c, off, b)| (c, off, off + ArenaPlan::align_up(b)))
+                .collect();
+            spans.sort_unstable();
+            for w in spans.windows(2) {
+                assert!(
+                    w[0].0 != w[1].0 || w[0].2 <= w[1].1,
+                    "req={i}: 予約が重なった {w:?}"
+                );
+            }
+            for &(c, _, end) in spans.iter() {
+                assert!(
+                    end <= plan.chunks[c].0,
+                    "req={i}: 予約がチャンク {c} の容量を超えた"
+                );
+            }
+            caps.push(cap);
+        }
+        // 最初の 1 周で high_water が決まり、2 周目以降は同じ容量を繰り返す。
+        // 再利用 (keep) の分岐も少なくとも 1 回は通る (2K の要求が 1 GiB の
+        // チャンクに収まる場面)。
+        assert!(keeps >= 1, "チャンク再利用の分岐が発火していない: {keeps}");
+        for i in 3..caps.len() {
+            assert_eq!(
+                caps[i], caps[i - cycle.len()],
+                "容量が周期的でない (req={i}): {caps:?}"
+            );
+        }
+        // 100 リクエストを跨いでも「その要求ぶん」しか抱えない。
+        assert!(
+            caps.iter().all(|&c| c <= CARD),
+            "容量が模擬カードを超えた: {caps:?}"
+        );
+        // 終端で全部返せる (漏れゼロ)。
+        plan.reset();
+        assert_eq!(plan.capacity(), 0);
+        assert!(plan.slots.is_empty());
+    }
+
     /// `DENNO_SCRATCH_ARENA` の解釈 (未設定 = 有効)。
     #[test]
     fn arena_env_gate() {
