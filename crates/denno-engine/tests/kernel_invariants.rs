@@ -15672,8 +15672,10 @@ fn t945_cuda_kv_q8_is_wired() {
     for s in [
         "\"DENNO_CUDA_KV_Q8\"",
         "pub(crate) fn parse_gate(v: Option<&str>) -> bool {",
-        "pub(crate) fn pack_row(src: &[f32], dst: &mut [u8]) {",
-        "pub(crate) fn row_bytes(kv_dim: usize) -> Option<usize> {",
+        // task 3027: 数値部は統合テスト (tests/q8_quant_roundtrip_3027.rs) から
+        // 監査するため pub。ゲート/PTX は pub(crate) のまま。
+        "pub fn pack_row(src: &[f32], dst: &mut [u8]) {",
+        "pub fn row_bytes(kv_dim: usize) -> Option<usize> {",
         "pub(crate) const KVQ8_NARGS: usize = 11;",
         "pub(crate) const KVQ8_PACK_NARGS: usize = 5;",
         "dno_attn_kvq8_decode",

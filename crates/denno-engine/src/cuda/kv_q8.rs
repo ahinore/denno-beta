@@ -34,12 +34,12 @@ use anyhow::{bail, Result};
 use super::{lib, ptx_entry_params, CUfunction, CUmodule, CUDA_SUCCESS};
 
 /// 1 ブロックの要素数 (ggml Q8_0 と同じ)。
-pub(crate) const Q8_K: usize = 32;
+pub const Q8_K: usize = 32;
 /// 1 ブロックのバイト数 (f16 スケール 2 B + i8 x 32)。
-pub(crate) const Q8_BLOCK_BYTES: usize = 34;
+pub const Q8_BLOCK_BYTES: usize = 34;
 
 /// 1 行あたりのバイト数。`kv_dim` が 32 の倍数でないと Q8_0 に載らない。
-pub(crate) fn row_bytes(kv_dim: usize) -> Option<usize> {
+pub fn row_bytes(kv_dim: usize) -> Option<usize> {
     if kv_dim == 0 || kv_dim % Q8_K != 0 {
         return None;
     }
@@ -88,7 +88,7 @@ pub(crate) fn f32_to_f16_le(x: f32) -> [u8; 2] {
 /// ggml の `quantize_row_q8_0` と同じ定義 (maxabs / 127 をスケール、四捨五入、
 /// ±127 にクランプ)。ただしスケールは **f16 に丸めた値** を量子化にも使う
 /// (カーネルの逆量子化と完全に同じ値で割るため)。
-pub(crate) fn pack_row(src: &[f32], dst: &mut [u8]) {
+pub fn pack_row(src: &[f32], dst: &mut [u8]) {
     debug_assert_eq!(src.len() % Q8_K, 0);
     debug_assert_eq!(dst.len(), src.len() / Q8_K * Q8_BLOCK_BYTES);
     for (bi, blk) in src.chunks_exact(Q8_K).enumerate() {
@@ -114,9 +114,8 @@ pub(crate) fn pack_row(src: &[f32], dst: &mut [u8]) {
 
 /// Q8_0 の 1 行を f32 へ戻す (`x = (f32)q * (f32)d`)。テストの参照実装
 /// (`.cu` の逆量子化と同じ式であることを [`tests::kernel_load_index_mirror_covers_exactly_once`]
-/// が固定する)。
-#[cfg(test)]
-pub(crate) fn dequant_row(src: &[u8], dst: &mut [f32]) {
+/// が固定する)。task 3027: 監査 (統合テスト) から使うため cfg(test) を外した。
+pub fn dequant_row(src: &[u8], dst: &mut [f32]) {
     debug_assert_eq!(src.len() % Q8_BLOCK_BYTES, 0);
     debug_assert_eq!(dst.len(), src.len() / Q8_BLOCK_BYTES * Q8_K);
     for (bi, blk) in src.chunks_exact(Q8_BLOCK_BYTES).enumerate() {
@@ -129,16 +128,16 @@ pub(crate) fn dequant_row(src: &[u8], dst: &mut [f32]) {
 }
 
 /// 複数行をまとめて量子化する (`src.len() = rows * kv_dim`)。
-pub(crate) fn pack_rows(src: &[f32], kv_dim: usize, dst: &mut [u8]) {
+pub fn pack_rows(src: &[f32], kv_dim: usize, dst: &mut [u8]) {
     let rb = row_bytes(kv_dim).expect("kv_dim は 32 の倍数");
     for (r, row) in src.chunks_exact(kv_dim).enumerate() {
         pack_row(row, &mut dst[r * rb..(r + 1) * rb]);
     }
 }
 
-/// 複数行をまとめて逆量子化する (テストの参照実装)。
-#[cfg(test)]
-pub(crate) fn dequant_rows(src: &[u8], kv_dim: usize, dst: &mut [f32]) {
+/// 複数行をまとめて逆量子化する (テストの参照実装)。task 3027: 統合テストから
+/// 使うため cfg(test) を外した。
+pub fn dequant_rows(src: &[u8], kv_dim: usize, dst: &mut [f32]) {
     let rb = row_bytes(kv_dim).expect("kv_dim は 32 の倍数");
     for (r, blk) in src.chunks_exact(rb).enumerate() {
         dequant_row(blk, &mut dst[r * kv_dim..(r + 1) * kv_dim]);
