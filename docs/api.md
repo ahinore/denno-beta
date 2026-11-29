@@ -380,6 +380,7 @@ base URL を差し替えるだけで繋がる facade。`/v1/messages` / `/v1/cha
 | `options` 自体 | 省略可。`null` も未指定扱い |
 | その他 | 未知フィールド (`options.num_ctx` / `options.top_k` / `options.repeat_penalty` / `options.seed` / `images` 等) は無視 |
 | `keep_alive` (任意) | 受理して無視する (モデルは常駐)。`"5m"` 等の duration 文字列・整数・null・object・配列・bool を型も文法も検証しない |
+| `format` (任意) | `"json"` (前後空白と大小文字を無視) は「JSON オブジェクトのみ返す」指示を system へ追加する。JSON Schema オブジェクトはスキーマ指示として埋め込む (32 KiB 超は無視)。それ以外の値は無視する (400 にしない) |
 | 非有限値 | JSON の `NaN` / `Infinity` / `-Infinity` トークンは JSON 仕様外なのでパース段階で 400。`1e40` は f32 で inf になり `temperature` / `top_p` の有限性検査で 400 |
 
 thinking の既定は `/v1/messages` と同じ (brief + `enable_thinking=false`) なので、
@@ -417,6 +418,7 @@ thinking の既定は `/v1/messages` と同じ (brief + `enable_thinking=false`)
 | `stream` (任意) | 未指定は true。false で単一 JSON |
 | `options.*` | `/api/chat` と同じ |
 | `keep_alive` (任意) | `/api/chat` と同じ (受理して無視。型・文法は検証しない) |
+| `format` (任意) | `/api/chat` と同じ。ただし `raw: true` は chat template を通さず system も使わないため、JSON 指示は付かない |
 
 `raw: false` は `system` + user(= `prompt`) の chat 経路なので、同じ入力なら
 `/api/chat` と同じ本文になる。ストリーミング行は `message` の代わりに
