@@ -123,6 +123,16 @@ pub fn validate_attn_config(
     if vocab == 0 {
         errs.push("vocab_size が 0".to_string());
     }
+    // トークン id は u32 (Model::forward の入力・eos_ids・サンプラ)。語彙数が
+    // その空間を超える config は、どの id でも末尾の行に到達できず、logits の
+    // 確保 (vec![0; vocab]) で過大確保になるため、ロード時に拒否する。
+    // 32-bit 環境では u32::MAX as usize == usize::MAX なので発火しない
+    // (語彙数が usize を超えて読めないため)。
+    if vocab > u32::MAX as usize {
+        errs.push(format!(
+            "vocab_size({vocab}) がトークン id (u32) の空間を超える"
+        ));
+    }
     if ctx == 0 {
         errs.push("max_position_embeddings が 0".to_string());
     }

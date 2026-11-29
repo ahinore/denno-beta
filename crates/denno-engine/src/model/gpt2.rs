@@ -67,6 +67,36 @@ impl Gpt2 {
         // 単一ファイル / 分割 checkpoint を透過的に開く
         let ws = WeightStore::open(dir)?;
         let g = |name: &str| ws.get_f32(name);
+
+        // 語彙表 [vocab, e] と位置表 [ctx, e] の要素数。config の vocab_size /
+        // n_ctx が重みの行数と食い違うと、forward の logits 確保が過大になり、
+        // embedding / 位置の lookup が範囲外参照になる。巨大値は checked_mul で
+        // 先に落とす。層のテンソルを読む前に検査する (壊れた config を早く拒否)。
+        let wte_elems = vocab.checked_mul(e).ok_or_else(|| {
+            anyhow::anyhow!(
+                "config.json の形状が不正: vocab_size({vocab}) * n_embd({e}) が usize を超える"
+            )
+        })?;
+        let wpe_elems = ctx.checked_mul(e).ok_or_else(|| {
+            anyhow::anyhow!(
+                "config.json の形状が不正: n_ctx({ctx}) * n_embd({e}) が usize を超える"
+            )
+        })?;
+        let wte = g("wte.weight")?;
+        if wte.len() != wte_elems {
+            bail!(
+                "config.json と重みの不一致: wte.weight の要素数 {} が vocab_size({vocab}) * n_embd({e}) = {wte_elems} と違う",
+                wte.len()
+            );
+        }
+        let wpe = g("wpe.weight")?;
+        if wpe.len() != wpe_elems {
+            bail!(
+                "config.json と重みの不一致: wpe.weight の要素数 {} が n_ctx({ctx}) * n_embd({e}) = {wpe_elems} と違う",
+                wpe.len()
+            );
+        }
+
         let mut quant_bytes = 0usize;
         let mut lin_col = |w: &[f32], k: usize, n: usize| -> Linear {
             let l = Linear::from_colmajor(w, k, n, quant);
@@ -99,7 +129,7 @@ impl Gpt2 {
         let lm_head = match quant {
             QuantMode::Fp32 => None,
             QuantMode::Int8 | QuantMode::Q4_0 => {
-                let l = Linear::new(g("wte.weight")?, e, vocab, quant);
+                let l = Linear::new(wte.clone(), e, vocab, quant);
                 quant_bytes += l.weight_bytes();
                 Some(l)
             }
@@ -118,8 +148,8 @@ impl Gpt2 {
             ctx,
             vocab,
             eos,
-            wte: g("wte.weight")?,
-            wpe: g("wpe.weight")?,
+            wte,
+            wpe,
             lnf_w: g("ln_f.weight")?,
             lnf_b: g("ln_f.bias")?,
             lm_head,
