@@ -783,6 +783,11 @@ fn split_messages(msgs: &[OaMessage]) -> Result<(Option<String>, Vec<ChatMessage
             }
         }
     }
+    // task 3119: 空の system / developer (content が null・空文字・空 parts・
+    // 非テキスト parts のみ) は system プロンプトへ空行を足さない。
+    // 従来は空文字列も連結対象だったため、`["", "keep"]` が `"\nkeep"` になり、
+    // brief_system の前置きと合わせて余分な改行 (= 実トークン増) が入っていた。
+    system.retain(|s| !s.is_empty());
     let system = if system.is_empty() { None } else { Some(system.join("\n")) };
     Ok((system, out))
 }
@@ -2215,5 +2220,120 @@ mod catalog_tests {
         // 存在しないディレクトリも None (呼び出し側が now に落とす)。
         let missing = std::path::Path::new("/nonexistent-denno-model-dir-901");
         assert_eq!(created_from(None, Some(missing)), None);
+    }
+}
+
+/// task 3119: `split_messages` の system / developer 畳み込みの単体検証。
+///
+/// 統合テスト (tests/openai_system_messages_3119.rs) は HTTP 経由で同じ性質を
+/// 固定するが、テスト用 tokenizer は空白 pre-tokenizer のため改行・空 system が
+/// 生む空行を prompt_tokens で観測できない。空 system が system プロンプトへ
+/// 空行を混ぜないことは、ここで直接固定する。
+#[cfg(test)]
+mod system_merge_tests_3119 {
+    use super::*;
+    use serde_json::json;
+
+    fn split(v: Value) -> (Option<String>, Vec<ChatMessage>) {
+        let msgs: Vec<OaMessage> =
+            serde_json::from_value(v).unwrap_or_else(|e| panic!("OaMessage へ変換できない: {e}"));
+        split_messages(&msgs).unwrap_or_else(|e| panic!("split_messages が失敗: {e:?}"))
+    }
+
+    #[test]
+    fn multiple_system_and_developer_messages_join_in_order() {
+        let (system, chat) = split(json!([
+            {"role": "system", "content": "a"},
+            {"role": "developer", "content": "b"},
+            {"role": "system", "content": "c"},
+            {"role": "user", "content": "u"},
+        ]));
+        assert_eq!(system.as_deref(), Some("a\nb\nc"));
+        assert_eq!(chat.len(), 1);
+        assert_eq!(chat[0].role, "user");
+        assert_eq!(chat[0].content, "u");
+    }
+
+    #[test]
+    fn empty_system_messages_do_not_add_blank_lines() {
+        // 空文字 / null / 空 parts / 非テキスト parts のみ は system へ寄与しない。
+        let (system, _) = split(json!([
+            {"role": "system", "content": ""},
+            {"role": "developer", "content": Value::Null},
+            {"role": "system", "content": []},
+            {"role": "system", "content": [{"type": "image_url", "image_url": {"url": "x"}}]},
+            {"role": "system", "content": "keep"},
+            {"role": "developer", "content": ""},
+            {"role": "user", "content": "u"},
+        ]));
+        assert_eq!(system.as_deref(), Some("keep"));
+
+        // 空文字だけを挟んでも前後の非空 system は 1 本の改行で連結される。
+        let (system, _) = split(json!([
+            {"role": "system", "content": "a"},
+            {"role": "system", "content": ""},
+            {"role": "system", "content": "b"},
+            {"role": "user", "content": "u"},
+        ]));
+        assert_eq!(system.as_deref(), Some("a\nb"));
+
+        // 空 system だけなら system は None (省略時と同じ)。
+        let (system, _) = split(json!([
+            {"role": "system", "content": ""},
+            {"role": "developer", "content": []},
+            {"role": "user", "content": "u"},
+        ]));
+        assert_eq!(system, None);
+    }
+
+    #[test]
+    fn mid_conversation_system_is_hoisted_but_keeps_its_order() {
+        let (system, chat) = split(json!([
+            {"role": "user", "content": "u0"},
+            {"role": "system", "content": "s1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "developer", "content": "s2"},
+            {"role": "user", "content": "u2"},
+        ]));
+        assert_eq!(system.as_deref(), Some("s1\ns2"));
+        let roles: Vec<&str> = chat.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        let contents: Vec<&str> = chat.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, ["u0", "a1", "u2"]);
+    }
+
+    #[test]
+    fn system_content_parts_concatenate_text_like_a_string() {
+        let (system, _) = split(json!([
+            {"role": "system", "content": [
+                {"type": "text", "text": "a "},
+                {"type": "image_url", "image_url": {"url": "x"}},
+                {"type": "input_text", "text": "b"},
+                " c",
+                {"type": "text", "text": 7},
+            ]},
+            {"role": "developer", "content": [{"type": "text", "text": "d"}]},
+            {"role": "user", "content": "u"},
+        ]));
+        assert_eq!(system.as_deref(), Some("a b c\nd"));
+    }
+
+    #[test]
+    fn empty_user_and_assistant_content_is_preserved_in_the_conversation() {
+        let (system, chat) = split(json!([
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": Value::Null},
+            {"role": "assistant", "content": []},
+        ]));
+        assert_eq!(system.as_deref(), Some("s"));
+        assert_eq!(chat.len(), 2);
+        assert_eq!(
+            (chat[0].role.as_str(), chat[0].content.as_str()),
+            ("user", "")
+        );
+        assert_eq!(
+            (chat[1].role.as_str(), chat[1].content.as_str()),
+            ("assistant", "")
+        );
     }
 }
