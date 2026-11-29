@@ -238,7 +238,7 @@ fn observe(le: &[f64], buckets: &[AtomicU64], sum_ns: &AtomicU64, count: &Atomic
         // 巨大な有限値 (1e308 等) のキャストは u64::MAX に飽和するので、
         // 加算も飽和させる (fetch_add だと wrap して _sum が減り得る)。
         let ns = (secs * 1e9) as u64;
-        let _ = sum_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = sum_ns.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some(cur.saturating_add(ns))
         });
     }

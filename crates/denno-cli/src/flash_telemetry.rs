@@ -352,21 +352,6 @@ impl<'a> ActTap<'a> {
             self.ns as f64 / self.frames.max(1) as f64
         );
     }
-
-    /// テスト用: 累計 (frames, bytes, ns)。
-    #[cfg(test)]
-    fn totals(&self) -> (u64, u64, u64) {
-        (self.frames, self.bytes, self.ns)
-    }
-
-    /// テスト用: DBG を強制したタップ (env に依らずに計測する)。
-    #[cfg(test)]
-    fn with_dbg(telem: &'a Telemetry, last_only: bool, k: usize) -> Self {
-        let mut t = Self::new(telem, last_only);
-        t.k = k;
-        t.dbg = true;
-        t
-    }
 }
 
 fn send_plain(stream: &mut TcpStream, status: &str, body: &str) -> Result<()> {

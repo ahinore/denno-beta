@@ -27,7 +27,6 @@ use std::time::Duration;
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 const H1: &str = "0123456789abcdef0123456789abcdef";
-const H2: &str = "ffffffffffffffffffffffffffffffff";
 
 struct TempDir {
     path: PathBuf,

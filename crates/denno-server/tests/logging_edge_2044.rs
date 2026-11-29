@@ -360,7 +360,8 @@ fn access_log_line_redacts_before_serializing() {
 // ---------- 6. ヘッダ値の非漏えい ----------
 
 /// ヘッダ風の秘密を path と request_id に混ぜても、独立フィールドとしては
-/// 現れない (フィールド集合は 7 個ちょうど)。秘密は値の中だけに閉じる。
+/// 現れない (フィールド集合は 7 個ちょうど)。path 内の資格情報の形は
+/// [`denno_server::redact_credential_tokens`] が伏せ、他のフィールドにも漏れない。
 #[test]
 fn header_like_secrets_stay_confined_to_value_fields() {
     const BEARER: &str = "Bearer sk-header-2044";
@@ -399,11 +400,15 @@ fn header_like_secrets_stay_confined_to_value_fields() {
             "禁止フィールド {forbidden} が存在する: {v}"
         );
     }
-    // Bearer は path の値の中にだけ 1 回現れる。
-    assert_eq!(
-        line.matches("Bearer sk-header-2044").count(),
-        1,
-        "秘密が複数箇所に現れた: {line}"
+    // task 3111: path に紛れ込んだ資格情報の形 (`sk-...`) は
+    // `redact_credential_tokens` が `<redacted>` に伏せる。生の秘密は 0 回。
+    assert!(
+        !line.contains("sk-header-2044"),
+        "秘密の生文字列がログに残った: {line}"
+    );
+    assert!(
+        line.contains("Bearer <redacted>"),
+        "path の資格情報が伏せられていない: {line}"
     );
     for (k, val) in obj {
         if k == "path" {

@@ -19,6 +19,7 @@
 //!
 //! 数値経路 (decode / prefill) には触れない。
 
+#[allow(dead_code)]
 #[path = "../src/serve_flash_admin.rs"]
 mod admin_route;
 

@@ -478,7 +478,7 @@ fn recipe_path_aliasing_the_eval_file_is_refused() {
 fn recipe_path_aliasing_a_snapshot_name_is_refused() {
     let mock = Mock::start(Plan::ok());
     let fx = Fixture::new("alias-snap");
-    let mut args = base_args(&fx);
+    let args = base_args(&fx);
     // `.dns` は `<tag>_pos.dns` / `<tag>_neg.dns` に書く。レシピを同じ名前にすると
     // 片方が消えるので、書く前に拒否する。
     for name in ["t2481_pos.dns", "t2481_neg.dns"] {

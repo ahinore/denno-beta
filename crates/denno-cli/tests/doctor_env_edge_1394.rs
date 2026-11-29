@@ -147,10 +147,6 @@ fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn codes(diags: &[config::diag::Diag]) -> Vec<&'static str> {
-    diags.iter().map(|d| d.code).collect()
-}
-
 fn diag_text(diags: &[config::diag::Diag]) -> String {
     diags.iter().map(|d| format!("{}\n", d.line())).collect()
 }

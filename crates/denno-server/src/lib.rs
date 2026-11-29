@@ -15,7 +15,6 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -2975,14 +2974,13 @@ async fn messages(
     // 戻るため、生成が終わった時点の壁時計になっていなかった (`requests 0`)。
     // 実際の計上は scheduler の Run (prefill 開始 → セッション完了) が
     // `request_begin` / `request_end` で行う — ここでは二重計上しない。
-    let resp = messages_inner(state, headers, body).await;
+    let resp = messages_inner(state, body).await;
     resp
 }
 
 /// s148: [`messages`] の本体 (リクエスト壁時計の計測を外したもの)。
 async fn messages_inner(
     state: Arc<AppState>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let req: MessagesRequest = serde_json::from_slice(&body)
