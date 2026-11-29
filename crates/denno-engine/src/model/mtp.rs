@@ -141,6 +141,39 @@ impl MtpConfig {
         self.hc * self.n_embd
     }
 
+    /// KV 1 位置ぶんの k + v のバイト数 (f32)。task 3087。
+    ///
+    /// `MtpKvCache` の 1 行は `k` と `v` がそれぞれ `n_head_kv * head_dim` 個の
+    /// f32 なので、その 2 倍。`DENNO_MTP_KV_MB` を位置数へ換算する側
+    /// ([`KvPolicy::parse`]) と予算計画
+    /// ([`crate::auto_config::plan_mtp_budget`]) が同じ値を使う。
+    pub fn kv_row_bytes(&self) -> u64 {
+        (self.n_head_kv as u64)
+            .saturating_mul(self.head_dim as u64)
+            .saturating_mul(2 * 4)
+    }
+
+    /// ホストに常駐する f32 (expert を除く) のバイト数。task 3087。
+    ///
+    /// [`expected_tensor_shapes`] の全テンソルのうち `mlp.experts.*` を除いた
+    /// 要素数 × 4。実ファイルを開かずに [`MtpModel::host_f32_bytes`] と同じ集合を
+    /// 数えるので、予算計画の「draft head の必要量」を実ファイル無しで出せる
+    /// (実形 362,273,792 バイト = 345.5 MiB。テストで実装と一致を縛る)。
+    pub fn resident_f32_bytes(&self) -> u64 {
+        let mut elems: u64 = 0;
+        for (name, shape) in expected_tensor_shapes(self) {
+            if name.contains(".experts.") {
+                continue;
+            }
+            let mut n: u64 = 1;
+            for d in shape {
+                n = n.saturating_mul(d as u64);
+            }
+            elems = elems.saturating_add(n);
+        }
+        elems.saturating_mul(4)
+    }
+
     fn validate(&self) -> Result<()> {
         let bad = |msg: String| -> Result<()> { bail!("MtpConfig が不正: {msg}") };
         if self.n_embd == 0 || self.hc == 0 || self.low_rank == 0 {

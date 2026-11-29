@@ -42,6 +42,11 @@
 //!   (task 886)。12 GB の RTX 4070 は 12,282 MiB、16 GB の RTX 4080 は
 //!   16,376 MiB を報告するので、公称値の `>=` で切ると 12 GB が 10 GB 扱いに
 //!   なって P45 ゲートが 0.5 のまま残る (thrash floor)。
+//! - MTP (nextn) draft head の予算は [`plan_mtp_budget`] が同じ計画の**残り**
+//!   だけから配る (dense / expert を 1 MiB も削らない。task 3087)。残りは
+//!   `usable - dense - expert` (飽和) で常に 0 以上。実形 346 MiB の head が
+//!   載るのは 34.75 GiB (35,584 MiB) 以上のカードだけ (32 GB の 5090 は
+//!   dense 12 GB + expert 22 GB の上限で埋まっていて空きが無い)。
 
 /// `DENNO_AUTO_CONFIG`: auto 計画を有効にする env。`1` / `true` / `on` /
 /// `auto` が真。`--vram-budget auto` と同じ意味 (CLI が優先)。
@@ -321,6 +326,111 @@ pub fn plan_gpu_config(
         expert_ram,
         pread_threads,
         pf_chunk,
+    }
+}
+
+/// MTP (nextn) draft head の VRAM 予算。すべて MiB。task 3087。
+///
+/// [`plan_gpu_config`] の dense / expert 予算を**動かさず**、その残り (物理的に
+/// 空いている VRAM) だけを MTP に配る。dense / expert の計画は
+/// [`GpuConfig`] の値とビット同じ (MTP が dense を削ることはない)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MtpBudget {
+    /// カードの総 VRAM (MiB)
+    pub vram_mb: u64,
+    /// 計画に使える VRAM (`vram_mb - PLAN_RESERVE_MB`)
+    pub usable_mb: u64,
+    /// [`GpuConfig::gpu_weight_mb`]
+    pub dense_mb: u64,
+    /// [`GpuConfig::expert_vram_mb`]
+    pub expert_mb: u64,
+    /// `dense_mb + expert_mb` が `usable_mb` を超えた分 (予算は上限で予約ではない)。
+    pub overcommit_mb: u64,
+    /// dense / expert の後に物理的に空く VRAM (`usable - dense - expert`、床 0)。
+    pub free_mb: u64,
+    /// draft head を載せるのに要る MiB (ホスト f32 の常駐量)。
+    pub head_need_mb: u64,
+    /// 実際に VRAM へ置く draft head の MiB。**全部載るときだけ** `head_need_mb`、
+    /// 載らないときは 0 (部分常駐の head は使えない)。
+    pub head_mb: u64,
+    /// KV に要る MiB (`kv_row_bytes * max_ctx` を MiB へ切り上げ)。
+    pub kv_need_mb: u64,
+    /// 実際に KV へ割り当てる MiB (残りの範囲で `kv_need_mb` まで)。
+    pub kv_mb: u64,
+    /// MTP に配った後もなお空いている MiB。常に 0 以上。
+    pub headroom_mb: u64,
+}
+
+impl MtpBudget {
+    /// draft head が全部 VRAM に載るか。
+    pub fn head_resident(&self) -> bool {
+        self.head_need_mb > 0 && self.head_mb >= self.head_need_mb
+    }
+
+    /// この計画が VRAM に要求する合計 (dense + expert + head + kv)。
+    pub fn planned_mb(&self) -> u64 {
+        self.dense_mb
+            .saturating_add(self.expert_mb)
+            .saturating_add(self.head_mb)
+            .saturating_add(self.kv_mb)
+    }
+}
+
+/// MTP draft head + KV の予算を、[`plan_gpu_config`] の残りから決める純関数。
+///
+/// - `head_need_mb`: draft head の常駐量 (実形は `MtpConfig::resident_f32_bytes`
+///   の 346 MiB)。
+/// - `kv_row_bytes`: KV 1 位置ぶんのバイト数 (`MtpConfig::kv_row_bytes`)。
+/// - `max_ctx`: 保持する最大位置数。
+///
+/// 不変条件 (テストで 4 GiB..192 GiB を掃いて縛る):
+///
+/// - dense / expert は [`plan_gpu_config`] の値から 1 MiB も動かない
+///   (MTP が dense を飢えさせない)。
+/// - `free_mb = usable - dense - expert` (飽和) で、`head + kv + headroom == free`
+///   (`headroom >= 0` が恒等的に成り立つ)。
+/// - `head_mb` は 0 か `head_need_mb` のどちらか (部分常駐しない)。
+/// - `free_mb` は VRAM に対して単調非減少 (dense / expert が上限に張り付いた後は
+///   線形に増える)。
+pub fn plan_mtp_budget(
+    vram_mb: u64,
+    ram_mb: u64,
+    model_bytes: u64,
+    model_quant: ModelQuant,
+    head_need_mb: u64,
+    kv_row_bytes: u64,
+    max_ctx: u64,
+) -> MtpBudget {
+    const MIB: u64 = 1024 * 1024;
+    let base = plan_gpu_config(vram_mb, ram_mb, model_bytes, model_quant);
+    let usable = vram_mb.saturating_sub(PLAN_RESERVE_MB);
+    let planned = base.gpu_weight_mb.saturating_add(base.expert_vram_mb);
+    let overcommit = planned.saturating_sub(usable);
+    let free = usable.saturating_sub(planned);
+
+    // head は all-or-nothing。載らないなら 0 (半端な head は forward できない)。
+    let head = if head_need_mb > 0 && head_need_mb <= free {
+        head_need_mb
+    } else {
+        0
+    };
+    // MiB 未満は 1 MiB に切り上げる (KV 1 行 4 KiB を 0 と数えない)。
+    let kv_need = kv_row_bytes.saturating_mul(max_ctx).saturating_add(MIB - 1) / MIB;
+    let kv = kv_need.min(free.saturating_sub(head));
+    let headroom = free.saturating_sub(head).saturating_sub(kv);
+
+    MtpBudget {
+        vram_mb,
+        usable_mb: usable,
+        dense_mb: base.gpu_weight_mb,
+        expert_mb: base.expert_vram_mb,
+        overcommit_mb: overcommit,
+        free_mb: free,
+        head_need_mb,
+        head_mb: head,
+        kv_need_mb: kv_need,
+        kv_mb: kv,
+        headroom_mb: headroom,
     }
 }
 
