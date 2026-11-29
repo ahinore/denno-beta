@@ -1,0 +1,847 @@
+//! task 3166: denno-view の `/chat` SSE プロキシ (上流 `/v1/messages`) の
+//! ストリーミング素通しを 3 軸で監査する。
+//!
+//!   1. 応答ヘッダのサニタイズ: 上流の SSE 応答ヘッダのうち中継してよいのは
+//!      `Content-Type` だけで、`Set-Cookie` / `Location` / `X-Internal-Host` /
+//!      `X-Powered-By` / `Server` は落ちる。`Cache-Control` と
+//!      `X-Accel-Buffering` はプロキシ側の固定値 (`no-cache` / `no`) で上書きし、
+//!      上流が「キャッシュ可」「バッファ有効」を主張しても通さない。
+//!   2. ヘッダ受信後の遅いチャンク (inter-token gap) が connect/header
+//!      タイムアウト (`VIEW_API_TIMEOUT_MS`) に巻き込まれないこと。タイムアウトは
+//!      「送信 + 応答ヘッダ受信」までに掛かり、本文ストリームには掛からない。
+//!      最初のイベントはタイムアウト内に届き、タイムアウトを超えた遅い 2 個目も
+//!      打ち切られずに最後まで流れることを、到着時刻と本文の両方で固定する。
+//!   3. ストリーム途中の上流リセット (RST) がハングせず、固定文言の
+//!      `event: error` フレームを流して下流を綺麗に閉じること (chunked の終端
+//!      `0\r\n\r\n` が届き、内部情報を漏らさず、その後の要求も通る)。
+//!
+//! denno-view はバイナリ crate なので Router を統合テストからは組めない。
+//! 本物のバイナリを空きポートで起動し、生の HTTP/1.1 を喋る。上流は 127.0.0.1 の
+//! TCP モック (シナリオ別に応答を変える) を立てる。外部ネットワークは使わない。
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// 上流の connect/header タイムアウト (ms)。遅いチャンク試験の基準値。
+const API_TIMEOUT_MS: u64 = 400;
+/// ヘッダ受信後に上流が黙る時間 (ms)。タイムアウトより十分長く取り、
+/// 本文ストリームがタイムアウトに巻き込まれていないことを確かめる。
+const INTER_TOKEN_GAP_MS: u64 = 1200;
+
+// ───────────────────────── 生 HTTP クライアント ─────────────────────────
+
+struct Raw {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl Raw {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn content_type(&self) -> &str {
+        self.header("content-type").unwrap_or("")
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn parse(raw: Vec<u8>) -> Option<Raw> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let body = raw[split + 4..].to_vec();
+    let mut lines = head.split("\r\n");
+    let status = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    Some(Raw {
+        status,
+        headers,
+        body,
+        raw,
+    })
+}
+
+/// `Connection: close` で 1 往復し、EOF まで読む (応答全体をまとめて見る)。
+fn request(addr: &str, method: &str, target: &str, body: &str) -> Raw {
+    let mut s = TcpStream::connect(addr).expect("connect to denno-view");
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    let req = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).expect("write request");
+    s.flush().unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).expect("read response");
+    parse(raw).unwrap_or_else(|| panic!("no header terminator for {method} {target}"))
+}
+
+/// 逐次読みの結果。chunked を復号した本文と到着時刻を保持する。
+struct Streamed {
+    status: u16,
+    headers: Vec<(String, String)>,
+    /// chunked を復号した本文 (Content-Length 経路なら生の本文)。
+    body: Vec<u8>,
+    /// chunked の終端 `0\r\n\r\n` まで到達したか (綺麗な終端の証拠)。
+    clean_end: bool,
+    /// 応答ヘッダを読み終えた時刻。
+    t_head: Duration,
+    /// 最初の `event:` が本文に現れた時刻 (無ければ None)。
+    t_first_event: Option<Duration>,
+    /// EOF までの総時間。
+    t_total: Duration,
+}
+
+impl Streamed {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// POST /chat を投げ、応答ヘッダと本文を「届いた順」に観測する。
+/// `stop_after_first_event` が false なら EOF まで読み切る。
+fn stream_chat(addr: &str, body: &str) -> Streamed {
+    let t0 = Instant::now();
+    let mut s = TcpStream::connect(addr).expect("connect to denno-view");
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    let req = format!(
+        "POST /chat HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).expect("write request");
+    s.flush().unwrap();
+
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    // 1. ヘッダ終端まで読む。
+    let (split, t_head) = loop {
+        if let Some(pos) = find(&raw, b"\r\n\r\n") {
+            break (pos, t0.elapsed());
+        }
+        let n = s.read(&mut tmp).expect("read head");
+        if n == 0 {
+            panic!("応答ヘッダ前に EOF: {:?}", String::from_utf8_lossy(&raw));
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+
+    let mut encoded = raw[split + 4..].to_vec();
+    let mut body_out = Vec::new();
+    let mut clean_end = false;
+    let mut t_first_event = None;
+    let mut decoder = ChunkDecoder::new(chunked);
+
+    // 2. EOF まで読み、chunked を逐次復号する。
+    loop {
+        // まず現在のバッファから復号できる分を吐き出す。
+        let consumed = decoder.push(&encoded, &mut body_out, &mut clean_end);
+        encoded.drain(..consumed);
+        if t_first_event.is_none() && find(&body_out, b"event:").is_some() {
+            t_first_event = Some(t0.elapsed());
+        }
+        let n = match s.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => panic!("応答本文の読み取りに失敗: {e}"),
+        };
+        encoded.extend_from_slice(&tmp[..n]);
+    }
+    let consumed = decoder.push(&encoded, &mut body_out, &mut clean_end);
+    encoded.drain(..consumed);
+    if t_first_event.is_none() && find(&body_out, b"event:").is_some() {
+        t_first_event = Some(t0.elapsed());
+    }
+    let t_total = t0.elapsed();
+
+    Streamed {
+        status,
+        headers,
+        body: body_out,
+        clean_end,
+        t_head,
+        t_first_event,
+        t_total,
+    }
+}
+
+/// chunked の増分デコーダ。`push` はバッファから消費したバイト数を返し、
+/// 完成したチャンク本体を `out` へ足す。終端 `0\r\n\r\n` を見たら `clean` を立てる。
+struct ChunkDecoder {
+    chunked: bool,
+    /// 現在のチャンクの残り本体バイト数 (None = サイズ行待ち)。
+    remaining: Option<usize>,
+    /// 終端チャンクまで読み終えた。
+    done: bool,
+}
+
+impl ChunkDecoder {
+    fn new(chunked: bool) -> ChunkDecoder {
+        ChunkDecoder {
+            chunked,
+            remaining: None,
+            done: false,
+        }
+    }
+
+    fn push(&mut self, buf: &[u8], out: &mut Vec<u8>, clean: &mut bool) -> usize {
+        if !self.chunked {
+            out.extend_from_slice(buf);
+            return buf.len();
+        }
+        let mut i = 0;
+        loop {
+            if self.done {
+                // 終端後は何も読まない (残りは無視する)。
+                return buf.len();
+            }
+            if let Some(rem) = self.remaining {
+                if rem == 0 {
+                    // チャンク本体は読み終えた。末尾 CRLF を待つ。
+                    if buf.len() - i < 2 {
+                        break;
+                    }
+                    i += 2;
+                    self.remaining = None;
+                    continue;
+                }
+                let avail = buf.len() - i;
+                if avail == 0 {
+                    break;
+                }
+                let take = rem.min(avail);
+                out.extend_from_slice(&buf[i..i + take]);
+                i += take;
+                self.remaining = Some(rem - take);
+                continue;
+            }
+            // サイズ行を探す。
+            let Some(pos) = find(&buf[i..], b"\r\n") else {
+                break;
+            };
+            let line = String::from_utf8_lossy(&buf[i..i + pos]).into_owned();
+            let size_str = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_str, 16)
+                .unwrap_or_else(|_| panic!("不正な chunk size: {line:?}"));
+            i += pos + 2;
+            if size == 0 {
+                // 終端チャンク。続く trailer 終端 CRLF を待ってから done にする。
+                if buf.len() - i < 2 {
+                    // 次の push で trailer CRLF を消費する。
+                    self.remaining = Some(0);
+                    break;
+                }
+                i += 2;
+                self.done = true;
+                *clean = true;
+                return i;
+            }
+            self.remaining = Some(size);
+        }
+        i
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+// ───────────────────────── 上流の TCP モック ─────────────────────────
+
+fn read_request(s: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            let mut lines = head.split("\r\n");
+            let first = lines.next()?;
+            let mut it = first.split_whitespace();
+            let method = it.next()?.to_string();
+            let target = it.next()?.to_string();
+            let want = lines
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = buf[pos + 4..].to_vec();
+            while body.len() < want {
+                let n = s.read(&mut tmp).ok()?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(want);
+            return Some((method, target, body));
+        }
+    }
+}
+
+fn write_chunk(s: &mut TcpStream, data: &[u8]) {
+    let head = format!("{:x}\r\n", data.len());
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(data);
+    let _ = s.write_all(b"\r\n");
+    let _ = s.flush();
+}
+
+/// 上流の 1 接続を処理する。要求を 1 本読み、本文の `mode` で応答を変える。
+fn handle_conn(mut s: TcpStream, _port: u16) {
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let Some((_method, target, body)) = read_request(&mut s) else {
+        return;
+    };
+    // pump_upstream の WS ハンドシェイクは失敗させる (応答せず閉じる)。
+    if target.starts_with("/v1/telemetry/ws") {
+        return;
+    }
+    if target != "/v1/messages" {
+        let _ = s.write_all(
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = s.flush();
+        return;
+    }
+    let body = String::from_utf8_lossy(&body);
+    if body.contains("sse_headers_leak") {
+        // 上流が余計なヘッダ + キャッシュ可 + バッファ有効を主張する。
+        let head = "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream\r\n\
+             Cache-Control: public, max-age=3600\r\n\
+             X-Accel-Buffering: yes\r\n\
+             Set-Cookie: upstream_session=leak; Path=/\r\n\
+             Location: http://127.0.0.1/admin\r\n\
+             X-Internal-Host: internal-upstream-host\r\n\
+             X-Powered-By: denno-internal\r\n\
+             Server: internal-upstream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n";
+        let _ = s.write_all(head.as_bytes());
+        let _ = s.flush();
+        write_chunk(
+            &mut s,
+            b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+        );
+        write_chunk(
+            &mut s,
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let _ = s.write_all(b"0\r\n\r\n");
+        let _ = s.flush();
+        return;
+    }
+    if body.contains("sse_slow_chunks") {
+        // ヘッダは即返し、最初のイベントも即送る。2 個目はタイムアウトより
+        // 十分長く待ってから送る (inter-token gap)。
+        let head = "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream\r\n\
+             Cache-Control: no-cache\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n";
+        let _ = s.write_all(head.as_bytes());
+        let _ = s.flush();
+        write_chunk(
+            &mut s,
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"first\"}}\n\n",
+        );
+        thread::sleep(Duration::from_millis(INTER_TOKEN_GAP_MS));
+        write_chunk(
+            &mut s,
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"second\"}}\n\n",
+        );
+        write_chunk(
+            &mut s,
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let _ = s.write_all(b"0\r\n\r\n");
+        let _ = s.flush();
+        return;
+    }
+    if body.contains("sse_reset_midstream") {
+        // ヘッダ + 途中までのイベントを送った直後に RST で接続を切る。
+        let head = "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream\r\n\
+             Cache-Control: no-cache\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n";
+        let _ = s.write_all(head.as_bytes());
+        let _ = s.flush();
+        write_chunk(
+            &mut s,
+            b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+        );
+        set_linger_zero(&s);
+        drop(s); // RST
+        return;
+    }
+    // 既定: 正常な SSE を最後まで流す。
+    let stream_body = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+         event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n\
+         event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream_body}",
+        stream_body.len()
+    );
+    let _ = s.write_all(resp.as_bytes());
+    let _ = s.flush();
+}
+
+/// `SO_LINGER` を (on=1, linger=0) にすると close() で RST を送る。
+#[cfg(target_os = "linux")]
+fn set_linger_zero(s: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct Linger {
+        l_onoff: i32,
+        l_linger: i32,
+    }
+    extern "C" {
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const core::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_LINGER: i32 = 13;
+    let l = Linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    unsafe {
+        let _ = setsockopt(
+            s.as_raw_fd(),
+            SOL_SOCKET,
+            SO_LINGER,
+            &l as *const Linger as *const core::ffi::c_void,
+            std::mem::size_of::<Linger>() as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_linger_zero(_s: &TcpStream) {}
+
+struct Mock {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start() -> Mock {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        thread::spawn(move || handle_conn(stream, port));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Mock {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn upstream(&self) -> String {
+        format!("ws://127.0.0.1:{}/v1/telemetry/ws", self.port)
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ───────────────────────── denno-view 起動 ─────────────────────────
+
+fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // 並列に走るテスト同士が同じ番号を引くと、先に起動した子プロセスが相手の
+    // 接続にも応答し、そのテスト終了時に相手側が RST / ConnectionRefused に
+    // なる。プロセス内カウンタで必ず別の番号を選び、bind 可否で空きを確かめる。
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 26000 + (std::process::id() % 400) as u16 * 16;
+    for _ in 0..512 {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 512;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct View {
+    child: Child,
+    port: u16,
+}
+
+impl View {
+    fn addr(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn post(&self, target: &str, body: &str) -> Raw {
+        request(&self.addr(), "POST", target, body)
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn try_probe(addr: &str) -> Option<Raw> {
+    let mut s = TcpStream::connect(addr).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    let req = format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).ok()?;
+    s.flush().ok()?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).ok()?;
+    parse(raw)
+}
+
+fn start_view(mock: &Mock) -> View {
+    for _ in 0..8 {
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_denno-view"))
+            .env("VIEW_PORT", port.to_string())
+            .env("VIEW_UPSTREAM", mock.upstream())
+            .env("VIEW_API_TIMEOUT_MS", API_TIMEOUT_MS.to_string())
+            .env_remove("VIEW_CAPTURE")
+            .env_remove("VIEW_REPLAY")
+            .env_remove("VIEW_TOKENIZER")
+            .env_remove("VIEW_RECORD")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn denno-view binary");
+
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            if let Some(r) = try_probe(&addr) {
+                if r.status == 200 && r.text().starts_with("<!DOCTYPE html>") {
+                    return View { child, port };
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    panic!("denno-view did not serve / on any candidate port");
+}
+
+// ───────────────────────── 監査ヘルパ ─────────────────────────
+
+/// 応答全体 (ヘッダ + 本文) に内部エンドポイントの痕跡が無いこと。
+fn assert_no_leak(label: &str, raw: &[u8], port: u16) {
+    let all = String::from_utf8_lossy(raw).into_owned();
+    let needles = [
+        format!(":{port}"),
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "http://".to_string(),
+        "https://".to_string(),
+        "ws://".to_string(),
+        "internal-upstream".to_string(),
+        "denno-internal".to_string(),
+        "connection reset".to_string(),
+        "Connection reset".to_string(),
+        "os error".to_string(),
+        "panicked at".to_string(),
+        "RUST_BACKTRACE".to_string(),
+    ];
+    for needle in &needles {
+        assert!(
+            !all.contains(needle.as_str()),
+            "{label} が内部情報 {needle:?} を漏らす: {all:?}"
+        );
+    }
+}
+
+fn assert_security_headers(label: &str, headers: &[(String, String)]) {
+    let get = |n: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+    };
+    let csp = get("content-security-policy").unwrap_or_else(|| panic!("{label} に CSP が無い"));
+    assert!(csp.contains("default-src"), "{label} の CSP: {csp}");
+    assert_eq!(
+        get("x-content-type-options"),
+        Some("nosniff"),
+        "{label} の x-content-type-options"
+    );
+}
+
+// ───────────────────────── 1. 応答ヘッダのサニタイズ ─────────────────────────
+
+#[test]
+fn sse_response_headers_are_sanitized_and_cache_overridden() {
+    let mock = Mock::start();
+    let v = start_view(&mock);
+
+    let r = v.post(
+        "/chat",
+        r#"{"model":"denno","stream":true,"mode":"sse_headers_leak"}"#,
+    );
+    assert_eq!(r.status, 200, "SSE の status が 200 でない: {:?}", r.text());
+    assert!(
+        r.content_type().starts_with("text/event-stream"),
+        "SSE の Content-Type: {:?}",
+        r.content_type()
+    );
+
+    // 上流の余計なヘッダは中継で落ちる。
+    for forbidden in [
+        "set-cookie",
+        "location",
+        "x-internal-host",
+        "x-powered-by",
+        "server",
+    ] {
+        assert!(
+            r.header(forbidden).is_none(),
+            "上流の {forbidden} が中継で漏れている: {:?}",
+            r.header(forbidden)
+        );
+    }
+
+    // キャッシュ・バッファ方針はプロキシ側の固定値で上流の主張を上書きする。
+    assert_eq!(
+        r.header("cache-control"),
+        Some("no-cache"),
+        "上流の Cache-Control が上書きされていない: {:?}",
+        r.header("cache-control")
+    );
+    assert_eq!(
+        r.header("x-accel-buffering"),
+        Some("no"),
+        "x-accel-buffering が no でない: {:?}",
+        r.header("x-accel-buffering")
+    );
+
+    // 本文は素通しする。
+    let text = r.text();
+    assert!(
+        text.contains("event: message_start"),
+        "SSE 本文が欠けた: {text:?}"
+    );
+    assert!(
+        text.contains("event: message_stop"),
+        "SSE 本文が途中で切れた: {text:?}"
+    );
+
+    assert_security_headers("sse_headers_leak", &r.headers);
+    assert_no_leak("sse_headers_leak", &r.raw, mock.port);
+}
+
+// ───────────────────── 2. 遅いチャンクはタイムアウトに巻き込まれない ─────────────────────
+
+#[test]
+fn slow_inter_token_chunks_survive_header_timeout() {
+    let mock = Mock::start();
+    let v = start_view(&mock);
+
+    let s = stream_chat(
+        &v.addr(),
+        r#"{"model":"denno","stream":true,"mode":"sse_slow_chunks"}"#,
+    );
+
+    assert_eq!(s.status, 200, "SSE の status が 200 でない");
+    assert!(
+        s.header("content-type")
+            .is_some_and(|c| c.starts_with("text/event-stream")),
+        "SSE の Content-Type: {:?}",
+        s.header("content-type")
+    );
+
+    // ヘッダ + 最初のイベントはタイムアウト窓 (API_TIMEOUT_MS) 内に届く。
+    // send() のタイムアウトがヘッダ受信までに掛かっている証拠。
+    assert!(
+        s.t_head < Duration::from_millis(API_TIMEOUT_MS),
+        "応答ヘッダがタイムアウト内に届いていない: {:?}",
+        s.t_head
+    );
+    let t_first = s.t_first_event.expect("最初の event: が本文に現れなかった");
+    assert!(
+        t_first < Duration::from_millis(API_TIMEOUT_MS),
+        "最初のイベントがタイムアウト内に届いていない: {t_first:?}"
+    );
+
+    // 2 個目のイベントはタイムアウトを超えてから届く。ストリームが
+    // タイムアウトで打ち切られていれば t_total は API_TIMEOUT_MS 近傍で止まる。
+    assert!(
+        s.t_total >= Duration::from_millis(INTER_TOKEN_GAP_MS),
+        "遅い 2 個目を待たずに終了した (本文がタイムアウトで切られた疑い): {:?}",
+        s.t_total
+    );
+    let text = s.text();
+    assert!(
+        text.contains("\"first\"") && text.contains("\"second\""),
+        "遅いチャンクが欠けた: {text:?}"
+    );
+    assert!(
+        text.contains("event: message_stop"),
+        "終端イベントが欠けた: {text:?}"
+    );
+    // 正常な遅延はエラーにしない。
+    assert!(
+        !text.contains("event: error"),
+        "正常な遅いチャンクに error フレームが混ざった: {text:?}"
+    );
+
+    let mut raw = Vec::new();
+    for (k, val) in &s.headers {
+        raw.extend_from_slice(format!("{k}: {val}\r\n").as_bytes());
+    }
+    raw.extend_from_slice(&s.body);
+    assert_no_leak("sse_slow_chunks", &raw, mock.port);
+}
+
+// ───────────────────── 3. ストリーム途中の上流リセット ─────────────────────
+
+#[test]
+fn midstream_upstream_reset_closes_cleanly_with_error_frame() {
+    let mock = Mock::start();
+    let v = start_view(&mock);
+
+    let s = stream_chat(
+        &v.addr(),
+        r#"{"model":"denno","stream":true,"mode":"sse_reset_midstream"}"#,
+    );
+
+    // ヘッダは 200 のまま (ストリーム開始済み)。
+    assert_eq!(s.status, 200, "リセット時もヘッダは 200");
+    assert!(
+        s.header("content-type")
+            .is_some_and(|c| c.starts_with("text/event-stream")),
+        "リセット時の Content-Type: {:?}",
+        s.header("content-type")
+    );
+
+    let text = s.text();
+    // リセット前に流れた部分データは保持する。
+    assert!(
+        text.contains("event: message_start"),
+        "リセット前の部分データが消えた: {text:?}"
+    );
+    // 固定文言のエラーフレームを 1 本足す。
+    assert!(
+        text.contains("event: error"),
+        "リセット時に error フレームが出ていない: {text:?}"
+    );
+    assert!(
+        text.contains("upstream read error"),
+        "error フレームの文言が固定でない: {text:?}"
+    );
+
+    // 下流は綺麗に閉じる (chunked の終端が届く / ハングしない)。
+    assert!(
+        s.clean_end,
+        "下流の chunked 終端 0\\r\\n\\r\\n が届かず、切断が不潔: {text:?}"
+    );
+    assert!(
+        s.t_total < Duration::from_secs(10),
+        "リセット後に下流が閉じない (ハング): {:?}",
+        s.t_total
+    );
+
+    // 内部情報 (RST の文言・宛先) を漏らさない。
+    let mut raw = Vec::new();
+    for (k, val) in &s.headers {
+        raw.extend_from_slice(format!("{k}: {val}\r\n").as_bytes());
+    }
+    raw.extend_from_slice(&s.body);
+    assert_no_leak("sse_reset_midstream", &raw, mock.port);
+
+    // 陽性対照: リセットの後も正常な SSE が流れる (サーバーが生きている)。
+    let ok = v.post(
+        "/chat",
+        r#"{"model":"denno","stream":true,"mode":"sse_ok"}"#,
+    );
+    assert_eq!(ok.status, 200, "リセット後に正常な SSE が通らない");
+    assert!(
+        ok.text().contains("event: message_stop"),
+        "リセット後の正常 SSE が欠けた: {:?}",
+        ok.text()
+    );
+}
