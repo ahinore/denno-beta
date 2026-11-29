@@ -15,7 +15,6 @@
 //! 疎通確認が目的。WASM ビューアは P14。
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::response::Html;
 use axum::routing::get;
 use axum::Router;
 use denno_telemetry::{self as telem, Frame};
@@ -387,6 +386,8 @@ async fn tokenizer_json() -> axum::response::Response {
         Some(bytes) => axum::response::Response::builder()
             .status(200)
             .header("content-type", "application/json")
+            // task 3086: 同梱内容はデプロイで変わるので再検証させる。
+            .header("cache-control", "no-cache")
             .body(axum::body::Body::from(bytes.clone()))
             .unwrap(),
         None => axum::response::Response::builder()
@@ -536,11 +537,22 @@ const CSP_POLICY: &str = "default-src 'self'; base-uri 'none'; frame-ancestors '
 
 /// 全応答 (200 / 404 / 405 / 400 / 502 を含む) に共通のセキュリティヘッダを足す。
 /// Router の外側に掛けるので、axum が自前で作る 404 / 405 にも付く。
+///
+/// task 3086: エラー応答 (status >= 400) でハンドラが Cache-Control を明示して
+/// いない場合は `no-store` を補う。Cache-Control の無い 404 / 405 はブラウザに
+/// ヒューリスティックにキャッシュされ得るため、一度 404 になった資産が後から
+/// 追加されても見えないことがある。成功応答のキャッシュ方針は各ハンドラが決める。
 async fn security_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let mut res = next.run(req).await;
+    if res.status().as_u16() >= 400 && !res.headers().contains_key("cache-control") {
+        res.headers_mut().insert(
+            "cache-control",
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
     let headers = res.headers_mut();
     headers.insert(
         "content-security-policy",
@@ -949,8 +961,20 @@ async fn chat_proxy(
         .unwrap()
 }
 
-async fn dashboard() -> Html<&'static str> {
-    Html(include_str!("index.html"))
+/// task 3086: HTML ページは `no-cache` (毎回再検証) で配る。同梱 .mjs と
+/// 同じ方針に揃え、ページだけがヒューリスティックにキャッシュされて
+/// 新しい .mjs と世代の食い違う組み合わせになるのを防ぐ。
+fn html_page(src: &'static str) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .body(axum::body::Body::from(src))
+        .unwrap()
+}
+
+async fn dashboard() -> axum::response::Response {
+    html_page(include_str!("index.html"))
 }
 
 /// GET /v1/limits — 上流 serve-flash の生成上限を中継する。
@@ -988,19 +1012,19 @@ async fn limits_proxy(
 }
 
 /// GET /3d — three.js の 3D ビューア (層の箱 = ニューロン、活性化で発光)。
-async fn dashboard3d() -> Html<&'static str> {
-    Html(include_str!("index3d.html"))
+async fn dashboard3d() -> axum::response::Response {
+    html_page(include_str!("index3d.html"))
 }
 
 /// GET /2d — 層マップ + チャット + 介入/ステアリング操作の 2D ビューワ。
-async fn dashboard2d() -> Html<&'static str> {
-    Html(include_str!("index2d.html"))
+async fn dashboard2d() -> axum::response::Response {
+    html_page(include_str!("index2d.html"))
 }
 
 /// GET /chat — 最小のチャット画面 (task 889)。プロンプトを投げると
 /// 同じ上流へ流れるので /2d の活性化がそのまま動く。純ロジックは chat.mjs。
-async fn chat_page() -> Html<&'static str> {
-    Html(include_str!("chat.html"))
+async fn chat_page() -> axum::response::Response {
+    html_page(include_str!("chat.html"))
 }
 
 /// GET /chat.mjs — /chat の純ロジック (プリセット・本文・SSE・TTFT/tok/s)。
@@ -1118,6 +1142,8 @@ async fn code_src() -> axum::response::Response {
     axum::response::Response::builder()
         .status(200)
         .header("content-type", "application/json")
+        // task 3086: 埋め込みソースはビルド世代で変わるので再検証させる。
+        .header("cache-control", "no-cache")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap()
 }
