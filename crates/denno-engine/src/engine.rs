@@ -1457,6 +1457,12 @@ impl Engine {
         // マーカー長は最長 12 バイト程度なので、末尾の「マーカーの prefix に
         // なり得る部分」は holdback で保持し、確定後に送出する。
         if let Some((at, marker)) = find_stop_marker(&sess.text, sess.sent_len) {
+            // 打ち切り位置より手前の未送出テキストは確定済み (マーカーを含まない)
+            // なので先に流す。ここを落とすとストリームの連結が非ストリームの
+            // text より短くなる (マーカー直前の改行・本文などが欠落する)。
+            if at > sess.sent_len {
+                on_delta(&sess.text[sess.sent_len..at]);
+            }
             sess.text.truncate(at);
             sess.sent_len = sess.text.len();
             sess.stop_reason = StopReason::StopSequence;
@@ -1475,6 +1481,11 @@ impl Engine {
             .min_by_key(|(i, _)| *i)
         {
             let at = sess.sent_len + idx;
+            // stop の手前の未送出テキスト (stop 直前の空白など) は確定済みなので
+            // 流してから打ち切る。落とすとストリームと非ストリームで text がずれる。
+            if at > sess.sent_len {
+                on_delta(&sess.text[sess.sent_len..at]);
+            }
             sess.text.truncate(at);
             sess.sent_len = sess.text.len();
             sess.stop_reason = StopReason::StopSequence;
