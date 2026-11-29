@@ -716,13 +716,19 @@ pub mod diag {
         }
 
         /// `[warn] DENNO_X: ...` の 1 行 (stderr にそのまま出せる形)。
+        /// 関係する env 名が無い診断 (CLI が設定ファイルを上書きする等) は
+        /// `[warn] : ...` のような空の区切りを出さない。
         pub fn line(&self) -> String {
-            format!(
-                "[{}] {}: {}",
-                self.level.as_str(),
-                self.vars.join(", "),
-                self.message
-            )
+            if self.vars.is_empty() {
+                format!("[{}] {}", self.level.as_str(), self.message)
+            } else {
+                format!(
+                    "[{}] {}: {}",
+                    self.level.as_str(),
+                    self.vars.join(", "),
+                    self.message
+                )
+            }
         }
     }
 
@@ -1069,6 +1075,9 @@ pub mod diag {
             // env が設定ファイルを黙って上書きする
             if let (Some((n, e)), Some(f)) = (env_val, file_val.as_deref()) {
                 if e != f {
+                    // CLI があれば実効値はそちら。env が勝つと書くと嘘になる
+                    // (task 3091: 3 段すべてが違うときの「実効」の誤表示)。
+                    let effective = cli_val.unwrap_or(e);
                     out.push(Diag::new(
                         Level::Warn,
                         "config_shadowed_by_env",
@@ -1076,7 +1085,7 @@ pub mod diag {
                         format!(
                             "`{key}` は env > 設定ファイル。{origin} の値 {} は使われない (実効: {})",
                             show_value(n, f),
-                            show_value(n, e),
+                            show_value(n, effective),
                             origin = file.map(|f| f.origin.as_str()).unwrap_or("")
                         ),
                     ));
@@ -1085,12 +1094,15 @@ pub mod diag {
             // env が無く CLI が設定ファイルを上書きする
             if let (Some(c), None, Some(f)) = (cli_val, env_val, file_val.as_deref()) {
                 if c != f {
+                    let n = env_name.unwrap_or(key);
                     out.push(Diag::new(
                         Level::Warn,
                         "config_shadowed_by_cli",
                         vec![],
                         format!(
-                            "`{key}` は CLI が最優先。{origin} の値 `{f}` は使われない (実効: `{c}`)",
+                            "`{key}` は CLI が最優先。{origin} の値 {} は使われない (実効: {})",
+                            show_value(n, f),
+                            show_value(n, c),
                             origin = file.map(|f| f.origin.as_str()).unwrap_or("")
                         ),
                     ));
