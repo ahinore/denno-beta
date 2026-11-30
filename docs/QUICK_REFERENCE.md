@@ -143,6 +143,22 @@ against either.
 | `doctor` | `--json` | off | Machine-readable output |
 | `version` | `--json` | off | Machine-readable output |
 
+### Generation flags
+
+| Command | Flag | Default | Meaning |
+|---|---|---|---|
+| `generate` | `--prompt` | required | Prompt text to generate from |
+| `generate` | `--system` | unset | System prompt |
+| `generate` | `--max-tokens` | `128` | Generation token cap |
+| `generate` | `--temperature` | unset | Sampling temperature; sampler default when omitted |
+| `generate` | `--seed` | unset | Random seed; fixing it makes generation deterministic |
+| `generate` | `--repetition-penalty` | unset | Repetition penalty (e.g. `1.1`); disabled when omitted |
+| `generate` | `--frequency-penalty` | unset | OpenAI-compatible frequency penalty; disabled when omitted or `0` |
+| `generate` | `--presence-penalty` | unset | OpenAI-compatible presence penalty |
+| `generate` | `--no-repeat-ngram-size` | unset | Forbid repeating an n-gram of this size (`>= 2`); disabled when omitted |
+| `generate` | `--quant` | `fp32` | Weight quantization mode (`fp32` or `int8`) |
+| `generate` | `--raw` | off | Do not apply the chat template (raw prompt) |
+
 ## HTTP routes
 
 `serve` implements the OpenAI, Anthropic, Ollama, and operations/admin groups

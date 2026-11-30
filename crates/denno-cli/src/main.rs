@@ -36,10 +36,15 @@ enum Commands {
     /// 単発生成(デバッグ用)
     Generate {
         repo: String,
+        /// 生成のプロンプト本文 (必須)
         #[arg(long)] prompt: String,
+        /// system プロンプト (任意)
         #[arg(long)] system: Option<String>,
+        /// 生成トークン数の上限 (既定 128)
         #[arg(long, default_value_t = 128)] max_tokens: usize,
+        /// サンプリング温度 (未指定ならサンプラ既定)
         #[arg(long)] temperature: Option<f32>,
+        /// 乱数 seed (未指定なら非決定論的)
         #[arg(long)] seed: Option<u64>,
         /// A2.5: 反復ペナルティ (例: 1.1。未指定 = 無効)
         #[arg(long)] repetition_penalty: Option<f32>,
@@ -130,6 +135,7 @@ enum Commands {
         /// 1 ターンの生成上限
         #[arg(long, default_value_t = 512)]
         max_tokens: usize,
+        /// サンプリング温度 (既定 0.7)
         #[arg(long, default_value_t = 0.7)]
         temperature: f32,
         /// モデル ID (未指定なら GET /v1/models の先頭)
@@ -260,7 +266,9 @@ enum Commands {
     /// HTTP サーバー起動 (Anthropic Messages API)
     Serve {
         repo: String,
+        /// 待ち受けアドレス (既定 127.0.0.1)
         #[arg(long, default_value = "127.0.0.1")] host: String,
+        /// 待ち受けポート (既定 8080)
         #[arg(long, default_value_t = 8080)] port: u16,
         /// クライアントに広告するモデルID (未指定なら positional の repo 名)
         #[arg(long)] name: Option<String>,
