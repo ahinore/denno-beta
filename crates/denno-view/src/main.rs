@@ -77,7 +77,8 @@ const STATUS_SCHEMA: u32 = 1;
 
 /// task 2764: `GET /events` (SSE) の keepalive コメント間隔 (ms)。
 /// `VIEW_SSE_KEEPALIVE_MS` で上書きできる (テストは短くして決定的に待つ)。
-/// 0 以下 / 解析不能は既定 15000 ms、下限は 10 ms。
+/// 0 / 1 などの極小値は下限 10 ms にクランプし、解析不能 / 負値は既定
+/// 15000 ms に戻す (task 3359 で境界を固定)。
 const SSE_KEEPALIVE_DEFAULT_MS: u64 = 15_000;
 static SSE_KEEPALIVE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
