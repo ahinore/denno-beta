@@ -8101,8 +8101,10 @@ pub(crate) fn gdn_chain3_from_value(v: Option<&str>, default_on: bool) -> bool {
 }
 
 
-/// task 3510: 既定 off (lab の採否が付くまで)。`DENNO_DEC_GDN_V3=1` で on。
-pub(crate) const GDN_CHAIN3_DEFAULT: bool = false;
+/// task 3510: 既定 on (lab t3510a: ssm 段 346.7-348.3 -> 342.1-344.6 ms/128tok
+/// = -1.0〜-1.8%、scan カーネル単価 11.6-11.7 -> 9.7 us (-17%)、md5 全 COND SAME、
+/// errors 0)。戻すのは `DENNO_DEC_GDN_V3=0`。
+pub(crate) const GDN_CHAIN3_DEFAULT: bool = true;
 
 
 pub(crate) fn gdn_chain3_on() -> bool {
@@ -8116,7 +8118,11 @@ pub(crate) fn gdn_chain3_on() -> bool {
 }
 
 
-/// task 3510: 列の分割数 (`DENNO_DEC_GDN_V3_SPLIT`、既定 4)。1/2/4 以外は既定。
+/// task 3510: 列の分割数 (`DENNO_DEC_GDN_V3_SPLIT`、既定 2)。1/2/4 以外は既定。
+///
+/// lab t3510a の scan 単価: nsplit=2 (96 block x 256) 9.7 us / nsplit=4
+/// (192 block x 128) 9.9 us を 2 ラウンドとも同じ向きで観測したので 2 を既定にする
+/// (ブロック数が少ない方が norm の跨ぎ (atomic + 正規化) が軽い)。
 pub(crate) fn gdn_chain3_nsplit() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -8125,7 +8131,7 @@ pub(crate) fn gdn_chain3_nsplit() -> usize {
             .and_then(|s| s.trim().parse::<usize>().ok())
         {
             Some(n) if matches!(n, 1 | 2 | 4) => n,
-            _ => 4,
+            _ => 2,
         }
     })
 }
@@ -8215,13 +8221,22 @@ pub(crate) const GDN_CHAIN3_NARGS: usize = 26;
 // 融合カーネル `dno_gdn_dec_v2` (kernels_gdn_dec_v2.cu) は dn8 の本体と ba の
 // 内積を**同一の分割・木**で写したものなので、値は従来経路とビット一致する。
 
-/// `DENNO_CUDA_GDN_DEC_V2` の解釈 (純関数)。既定 off (1/true/on/yes だけが on)。
-pub(crate) fn gdn_dec_v2_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1") | Some("true") | Some("on") | Some("yes")
-    )
+/// `DENNO_CUDA_GDN_DEC_V2` の解釈 (純関数)。
+///
+/// task 3510 で既定 on にした (lab t3510a: ssm 段 346.7-348.3 -> 334.9-336.2
+/// ms/128tok = -3.2〜-3.8%、md5 全 COND SAME、errors 0。P3040 の t3040c の
+/// -5.5% と同じ向き)。戻すのは `DENNO_CUDA_GDN_DEC_V2=0`。
+pub(crate) fn gdn_dec_v2_from_value(v: Option<&str>, default_on: bool) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("on") | Some("yes") => true,
+        Some("0") | Some("false") | Some("off") | Some("no") => false,
+        _ => default_on,
+    }
 }
+
+
+/// task 3510: V2 (ba を qkv GEMV の起動へ融合) の既定 (lab t3510a で採否 yes)。
+pub(crate) const GDN_DEC_V2_DEFAULT: bool = true;
 
 
 /// V2 のカーネル名と引数個数 (PTX の ABI 検査に使う)。
@@ -8242,7 +8257,10 @@ pub(crate) fn gdn_dec_v2_on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        gdn_dec_v2_from_value(std::env::var("DENNO_CUDA_GDN_DEC_V2").ok().as_deref())
+        gdn_dec_v2_from_value(
+            std::env::var("DENNO_CUDA_GDN_DEC_V2").ok().as_deref(),
+            GDN_DEC_V2_DEFAULT,
+        )
     })
 }
 
@@ -9415,20 +9433,24 @@ mod gdn_pool_layout_tests {
 mod gdn_dec_v2_tests {
     use super::*;
 
-    /// task 3040: `DENNO_CUDA_GDN_DEC_V2` の真理値表 (既定 off)。
+    /// task 3040 / 3510: `DENNO_CUDA_GDN_DEC_V2` の真理値表。
+    ///
+    /// task 3510 で既定 on になった (lab t3510a)。明示 off の 6 値は既定に関係なく
+    /// off、未設定と空は既定 (今は on) を返す。
     #[test]
     fn gdn_dec_v2_from_value_truth_table() {
-        assert!(!gdn_dec_v2_from_value(None));
-        assert!(!gdn_dec_v2_from_value(Some("")));
-        assert!(!gdn_dec_v2_from_value(Some("0")));
-        assert!(!gdn_dec_v2_from_value(Some("off")));
-        assert!(!gdn_dec_v2_from_value(Some("false")));
-        assert!(!gdn_dec_v2_from_value(Some("no")));
-        assert!(gdn_dec_v2_from_value(Some("1")));
-        assert!(gdn_dec_v2_from_value(Some("on")));
-        assert!(gdn_dec_v2_from_value(Some("true")));
-        assert!(gdn_dec_v2_from_value(Some("yes")));
-        assert!(gdn_dec_v2_from_value(Some(" ON ")));
+        for off in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
+            assert!(!gdn_dec_v2_from_value(off, true), "{off:?}");
+            assert!(!gdn_dec_v2_from_value(off, false), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {
+            assert!(gdn_dec_v2_from_value(on, true), "{on:?}");
+            assert!(gdn_dec_v2_from_value(on, false), "{on:?}");
+        }
+        assert!(gdn_dec_v2_from_value(None, true));
+        assert!(!gdn_dec_v2_from_value(None, false));
+        assert!(gdn_dec_v2_from_value(Some(""), true));
+        assert!(GDN_DEC_V2_DEFAULT, "V2 は lab t3510a で採って既定 on");
     }
 
     /// task 3510: 連鎖カーネル (conv + scan + gated norm) の起動形状。

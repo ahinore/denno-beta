@@ -17334,12 +17334,16 @@ fn t2155_default_off_gates_parse_off_on_unset() {
     }
 }
 
-/// `DENNO_CUDA_GEMM` だけは既定 on の切り替え (CUDA オフロード自体の入切)。
+/// 既定 on の切り替えは `DENNO_CUDA_GEMM` (CUDA オフロード自体の入切) と
+/// task 3510 で既定 on にした `DENNO_CUDA_GDN_DEC_V2` (ba を qkv GEMV へ融合) だけ。
 /// 既定 off の台帳と混ざると「未設定で off」の検査が嘘になる。
 #[test]
 fn t2155_cuda_gemm_switch_is_the_only_default_on_switch() {
     let switches = quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES");
-    assert_eq!(switches, vec!["DENNO_CUDA_GEMM".to_string()]);
+    assert_eq!(
+        switches,
+        vec!["DENNO_CUDA_GEMM".to_string(), "DENNO_CUDA_GDN_DEC_V2".to_string()]
+    );
     assert!(
         cuda_rs().contains("std::env::var(\"DENNO_CUDA_GEMM\").ok().as_deref() != Some(\"0\")"),
         "DENNO_CUDA_GEMM の解釈 (0 だけ off) が変わった"
@@ -17897,7 +17901,7 @@ fn task3025_exp_mt_kernels_are_wired() {
         .unwrap_or("");
     assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
     assert!(
-        targets.trim_end().ends_with("attn_kvq8)"),
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾が動いた"
     );
 }
@@ -18102,10 +18106,14 @@ fn task3510_gdn_chain3_kernel_is_wired() {
         body.contains("(cp.grid as u32, 1, 1)") && body.contains("(cp.block as u32, 1, 1)"),
         "chain3 の起動形状が plan (cp) から来ていない"
     );
-    // ゲート: 既定 off で、on のときだけ連鎖カーネルを選ぶ。
+    // ゲート: lab t3510a の採否で既定 on (ssm 段 -1.0〜-1.8%)。明示 off で戻せる。
     assert!(
-        host.contains("pub(crate) const GDN_CHAIN3_DEFAULT: bool = false;"),
-        "chain3 が既定 on になっている (lab の採否が付くまで off)"
+        host.contains("pub(crate) const GDN_CHAIN3_DEFAULT: bool = true;"),
+        "chain3 が既定 on でない (lab t3510a で採否 yes)"
+    );
+    assert!(
+        host.contains("GDN_CHAIN3_DEFAULT,"),
+        "chain3 の既定がゲート関数に渡っていない"
     );
     assert!(
         body.contains("let chain3 = if gdn_chain3_on()"),

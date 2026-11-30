@@ -290,6 +290,26 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_GDN_SCAN3_PTX",
         on: crate::cuda::gdn_scan3_on,
     },
+    // task 3510: conv + scan + gated norm を 1 起動にまとめ、列を nsplit ブロックへ
+    // 割った連鎖カーネル。既定 on にした (lab t3510a: ssm 段 -1.0〜-1.8%)。
+    // PTX が無い / 引数が 26 本でないと静かに scan3 へ落ちる (遅い) ので台帳に載せる。
+    GatePtx {
+        env: "DENNO_DEC_GDN_V3",
+        ptx: "kernels_gdn_chain3.ptx",
+        entries: &["dno_gdn_chain_v3"],
+        path_env: "DENNO_GDN_CHAIN3_PTX",
+        on: crate::cuda::gdn_chain3_on,
+    },
+    // task 3510: ba (beta/alpha の F32 matvec) を qkv GEMV (dn8) の起動へ融合した
+    // 版 (task 3040)。lab t3510a で ssm 段 -3.2〜-3.8% を 2 ラウンド再現したので
+    // 既定 on にした。PTX が無い / 引数が 11 本でないと静かに 2 起動へ落ちる。
+    GatePtx {
+        env: "DENNO_CUDA_GDN_DEC_V2",
+        ptx: "kernels_gdn_dec_v2.ptx",
+        entries: &["dno_gdn_dec_v2"],
+        path_env: "DENNO_GDN_DEC_V2_PTX",
+        on: crate::cuda::gdn_dec_v2_on,
+    },
     GatePtx {
         env: "DENNO_GDN_PF_FAST",
         ptx: "kernels_gdn_pf.ptx",
@@ -516,13 +536,6 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
-    // task 3040: ba (beta/alpha の F32 matvec) を qkv GEMV (dn8) の起動に融合した
-    // 版。PTX が無い / 引数が 11 本でないと静かに従来の 2 起動へ落ちる (値は
-    // ビット一致なので気づけない) ので、既定 off の台帳に載せて監査対象にする。
-    OffGate {
-        env: "DENNO_CUDA_GDN_DEC_V2",
-        parse: crate::cuda::gdn_dec_v2_from_value,
-    },
     OffGate {
         env: "DENNO_CUDA_KV_BF16",
         parse: crate::cuda::parse_kv_bf16,
@@ -614,7 +627,7 @@ pub fn default_off_gate_probe() -> Vec<(&'static str, bool)> {
 /// `DENNO_CUDA_GEMM` は CUDA オフロード自体の入切 (`0` だけが off)。既定 off の
 /// 台帳には入れないが、kernel_invariants の「全 `DENNO_CUDA_*` が分類済み」の
 /// 検査のためにここへ明示する。
-pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &["DENNO_CUDA_GEMM"];
+pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &["DENNO_CUDA_GEMM", "DENNO_CUDA_GDN_DEC_V2"];
 
 /// 真偽ではなく値を持つ env (台帳の分類用。既定 off の判定対象外)。
 pub const VALUE_ENVS: &[&str] = &[
