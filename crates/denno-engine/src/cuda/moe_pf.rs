@@ -1065,6 +1065,10 @@ pub(crate) fn iq_layer_run<F>(
     sw: &[f32],
     sum_e: usize,
     overlap: bool,
+    // task 3570: `middle` (ミス expert の CPU 計算) にやることがあるか。
+    // `false` のときは rayon への spawn も channel も作らない (ヒット率 0.997 の
+    // 通常トークンでは毎層空の spawn を払っていた)。
+    cpu_work: bool,
     middle: F,
 ) -> Result<bool>
 where
@@ -1146,7 +1150,7 @@ where
     // - `DENNO_DEC_MISS_SPAWN=0`: 起動のあと、同期の前 (t388b 以前の従来)。
     // - `DENNO_DEC_MISS_SERIAL=1`: 同期と写しの**後ろ** (診断 = 重ね打ち無し)。
     // どの順序でもカーネル・引数・足し込みの順は同じ (値は変わらない)。
-    let spawn_cpu = overlap && crate::model::exp_iq::miss_spawn_enabled();
+    let spawn_cpu = overlap && cpu_work && crate::model::exp_iq::miss_spawn_enabled();
     let serial_cpu = overlap && !spawn_cpu && crate::model::exp_iq::miss_serial_enabled();
     // `FnOnce` を 2 つの経路 (プール / このスレッド) から 1 回だけ呼ぶための持ち場。
     let holder: std::sync::Mutex<Option<F>> = std::sync::Mutex::new(Some(middle));
@@ -5990,6 +5994,7 @@ mod iq_overlap_tests {
             16,
             4,
             &mut out,
+            true,
             || {
                 called.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
@@ -6041,6 +6046,7 @@ mod iq_overlap_tests {
             16,
             4,
             &mut out_b,
+            true,
             || Ok(()),
         )
         .expect("重ね打ち版");

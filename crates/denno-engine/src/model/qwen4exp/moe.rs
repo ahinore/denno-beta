@@ -3126,6 +3126,8 @@ pub(crate) fn moe_experts_iq_gpu_batched(
             e,
             hw,
             h,
+            // task 3570: ゲート off では従来どおり毎層 spawn する (A/B の基準を変えない)。
+            !hostfast || !miss_ids.is_empty(),
             || {
                 // task 187: 台帳の副区間 (ミスの CPU 計算。GPU の裏で走る)。
                 let _s = q4ledger::sub(q4ledger::SUB_EXP_MISS);
@@ -3191,6 +3193,7 @@ pub(crate) fn moe_experts_iq_gpu_batched(
             ff,
             e,
             h,
+            !hostfast || !miss_ids.is_empty(),
             || {
                 // task 187: 台帳の副区間 (ミスの CPU 計算。GPU の裏で走る)。
                 let _s = q4ledger::sub(q4ledger::SUB_EXP_MISS);
