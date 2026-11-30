@@ -984,7 +984,7 @@ pub fn moe_experts_iq_layer(
     out_h: &mut [f32],
 ) -> Result<bool> {
     iq_layer_run(
-        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out_h, &[], 0, false,
+        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out_h, &[], 0, false, false,
         || Ok(()),
     )
 }
@@ -1017,6 +1017,8 @@ pub fn moe_experts_iq_layer_overlap<F>(
     ff: usize,
     e: usize,
     out_h: &mut [f32],
+    // task 3570: `cpu_miss` にやることがあるか (無ければ spawn しない)。
+    cpu_work: bool,
     cpu_miss: F,
 ) -> Result<bool>
 where
@@ -1026,7 +1028,7 @@ where
 {
     iq_layer_run(
         ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out_h, &[], 0, true,
-        cpu_miss,
+        cpu_work, cpu_miss,
     )
 }
 
@@ -1056,13 +1058,16 @@ pub fn moe_experts_iq_layer_sum_overlap<F>(
     e: usize,
     w: &[f32],
     out: &mut [f32],
+    // task 3570: `cpu_miss` にやることがあるか (無ければ spawn しない)。
+    cpu_work: bool,
     cpu_miss: F,
 ) -> Result<bool>
 where
     F: FnOnce() -> Result<()> + Send,
 {
     iq_layer_run(
-        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out, w, e, true, cpu_miss,
+        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out, w, e, true, cpu_work,
+        cpu_miss,
     )
 }
 

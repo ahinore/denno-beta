@@ -1936,7 +1936,9 @@ pub(crate) fn moe_ffn_quant_impl_pre(
                 // 不発 (`None`) なら従来の「ヒットだけ GPU / ミスは CPU」へ落ちる。
                 match moe_experts_iq_gpu_miss_up(lw, &sel, x, e, ff)? {
                     Some(v) => Some(IqBatchOut::Contribs(v.0, v.1)),
-                    None => moe_experts_iq_gpu_batched(lw, &sel, &weights, x, e, ff, sumdev)?,
+                    None => {
+                        moe_experts_iq_gpu_batched(lw, &sel, &weights, x, e, ff, sumdev, &mut out)?
+                    }
                 }
             } else {
                 None
@@ -1963,7 +1965,11 @@ pub(crate) fn moe_ffn_quant_impl_pre(
             } else {
                 None
             };
-            if let Some(IqBatchOut::Sum {
+            if let Some(IqBatchOut::Filled(hits)) = fast_batched {
+                // task 3570 (`DENNO_DEC_EXP_HOSTFAST`): 和とミスの足し込みは
+                // 関数の中で `out` へ書いてある (返すのはヒット本数だけ)。
+                gpu_hits = hits;
+            } else if let Some(IqBatchOut::Sum {
                 sum,
                 miss_pos,
                 miss_h,
@@ -2883,6 +2889,54 @@ pub(crate) enum IqBatchOut {
         miss_h: Vec<f32>,
         hits: u32,
     },
+    /// task 3570: `DENNO_DEC_EXP_HOSTFAST` の経路。和とミスの足し込みまで
+    /// 呼び出し側の `out` へ書いたので、返すのはヒット本数だけ。
+    Filled(u32),
+}
+
+/// task 3570: `DENNO_DEC_EXP_HOSTFAST` の層ごとの器 (スレッドローカルで使い回す)。
+///
+/// 1 層あたり 15〜20 本の `Vec` を確保して解放していたのを、同じ形のまま
+/// 使い回す。中身の作り方・並びは従来と 1 対 1 (値は変わらない)。
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub(crate) struct IqFastScratch {
+    /// VRAM 参照の鍵 (sel の並び)。
+    keys: Vec<ExpertKey>,
+    /// 参照した `Arc` (カーネルが終わるまで生かしておく)。
+    got: Vec<Option<std::sync::Arc<crate::model::expert_vram::ExpertDev>>>,
+    ids: Vec<u16>,
+    pos: Vec<usize>,
+    pg: Vec<u64>,
+    pu: Vec<u64>,
+    pd: Vec<u64>,
+    sgu: Vec<u32>,
+    sgd: Vec<u32>,
+    is_hit: Vec<bool>,
+    miss_pos: Vec<usize>,
+    miss_ids: Vec<usize>,
+    /// 和モードの重み / 和の出力 / ミスの寄与。
+    hw: Vec<f32>,
+    h: Vec<f32>,
+    miss: Vec<f32>,
+}
+
+#[cfg(feature = "cuda")]
+thread_local! {
+    static IQ_FAST: std::cell::RefCell<Option<IqFastScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 器を取り出す (無ければ空)。使い終わったら [`iq_fast_put`] で返す。
+#[cfg(feature = "cuda")]
+fn iq_fast_take() -> IqFastScratch {
+    IQ_FAST.with(|c| c.borrow_mut().take().unwrap_or_default())
+}
+
+/// 器を返す (容量を次に持ち越す)。
+#[cfg(feature = "cuda")]
+fn iq_fast_put(s: IqFastScratch) {
+    IQ_FAST.with(|c| *c.borrow_mut() = Some(s));
 }
 
 #[cfg(feature = "cuda")]
@@ -2894,12 +2948,27 @@ pub(crate) fn moe_experts_iq_gpu_batched(
     e: usize,
     ff: usize,
     sumdev: bool,
+    out: &mut [f32],
 ) -> Result<Option<IqBatchOut>> {
     use crate::model::expert_vram::ExpertShape;
 
     if sel.is_empty() {
         return Ok(None);
     }
+    // task 3570: この関数の全体を台帳の `exp_iq` 行で包む。sum 経路は以前
+    // `enter(EXPERT)` を開いていなかったので、発行・同期・副区間が全部
+    // `loop` 行へ落ちていた (P3515 の「experts = cpu 2.97 / gpu 0.00」は
+    // その穴の産物)。包むと `exp_iq` の wall/launch/sync/gpu と、下の副区間
+    // (exp_lookup / exp_alloc / exp_pro / exp_miss / exp_sum) がそこに載る。
+    let _l_exp_iq = q4ledger::enter(q4ledger::EXPERT);
+    // task 3570: 層ごとの器 (`DENNO_DEC_EXP_HOSTFAST`)。off では空の器を作る
+    // だけ = 従来と同じ確保のされ方になる。
+    let hostfast = crate::model::exp_iq::hostfast_enabled();
+    let mut fast = if hostfast {
+        iq_fast_take()
+    } else {
+        IqFastScratch::default()
+    };
     // task 164: `DENNO_DEC_MISS_PROBE=1` なら 1 回だけ H2D の実効レートを測る
     // (miss_up のゲートとは独立。計測は decode の最初の層で 1 回だけ)。
     if crate::model::exp_miss_up::probe_enabled() {
@@ -2924,29 +2993,38 @@ pub(crate) fn moe_experts_iq_gpu_batched(
         },
     ];
     // 1. 載っている expert だけ集める (H2D しない)。
-    let mut devs = Vec::with_capacity(sel.len());
-    let mut ids: Vec<u16> = Vec::with_capacity(sel.len());
-    let mut pos: Vec<usize> = Vec::with_capacity(sel.len());
+    //
+    // task 3570: 器 (`fast`) へ直接書く (`DENNO_DEC_EXP_HOSTFAST`)。off でも
+    // 同じ器を使うので経路は 1 本きり (確保のされ方だけが違う)。
+    fast.keys.clear();
+    fast.keys.reserve(sel.len());
+    for &ei in sel {
+        fast.keys.push(ExpertKey {
+            layer: lw.il as u16,
+            expert: ei as u16,
+        });
+    }
     // task 187: 台帳の副区間 (VRAM 参照)。`experts` の cpu 列の中身。
     let s_lookup = q4ledger::sub(q4ledger::SUB_EXP_LOOKUP);
+    fast.got.clear();
+    fast.ids.clear();
+    fast.pos.clear();
+    fast.pg.clear();
+    fast.pu.clear();
+    fast.pd.clear();
     if crate::model::exp_up_worker::enabled() {
         // task 214: 背景の上げ直しが転送中は LRU のロックが 1 本 0.16 ms 埋まる。
-        // 1 層 10 回のロック取得を 1 回に寄せる (`lookup_many` は `lookup` と
+        // 1 層 10 回のロック取得を 1 回に寄せる (`lookup_many_into` は `lookup` と
         // 同じ `get_mut` を順に呼ぶだけ = 触り方も順序も同じ)。
-        let keys: Vec<ExpertKey> = sel
-            .iter()
-            .map(|&ei| ExpertKey {
-                layer: lw.il as u16,
-                expert: ei as u16,
-            })
-            .collect();
-        let got = expert_vram::lookup_many(&keys, shapes)
+        expert_vram::lookup_many_into(&fast.keys, shapes, &mut fast.got)
             .map_err(|err| one(format!("層 {}: expert VRAM 参照: {err:#}", lw.il)))?;
-        for (t, g) in got.into_iter().enumerate() {
+        for (t, g) in fast.got.iter().enumerate() {
             if let Some(dev) = g {
-                devs.push(dev);
-                ids.push(sel[t] as u16);
-                pos.push(t);
+                fast.pg.push(dev.ptr(ExpertMatrix::Gate));
+                fast.pu.push(dev.ptr(ExpertMatrix::Up));
+                fast.pd.push(dev.ptr(ExpertMatrix::Down));
+                fast.ids.push(sel[t] as u16);
+                fast.pos.push(t);
             }
         }
     } else {
@@ -2958,90 +3036,104 @@ pub(crate) fn moe_experts_iq_gpu_batched(
             let got = expert_vram::lookup(key, shapes)
                 .map_err(|err| one(format!("層 {}: expert {ei}: VRAM 参照: {err:#}", lw.il)))?;
             if let Some(dev) = got {
-                devs.push(dev);
-                ids.push(ei as u16);
-                pos.push(t);
+                fast.pg.push(dev.ptr(ExpertMatrix::Gate));
+                fast.pu.push(dev.ptr(ExpertMatrix::Up));
+                fast.pd.push(dev.ptr(ExpertMatrix::Down));
+                fast.ids.push(ei as u16);
+                fast.pos.push(t);
+                // `Arc` はカーネルが終わるまで生かす (背景の上げ直しが同じ枠を
+                // 追い出して解放しないため)。順番はヒット順で中身は同じ。
+                fast.got.push(Some(dev));
             }
         }
     }
     drop(s_lookup);
-    if devs.is_empty() {
+    if fast.pg.is_empty() {
         return Ok(None);
     }
-    let hits = devs.len() as u32;
+    let hits = fast.pg.len() as u32;
     // task 144: 1 層 1 同期は実測 74 us (ledger t144d)。ヒットが数本しか無い層を
     // GPU で回すと、節約 (1 本 0.07 ms) より同期の方が高くつく。閾値未満は
     // **全 expert を CPU 並列**へ回す (呼び出し側は `None` を見て CPU を回す)。
     let min_hits = crate::model::exp_iq::min_hits_per_layer();
     if (hits as usize) < min_hits {
+        iq_fast_put(fast);
         return Ok(Some(IqBatchOut::Contribs(vec![None; sel.len()], 0)));
     }
     crate::model::exp_iq::note_gpu_layer(hits);
 
     // 2. gate/up (2 起動) -> silu -> down (1 起動) -> 同期 1 回 (cuda 側)。
-    let ptr_table = |m: ExpertMatrix| -> Vec<u64> { devs.iter().map(|d| d.ptr(m)).collect() };
-    let (pg, pu, pd) = (
-        ptr_table(ExpertMatrix::Gate),
-        ptr_table(ExpertMatrix::Up),
-        ptr_table(ExpertMatrix::Down),
-    );
-    let seg_gu = crate::model::expert_batch::seg_table_shared_x(&ids, ff);
-    let seg_d = crate::model::expert_batch::seg_table_per_act(&ids, ff, e);
+    //
+    // task 3570: ポインタ表と segment 表も器へ書く (層ごとの確保をしない)。
+    crate::model::expert_batch::seg_table_shared_x_into(&fast.ids, ff, &mut fast.sgu);
+    crate::model::expert_batch::seg_table_per_act_into(&fast.ids, ff, e, &mut fast.sgd);
     let s_alloc = q4ledger::sub(q4ledger::SUB_EXP_ALLOC);
     // task 281: `DENNO_EXP_SCRATCH` — sumdev (既定 on) の経路は `h` を 1 度も読まない
     // ので、40 KB のゼロ埋めを毎層まるごと捨てない (48 層で 1.9 MB/token)。
     // 値は変わらない (h を使うのは !sumdev のときだけ。使う直前に確保する)。
     let scratch_on = exp_scratch_enabled();
-    let mut h: Vec<f32> = if scratch_on {
-        Vec::new()
-    } else {
-        vec![0.0f32; devs.len() * e]
-    };
+    let nhit = fast.pg.len();
+    if !scratch_on {
+        fast.h.clear();
+        fast.h.resize(nhit * e, 0.0);
+    }
     drop(s_alloc);
     // task 150 (`DENNO_DECODE_CHAIN2_EXP`): ミス (VRAM に載っていない expert) の寄与を
     // GPU の完了前に CPU で計算し、同期をその裏へ隠す。ミスの位置と id を先に作り、
     // overlap 経路ではコールバックの中で `miss_h` へ書かせる (足し込みは従来どおり
     // 呼び出し側が index 昇順の逐次)。
     let overlap = decode_chain2_exp_enabled();
-    let mut is_hit = vec![false; sel.len()];
-    for &t in pos.iter() {
-        is_hit[t] = true;
+    fast.is_hit.clear();
+    fast.is_hit.resize(sel.len(), false);
+    for &t in fast.pos.iter() {
+        fast.is_hit[t] = true;
     }
-    let miss_pos: Vec<usize> = (0..sel.len()).filter(|&t| !is_hit[t]).collect();
-    let miss_ids: Vec<usize> = miss_pos.iter().map(|&t| sel[t]).collect();
+    fast.miss_pos.clear();
+    fast.miss_pos.extend((0..sel.len()).filter(|&t| !fast.is_hit[t]));
+    fast.miss_ids.clear();
+    fast.miss_ids.extend(fast.miss_pos.iter().map(|&t| sel[t]));
     // ミスの寄与を書き込む先は overlap のときだけ。確保長と scatter に渡す表は
     // 必ず同じ値から作る ([`miss_slots`])。
-    let n_miss_used = miss_slots(overlap, miss_pos.len());
-    let miss_slice: &[usize] = &miss_pos[..n_miss_used];
-    let mut miss_h = vec![0.0f32; n_miss_used * e];
+    let n_miss_used = miss_slots(overlap, fast.miss_pos.len());
+    fast.miss.clear();
+    fast.miss.resize(n_miss_used * e, 0.0);
     // task 187: `DENNO_DEC_EXP_SUMDEV` ではヒットの寄与をデバイスで和にして
     // `e` 要素だけ D2H する (ミスはホストで足す)。重みは選択順 (pos の順) に詰める。
     if sumdev {
-        let hw: Vec<f32> = pos.iter().map(|&t| weights[t]).collect();
-        let mut sum = vec![0.0f32; e];
-        // ミスの寄与は常にこの関数の中で計算して返す (overlap の有無に依らない)。
-        let mut miss_s = vec![0.0f32; miss_pos.len() * e];
+        fast.hw.clear();
+        fast.hw.extend(fast.pos.iter().map(|&t| weights[t]));
+        fast.h.clear();
+        fast.h.resize(e, 0.0);
+        fast.miss.clear();
+        fast.miss.resize(fast.miss_pos.len() * e, 0.0);
+        let (pg, pu, pd, sgu, sgd) = (&fast.pg, &fast.pu, &fast.pd, &fast.sgu, &fast.sgd);
+        let hw = &fast.hw;
+        let miss_ids = &fast.miss_ids;
+        let h = &mut fast.h;
+        let miss = &mut fast.miss;
         let ran = crate::cuda::moe_experts_iq_layer_sum_overlap(
             lw.gate_exps.ty,
             lw.up_exps.ty,
             lw.down_exps.ty,
-            &pg,
-            &pu,
-            &pd,
-            &seg_gu,
-            &seg_d,
+            pg,
+            pu,
+            pd,
+            sgu,
+            sgd,
             x,
             x.len(),
             ff,
             e,
-            &hw,
-            &mut sum,
+            hw,
+            h,
+            // task 3570: ゲート off では従来どおり毎層 spawn する (A/B の基準を変えない)。
+            !hostfast || !miss_ids.is_empty(),
             || {
                 // task 187: 台帳の副区間 (ミスの CPU 計算。GPU の裏で走る)。
                 let _s = q4ledger::sub(q4ledger::SUB_EXP_MISS);
                 // task 190: ヒット本数ごとの表 (PROFILE のときだけ Instant 2 回)。
                 let t = crate::model::q4ledger::stamp();
-                let r = expert_miss_contribs_into(lw, &miss_ids, x, e, ff, &mut miss_s)
+                let r = expert_miss_contribs_into(lw, miss_ids, x, e, ff, miss)
                     .map_err(anyhow::Error::from);
                 if let Some(t) = t {
                     crate::model::exp_iq::note_layer_miss(
@@ -3055,44 +3147,59 @@ pub(crate) fn moe_experts_iq_gpu_batched(
         )
         .map_err(|err| one(format!("層 {}: IQ 層一括 GEMV (sum): {err:#}", lw.il)))?;
         if ran {
-            return Ok(Some(IqBatchOut::Sum {
-                sum,
-                miss_pos,
-                miss_h: miss_s,
-                hits,
-            }));
+            // task 3570: 呼び出し側の `out` へ直接書く (Vec を作って返さない)。
+            // 足し込みの順 (和 -> ミスを index 昇順) は呼び出し側と同一。
+            out[..e].copy_from_slice(&h[..e]);
+            for (i, &t) in fast.miss_pos.iter().enumerate() {
+                let pe = weights[t];
+                let v = &miss[i * e..(i + 1) * e];
+                for j in 0..e {
+                    out[j] += pe * v[j];
+                }
+            }
+            if hostfast {
+                crate::model::exp_iq::note_hostfast_layer();
+            }
+            iq_fast_put(fast);
+            return Ok(Some(IqBatchOut::Filled(hits)));
         }
         // 和のカーネル (PTX) が無い / 形が合わないときは**従来の寄与経路**へ落ちる
         // (per-expert 経路へは落とさない: そちらは IQ 型を CPU で回すので遅い)。
     }
     // task 281: `DENNO_EXP_SCRATCH` では `h` を遅延確保する (sumdev の経路は
     // ここまで来ない = 40 KB のゼロ埋めをしない)。値は従来と同じ。
-    if scratch_on && h.len() < devs.len() * e {
-        h = vec![0.0f32; devs.len() * e];
+    if scratch_on && fast.h.len() < nhit * e {
+        fast.h.clear();
+        fast.h.resize(nhit * e, 0.0);
     }
     let ran = if overlap {
         // 台帳の exp_iq 区間は取らない (同期が CPU ミスの後ろへ移るので、GPU の
         // 待ちだけを切り出せない)。起動と同期は `experts` 行に入る。
+        let (pg, pu, pd, sgu, sgd) = (&fast.pg, &fast.pu, &fast.pd, &fast.sgu, &fast.sgd);
+        let miss_ids = &fast.miss_ids;
+        let miss = &mut fast.miss;
+        let h = &mut fast.h;
         crate::cuda::moe_experts_iq_layer_overlap(
             lw.gate_exps.ty,
             lw.up_exps.ty,
             lw.down_exps.ty,
-            &pg,
-            &pu,
-            &pd,
-            &seg_gu,
-            &seg_d,
+            pg,
+            pu,
+            pd,
+            sgu,
+            sgd,
             x,
             x.len(),
             ff,
             e,
-            &mut h,
+            h,
+            !hostfast || !miss_ids.is_empty(),
             || {
                 // task 187: 台帳の副区間 (ミスの CPU 計算。GPU の裏で走る)。
                 let _s = q4ledger::sub(q4ledger::SUB_EXP_MISS);
                 // task 190: ヒット本数ごとの表 (PROFILE のときだけ Instant 2 回)。
                 let t = crate::model::q4ledger::stamp();
-                let r = expert_miss_contribs_into(lw, &miss_ids, x, e, ff, &mut miss_h)
+                let r = expert_miss_contribs_into(lw, miss_ids, x, e, ff, miss)
                     .map_err(anyhow::Error::from);
                 if let Some(t) = t {
                     crate::model::exp_iq::note_layer_miss(
@@ -3106,25 +3213,28 @@ pub(crate) fn moe_experts_iq_gpu_batched(
         )
     } else {
         // task 138 の台帳に「1 層あたりの GPU 時間」を積む (DENNO_Q4_PROFILE=1 のときだけ)。
-        let _l = crate::model::q4ledger::enter(crate::model::q4ledger::EXPERT);
+        // task 3570: 外側の `enter(EXPERT)` に統合したので、ここでは開かない
+        // (開くと二重計上になる)。
+        let (pg, pu, pd, sgu, sgd) = (&fast.pg, &fast.pu, &fast.pd, &fast.sgu, &fast.sgd);
         crate::cuda::moe_experts_iq_layer(
             lw.gate_exps.ty,
             lw.up_exps.ty,
             lw.down_exps.ty,
-            &pg,
-            &pu,
-            &pd,
-            &seg_gu,
-            &seg_d,
+            pg,
+            pu,
+            pd,
+            sgu,
+            sgd,
             x,
             x.len(),
             ff,
             e,
-            &mut h,
+            &mut fast.h,
         )
     }
     .map_err(|err| one(format!("層 {}: IQ 層一括 GEMV: {err:#}", lw.il)))?;
     if !ran {
+        iq_fast_put(fast);
         return Ok(None);
     }
 
@@ -3132,7 +3242,14 @@ pub(crate) fn moe_experts_iq_gpu_batched(
     let mut hs: Vec<Option<Vec<f32>>> = vec![None; sel.len()];
     // task 150: overlap のときはミスも CPU で計算済みなので、両方をここで揃える
     // (呼び出し側は `None` を見ない = CPU を二度回さない)。
-    scatter_contribs(&mut hs, &pos, &h, miss_slice, &miss_h, e)?;
+    scatter_contribs(
+        &mut hs,
+        &fast.pos,
+        &fast.h,
+        &fast.miss_pos[..n_miss_used],
+        &fast.miss,
+        e,
+    )?;
     drop(s_alloc);
 
     // 3. DENNO_EXPERT_GPU_CHECK=1: CPU の 3 行列と突き合わせる (層ごとに 1 行)。
@@ -3140,7 +3257,7 @@ pub(crate) fn moe_experts_iq_gpu_batched(
         let mut act_c = vec![0.0f32; ff];
         let mut up_c = vec![0.0f32; ff];
         let mut h_c = vec![0.0f32; e];
-        for (i, &t) in pos.iter().enumerate() {
+        for (i, &t) in fast.pos.iter().enumerate() {
             let ei = sel[t];
             lw.gate_exps.gemv(ei, x, &mut act_c)?;
             silu_inplace(&mut act_c);
@@ -3149,9 +3266,13 @@ pub(crate) fn moe_experts_iq_gpu_batched(
                 act_c[r] *= up_c[r];
             }
             lw.down_exps.gemv(ei, &act_c, &mut h_c)?;
-            expert_vram::note_check(&h[i * e..(i + 1) * e], &h_c);
+            expert_vram::note_check(&fast.h[i * e..(i + 1) * e], &h_c);
         }
     }
+    if hostfast {
+        crate::model::exp_iq::note_hostfast_layer();
+    }
+    iq_fast_put(fast);
     Ok(Some(IqBatchOut::Contribs(hs, hits)))
 }
 
