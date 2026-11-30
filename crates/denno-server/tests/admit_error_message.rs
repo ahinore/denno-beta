@@ -57,6 +57,23 @@ struct GatedModel {
     ctx: usize,
     entered: Arc<AtomicBool>,
     open: Arc<AtomicBool>,
+    /// ゲートが閉じたまま forward を止めておく上限 (安全網)。
+    hold: Duration,
+}
+
+/// ゲートが閉じたまま forward を止めておく上限 (task 3579)。
+///
+/// テストが作る必要があるのは「1 件目が KV スロットを握ったまま、次の要求を
+/// 送る」窓だけなので、上限は短くてよい (旧 15 秒は安全網としては過大で、
+/// ゲートを開けない経路のテストが毎回 15 秒待っていた)。
+/// `DENNO_TEST_GATE_HOLD_MS` で延ばせる。
+fn gate_hold() -> Duration {
+    let ms = std::env::var("DENNO_TEST_GATE_HOLD_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(1000);
+    Duration::from_millis(ms)
 }
 
 impl Model for GatedModel {
@@ -71,7 +88,7 @@ impl Model for GatedModel {
     fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> anyhow::Result<Vec<f32>> {
         let _ = cache.kv_bufs(0, tokens.len());
         if !self.entered.swap(true, Ordering::SeqCst) {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            let deadline = std::time::Instant::now() + self.hold;
             while !self.open.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -230,7 +247,12 @@ fn gated_app() -> Gated {
     let gate = Gate(open.clone());
     let tok = dummy_tokenizer().unwrap();
     let engine = Engine::from_parts(
-        Box::new(GatedModel { ctx: 256, entered: entered.clone(), open }),
+        Box::new(GatedModel {
+            ctx: 256,
+            entered: entered.clone(),
+            open,
+            hold: gate_hold(),
+        }),
         tok,
         "denno-test",
         None,

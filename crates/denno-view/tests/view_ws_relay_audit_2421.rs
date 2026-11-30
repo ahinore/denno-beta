@@ -86,6 +86,9 @@ fn start_view(upstream: &str) -> ViewProc {
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_denno-view"))
         .env("VIEW_PORT", port.to_string())
         .env("VIEW_UPSTREAM", upstream)
+        // task 3579: 再接続バックオフを短くして、3 回の再接続を実時間 6 秒
+        // 待たずに観測する (既定は 2000 ms のまま)。
+        .env("VIEW_UPSTREAM_RECONNECT_MS", "25")
         .env_remove("VIEW_CAPTURE")
         .env_remove("VIEW_REPLAY")
         .env_remove("VIEW_TOKENIZER")
@@ -361,7 +364,8 @@ async fn upstream_eof_and_rapid_reconnects_keep_downstream_connected() {
         .await
         .expect("connect /ws");
 
-    // 上流が 3 回切れて 2 秒間隔で再接続する。下流は同じソケットのまま
+    // 上流が 3 回切れて短い間隔 (VIEW_UPSTREAM_RECONNECT_MS=25) で再接続する。
+    // 下流は同じソケットのまま
     // 4 回目の接続の Prefill を受け取れること。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let mut got_prefill = false;
