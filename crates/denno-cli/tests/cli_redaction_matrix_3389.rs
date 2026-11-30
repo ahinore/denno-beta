@@ -201,7 +201,7 @@ fn doctor_json_redacts_the_whole_secret_matrix() {
     let v = json(&o);
     let red = redacted_keys(&v);
 
-    for (i, name) in SECRET_NAMES.iter().enumerate() {
+    for name in SECRET_NAMES.iter() {
         let e = entry(&v, name);
         assert_eq!(e["value"], "<redacted>", "{name}: {e}");
         assert_eq!(e["redacted"], true, "{name}: {e}");

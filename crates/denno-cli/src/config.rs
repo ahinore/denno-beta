@@ -582,6 +582,9 @@ impl Resolved {
 /// 数値の MiB を env で渡す経路は無い (`--vram-budget` を使う。診断もそう案内する)。
 ///
 /// CLI 明示値と設定ファイルの `vram_budget` だけを実行時の予算として返す。
+// `config.rs` を `#[path]` で取り込むテストモジュールでは未使用なので、
+// テストバイナリの dead_code 警告を出さない (本体の main.rs からは使う)。
+#[allow(dead_code)]
 pub fn runtime_vram_budget(r: &Resolved) -> Option<String> {
     match r.slot("vram_budget") {
         Some(s) if matches!(s.source, Source::Cli | Source::Config) => Some(s.value.clone()),
