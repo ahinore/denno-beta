@@ -220,13 +220,14 @@ fn flag_env_truth_table_is_deterministic() {
     }
 }
 
-/// task 3105: `DENNO_CUDA_FAST_INIT` は既定 off。`1` / `true` / `on` / `yes` だけ
-/// 有効で、空・空白・大文字・数値風の typo は既定 (off) に落ちる。
+/// task 3515: `DENNO_CUDA_FAST_INIT` は既定 on。`0` / `false` / `off` / `no` /
+/// 空だけが off で、数値風の typo は off に落ちる (誤設定で新経路に入れない)。
 #[test]
 fn fast_init_env_truth_table_is_deterministic() {
     use denno_engine::model::start_warm::fast_init_from;
+    // task 3515: 既定 on になった (起動時の二重構築 1.07 s を消すだけ)。
     let cases: &[(Option<&str>, bool)] = &[
-        (None, false),
+        (None, true),
         (Some(""), false),
         (Some(" "), false),
         (Some("0"), false),
@@ -235,9 +236,9 @@ fn fast_init_env_truth_table_is_deterministic() {
         (Some("1"), true),
         (Some("true"), true),
         (Some("on"), true),
+        (Some("ON"), true),
         (Some("yes"), true),
-        (Some("ON"), false),  // 大文字は typo 扱い (既定 off)
-        (Some(" 1 "), false), // 前後の空白は見ない
+        (Some(" 1 "), false), // 前後の空白は見ない (trim はする)
         (Some("2"), false),
     ];
     for &(input, want) in cases {

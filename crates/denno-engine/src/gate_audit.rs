@@ -419,6 +419,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_KV_BF16_PTX",
         on: crate::cuda::dec_kv_bf16_only_on,
     },
+    // task 3515 (br1650 の task 1650 を移植): decode の貪欲 head をデバイスで
+    // argmax して 4 B だけ戻す (1 MB の logits D2H を消す)。PTX が無ければ
+    // 従来の logits 経路へ fail closed。
+    GatePtx {
+        env: "DENNO_CUDA_DEV_ARGMAX",
+        ptx: "kernels_dec_argmax.ptx",
+        entries: &["dno_argmax_partial", "dno_argmax_final"],
+        path_env: "DENNO_DEV_ARGMAX_PTX",
+        on: crate::cuda::dev_argmax_enabled,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -608,12 +618,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_DEC_MT_EXP",
         parse: crate::cuda::exp_mt::dec_mt_exp_from_value,
     },
-    // task 3105: 起動時に組んだ decoder を最初のリクエストへ持ち越し、
-    // 起動時と最初のリクエストでモデルを 2 回組む無駄を除く。既定 off。
-    OffGate {
-        env: "DENNO_CUDA_FAST_INIT",
-        parse: crate::model::start_warm::fast_init_from,
-    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。
@@ -636,7 +640,13 @@ pub fn default_off_gate_probe() -> Vec<(&'static str, bool)> {
 /// `DENNO_CUDA_GEMM` は CUDA オフロード自体の入切 (`0` だけが off)。既定 off の
 /// 台帳には入れないが、kernel_invariants の「全 `DENNO_CUDA_*` が分類済み」の
 /// 検査のためにここへ明示する。
-pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &["DENNO_CUDA_GEMM", "DENNO_CUDA_GDN_DEC_V2"];
+pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &[
+    "DENNO_CUDA_GEMM",
+    "DENNO_CUDA_GDN_DEC_V2",
+    // task 3515: 起動時の二重構築を除く (PTX を読まないので DEFAULT_ON_GATES には
+    // 載せない)。
+    "DENNO_CUDA_FAST_INIT",
+];
 
 /// 真偽ではなく値を持つ env (台帳の分類用。既定 off の判定対象外)。
 pub const VALUE_ENVS: &[&str] = &[

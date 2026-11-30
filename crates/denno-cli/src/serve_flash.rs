@@ -1959,6 +1959,17 @@ impl Flash {
         // task 347: 最初の 1 トークンが出た時刻 (TTFT / inter-token)。
         // ホットループでは分岐 1 回と `Option` の代入だけで、ロックも確保もしない。
         let mut t_first: Option<Instant> = None;
+        // task 1650: 貪欲 (temp == 0) かつ投機なし・タップなし・WS 購読者なしの
+        // ときは、head の logits (248,320 x 4 B) を降ろさずデバイスで argmax して
+        // 4 B だけ戻す (`DENNO_CUDA_DEV_ARGMAX`、既定 off)。ゲート off では
+        // `greedy_step` が false なので、下の分岐には 1 度も入らない。
+        let greedy_step = denno_engine::sampler::dev_argmax_enabled()
+            && sampler.is_greedy()
+            && !spec_on
+            && !self.tap_on()
+            && !self.telem.has_clients();
+        // 直前の `step_greedy` が決めた次のトークン (最初の 1 歩だけ None)。
+        let mut next_greedy: Option<u32> = None;
         // task 153: decode の窓で CUDA イベントの時系列を取る (`DENNO_Q4_TLINE`)。
         // off では atomic load 1 回で、イベントは 1 本も打たない。
         q4ledger::tline_begin();
@@ -1968,6 +1979,75 @@ impl Flash {
             if take_abort() {
                 eprintln!("[flash] abort: {} トークンで停止", out.len());
                 break 'gen;
+            }
+            // task 1650: デバイス argmax の greedy 1 歩 (ゲート off では通らない)。
+            // 列の進み方・emit の順・EOS の扱いは通常経路と同一で、違うのは
+            // 「logits をホストへ降ろさず token id を 4 B だけ受け取る」点だけ。
+            if greedy_step {
+                let d_sample = q4prof::dstamp();
+                let id = match next_greedy.take() {
+                    Some(t) => t,
+                    // 最初の 1 歩は prefill の logits から決める (従来と同じ argmax)。
+                    None => {
+                        let t_s = prekprof::stamp();
+                        let v = denno_engine::sampler::argmax_first(&logits) as u32;
+                        prekprof::mark(t_s, prekprof::SAMPLE);
+                        prekprof::note_sample();
+                        v
+                    }
+                };
+                q4prof::dmark(q4prof::D_SAMPLE, d_sample);
+                if Some(id) == eos {
+                    break;
+                }
+                let ok = {
+                    let _l = q4ledger::enter(q4ledger::DETOK);
+                    emit_confirmed(
+                        &self.tok,
+                        &mut out,
+                        &mut text,
+                        &mut last_full,
+                        &mut stop_hit,
+                        &mut failed,
+                        &req.stop_sequences,
+                        id,
+                        &mut emit,
+                    )
+                };
+                if !ok {
+                    break;
+                }
+                if t_first.is_none() {
+                    let now = Instant::now();
+                    t_first = Some(now);
+                    metrics::note_first_token((now - t_req).as_secs_f64());
+                }
+                let t_step = t_on.then(Instant::now);
+                let pos = dec.tokens().len() as u32;
+                let stepped = {
+                    let _l = q4ledger::enter(q4ledger::STEP);
+                    dec.step_greedy(id)
+                };
+                match stepped {
+                    Ok(t) => next_greedy = Some(t),
+                    Err(e) => {
+                        failed = Some(GenFail::Engine(e.into()));
+                        break;
+                    }
+                }
+                if let Some(t0) = t_step {
+                    let _l = q4ledger::enter(q4ledger::TELEM);
+                    self.telem.emit(Frame::Step {
+                        width: 1,
+                        ns: t0.elapsed().as_nanos() as u64,
+                    });
+                    self.telem.emit(Frame::Token { session: sid, token: id, pos });
+                    self.telem.emit(Frame::KvUsage {
+                        busy: vec![true],
+                        t_lens: vec![dec.tokens().len() as u32],
+                    });
+                }
+                continue;
             }
             if spec_on {
                 // P109: n-gram 投機ステップ。q0 は engine の argmax (greedy)。

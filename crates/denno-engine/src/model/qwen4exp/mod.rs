@@ -3136,6 +3136,16 @@ impl Drop for PlePrefetch {
 }
 
 /// 1 トークン decode の骨格。
+/// task 1650: 1 forward の head の出口。デバイス argmax が撃てたときは logits を
+/// ホストへ降ろさずに token id だけを返す ([`Qwen4Exp::forward_token_greedy`])。
+pub(crate) enum HeadOut {
+    /// 従来どおりの logits (`[n_vocab]`)
+    Logits(Vec<f32>),
+    /// デバイス側 argmax で決まった token id
+    Token(u32),
+}
+
+
 pub struct Qwen4Exp {
     pub p: Qwen4ExpParams,
     layers: Vec<LayerW>,
@@ -5564,6 +5574,34 @@ impl Qwen4Exp {
         r.map_err(|err| one(format!("output: {err}")))
     }
 
+    /// task 1650: 貪欲 (temp == 0) 用の head。GEMV の出力を**デバイス上で**
+    /// argmax して token id を 4 B だけ戻す (`DENNO_CUDA_DEV_ARGMAX`、既定 off)。
+    ///
+    /// カーネル選択は [`crate::cuda::maybe_gpu_head_argmax`] が
+    /// [`Self::head_logits_into`] と同じ順 (dn7 → dn6 → v5) で行うので、返る
+    /// token id は logits 経路の `argmax_first` と一致する。
+    /// `None` = 撃てなかった (呼び出し側は logits 経路へ)。
+    pub(crate) fn head_greedy_token(&self, x: &[f32]) -> Option<u32> {
+        #[cfg(feature = "cuda")]
+        {
+            if crate::cuda::dev_argmax_enabled() {
+                let o = &self.head.output;
+                if let Some(t) = crate::cuda::maybe_gpu_head_argmax(
+                    o.uid(),
+                    o.ty(),
+                    o.blocks().as_slice(),
+                    o.k(),
+                    o.n(),
+                    x,
+                ) {
+                    return Some(t);
+                }
+            }
+        }
+        let _ = x;
+        None
+    }
+
     /// [`Qwen4Exp::forward_token_tapped`] の本体。`on_layer` が `None` のときは
     /// 層ループに `if let` が 1 個増えるだけで、走査も確保もしない
     /// (`qwen4exp_decode` の `step_inner` からも使う)。
@@ -5573,9 +5611,45 @@ impl Qwen4Exp {
         t: usize,
         nt: usize,
         is_prefill: bool,
+        on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
+        roles: Option<&mut RoleRms>,
+    ) -> Result<Vec<f32>> {
+        match self.forward_token_out(ctx, t, nt, is_prefill, on_layer, roles, false)? {
+            HeadOut::Logits(v) => Ok(v),
+            HeadOut::Token(_) => Err(one(
+                "内部不整合: greedy=false の forward が token を返した",
+            )),
+        }
+    }
+
+    /// task 1650: 貪欲 (temp == 0) 用の 1 forward。デバイス argmax が撃てれば
+    /// logits を降ろさずに token id を返す ([`HeadOut::Token`])。撃てなければ
+    /// 従来どおり logits を返す ([`HeadOut::Logits`]) ので、呼び出し側は同じ
+    /// `argmax_first` で同じ token になる。
+    pub(crate) fn forward_token_greedy(
+        &mut self,
+        ctx: &[u32],
+        t: usize,
+        nt: usize,
+        on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
+        roles: Option<&mut RoleRms>,
+    ) -> Result<HeadOut> {
+        self.forward_token_out(ctx, t, nt, false, on_layer, roles, true)
+    }
+
+    /// [`Self::forward_token_at`] の本体。`greedy` は head の出口だけを変える
+    /// (層の計算・残差・MTP の控えは同じ)。
+    #[allow(clippy::too_many_arguments)]
+    fn forward_token_out(
+        &mut self,
+        ctx: &[u32],
+        t: usize,
+        nt: usize,
+        is_prefill: bool,
         mut on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
         mut roles: Option<&mut RoleRms>,
-    ) -> Result<Vec<f32>> {
+        greedy: bool,
+    ) -> Result<HeadOut> {
         let hp = self.hp();
         // task 217: 介入設定は **forward step の先頭で 1 回だけ**読む (ロックはここだけ)。
         // 以降の層ループは `&iv` を参照するだけで、ホットパスにロックは無い。
@@ -5711,17 +5785,29 @@ impl Qwen4Exp {
         headprof::mark(headprof::MIX, t_mix, 0);
         prekprof::mark(t_fin, prekprof::FINAL_NORM);
         q4prof::dmark(q4prof::D_FINAL, d_fin);
-        let mut logits = vec![0.0f32; self.head.output.n()];
+        let mut logits: Vec<f32> = Vec::new();
+        // task 1650: 貪欲のときだけ、head GEMV の出力をデバイスで argmax して
+        // 4 B だけ戻す (`DENNO_CUDA_DEV_ARGMAX`)。撃てなければ下の logits 経路。
+        let mut greedy_tok: Option<u32> = None;
         let t_head = prekprof::stamp_when(prof);
         let d_head = q4prof::dstamp();
         {
             // task 153: 台帳の区間 (head)。最終 head GEMV と logits の D2H。
             let _l = q4ledger::enter(q4ledger::HEAD);
-            self.head_logits_into(&cur, &mut logits)?;
+            if greedy {
+                greedy_tok = self.head_greedy_token(&cur);
+            }
+            if greedy_tok.is_none() {
+                logits = vec![0.0f32; self.head.output.n()];
+                self.head_logits_into(&cur, &mut logits)?;
+            }
         }
         prekprof::mark(t_head, prekprof::HEAD);
         q4prof::dmark(q4prof::D_HEAD, d_head);
-        Ok(logits)
+        match greedy_tok {
+            Some(t) => Ok(HeadOut::Token(t)),
+            None => Ok(HeadOut::Logits(logits)),
+        }
     }
 
     /// 1. `emb = tok_embd[token]` と 2. `res_hc = [emb; ...; emb]`。

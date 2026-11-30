@@ -53,6 +53,8 @@ mod attn;
 mod ctx;
 // task 3015: 多トークン検証の多列 (m = 2..=4) Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。
 mod dec_mt_mcol;
+// task 1650: デバイス側 greedy argmax (`DENNO_CUDA_DEV_ARGMAX`、既定 off)。
+pub(crate) mod dec_argmax;
 /// task 3025: 多トークン検証の expert 重複除去カーネル (`kernels_exp_mt.ptx`)。
 pub(crate) mod exp_mt;
 mod gdn;
@@ -74,6 +76,7 @@ pub(crate) mod qkv_post;
 #[cfg(test)] mod tests;
 
 pub use self::attn::*;
+pub use self::dec_argmax::*;
 pub use self::dec_mt_mcol::*;
 pub use self::gdn::*;
 pub use self::gemm::*;
@@ -3732,31 +3735,11 @@ pub(crate) fn head_gemv_dn6(
     let lib = lib()?;
     MOE_SCRATCH.with(|cell| -> Result<bool> {
         let mut s = cell.borrow_mut();
-        MoeScratch::ensure_tagged(&mut s.x, n_in * 4, crate::mem_audit::TAG_GEMV)?;
-        MoeScratch::ensure_tagged(&mut s.o, n_out * 4, crate::mem_audit::TAG_GEMV)?;
-        MoeScratch::ensure_pin(&mut s.pin_x, n_in * 4)?;
+        if !head_gemv_dn6_into_dev(&mut s, ctx, w, x, n_in, n_out, row_bytes, warps, rows, dn7)? {
+            return Ok(false);
+        }
+        let op = s.o.as_ref().expect("o は ensure 済み").ptr;
         MoeScratch::ensure_pin(&mut s.pin_o, n_out * 4)?;
-        {
-            let px = s.pin_x.as_mut().expect("pin_x は ensure 済み");
-            px.as_mut_slice::<f32>()[..n_in].copy_from_slice(x);
-        }
-        let (xp, op, ho) = {
-            let xb = s.x.as_ref().expect("x は ensure 済み").ptr;
-            let ob = s.o.as_ref().expect("o は ensure 済み").ptr;
-            let px = s.pin_x.as_ref().expect("pin_x は ensure 済み").ptr;
-            (xb, ob, px)
-        };
-        unsafe {
-            check(
-                (lib.memcpy_htod_async)(xp, ho as *const c_void, n_in * 4, std::ptr::null_mut()),
-                "cuMemcpyHtoDAsync (head dn6)",
-            )?;
-        }
-        if let Some((rows7, thr7)) = dn7 {
-            launch_mix_dn7(ctx, w.ptr, xp, op, n_in, n_out, row_bytes, rows7, thr7)?;
-        } else {
-            launch_dn6_gemv(ctx, w.ptr, xp, op, n_in, n_out, row_bytes, warps, rows)?;
-        }
         {
             let po = s.pin_o.as_mut().expect("pin_o は ensure 済み");
             unsafe {
@@ -3770,6 +3753,80 @@ pub(crate) fn head_gemv_dn6(
         let po = s.pin_o.as_ref().expect("pin_o は ensure 済み");
         out.copy_from_slice(&po.as_slice::<f32>()[..n_out]);
         Ok(true)
+    })
+}
+
+
+/// task 1650: dn6 / dn7 で head GEMV を撃ち、結果をスクラッチの `s.o` に残す
+/// (D2H はしない)。[`head_gemv_dn6`] と [`head_gemv_dn6_argmax`] の共通部分。
+///
+/// カーネル・引数・発行順は [`head_gemv_dn6`] と 1 つも変わらない。
+#[allow(clippy::too_many_arguments)]
+fn head_gemv_dn6_into_dev(
+    s: &mut MoeScratch,
+    ctx: &CudaCtx,
+    w: &DevBuffer,
+    x: &[f32],
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    warps: usize,
+    rows: usize,
+    dn7: Option<(usize, usize)>,
+) -> Result<bool> {
+    let lib = lib()?;
+    MoeScratch::ensure_tagged(&mut s.x, n_in * 4, crate::mem_audit::TAG_GEMV)?;
+    MoeScratch::ensure_tagged(&mut s.o, n_out * 4, crate::mem_audit::TAG_GEMV)?;
+    MoeScratch::ensure_pin(&mut s.pin_x, n_in * 4)?;
+    {
+        let px = s.pin_x.as_mut().expect("pin_x は ensure 済み");
+        px.as_mut_slice::<f32>()[..n_in].copy_from_slice(x);
+    }
+    let (xp, op) = {
+        let xb = s.x.as_ref().expect("x は ensure 済み").ptr;
+        let ob = s.o.as_ref().expect("o は ensure 済み").ptr;
+        (xb, ob)
+    };
+    let ho = s.pin_x.as_ref().expect("pin_x は ensure 済み").ptr;
+    unsafe {
+        check(
+            (lib.memcpy_htod_async)(xp, ho as *const c_void, n_in * 4, std::ptr::null_mut()),
+            "cuMemcpyHtoDAsync (head dn6)",
+        )?;
+    }
+    if let Some((rows7, thr7)) = dn7 {
+        launch_mix_dn7(ctx, w.ptr, xp, op, n_in, n_out, row_bytes, rows7, thr7)?;
+    } else {
+        launch_dn6_gemv(ctx, w.ptr, xp, op, n_in, n_out, row_bytes, warps, rows)?;
+    }
+    Ok(true)
+}
+
+
+/// task 1650: dn6 / dn7 の head GEMV を撃ち、そのデバイス出力を argmax して
+/// 4 B だけ戻す (`DENNO_CUDA_DEV_ARGMAX`)。`Ok(None)` = 撃てなかった。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn head_gemv_dn6_argmax(
+    ctx: &CudaCtx,
+    w: &DevBuffer,
+    x: &[f32],
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    warps: usize,
+    rows: usize,
+    dn7: Option<(usize, usize)>,
+) -> Result<Option<u32>> {
+    if !dec_argmax::dev_argmax_ready() {
+        return Ok(None);
+    }
+    MOE_SCRATCH.with(|cell| -> Result<Option<u32>> {
+        let mut s = cell.borrow_mut();
+        if !head_gemv_dn6_into_dev(&mut s, ctx, w, x, n_in, n_out, row_bytes, warps, rows, dn7)? {
+            return Ok(None);
+        }
+        let ob = s.o.as_ref().expect("o は ensure 済み");
+        dec_argmax::dev_argmax_f32(ctx, ob, n_out)
     })
 }
 

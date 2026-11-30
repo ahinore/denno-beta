@@ -74,7 +74,15 @@ pub const ENV_CUDA_FAST_INIT: &str = "DENNO_CUDA_FAST_INIT";
 /// 組み直さない (起動時と最初のリクエストでモデルを 2 回組む無駄を除く)。
 /// 数値経路は変えない (空の decoder を保持するだけ)。
 pub fn fast_init_from(v: Option<&str>) -> bool {
-    matches!(v, Some("1") | Some("true") | Some("on") | Some("yes"))
+    // task 3515: 既定 on。起動時の二重構築 (1.07 s) を消すだけで数値経路は不変
+    // (lab t3515b/t3515f で decode 中央値と md5 は base と同じ)。
+    // 切り戻しは `DENNO_CUDA_FAST_INIT=0`。未設定は on、typo は off。
+    match v {
+        Some("1") | Some("true") | Some("on") | Some("ON") | Some("yes") => true,
+        Some("0") | Some("false") | Some("off") | Some("OFF") | Some("no") | Some("") => false,
+        None => true,
+        _ => false,
+    }
 }
 
 /// 打ち切り時間の解釈 (純関数)。未設定・空・非数・0 以下は [`DEFAULT_SECS`]。

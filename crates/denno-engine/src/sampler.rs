@@ -394,6 +394,22 @@ pub fn argmax_first(v: &[f32]) -> usize {
     0
 }
 
+/// task 1650: デバイス側 argmax のゲート (`DENNO_CUDA_DEV_ARGMAX`、既定 off)。
+///
+/// cuda feature 無しのビルドでは常に `false` (この関数はどのビルドでも存在する
+/// ので、呼び出し側は `#[cfg(feature = "cuda")]` を書かなくてよい)。
+pub fn dev_argmax_enabled() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda::dev_argmax_enabled()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
+}
+
+
 impl Sampler {
     pub fn new(
         temperature: Option<f32>,
@@ -412,6 +428,11 @@ impl Sampler {
             scratch: Vec::new(),
             exps: Vec::new(),
         }
+    }
+
+    /// task 1650: 貪欲 (temperature <= 0) か。`sample` はこのとき argmax を返す。
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= 0.0
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> usize {

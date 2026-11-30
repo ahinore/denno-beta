@@ -17344,6 +17344,27 @@ fn t2155_every_cuda_mtp_env_is_classified() {
         quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES")
             .into_iter()
             .collect();
+    // task 3515: 既定 on で PTX を読むゲートは DEFAULT_ON_GATES に載る。
+    // 分類の検査はそちらも見る (DEV_ARGMAX のような「既定 on の PTX ゲート」を
+    // 未分類にしない)。表の中の `env: "..."` だけを拾う (`entries` の配列で
+    // 打ち切らないよう、`\n];` までを範囲にする)。
+    let on_gates: std::collections::BTreeSet<String> = {
+        let start = GATE_AUDIT_SRC
+            .find("pub const DEFAULT_ON_GATES")
+            .expect("DEFAULT_ON_GATES が無い");
+        let body = &GATE_AUDIT_SRC[start..];
+        let end = body.find("\n];").map(|e| e + 3).unwrap_or(body.len());
+        let body = &body[..end];
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = body;
+        while let Some(i) = rest.find("env: \"") {
+            let after = &rest[i + 6..];
+            let Some(q) = after.find('"') else { break };
+            out.insert(after[..q].to_string());
+            rest = &after[q + 1..];
+        }
+        out
+    };
     let values: std::collections::BTreeSet<String> =
         quoted_list_after(GATE_AUDIT_SRC, "pub const VALUE_ENVS")
             .into_iter()
@@ -17352,7 +17373,12 @@ fn t2155_every_cuda_mtp_env_is_classified() {
     assert!(off.len() >= 7, "既定 off の台帳が {} 本", off.len());
     let unclassified: Vec<&String> = found
         .iter()
-        .filter(|n| !off.contains(*n) && !on_switches.contains(*n) && !values.contains(*n))
+        .filter(|n| {
+            !off.contains(*n)
+                && !on_switches.contains(*n)
+                && !on_gates.contains(*n)
+                && !values.contains(*n)
+        })
         .collect();
     assert!(
         unclassified.is_empty(),
@@ -17442,9 +17468,15 @@ fn t2155_default_off_gates_parse_off_on_unset() {
 #[test]
 fn t2155_cuda_gemm_switch_is_the_only_default_on_switch() {
     let switches = quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES");
+    // task 3515: 起動時の二重構築を除く DENNO_CUDA_FAST_INIT を足した
+    // (PTX を読まないので DEFAULT_ON_GATES ではなくこちら)。
     assert_eq!(
         switches,
-        vec!["DENNO_CUDA_GEMM".to_string(), "DENNO_CUDA_GDN_DEC_V2".to_string()]
+        vec![
+            "DENNO_CUDA_GEMM".to_string(),
+            "DENNO_CUDA_GDN_DEC_V2".to_string(),
+            "DENNO_CUDA_FAST_INIT".to_string()
+        ]
     );
     assert!(
         cuda_rs().contains("std::env::var(\"DENNO_CUDA_GEMM\").ok().as_deref() != Some(\"0\")"),
@@ -18243,5 +18275,66 @@ fn task3510_gdn_chain3_kernel_is_wired() {
     assert!(
         targets.starts_with("targets_all=(gdn_chain3 "),
         "gdn_chain3 が targets_all の先頭に無い: {targets}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// task 1650: デバイス側 greedy argmax (`kernels_dec_argmax.cu`)
+// ---------------------------------------------------------------------------
+//
+// logits (248,320 x 4 B) を D2H せず、デバイスで argmax して 4 B だけ戻す。
+// ここで固定するのは 3 点:
+//   1. カーネル 2 本の名前と、ホスト側 (`src/cuda/dec_argmax.rs`) が同じ名前を
+//      読んでいること (PTX の entry 名と launch の対応)
+//   2. CPU の `argmax_first` と同じ規則 (同点は先頭 / NaN は無視 / 全部 NaN なら 0)
+//      の比較式と初期値がカーネルに書かれていること
+//   3. `build_ptx.sh` がこの target を `-fmad=false` で作ること (丸め演算は無いが、
+//      値の比較だけなので FMA の有無で変わらない。既存の nofmad 群に揃える)
+const DEC_ARGMAX_SRC: &str = include_str!("../kernels/kernels_dec_argmax.cu");
+
+#[test]
+fn dec_argmax_kernel_is_wired() {
+    for want in ["dno_argmax_partial", "dno_argmax_final"] {
+        assert!(
+            DEC_ARGMAX_SRC.contains(want),
+            "kernels_dec_argmax.cu に {want} が無い"
+        );
+        assert!(
+            cuda_rs().contains(&format!("\"{want}\\0\"")),
+            "src/cuda が {want} を読んでいない (PTX の entry と launch が繋がらない)"
+        );
+    }
+    // 同点は添字の小さい方 (CPU の argmax_first と同じ)。
+    assert!(
+        DEC_ARGMAX_SRC.contains("(x > bv || (x == bv && (unsigned int)i < bi))"),
+        "同点を先頭に寄せる比較がカーネルに無い"
+    );
+    // NaN は比較が偽なので最大値にならない。-inf の初期値が番兵。
+    assert!(
+        DEC_ARGMAX_SRC.contains("__int_as_float(0xff800000u)"),
+        "-inf の初期値がカーネルに無い"
+    );
+    // 有効な最大値が無い (全部 NaN) ときは CPU と同じ 0。
+    assert!(
+        DEC_ARGMAX_SRC.contains("const bool no_max = (bi == 0xffffffffu) || (bv == __int_as_float(0xff800000u));"),
+        "番兵 / -inf のとき 0 を返す判定がカーネルに無い"
+    );
+    // 起動形: block は 256 固定 (dec_argmax.rs の ARGMAX_THREADS と一致)。
+    assert!(
+        cuda_rs().contains("pub const ARGMAX_THREADS: usize = 256"),
+        "ARGMAX_THREADS が 256 でない"
+    );
+    // build_ptx.sh: target が nofmad で、targets_all にも入っている。
+    assert!(
+        BUILD_PTX_SH.contains("dec_argmax)   echo \"kernels_dec_argmax.cu|nofmad\""),
+        "build_ptx.sh の dec_argmax が nofmad でない"
+    );
+    let targets = BUILD_PTX_SH
+        .lines()
+        .find(|l| l.starts_with("targets_all="))
+        .unwrap_or("");
+    assert!(
+        targets.contains("dec_argmax"),
+        "build_ptx.sh の targets_all に dec_argmax が無い: {targets}"
     );
 }
