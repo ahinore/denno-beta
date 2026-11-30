@@ -225,6 +225,14 @@ pub fn get_varint_u64(buf: &[u8]) -> Result<(u64, usize), String> {
         if shift >= 64 {
             return Err("varint too long".into());
         }
+        // 10 バイト目 (shift 63) で 1 ビットを超える値を持つ varint は真値が
+        // u64 を超える。`<<` は溢れたビットを黙って捨てるので、ここで明示的に
+        // 弾く (task 3236: 以前は u64::MAX に潰れて通っていた)。
+        if shift == 63 && (b & 0x7e) != 0 {
+            return Err(format!(
+                "varint overflows u64: byte {b:#04x} at index {i}"
+            ));
+        }
         v |= ((b & 0x7f) as u64) << shift;
         if b & 0x80 == 0 {
             return Ok((v, i + 1));
@@ -1807,14 +1815,19 @@ fn read_line_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result
                 Some(p) => p + 1,
                 None => avail.len(),
             };
+            let ends_nl = avail[end - 1] == b'\n';
             if !overlong {
-                if buf.len() + end > MAX_NDJSON_LINE_BYTES {
+                // 上限は「行の内容」(末尾の改行を除く) に掛ける。parse_frame_line も
+                // 改行を含まない `line.len()` で判定するので、ここで改行を数えると
+                // 内容がちょうど上限の行をストリームだけが弾いてしまう (task 3236)。
+                let add = if ends_nl { end - 1 } else { end };
+                if buf.len() + add > MAX_NDJSON_LINE_BYTES {
                     overlong = true;
                 } else {
                     buf.extend_from_slice(&avail[..end]);
                 }
             }
-            (end, avail[end - 1] == b'\n')
+            (end, ends_nl)
         };
         r.consume(consumed);
         if found_nl {

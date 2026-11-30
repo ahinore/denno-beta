@@ -167,24 +167,30 @@ fn varint_u64_ten_byte_extremes_roundtrip() {
 }
 
 #[test]
-fn varint_ten_byte_overflow_is_truncated_not_panicked() {
+fn varint_ten_byte_overflow_is_rejected_not_panicked() {
     // 9 バイトの継続 + 10 バイト目に bit63 より上のビット (0x02)。
-    // LEB128 としては u64 に収まらない (= 桁あふれ) が、実装はシフトで
-    // 溢れたビットを黙って捨て、末尾バイトで終端するので Ok を返す。
-    // ここで固定したいのは「panic しない」「上位ビットが値に混ざらない」の 2 点。
+    // LEB128 としては u64 に収まらない (= 桁あふれ)。task 3236 で、シフトで
+    // 溢れたビットを黙って捨てるのをやめ、明示的に Err を返すようにした
+    // (壊れた入力が別の値として通ると、極値の連番 / 時刻が化ける)。
     let mut buf = vec![0x80u8; 9];
     buf.push(0x02);
-    let (v, n) = get_varint_u64(&buf).expect("10 バイト目が終端なら Ok");
-    assert_eq!(n, 10);
-    assert_eq!(v, 0, "bit63 より上のビットが値に混ざった: {v:#x}");
+    let err = get_varint_u64(&buf).expect_err("u64 を超える 10 バイト varint が通った");
+    assert!(err.contains("overflows u64"), "{err}");
 
-    // 10 バイト目が 0x7f でも値は下位 64 bit に切り詰められる (panic しない)。
-    // 0b111_1111 << 63 は bit63 だけが残り、他は捨てられる。
+    // 10 バイト目が 0x7f でも同じ (bit63 より上にビットが立っている)。
     let mut buf = vec![0x80u8; 9];
     buf.push(0x7f);
-    let (v, n) = get_varint_u64(&buf).expect("終端しているので Ok");
-    assert_eq!(n, 10);
-    assert_eq!(v, 1u64 << 63, "bit63 より上のビットが値に混ざった: {v:#x}");
+    let err = get_varint_u64(&buf).expect_err("u64 を超える 10 バイト varint が通った");
+    assert!(err.contains("overflows u64"), "{err}");
+
+    // 10 バイト目が 0x00 / 0x01 なら u64 に収まる (非正規だが値は一意)。
+    for (last, want) in [(0x00u8, 0u64), (0x01, 1u64 << 63)] {
+        let mut buf = vec![0x80u8; 9];
+        buf.push(last);
+        let (v, n) = get_varint_u64(&buf).expect("u64 に収まる 10 バイト varint");
+        assert_eq!(n, 10);
+        assert_eq!(v, want, "上位ビットが値に混ざった: {v:#x}");
+    }
 
     // u32 側は 10 バイト値でも u32 を超えたら Err。
     let mut b = Vec::new();
