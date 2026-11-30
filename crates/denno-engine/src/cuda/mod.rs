@@ -8767,6 +8767,11 @@ pub(crate) fn dec_mt_attn_gate() -> bool {
 /// 断る = ゲートを広げすぎない)。
 pub(crate) fn pf2_rows_ok(nt: usize) -> bool {
     nt >= PF2_MIN_ROWS
+        // task 3571: 短い prefill チャンク (`DENNO_PF_SMALL_DEV`) も full 層の
+        // デバイス連鎖に載せ、残差をチャンク中デバイスに残す。keep_dev は 64 の
+        // ままなので mixed のホスト控えも有効 (古い読みは起きない)。
+        || (crate::model::qwen4exp::pf_small_dev_on()
+            && nt >= crate::model::qwen4exp::PF_SMALL_DEV_MIN_TOK)
         || (dec_mt_attn_gate() && (DEC_MT_ATTN_MIN_M..=DEC_MT_ATTN_MAX_M).contains(&nt))
 }
 

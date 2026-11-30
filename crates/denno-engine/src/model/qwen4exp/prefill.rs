@@ -1895,6 +1895,90 @@ pub(crate) fn pf_lm_router_dev_on() -> bool {
 /// なる。64 トークンでも CPU は約 12 ms、GPU は固定費 1 ms 未満なので境界は 64。
 pub(crate) const PF_ROUTER_GPU_MIN_TOK: usize = 64;
 
+// ---------------------------------------------------------------------------
+// task 3571: 短い prefill チャンクでも mix / router を GPU に載せるゲート
+// ---------------------------------------------------------------------------
+//
+// turn2 (19 トークン) の prefill は hc mix が純 CPU で 113 ms、router が
+// 純 CPU で 21-64 ms を占める (P3516 の台帳)。常駐連鎖
+// (`forward_prefill_batch_resident`) は mix / combine / inject を既にデバイスで
+// 閉じ、残差もチャンク中デバイスに残すが、`PF_RESIDENT_MIN_TOK` = 64 で短い
+// チャンクを断っていた。このゲートはその下限を `PF_SMALL_DEV_MIN_TOK` まで
+// 下げ、短いチャンクも同じ連鎖に載せる。router も同じ下限まで下げて GPU の
+// f32 GEMM / top-k に載せる。**既定 off**。採否は lab の実測で決める。
+
+/// task 3571: 短いチャンクを常駐連鎖 / GPU router に載せるゲート
+/// (`DENNO_PF_SMALL_DEV`、**既定 on**。`=0` で従来経路)。
+pub const PF_SMALL_DEV_ENV: &str = "DENNO_PF_SMALL_DEV";
+
+/// task 3571: 短いチャンクで常駐連鎖 / GPU router を受ける最小トークン数。
+///
+/// これ未満 (1-7 トークン) は固定費が勝つので従来の CPU 経路のまま。
+pub(crate) const PF_SMALL_DEV_MIN_TOK: usize = 8;
+
+/// task 3571: `DENNO_PF_SMALL_DEV` の解釈 (純関数)。明示的な真値だけ on。
+pub(crate) fn pf_small_dev_from_value(v: Option<&str>) -> bool {
+    // **既定 on** (lab t3571b/t3571c/t3571e で採用)。明示的な偽値だけ off。
+    match v {
+        None => true,
+        Some(s) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | ""
+        ),
+    }
+}
+
+/// task 3571: テスト用の強制上書き (0 = env / 1 = 強制 off / 2 = 強制 on)。
+#[cfg(test)]
+pub(crate) static PF_SMALL_DEV_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_pf_small_dev_for_test(v: Option<bool>) {
+    PF_SMALL_DEV_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// task 3571: 短いチャンクを常駐連鎖に載せるか (`DENNO_PF_SMALL_DEV`、**既定 on**)。
+pub(crate) fn pf_small_dev_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_SMALL_DEV_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pf_small_dev_from_value(std::env::var(PF_SMALL_DEV_ENV).ok().as_deref()))
+}
+
+/// task 3571: 常駐連鎖を受ける最小トークン数。ゲート on で
+/// [`PF_SMALL_DEV_MIN_TOK`] まで下げる。
+pub(crate) fn pf_resident_min_tok() -> usize {
+    if pf_small_dev_on() {
+        PF_SMALL_DEV_MIN_TOK
+    } else {
+        Qwen4Exp::PF_RESIDENT_MIN_TOK
+    }
+}
+
+/// task 3571: router を GPU に載せる最小トークン数。ゲート on で
+/// [`PF_SMALL_DEV_MIN_TOK`] まで下げる。
+pub(crate) fn pf_router_gpu_min_tok() -> usize {
+    if pf_small_dev_on() {
+        PF_SMALL_DEV_MIN_TOK
+    } else {
+        PF_ROUTER_GPU_MIN_TOK
+    }
+}
+
 /// task 182: PLE の F32 射影を GPU に載せる最小トークン数。
 pub(crate) const PF_PLE_F32_GPU_MIN_TOK: usize = 64;
 
@@ -3360,10 +3444,31 @@ pub(crate) fn moe_ffn_quant_batch_full(
         // nt 本ぶんをトークンブロックの GEMV 1 回で作る。logits は同じ演算列
         // (i 昇順の f32 逐次加算) なので softmax 以降の結果はビット一致する。
         let mut pre_logits: Vec<f32> = Vec::new();
-        if pf_router_pre_on() && nt >= 2 && lw.gate_inp.k() == e {
+        // task 3571: 短いチャンクは router の GEMV を GPU の f32 GEMM に載せる
+        // (`DENNO_PF_SMALL_DEV`)。前提外・失敗なら CPU の gemv_batch に落ちる。
+        let pre_want =
+            (pf_router_pre_on() || pf_small_dev_on()) && nt >= 2 && lw.gate_inp.k() == e;
+        if pre_want {
             pre_logits = vec![0.0f32; nt * ne];
-            gemv_batch(&lw.gate_inp, xs, nt, &mut pre_logits)
-                .map_err(|err| one(format!("層 {}: ffn_gate_inp (pre): {err}", lw.il)))?;
+            #[cfg(feature = "cuda")]
+            let gpu_pre = pf_small_dev_on()
+                && nt >= PF_SMALL_DEV_MIN_TOK
+                && crate::cuda::maybe_gpu_f32_gemm_batch_into(
+                    lw.gate_inp.uid(),
+                    lw.gate_inp.blocks().as_slice(),
+                    lw.gate_inp.k(),
+                    lw.gate_inp.n(),
+                    xs,
+                    nt,
+                    &mut pre_logits,
+                    GgmlType::F32,
+                );
+            #[cfg(not(feature = "cuda"))]
+            let gpu_pre = false;
+            if !gpu_pre {
+                gemv_batch(&lw.gate_inp, xs, nt, &mut pre_logits)
+                    .map_err(|err| one(format!("層 {}: ffn_gate_inp (pre): {err}", lw.il)))?;
+            }
         }
         let pre_on = pre_logits.len() == nt * ne && ne > 0;
         // P56: RouterTopK はチャンク末尾の 1 トークンだけ送る (キャッシュ経路は
@@ -3417,7 +3522,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
         let dev_ok = crate::cuda::pf_router_dev_on()
             && lw.gate_inp.k() == e
             && expert_mask.is_none()
-            && nt >= PF_ROUTER_GPU_MIN_TOK
+            && nt >= pf_router_gpu_min_tok()
             && crate::cuda::pf_router_dev_ok(nt, ne, k);
         if dev_ok {
             let mut sel32 = vec![0u32; nt * k];
@@ -3476,7 +3581,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
         };
         #[cfg(feature = "cuda")]
         let gpu_router = pf_router_gpu_on()
-            && nt >= PF_ROUTER_GPU_MIN_TOK
+            && nt >= pf_router_gpu_min_tok()
             && match dev_router_in {
                 // task 209: 入力が直近の mix の出力なら、デバイスの `mixed` を直接読む
                 // (`DENNO_PF_MIXDEVIN`)。値はホストから上げるのと同じバイト列。
@@ -4483,7 +4588,7 @@ pub(crate) fn moe_ffn_quant_batch_lm_dev_at(
     {
         if pf_lm_router_dev_on()
             && expert_mask.is_none()
-            && nt >= PF_ROUTER_GPU_MIN_TOK
+            && nt >= pf_router_gpu_min_tok()
             && crate::cuda::pf_router_dev_ok(nt, ne, k)
         {
             let mut sel32 = vec![0u32; nt * k];
@@ -4920,6 +5025,41 @@ mod lm_dev_tests {
             "既定 off に戻っている"
         );
     }
+
+    /// task 3571: `DENNO_PF_SMALL_DEV` の真理値表と下限トークン数の決定。
+    #[test]
+    fn pf_small_dev_truth_table_and_min_tok() {
+        // 解釈: 既定 on。明示的な偽値だけ off。
+        assert!(pf_small_dev_from_value(Some("1")));
+        assert!(pf_small_dev_from_value(Some("on")));
+        assert!(pf_small_dev_from_value(Some("TRUE")));
+        assert!(pf_small_dev_from_value(Some("yes")));
+        assert!(pf_small_dev_from_value(None));
+        assert!(!pf_small_dev_from_value(Some("0")));
+        assert!(!pf_small_dev_from_value(Some("off")));
+        assert!(!pf_small_dev_from_value(Some("false")));
+        assert!(!pf_small_dev_from_value(Some("")));
+
+        // ゲート off: 常駐連鎖 / router の下限は従来の 64。
+        set_pf_small_dev_for_test(Some(false));
+        assert!(!pf_small_dev_on());
+        assert_eq!(pf_resident_min_tok(), Qwen4Exp::PF_RESIDENT_MIN_TOK);
+        assert_eq!(pf_router_gpu_min_tok(), PF_ROUTER_GPU_MIN_TOK);
+        assert_eq!(Qwen4Exp::PF_RESIDENT_MIN_TOK, 64);
+
+        // ゲート on: 下限は PF_SMALL_DEV_MIN_TOK (8) まで下がる。
+        set_pf_small_dev_for_test(Some(true));
+        assert!(pf_small_dev_on());
+        assert_eq!(PF_SMALL_DEV_MIN_TOK, 8);
+        assert_eq!(pf_resident_min_tok(), PF_SMALL_DEV_MIN_TOK);
+        assert_eq!(pf_router_gpu_min_tok(), PF_SMALL_DEV_MIN_TOK);
+        // 19 トークン (turn2) はゲート on で常駐連鎖に載る。
+        assert!(19 >= pf_resident_min_tok());
+        // 7 トークンは従来経路のまま (固定費が勝つ下限)。
+        assert!(7 < pf_resident_min_tok());
+
+        set_pf_small_dev_for_test(None);
+    }
 }
 impl Qwen4Exp {
     /// プロンプト全体を 1 回で処理して**最後のトークンの logits** を返す。
@@ -5232,7 +5372,7 @@ pub(crate) const PF_RESIDENT_MIN_TOK: usize = 64;
 /// `CudaCtx` を作って current にする。境界は常駐経路の判定と同じ 1 か所で決める。
 #[cfg(feature = "cuda")]
 pub(crate) fn pf_init_ctx_first(first_nt: usize) -> bool {
-    first_nt >= Self::PF_RESIDENT_MIN_TOK
+    first_nt >= pf_resident_min_tok()
 }
 
 /// task 154: 常駐経路を採らなかった理由を 1 回だけ出す (既定は黙って従来経路)。
@@ -5503,7 +5643,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         let first_nt = chunk.min(ctx.len());
         // 短いプロンプトは従来の CPU 経路のほうが速い (GEMM の起動と往復が勝つ)。
         // 判定は「このリクエストの最初のチャンク」で 1 回だけ行う。
-        if first_nt < Self::PF_RESIDENT_MIN_TOK {
+        if first_nt < pf_resident_min_tok() {
             Self::pf_note_decline("64 トークン未満");
             return Ok(None);
         }
@@ -7671,6 +7811,9 @@ mod p788_tests {
     /// decode 側の遅延初期化に任せる)。
     #[test]
     fn pf788_ctx_init_boundary() {
+        // task 3571: 常駐連鎖の下限が既定 on で 8 に下がったので、このテストは
+        // 従来の 64 境界を確かめるため small-dev を明示的に切る。
+        set_pf_small_dev_for_test(Some(false));
         for nt in [64usize, 65, 67, 127, 128, 129, 506, 512, 1536, 8192] {
             assert!(
                 Qwen4Exp::pf_init_ctx_first(nt),
@@ -7688,5 +7831,6 @@ mod p788_tests {
         assert!(!Qwen4Exp::pf_init_ctx_first(
             Qwen4Exp::PF_RESIDENT_MIN_TOK - 1
         ));
+        set_pf_small_dev_for_test(None);
     }
 }

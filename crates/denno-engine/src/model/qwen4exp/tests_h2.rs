@@ -4772,6 +4772,8 @@
         #[cfg(feature = "cuda")]
         #[test]
         fn task3020_dec_mt_attn_gate_truth_table() {
+            // task 3571: small-dev を切って従来の 64 境界を確かめる。
+            crate::model::qwen4exp::set_pf_small_dev_for_test(Some(false));
             for v in [None, Some("0"), Some("off"), Some("false"), Some(""), Some("no")] {
                 assert!(!dec_mt_attn_from_value(v), "off でない: {v:?}");
             }
@@ -4801,6 +4803,7 @@
             assert!(crate::cuda::pf2_rows_ok(64), "on でも 64 行は通る");
             set_dec_mt_attn_for_test(None);
             assert!(!dec_mt_attn_on(), "未設定が on になっている");
+            crate::model::qwen4exp::set_pf_small_dev_for_test(None);
         }
 
         /// P78: `DENNO_PRE_KPROF` の区間計測が prefill で実際に積まれ、
