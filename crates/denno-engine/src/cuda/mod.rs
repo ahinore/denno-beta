@@ -11503,6 +11503,25 @@ pub(crate) fn scan3_ptx_path() -> std::path::PathBuf {
 }
 
 
+/// task 3510: kernels_gdn_chain3.ptx の `dno_gdn_chain_v3`
+/// (conv + scan + gated norm を 1 起動にまとめ、列を nsplit ブロックへ割る版)。
+pub(crate) struct Chain3Kernel {
+    #[allow(dead_code)]
+    module: CUmodule,
+    f: CUfunction,
+}
+
+
+pub(crate) fn chain3_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_GDN_CHAIN3_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gdn_chain3.ptx"),
+    }
+}
+
+
 /// task 3040: kernels_gdn_dec_v2.ptx の `dno_gdn_dec_v2`
 /// (qkv GEMV dn8 + beta/alpha の F32 matvec を 1 起動に融合した版)。
 pub(crate) struct GdnDecV2Kernel {

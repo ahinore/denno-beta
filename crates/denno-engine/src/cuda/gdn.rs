@@ -7006,6 +7006,10 @@ pub(crate) struct GdnDecodeLayerDev {
     y: DevBuffer,
     /// attn_out GEMV の出力 [n_embd]。
     out: DevBuffer,
+    /// task 3510: 連鎖カーネルの norm 用の部分和 [nv * 4] と到着カウンタ [nv]。
+    /// カウンタは 0 で初期化する (カーネルは最後に着いたブロックが 0 に戻す)。
+    chain_part: DevBuffer,
+    chain_cnt: DevBuffer,
     /// 寸法 (初回確定。以後の要求が違ったら fail-closed)。
     n_embd: usize,
     qkv_total: usize,
@@ -7632,6 +7636,11 @@ fn gdn_decode_entry_ensure_locked(
         qkv: DevBuffer::alloc_tagged(req.qkv_total * 4, crate::mem_audit::TAG_GDN_SC)?,
         y: DevBuffer::alloc_tagged(req.nv * req.dv * 4, crate::mem_audit::TAG_GDN_SC)?,
         out: DevBuffer::alloc_tagged(req.n_embd * 4, crate::mem_audit::TAG_GDN_SC)?,
+        chain_part: DevBuffer::from_slice_tagged(
+            &vec![0.0f32; req.nv * 4],
+            crate::mem_audit::TAG_GDN_SC,
+        )?,
+        chain_cnt: DevBuffer::from_slice_tagged(&vec![0i32; req.nv], crate::mem_audit::TAG_GDN_SC)?,
         n_embd: req.n_embd,
         qkv_total: req.qkv_total,
         vd: req.nv * req.dv,
@@ -8031,6 +8040,163 @@ pub(crate) fn gdn_scan_pick(base: CUfunction, dk: usize, dv: usize) -> (CUfuncti
     }
     (base, dk as u32)
 }
+
+
+// ---- task 3510: decode GDN の連鎖カーネル (conv + scan + gated norm) ---------
+
+/// task 3510: `dno_gdn_chain_v3` の起動形状。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Chain3Plan {
+    pub nsplit: usize,
+    pub grid: usize,
+    pub block: usize,
+    pub shmem: usize,
+}
+
+
+/// task 3510: 連鎖カーネルを撃てる形か (純関数)。
+///
+/// 門番: n == 1 (decode) は呼び出し側が保証する。ここでは
+/// dk == dv == 128 / d_conv == 4 / cs == 3 / nsplit in {1,2,4} /
+/// dv % nsplit == 0 / block = 4*(dv/nsplit) in [128, 512] を見る。
+/// block >= 128 は「q/k の二乗和を dk スレッドで分担する」前提から来る。
+pub(crate) fn gdn_chain3_plan(
+    nv: usize,
+    dk: usize,
+    dv: usize,
+    d_conv: usize,
+    cs: usize,
+    nsplit: usize,
+) -> Option<Chain3Plan> {
+    if dk != 128 || dv != 128 || d_conv != 4 || cs != 3 || nv == 0 {
+        return None;
+    }
+    if !matches!(nsplit, 1 | 2 | 4) || dv % nsplit != 0 {
+        return None;
+    }
+    let cpb = dv / nsplit;
+    let block = 4 * cpb;
+    if !(128..=512).contains(&block) {
+        return None;
+    }
+    let nw = block / 32;
+    // q_sh[4*(dk+1)] | k_sh[4*(dk+1)] | o_sh[cpb] | sc[5] | sums[2*nw]
+    let shmem = (8 * (dk + 1) + cpb + 5 + 2 * nw) * 4;
+    Some(Chain3Plan {
+        nsplit,
+        grid: nv * nsplit,
+        block,
+        shmem,
+    })
+}
+
+
+/// task 3510: `DENNO_DEC_GDN_V3` の解釈 (純関数。1/true/on/yes だけが on)。
+pub(crate) fn gdn_chain3_from_value(v: Option<&str>, default_on: bool) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) if matches!(s.as_str(), "1" | "true" | "on" | "yes") => true,
+        Some(s) if matches!(s.as_str(), "0" | "false" | "off" | "no") => false,
+        _ => default_on,
+    }
+}
+
+
+/// task 3510: 既定 off (lab の採否が付くまで)。`DENNO_DEC_GDN_V3=1` で on。
+pub(crate) const GDN_CHAIN3_DEFAULT: bool = false;
+
+
+pub(crate) fn gdn_chain3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        gdn_chain3_from_value(
+            std::env::var("DENNO_DEC_GDN_V3").ok().as_deref(),
+            GDN_CHAIN3_DEFAULT,
+        )
+    })
+}
+
+
+/// task 3510: 列の分割数 (`DENNO_DEC_GDN_V3_SPLIT`、既定 4)。1/2/4 以外は既定。
+pub(crate) fn gdn_chain3_nsplit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        match std::env::var("DENNO_DEC_GDN_V3_SPLIT")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            Some(n) if matches!(n, 1 | 2 | 4) => n,
+            _ => 4,
+        }
+    })
+}
+
+
+/// task 3510: 連鎖カーネルを撃った回数 (診断。分岐が発火した証拠)。
+pub(crate) static GDN_CHAIN3_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+
+pub(crate) fn gdn_chain3_hits() -> u64 {
+    GDN_CHAIN3_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+static GDN_CHAIN3_KERNEL: OnceLock<Option<Chain3Kernel>> = OnceLock::new();
+
+
+/// 連鎖カーネル (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
+fn gdn_chain3_kernel() -> Option<CUfunction> {
+    GDN_CHAIN3_KERNEL
+        .get_or_init(|| {
+            let path = chain3_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let text = String::from_utf8_lossy(&image).to_string();
+            if ptx_entry_params(&text, GDN_CHAIN3_KERNEL_NAME) != Some(GDN_CHAIN3_NARGS) {
+                eprintln!("[gdn-chain3] PTX の引数が {} 本でない → scan3 へ", GDN_CHAIN3_NARGS);
+                return None;
+            }
+            image.push(0);
+            let lib = lib().ok()?;
+            unsafe {
+                let mut module: CUmodule = std::ptr::null_mut();
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut f: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(
+                    &mut f,
+                    module,
+                    b"dno_gdn_chain_v3\0".as_ptr() as *const c_char,
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if let Some(g) = lib.func_get_attribute {
+                    let mut maxthr: c_int = 0;
+                    if g(&mut maxthr, 0, f) == CUDA_SUCCESS && (maxthr as u32) < 128 {
+                        eprintln!(
+                            "[gdn-chain3] max_threads={maxthr} < 128 → scan3 へ"
+                        );
+                        return None;
+                    }
+                }
+                log_kernel_attr(lib, f, "dno_gdn_chain_v3");
+                Some(Chain3Kernel { module, f })
+            }
+        })
+        .as_ref()
+        .map(|k| k.f)
+}
+
+
+/// task 3510: 連鎖カーネルの名前と引数個数 (PTX の ABI 検査)。
+pub(crate) const GDN_CHAIN3_KERNEL_NAME: &str = "dno_gdn_chain_v3";
+pub(crate) const GDN_CHAIN3_NARGS: usize = 26;
 
 
 // ---------------------------------------------------------------------------
@@ -8731,15 +8897,77 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
             // task 392: 専用ストリームの ba を待ってから scan を積む。
             gdn_ba_par_join()?;
         }
-        let shmem = ((3 * dk + dv + 5) * 4) as u32;
-        unsafe {
-            ctx.launch_async(
-                f_scan,
-                (req.nv as u32, 1, 1),
-                (scan_thr, 1, 1),
-                shmem,
-                &mut args,
-            )?;
+        // task 3510: conv + scan + gated norm を 1 起動にまとめ、列 (dv) を
+        // nsplit ブロックへ割った連鎖カーネル (`DENNO_DEC_GDN_V3`)。
+        // 形が合わない / PTX が無いときは第 3 版 scan へ落ちる。
+        let chain3 = if gdn_chain3_on() {
+            gdn_chain3_plan(
+                req.nv,
+                req.dk,
+                req.dv,
+                req.d_conv,
+                req.d_conv - 1,
+                gdn_chain3_nsplit(),
+            )
+            .and_then(|p| gdn_chain3_kernel().map(|f| (p, f)))
+        } else {
+            None
+        };
+        if let Some((cp, f3)) = chain3 {
+            let (mut pns, mut ppart, mut pcnt) = (
+                cp.nsplit as c_int,
+                e.chain_part.ptr(),
+                e.chain_cnt.ptr(),
+            );
+            let mut args3 = [
+                &mut pq as *mut _ as *mut c_void,
+                &mut pz as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut pa as *mut _ as *mut c_void,
+                &mut pci as *mut _ as *mut c_void,
+                &mut psi as *mut _ as *mut c_void,
+                &mut pwc as *mut _ as *mut c_void,
+                &mut pwa as *mut _ as *mut c_void,
+                &mut pwd as *mut _ as *mut c_void,
+                &mut pwn as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut pco as *mut _ as *mut c_void,
+                &mut pso as *mut _ as *mut c_void,
+                &mut ni as *mut _ as *mut c_void,
+                &mut nki as *mut _ as *mut c_void,
+                &mut nvi as *mut _ as *mut c_void,
+                &mut dki as *mut _ as *mut c_void,
+                &mut dvi as *mut _ as *mut c_void,
+                &mut cdi as *mut _ as *mut c_void,
+                &mut dci as *mut _ as *mut c_void,
+                &mut csi as *mut _ as *mut c_void,
+                &mut epsi as *mut _ as *mut c_void,
+                &mut qsi as *mut _ as *mut c_void,
+                &mut pns as *mut _ as *mut c_void,
+                &mut ppart as *mut _ as *mut c_void,
+                &mut pcnt as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                ctx.launch_async(
+                    f3,
+                    (cp.grid as u32, 1, 1),
+                    (cp.block as u32, 1, 1),
+                    cp.shmem as u32,
+                    &mut args3,
+                )?;
+            }
+            GDN_CHAIN3_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let shmem = ((3 * dk + dv + 5) * 4) as u32;
+            unsafe {
+                ctx.launch_async(
+                    f_scan,
+                    (req.nv as u32, 1, 1),
+                    (scan_thr, 1, 1),
+                    shmem,
+                    &mut args,
+                )?;
+            }
         }
         scan_launched.set(true);
         stage_sync!("scan");
@@ -9201,6 +9429,37 @@ mod gdn_dec_v2_tests {
         assert!(gdn_dec_v2_from_value(Some("true")));
         assert!(gdn_dec_v2_from_value(Some("yes")));
         assert!(gdn_dec_v2_from_value(Some(" ON ")));
+    }
+
+    /// task 3510: 連鎖カーネル (conv + scan + gated norm) の起動形状。
+    ///
+    /// 実形 (nv=48 / dk=dv=128 / d_conv=4 / cs=3) で nsplit = 1/2/4 の
+    /// grid = nv*nsplit・block = 4*(dv/nsplit)・shmem を固定する。形が合わない
+    /// 入力は `None` (従来 scan へ落ちる) ことも固定する。
+    #[test]
+    fn gdn_chain3_plan_shapes() {
+        let p4 = gdn_chain3_plan(48, 128, 128, 4, 3, 4).expect("実形 nsplit=4 は撃てる");
+        assert_eq!(p4.nsplit, 4);
+        assert_eq!(p4.grid, 192);
+        assert_eq!(p4.block, 128);
+        assert_eq!(p4.shmem, (8 * 129 + 32 + 5 + 2 * 4) * 4);
+        let p2 = gdn_chain3_plan(48, 128, 128, 4, 3, 2).unwrap();
+        assert_eq!((p2.grid, p2.block), (96, 256));
+        assert_eq!(p2.shmem, (8 * 129 + 64 + 5 + 2 * 8) * 4);
+        let p1 = gdn_chain3_plan(48, 128, 128, 4, 3, 1).unwrap();
+        assert_eq!((p1.grid, p1.block), (48, 512));
+        assert_eq!(p1.shmem, (8 * 129 + 128 + 5 + 2 * 16) * 4);
+        // 落とす形: d_conv / cs / dk / nsplit。
+        assert!(gdn_chain3_plan(48, 128, 128, 3, 2, 4).is_none());
+        assert!(gdn_chain3_plan(48, 64, 64, 4, 3, 4).is_none());
+        assert!(gdn_chain3_plan(48, 128, 128, 4, 3, 8).is_none());
+        assert!(gdn_chain3_plan(0, 128, 128, 4, 3, 4).is_none());
+        // ゲートの解釈 (既定 off)。
+        assert!(!gdn_chain3_from_value(None, false));
+        assert!(gdn_chain3_from_value(None, true));
+        assert!(gdn_chain3_from_value(Some("1"), false));
+        assert!(!gdn_chain3_from_value(Some("0"), true));
+        assert_eq!(GDN_CHAIN3_NARGS, 26);
     }
 
     /// ゲートが env / FORCE で切り替わること (発火を数える側の前提)。
