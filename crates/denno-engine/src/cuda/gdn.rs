@@ -389,6 +389,17 @@ pub(crate) struct GdnScratch {
     y: Option<DevBuffer>,     // [n, vd]
     conv_out: Option<DevBuffer>,
     ssm_out: Option<DevBuffer>,
+    // task 657: 3 パス版 (C = 64 / 32) の作業域。チャンク優先 bf16。
+    c64_qn: Option<DevBuffer>,  // [nk][nchunks][chunk][dk] bf16
+    c64_kn: Option<DevBuffer>,  // 同
+    c64_vn: Option<DevBuffer>,  // [nv][nchunks][chunk][dv] bf16
+    c64_lam: Option<DevBuffer>, // [nv][n] f32
+    c64_rlm: Option<DevBuffer>, // 同
+    c64_b: Option<DevBuffer>,   // 同
+    c64_eg: Option<DevBuffer>,  // 同 (減衰の比を積で作るため)
+    c64_w: Option<DevBuffer>,   // [nv][nchunks][chunk][dk] bf16 (W')
+    c64_u: Option<DevBuffer>,   // [nv][nchunks][chunk][dv] bf16 (U)
+    c64_g: Option<DevBuffer>,   // [nv][nchunks][chunk][chunk] bf16 (G)
 }
 
 
@@ -911,6 +922,16 @@ impl GdnScratch {
             y: None,
             conv_out: None,
             ssm_out: None,
+            c64_qn: None,
+            c64_kn: None,
+            c64_vn: None,
+            c64_lam: None,
+            c64_rlm: None,
+            c64_b: None,
+            c64_eg: None,
+            c64_w: None,
+            c64_u: None,
+            c64_g: None,
         }
     }
     pub(crate) fn grow(cap: &mut Option<DevBuffer>, bytes: usize) -> Result<()> {
@@ -986,6 +1007,65 @@ impl GdnScratch {
         Self::grow(&mut self.ssm_out, nv * dk * dv * F)?;
         Ok(())
     }
+    /// task 657: 3 パス版 (C = 64 / 32) の作業域を確保する (grow-only)。
+    ///
+    /// 形は (n, nk, nv, chunk) だけで決まる。層をまたいで同じ n なので
+    /// 2 層目以降は何もしない。
+    fn ensure_c64(&mut self, n: usize, nk: usize, nv: usize, chunk: usize) -> Result<()> {
+        const F: usize = std::mem::size_of::<f32>();
+        let nch = n.div_ceil(chunk.max(1));
+        let qk = nk
+            .checked_mul(nch)
+            .and_then(|v| v.checked_mul(chunk))
+            .and_then(|v| v.checked_mul(GDN_C64_DK))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("c64 qn/kn size overflow"))?;
+        let vv = nv
+            .checked_mul(nch)
+            .and_then(|v| v.checked_mul(chunk))
+            .and_then(|v| v.checked_mul(GDN_C64_DK))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("c64 vn size overflow"))?;
+        let gb = nv
+            .checked_mul(nch)
+            .and_then(|v| v.checked_mul(chunk))
+            .and_then(|v| v.checked_mul(chunk))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("c64 g size overflow"))?;
+        let fl = nv
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(F))
+            .ok_or_else(|| anyhow::anyhow!("c64 lam size overflow"))?;
+        Self::grow(&mut self.c64_qn, qk)?;
+        Self::grow(&mut self.c64_kn, qk)?;
+        Self::grow(&mut self.c64_vn, vv)?;
+        Self::grow(&mut self.c64_lam, fl)?;
+        Self::grow(&mut self.c64_rlm, fl)?;
+        Self::grow(&mut self.c64_b, fl)?;
+        Self::grow(&mut self.c64_eg, fl)?;
+        Self::grow(&mut self.c64_w, vv)?;
+        Self::grow(&mut self.c64_u, vv)?;
+        Self::grow(&mut self.c64_g, gb)?;
+        Ok(())
+    }
+
+    /// task 657: 3 パス版の作業域 10 本 (qn/kn/vn/lam/rlm/b/eg/w/u/g)。
+    fn c64_ptrs(&self) -> [CUdeviceptr; 10] {
+        let p = |b: &Option<DevBuffer>| b.as_ref().expect("GdnScratch: c64 未確保").ptr();
+        [
+            p(&self.c64_qn),
+            p(&self.c64_kn),
+            p(&self.c64_vn),
+            p(&self.c64_lam),
+            p(&self.c64_rlm),
+            p(&self.c64_b),
+            p(&self.c64_eg),
+            p(&self.c64_w),
+            p(&self.c64_u),
+            p(&self.c64_g),
+        ]
+    }
+
     pub(crate) fn ptrs(&self) -> GdnPtrs {
         let p = |b: &Option<DevBuffer>| b.as_ref().expect("GdnScratch: 未確保").ptr();
         GdnPtrs {
@@ -3768,6 +3848,1164 @@ pub(crate) fn gdn_pf_wy5_ok(
 
 
 // ---------------------------------------------------------------------------
+// task 657: GDN スキャンの 3 パス版 (チャンク 64 / 32、BF16 mma)
+// (`DENNO_PF_GDN_C64` / `DENNO_PF_GDN_C32`、どちらも既定 off)
+// ---------------------------------------------------------------------------
+//
+// なぜ: 14k cold の `[gdn-pf-kprof]` は scan 708.1 ms (GPU busy 4,144 ms の
+// 17%)。wy5 は 1 ブロック = (1 ヘッド, v 列 1/4) がチャンク 8 トークンを
+// 逐次に回すので、8 本のバリアと 32 スレッドの前進代入が律速 (実効 4 TFLOPS)。
+// カーネルの中身と数値の説明は `kernels_gdn_pf_c64.cu` の先頭。
+//
+// PTX: `bash build_ptx.sh gdn_pf_c64` (lab は `PTX=gdn_pf_c64` で再生成する)。
+pub(crate) const GDN_C64_DK: usize = 128;
+pub(crate) const GDN_C64_DV: usize = 32;
+pub(crate) const GDN_C64_VBLOCKS: usize = 4;
+const GDN_C64_PRE_THREADS: usize = 128;
+const GDN_C64_WY_THREADS: usize = 256;
+const GDN_C64_SCAN_THREADS: usize = 256;
+
+/// パス 1 の動的共有メモリ (kernels_gdn_pf_c64.cu の宣言順と同じ)。
+/// パス 1 の動的共有メモリ (kernels_gdn_pf_c64.cu の宣言順と同じ)。
+/// パス 1 の置き場は C に比例する (4 バイトキャストが無いので自由)。
+pub(crate) fn c64_pre_smem_bytes(chunk: usize) -> usize {
+    2 * chunk * GDN_C64_DK * 4 + 5 * chunk * 4
+}
+
+/// パス 2 の動的共有メモリ (`C64_WY_SMEM_C64` と一致することをテストで固定)。
+pub(crate) fn c64_wy_smem_bytes(chunk: usize) -> usize {
+    let _ = chunk;
+    // sK + sQ + sAd + sAb + sGb + sXb(sXf は sQ を使い回す) + lam/b
+    2 * 64 * GDN_C64_DK * 2 + 64 * 64 * 4 + 2 * 64 * 64 * 2 + 64 * 256 * 2 + 3 * 64 * 4
+}
+
+/// パス 3 の動的共有メモリ (`C64_SCAN_SMEM_C64` と一致することをテストで固定)。
+pub(crate) fn c64_scan_smem_bytes(chunk: usize) -> usize {
+    let _ = chunk;
+    // sK + sQ + sW (各 64*128 bf16) + sG (64*64 bf16) + sTmpO (64*32 f32)
+    // + sST (32*128 bf16) + sDT (32*64 bf16) + sDhat (64*32 bf16)
+    // + lam/rlm + sS (128*32 f32)
+    3 * 64 * GDN_C64_DK * 2
+        + 64 * 64 * 2
+        + 64 * GDN_C64_DV * 4
+        + GDN_C64_DV * GDN_C64_DK * 2
+        + GDN_C64_DV * 64 * 2
+        + 64 * GDN_C64_DV * 2
+        + 2 * 64 * 4
+        + GDN_C64_DK * GDN_C64_DV * 4
+}
+
+/// `DENNO_PF_GDN_C64` が未設定のときの既定 (**task 3536 から on**)。
+///
+/// lab t3536a の実測 (3,826 cold、同じ run の中で同じ条件を 2 回続けて測った
+/// 「暖かい」対): c64 1,811.8 / 1,818.0 ms 対 wy5 1,879.8 / 1,884.8 ms
+/// (-3.6% / -3.5%)。ssm 段 -33 ms、mix 段 -32 ms、experts 段は不変。
+/// 交互 A/B では「直前に別の条件を走らせた」回だけ専門家の page cache が
+/// 冷えて +0.26〜1.4 s 乗る (disk read 158〜1,295 MB)。それはカーネルの
+/// 性質ではなく A/B の交互配置の性質 (同じ条件を続けると消える)。
+pub const DEFAULT_GDN_C64: bool = true;
+
+/// `DENNO_PF_GDN_C64` の解釈 (純関数)。未設定・空は [`DEFAULT_GDN_C64`]。
+/// `0`/`off`/`false`/`no` だけが off。
+pub(crate) fn gdn_pf_c64_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_C64,
+        Some(s) if s.is_empty() => DEFAULT_GDN_C64,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+/// `DENNO_PF_GDN_C32` の解釈 (純関数)。**既定 off のまま**
+/// (C=32 は lab t657b/c 以来測っていない。C64 の既定とは切り離す)。
+pub(crate) fn gdn_pf_c32_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => false,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+    }
+}
+
+#[cfg(test)]
+static C64_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(test)]
+static C32_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用にゲートを固定する (`None` で env に戻す)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pf_c64_for_test(v: Option<bool>) {
+    C64_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// テスト用に C32 のゲートを固定する。
+#[cfg(test)]
+pub(crate) fn set_gdn_pf_c32_for_test(v: Option<bool>) {
+    C32_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// 3 パスのスキャン (C = 64) を使うか (task 3536 から既定 on)。
+///
+/// task 657 では text が壊れていたので既定 off だった。task 3506 が pass 3 の
+/// voff 落ちを直し、lab t3506b で全 COND の text が sane / errors 0 を確認。
+/// task 3536 が「暖かい対」で wall の勝ちを確認して既定 on にした
+/// ([`DEFAULT_GDN_C64`] の doc に実測)。`DENNO_PF_GDN_C64=0` で wy5 へ戻る。
+pub(crate) fn gdn_pf_c64_on() -> bool {
+    #[cfg(test)]
+    {
+        match C64_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pf_c64_from_value(std::env::var("DENNO_PF_GDN_C64").ok().as_deref()))
+}
+
+/// 3 パスのスキャン (C = 32) を使うか (既定 off)。
+pub(crate) fn gdn_pf_c32_on() -> bool {
+    #[cfg(test)]
+    {
+        match C32_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pf_c32_from_value(std::env::var("DENNO_PF_GDN_C32").ok().as_deref()))
+}
+
+/// 3 パス版を使うか (どちらかのゲートが on)。
+pub(crate) fn gdn_pf_c64_any_on() -> bool {
+    gdn_pf_c64_on() || gdn_pf_c32_on()
+}
+
+/// 使うチャンク長 (C64 が on なら 64、そうでなければ 32)。
+pub(crate) fn gdn_pf_c64_chunk() -> usize {
+    if gdn_pf_c64_on() {
+        64
+    } else {
+        32
+    }
+}
+
+/// 3 パス版が受ける形か (wy4 / wy5 と同じ前提 + C が 32/64 の倍数であること)。
+pub(crate) fn gdn_pf_c64_ok(
+    nt: usize,
+    nk: usize,
+    nv: usize,
+    dk: usize,
+    dv: usize,
+    d_conv: usize,
+    conv_dim: usize,
+) -> bool {
+    nt >= 1
+        && nk >= 1
+        && nv >= 1
+        && dk == GDN_C64_DK
+        && dv == GDN_C64_DK
+        && d_conv == 4
+        && conv_dim == 2 * nk * dk + nv * dv
+}
+
+/// 3 パス版のモジュール (PTX は実行時読み込み)。
+struct GdnPfC64Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    f_c64_pre: CUfunction,
+    f_c64_wy: CUfunction,
+    f_c64_scan: CUfunction,
+    norm: CUfunction,
+}
+
+unsafe impl Send for GdnPfC64Kernels {}
+unsafe impl Sync for GdnPfC64Kernels {}
+
+static GDN_C64_K64: OnceLock<Option<GdnPfC64Kernels>> = OnceLock::new();
+static GDN_C64_K32: OnceLock<Option<GdnPfC64Kernels>> = OnceLock::new();
+
+fn gdn_pf_c64_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_GDN_C64_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gdn_pf_c64.ptx"),
+    }
+}
+
+/// 3 本 (pre / wy / scan) を 1 つの PTX から掴む。失敗は None を焼き付ける。
+fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
+    let tag = "[gdn-pf-c64]";
+    let path = gdn_pf_c64_ptx_path();
+    let mut image = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{tag} PTX が読めない ({}) : {e} → wy5 のスキャンへ", path.display());
+            return None;
+        }
+    };
+    image.push(0);
+    let lib = lib().ok()?;
+    // モジュールは 1 本だけ保持する (3 本とも同じ image)。
+    let mut module: CUmodule = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            eprintln!("{tag} cuModuleLoadData 失敗 → wy5 のスキャンへ");
+            return None;
+        }
+    }
+    let (mut f_c64_pre, mut f_c64_wy, mut f_c64_scan): (CUfunction, CUfunction, CUfunction) =
+        (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    unsafe {
+        // 3 本とも同じモジュールから名前で引く (kernel_invariants が
+        // `&mut フィールド名` + `b"名前\0"` の組を起動サイト表に使う)。
+        if (lib.module_get_function)(&mut f_c64_pre, module, b"dno_gdn_c64_pre\0".as_ptr() as *const c_char)
+            != CUDA_SUCCESS
+        {
+            eprintln!("{tag} PTX に dno_gdn_c64_pre が無い → wy5 のスキャンへ");
+            return None;
+        }
+        if (lib.module_get_function)(&mut f_c64_wy, module, b"dno_gdn_c64_wy\0".as_ptr() as *const c_char)
+            != CUDA_SUCCESS
+        {
+            eprintln!("{tag} PTX に dno_gdn_c64_wy が無い → wy5 のスキャンへ");
+            return None;
+        }
+        if (lib.module_get_function)(&mut f_c64_scan, module, b"dno_gdn_c64_scan\0".as_ptr() as *const c_char)
+            != CUDA_SUCCESS
+        {
+            eprintln!("{tag} PTX に dno_gdn_c64_scan が無い → wy5 のスキャンへ");
+            return None;
+        }
+    }
+    let (pre, wy, scan) = (f_c64_pre, f_c64_wy, f_c64_scan);
+    // 動的共有メモリの opt-in。3 本それぞれの必要量を設定する。
+    let need = [
+        (pre, c64_pre_smem_bytes(chunk), "pre"),
+        (wy, c64_wy_smem_bytes(chunk), "wy"),
+        (scan, c64_scan_smem_bytes(chunk), "scan"),
+    ];
+    let limit = attn_pf_dynamic_smem_limit();
+    unsafe {
+        for (f, bytes, name) in need {
+            if bytes > limit {
+                eprintln!("{tag} {name} の動的 smem {bytes} B が上限 {limit} B を超える → wy5 へ");
+                return None;
+            }
+            match lib.func_set_attribute {
+                Some(fn_attr) => {
+                    if (fn_attr)(f, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int) != 0 {
+                        eprintln!("{tag} {name} の動的 smem {bytes} B の opt-in に失敗 → wy5 へ");
+                        return None;
+                    }
+                }
+                None => {
+                    eprintln!("{tag} func_set_attribute が無い → wy5 へ");
+                    return None;
+                }
+            }
+        }
+        log_kernel_attr(lib, scan, "dno_gdn_c64_scan");
+    }
+    // 出力の gated RMS norm は v2 の PTX (同じ演算列) をそのまま使う。
+    let norm = gdn_pf2_kernels()?.norm;
+    Some(GdnPfC64Kernels {
+        module,
+        f_c64_pre,
+        f_c64_wy,
+        f_c64_scan,
+        norm,
+    })
+}
+
+fn gdn_pf_c64_kernels(chunk: usize) -> Option<&'static GdnPfC64Kernels> {
+    let cell = if chunk == 32 { &GDN_C64_K32 } else { &GDN_C64_K64 };
+    cell.get_or_init(|| gdn_c64_load(chunk)).as_ref()
+}
+
+/// 3 パス版を撃つ (pre -> wy -> scan -> norm)。
+///
+/// `nchunks = ceil(n / chunk)`。作業域は 9 本 (qn/kn/vn/lam/rlm/b/w/u/g) を
+/// ホストが渡す (GDN_SCRATCH の c64 領域)。
+#[allow(clippy::too_many_arguments)]
+fn gdn_pf_c64_launch(
+    ctx: &CudaCtx,
+    fns: &GdnPfC64Kernels,
+    qkv: CUdeviceptr,
+    z: CUdeviceptr,
+    beta: CUdeviceptr,
+    alpha: CUdeviceptr,
+    conv_st_in: CUdeviceptr,
+    ssm_in: CUdeviceptr,
+    wconv: CUdeviceptr,
+    wa: CUdeviceptr,
+    wdt: CUdeviceptr,
+    wnorm: CUdeviceptr,
+    y_out: CUdeviceptr,
+    conv_st_out: CUdeviceptr,
+    ssm_out: CUdeviceptr,
+    p: &[CUdeviceptr; 10],
+    n: usize,
+    nk: usize,
+    nv: usize,
+    conv_dim: usize,
+    eps: f32,
+    q_scale: f32,
+    chunk: usize,
+    nchunks: usize,
+) -> Result<()> {
+    // ---- パス 1 ----
+    {
+        let (mut pqkv, mut pb, mut pa) = (qkv, beta, alpha);
+        let (mut pci, mut pwc, mut pwa, mut pwd) = (conv_st_in, wconv, wa, wdt);
+        let (mut pqn, mut pkn, mut pvn) = (p[0], p[1], p[2]);
+        let (mut plam, mut prlm, mut pbg) = (p[3], p[4], p[5]);
+        let mut peg = p[6];
+        let (mut pco, mut ni, mut nki, mut nvi) = (conv_st_out, n as c_int, nk as c_int, nv as c_int);
+        let (mut cdi, mut ci, mut nc, mut epsi, mut qsi) = (
+            conv_dim as c_int,
+            chunk as c_int,
+            nchunks as c_int,
+            eps,
+            q_scale,
+        );
+        let mut args = [
+            &mut pqkv as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut pa as *mut _ as *mut c_void,
+            &mut pci as *mut _ as *mut c_void,
+            &mut pwc as *mut _ as *mut c_void,
+            &mut pwa as *mut _ as *mut c_void,
+            &mut pwd as *mut _ as *mut c_void,
+            &mut pqn as *mut _ as *mut c_void,
+            &mut pkn as *mut _ as *mut c_void,
+            &mut pvn as *mut _ as *mut c_void,
+            &mut plam as *mut _ as *mut c_void,
+            &mut prlm as *mut _ as *mut c_void,
+            &mut pbg as *mut _ as *mut c_void,
+            &mut peg as *mut _ as *mut c_void,
+            &mut pco as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+            &mut nki as *mut _ as *mut c_void,
+            &mut nvi as *mut _ as *mut c_void,
+            &mut cdi as *mut _ as *mut c_void,
+            &mut ci as *mut _ as *mut c_void,
+            &mut nc as *mut _ as *mut c_void,
+            &mut epsi as *mut _ as *mut c_void,
+            &mut qsi as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(
+                fns.f_c64_pre,
+                ((nk + nv) as u32, nchunks as u32, 1),
+                (GDN_C64_PRE_THREADS as u32, 1, 1),
+                c64_pre_smem_bytes(chunk) as u32,
+                &mut args,
+            )?;
+        }
+    }
+    // ---- パス 2 ----
+    {
+        let (mut pqn, mut pkn, mut pvn) = (p[0], p[1], p[2]);
+        let (mut plam, mut pbg) = (p[3], p[5]);
+        let mut peg = p[6];
+        let (mut pw, mut pu, mut pg) = (p[7], p[8], p[9]);
+        let (mut ni, mut nki, mut nvi) = (n as c_int, nk as c_int, nv as c_int);
+        let (mut ci, mut nc) = (chunk as c_int, nchunks as c_int);
+        let mut args = [
+            &mut pqn as *mut _ as *mut c_void,
+            &mut pkn as *mut _ as *mut c_void,
+            &mut pvn as *mut _ as *mut c_void,
+            &mut plam as *mut _ as *mut c_void,
+            &mut pbg as *mut _ as *mut c_void,
+            &mut peg as *mut _ as *mut c_void,
+            &mut pw as *mut _ as *mut c_void,
+            &mut pu as *mut _ as *mut c_void,
+            &mut pg as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+            &mut nki as *mut _ as *mut c_void,
+            &mut nvi as *mut _ as *mut c_void,
+            &mut ci as *mut _ as *mut c_void,
+            &mut nc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(
+                fns.f_c64_wy,
+                (nv as u32, nchunks as u32, 1),
+                (GDN_C64_WY_THREADS as u32, 1, 1),
+                c64_wy_smem_bytes(chunk) as u32,
+                &mut args,
+            )?;
+        }
+    }
+    // ---- パス 3 ----
+    {
+        let (mut pqn, mut pkn) = (p[0], p[1]);
+        let (mut pw, mut pu, mut pg) = (p[7], p[8], p[9]);
+        let (mut plam, mut prlm) = (p[3], p[4]);
+        let (mut psi, mut py, mut pso) = (ssm_in, y_out, ssm_out);
+        let (mut ni, mut nki, mut nvi) = (n as c_int, nk as c_int, nv as c_int);
+        let (mut ci, mut nc) = (chunk as c_int, nchunks as c_int);
+        let mut args = [
+            &mut pqn as *mut _ as *mut c_void,
+            &mut pkn as *mut _ as *mut c_void,
+            &mut pw as *mut _ as *mut c_void,
+            &mut pu as *mut _ as *mut c_void,
+            &mut pg as *mut _ as *mut c_void,
+            &mut plam as *mut _ as *mut c_void,
+            &mut prlm as *mut _ as *mut c_void,
+            &mut psi as *mut _ as *mut c_void,
+            &mut py as *mut _ as *mut c_void,
+            &mut pso as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+            &mut nki as *mut _ as *mut c_void,
+            &mut nvi as *mut _ as *mut c_void,
+            &mut ci as *mut _ as *mut c_void,
+            &mut nc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(
+                fns.f_c64_scan,
+                (nv as u32, GDN_C64_VBLOCKS as u32, 1),
+                (GDN_C64_SCAN_THREADS as u32, 1, 1),
+                c64_scan_smem_bytes(chunk) as u32,
+                &mut args,
+            )?;
+        }
+    }
+    // ---- 出力の gated RMS norm (v2 と同じ) ----
+    {
+        let (mut py, mut pz, mut pwn) = (y_out, z, wnorm);
+        let (mut ni, mut nvi) = (n as c_int, nv as c_int);
+        let mut epsi = eps;
+        let mut args = [
+            &mut py as *mut _ as *mut c_void,
+            &mut pz as *mut _ as *mut c_void,
+            &mut pwn as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+            &mut nvi as *mut _ as *mut c_void,
+            &mut epsi as *mut _ as *mut c_void,
+        ];
+        let groups = n.saturating_mul(nv);
+        let per_block = GDN_PF2_NORM_THREADS / 4;
+        let grid = (groups.div_ceil(per_block)) as u32;
+        unsafe {
+            ctx.launch_async(
+                fns.norm,
+                (grid, 1, 1),
+                (GDN_PF2_NORM_THREADS as u32, 1, 1),
+                0,
+                &mut args,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod gdn_c64_tests {
+    use super::*;
+
+    #[test]
+    fn c64_gate_defaults_on() {
+        assert!(gdn_pf_c64_from_value(None), "未設定の既定は on");
+        assert!(gdn_pf_c64_from_value(Some("")), "空も既定 (on)");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!gdn_pf_c64_from_value(Some(v)), "{v:?}");
+        }
+        for v in ["1", "on", "true", "yes", "anything"] {
+            assert!(gdn_pf_c64_from_value(Some(v)), "{v:?}");
+        }
+        assert!(gdn_pf_c64_on(), "未設定の既定は on");
+        // C32 は切り離して既定 off のまま。
+        assert!(!gdn_pf_c32_from_value(None));
+        assert!(gdn_pf_c32_from_value(Some("1")));
+    }
+
+    #[test]
+    fn c64_force_switches() {
+        set_gdn_pf_c64_for_test(Some(true));
+        assert!(gdn_pf_c64_on());
+        assert_eq!(gdn_pf_c64_chunk(), 64);
+        set_gdn_pf_c64_for_test(Some(false));
+        assert!(!gdn_pf_c64_on());
+        set_gdn_pf_c64_for_test(None);
+        assert!(gdn_pf_c64_on(), "env 未設定の既定は on");
+    }
+
+    #[test]
+    fn c32_force_switches() {
+        // C64 は既定 on なので、C32 単独の意味を見るために明示的に落とす。
+        set_gdn_pf_c64_for_test(Some(false));
+        set_gdn_pf_c32_for_test(Some(true));
+        assert!(gdn_pf_c32_on());
+        assert!(gdn_pf_c64_any_on());
+        assert_eq!(gdn_pf_c64_chunk(), 32);
+        set_gdn_pf_c32_for_test(Some(false));
+        assert!(!gdn_pf_c32_on());
+        assert!(!gdn_pf_c64_any_on());
+        set_gdn_pf_c32_for_test(None);
+        set_gdn_pf_c64_for_test(None);
+    }
+
+    #[test]
+    fn c64_shape_gate() {
+        let conv_dim = 2 * 16 * 128 + 48 * 128;
+        assert!(gdn_pf_c64_ok(1, 16, 48, 128, 128, 4, conv_dim));
+        assert!(gdn_pf_c64_ok(2048, 16, 48, 128, 128, 4, conv_dim));
+        assert!(!gdn_pf_c64_ok(512, 16, 48, 64, 64, 4, 2 * 16 * 64 + 48 * 64));
+        assert!(!gdn_pf_c64_ok(512, 16, 48, 128, 128, 3, conv_dim));
+        assert!(!gdn_pf_c64_ok(512, 16, 48, 128, 128, 4, conv_dim + 1));
+        assert!(!gdn_pf_c64_ok(0, 16, 48, 128, 128, 4, conv_dim));
+    }
+
+    /// 共有メモリの見積りが .cu の #define と一致する (C = 64)。
+    #[test]
+    fn c64_smem_matches_kernel_defines() {
+        assert_eq!(c64_wy_smem_bytes(64), 99_072);
+        assert_eq!(c64_scan_smem_bytes(64), 98_816);
+        // パス 2 / 3 の置き場は C = 64 の寸法で固定 (C = 32 でも同じ)。
+        assert_eq!(c64_wy_smem_bytes(32), c64_wy_smem_bytes(64));
+        assert_eq!(c64_scan_smem_bytes(32), c64_scan_smem_bytes(64));
+        // 実機 (RTX 5090、sm_120) の 1 ブロック上限 99 KiB = 101,376 B に収まる。
+        assert!(c64_pre_smem_bytes(64) <= 101_376);
+        assert!(c64_wy_smem_bytes(64) <= 101_376);
+        assert!(c64_scan_smem_bytes(64) <= 101_376);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// task 657: 3 パス版の数値ミラー (GPU 無しで式と丸めの位置を固定する)
+// ---------------------------------------------------------------------------
+//
+// カーネル (kernels_gdn_pf_c64.cu) の 3 パスをスカラーで書き写し、逐次デルタ則
+// (gdn_head_step と同じ演算順) と比べる。**索引と丸めの位置**の検証で、
+// mma の和の順 (16 要素ずつのタイル) は再現しない (f32 アキュムレートの
+// 結合順は mma と違う)。よって差が 0 でないこと (bf16 の丸めが効いていること)
+// と、相対誤差が bf16 の桁 (1e-2) に収まることを見る。
+#[cfg(test)]
+mod gdn_c64_mirror_tests {
+    use super::*;
+
+    /// f32 -> bf16 -> f32 (CUDA の __float2bfloat16_rn と同じ丸め)。
+    fn bf(x: f32) -> f32 {
+        let b = x.to_bits();
+        let r = b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000;
+        f32::from_bits(r)
+    }
+
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        let mut s = 0.0f32;
+        for i in 0..a.len() {
+            s += a[i] * b[i];
+        }
+        s
+    }
+
+    /// 参照: 逐次デルタ則 (gdn_head_step と同じ順序)。
+    #[allow(clippy::too_many_arguments)]
+    fn ref_scan(
+        dk: usize,
+        dv: usize,
+        n: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        eg: &[f32],
+        b: &[f32],
+        s0: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut s = s0.to_vec();
+        let mut o = vec![0.0f32; n * dv];
+        let mut sk = vec![0.0f32; dv];
+        let mut d = vec![0.0f32; dv];
+        for t in 0..n {
+            for x in s.iter_mut() {
+                *x *= eg[t];
+            }
+            for c in sk.iter_mut() {
+                *c = 0.0;
+            }
+            for r in 0..dk {
+                let kr = k[t * dk + r];
+                for c in 0..dv {
+                    sk[c] += kr * s[r * dv + c];
+                }
+            }
+            for c in 0..dv {
+                d[c] = b[t] * (v[t * dv + c] - sk[c]);
+            }
+            for r in 0..dk {
+                let kr = k[t * dk + r];
+                for c in 0..dv {
+                    s[r * dv + c] += kr * d[c];
+                }
+            }
+            for r in 0..dk {
+                let qr = q[t * dk + r];
+                for c in 0..dv {
+                    o[t * dv + c] += qr * s[r * dv + c];
+                }
+            }
+        }
+        (o, s)
+    }
+
+    /// 3 パス版 (カーネルと同じ式・同じ位置で bf16 に丸める)。
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_scan(
+        dk: usize,
+        dv: usize,
+        n: usize,
+        chunk: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        eg: &[f32],
+        b: &[f32],
+        s0: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let c = chunk;
+        let mut s = s0.to_vec();
+        let mut o = vec![0.0f32; n * dv];
+        let nch = n.div_ceil(c);
+        for ci in 0..nch {
+            let t0 = ci * c;
+            let len = (n - t0).min(c);
+            // ---- パス 1 (bf16 に落ちる) ----
+            let qb: Vec<f32> = (0..c * dk)
+                .map(|e| {
+                    let row = e / dk;
+                    if row < len {
+                        bf(q[(t0 + row) * dk + (e - row * dk)])
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let kb: Vec<f32> = (0..c * dk)
+                .map(|e| {
+                    let row = e / dk;
+                    if row < len {
+                        bf(k[(t0 + row) * dk + (e - row * dk)])
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let vb: Vec<f32> = (0..c * dv)
+                .map(|e| {
+                    let row = e / dv;
+                    if row < len {
+                        bf(v[(t0 + row) * dv + (e - row * dv)])
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let mut egc = vec![1.0f32; c];
+            let mut bc = vec![0.0f32; c];
+            for t in 0..len {
+                egc[t] = eg[t0 + t];
+                bc[t] = b[t0 + t];
+            }
+            let mut lam = vec![0.0f32; c];
+            let mut rlm = vec![0.0f32; c];
+            {
+                let mut acc = 1.0f32;
+                for t in 0..c {
+                    acc *= egc[t];
+                    lam[t] = acc;
+                }
+                acc = 1.0;
+                for t in (0..c).rev() {
+                    rlm[t] = acc;
+                    acc *= egc[t];
+                }
+            }
+            // ---- パス 2: A / G / (W', U) ----
+            // Rdec[i][j] = prod_{m=j+1..i} eg_m を **積で**作る (商は 0/0 になる)。
+            let mut rdec = vec![0.0f32; c * c];
+            for i in 0..c {
+                rdec[i * c + i] = 1.0;
+                let mut r = 1.0f32;
+                for j in (0..i).rev() {
+                    r *= egc[j + 1];
+                    rdec[i * c + j] = r;
+                }
+            }
+            let mut af = vec![0.0f32; c * c];
+            let mut ab = vec![0.0f32; c * c];
+            let mut gb = vec![0.0f32; c * c];
+            for i in 0..c {
+                for j in 0..c {
+                    let r = rdec[i * c + j];
+                    if j < i {
+                        let a = dot(&kb[i * dk..(i + 1) * dk], &kb[j * dk..(j + 1) * dk])
+                            * r
+                            * bc[i];
+                        af[i * c + j] = a;
+                        ab[i * c + j] = bf(-a);
+                    }
+                    if j <= i {
+                        gb[i * c + j] = bf(
+                            dot(&qb[i * dk..(i + 1) * dk], &kb[j * dk..(j + 1) * dk]) * r,
+                        );
+                    }
+                }
+            }
+            let cols = dk + dv;
+            let mut xb = vec![0.0f32; c * cols];
+            for bi in 0..(c / 16) {
+                let m0 = bi * 16;
+                // RHS (f32)
+                let mut xf = vec![0.0f32; 16 * cols];
+                for i in 0..16 {
+                    let row = m0 + i;
+                    for col in 0..cols {
+                        let val = if col < dk {
+                            bc[row] * lam[row] * kb[row * dk + col]
+                        } else {
+                            bc[row] * vb[row * dv + (col - dk)]
+                        };
+                        xf[i * cols + col] = val;
+                    }
+                }
+                // 既に解けた行を引く (mma: bf16 のオペランド / f32 アキュムレート)
+                if bi > 0 {
+                    for i in 0..16 {
+                        for col in 0..cols {
+                            let mut acc = xf[i * cols + col];
+                            for kk in 0..m0 {
+                                acc += ab[(m0 + i) * c + kk] * xb[kk * cols + col];
+                            }
+                            xf[i * cols + col] = acc;
+                        }
+                    }
+                }
+                // ブロック内 16x16 の下三角 (f32)
+                for i in 0..16 {
+                    for j in 0..i {
+                        let a = af[(m0 + i) * c + (m0 + j)];
+                        for col in 0..cols {
+                            xf[i * cols + col] -= a * xf[j * cols + col];
+                        }
+                    }
+                }
+                for i in 0..16 {
+                    for col in 0..cols {
+                        xb[(m0 + i) * cols + col] = bf(xf[i * cols + col]);
+                    }
+                }
+            }
+            // sb = bf16 に落とした状態
+            let sb: Vec<f32> = s.iter().map(|&x| bf(x)).collect();
+            // ---- パス 3 ----
+            let mut d = vec![0.0f32; c * dv];
+            let mut dhat = vec![0.0f32; c * dv];
+            for i in 0..c {
+                for col in 0..dv {
+                    let mut acc = 0.0f32;
+                    for r in 0..dk {
+                        acc += xb[i * cols + r] * sb[r * dv + col];
+                    }
+                    let u = xb[i * cols + dk + col];
+                    d[i * dv + col] = u - acc;
+                    dhat[i * dv + col] = bf(rlm[i] * d[i * dv + col]);
+                }
+            }
+            let db: Vec<f32> = d.iter().map(|&x| bf(x)).collect();
+            // パス 3 の sQ は **lam_i を掛けてから bf16** に落としたもの。
+            let ql: Vec<f32> = (0..c * dk)
+                .map(|e| bf(lam[e / dk] * qb[e]))
+                .collect();
+            for i in 0..c {
+                for col in 0..dv {
+                    let mut aq = 0.0f32;
+                    for r in 0..dk {
+                        aq += ql[i * dk + r] * sb[r * dv + col];
+                    }
+                    let mut ag = 0.0f32;
+                    for j in 0..=i {
+                        ag += gb[i * c + j] * db[j * dv + col];
+                    }
+                    if t0 + i < n {
+                        o[(t0 + i) * dv + col] = aq + ag;
+                    }
+                }
+            }
+            let lam_last = lam[c - 1];
+            let mut s1 = vec![0.0f32; dk * dv];
+            for r in 0..dk {
+                for col in 0..dv {
+                    let mut acc = 0.0f32;
+                    for kk in 0..c {
+                        acc += kb[kk * dk + r] * dhat[kk * dv + col];
+                    }
+                    s1[r * dv + col] = acc;
+                }
+            }
+            for e in 0..dk * dv {
+                s[e] = lam_last * s[e] + s1[e];
+            }
+        }
+        (o, s)
+    }
+
+    fn lcg(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+    }
+
+    /// 逐次デルタ則との比較 (誤差の桁と決定論)。
+    #[test]
+    fn c64_mirror_matches_sequential() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 100usize;
+        let mut seed = 12345u64;
+        let mut q = vec![0.0f32; n * dk];
+        let mut k = vec![0.0f32; n * dk];
+        let mut v = vec![0.0f32; n * dv];
+        for e in 0..n * dk {
+            q[e] = lcg(&mut seed) * 0.3;
+            k[e] = lcg(&mut seed) * 0.3;
+        }
+        for e in 0..n * dv {
+            v[e] = lcg(&mut seed);
+        }
+        let eg: Vec<f32> = (0..n).map(|_| 0.90 + 0.09 * lcg(&mut seed).abs()).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+
+        let (o_ref, s_ref) = ref_scan(dk, dv, n, &q, &k, &v, &eg, &b, &s0);
+        for chunk in [16usize, 32] {
+            let (o_c, s_c) = mirror_scan(dk, dv, n, chunk, &q, &k, &v, &eg, &b, &s0);
+            let mut omax = 0.0f32;
+            let mut rmax = 0.0f32;
+            for e in 0..n * dv {
+                omax = omax.max((o_c[e] - o_ref[e]).abs());
+                rmax = rmax.max(o_ref[e].abs());
+            }
+            let mut smax = 0.0f32;
+            let mut sref = 0.0f32;
+            for e in 0..dk * dv {
+                smax = smax.max((s_c[e] - s_ref[e]).abs());
+                sref = sref.max(s_ref[e].abs());
+            }
+            // 差が 0 でない (= bf16 の丸めが効いている) こと。
+            assert!(omax > 0.0, "C={chunk}: bf16 の丸めが入っていない");
+            // 相対誤差が bf16 の桁 (1e-2) に収まること。
+            let orel = omax / rmax.max(1e-6);
+            let srel = smax / sref.max(1e-6);
+            assert!(orel < 2e-2, "C={chunk}: o の相対誤差 {orel:.4} が大きい");
+            assert!(srel < 2e-2, "C={chunk}: 状態の相対誤差 {srel:.4} が大きい");
+            // 決定論 (2 回目が同じビット)。
+            let (o2, s2) = mirror_scan(dk, dv, n, chunk, &q, &k, &v, &eg, &b, &s0);
+            assert_eq!(
+                o_c.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                o2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "C={chunk}: o が 2 回で違う"
+            );
+            assert_eq!(
+                s_c.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                s2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "C={chunk}: 状態が 2 回で違う"
+            );
+            println!(
+                "C={chunk}: o max|diff|={omax:.3e} ({orel:.2e}) / state max|diff|={smax:.3e} ({srel:.2e})"
+            );
+        }
+    }
+
+    /// 減衰が小さい (eg = 0.2) と C = 64 で lam が f32 で 0 に落ちる。
+    /// 比を商 (lam_i / lam_j) で作ると 0/0 = NaN になるので、積 (Rdec) で
+    /// 作っていることをここで固定する (lab t657b の BROKEN の再発防止)。
+    #[test]
+    fn c64_mirror_survives_tiny_decay() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 192usize;
+        let mut seed = 4242u64;
+        let q: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let k: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * dv).map(|_| lcg(&mut seed)).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+        // eg = 0.1 は 64 乗で f32 が 0 に落ちる (lam[63] = 0)。0.2 は denormal。
+        for decay in [0.2f32, 0.1f32] {
+        let eg: Vec<f32> = (0..n).map(|_| decay).collect();
+        let (o_ref, s_ref) = ref_scan(dk, dv, n, &q, &k, &v, &eg, &b, &s0);
+        let (o_c, s_c) = mirror_scan(dk, dv, n, 64, &q, &k, &v, &eg, &b, &s0);
+        assert!(
+            o_c.iter().all(|x| x.is_finite()) && s_c.iter().all(|x| x.is_finite()),
+            "eg={decay} / C=64 で NaN/inf が出た (減衰の比を商で作っている)"
+        );
+        assert!(
+            o_c.iter().all(|x| x.is_finite()),
+            "eg=0.2 / C=64 で o に NaN/inf が出た (減衰の比を商で作っている)"
+        );
+        assert!(s_c.iter().all(|x| x.is_finite()), "状態に NaN/inf");
+        let omax = (0..n * dv).map(|e| (o_c[e] - o_ref[e]).abs()).fold(0.0f32, f32::max);
+        let rmax = (0..n * dv).map(|e| o_ref[e].abs()).fold(0.0f32, f32::max);
+        assert!(omax / rmax.max(1e-6) < 2e-2, "o の相対誤差が大きい: {:.3e}", omax / rmax.max(1e-6));
+        let smax = (0..dk * dv).map(|e| (s_c[e] - s_ref[e]).abs()).fold(0.0f32, f32::max);
+        let sref = (0..dk * dv).map(|e| s_ref[e].abs()).fold(0.0f32, f32::max);
+        assert!(smax / sref.max(1e-6) < 2e-2, "状態の相対誤差が大きい: {:.3e}", smax / sref.max(1e-6));
+        println!(
+            "tiny decay eg={decay}: o rel {:.2e} / state rel {:.2e}",
+            omax / rmax.max(1e-6),
+            smax / sref.max(1e-6)
+        );
+        }
+    }
+
+    /// wy5 のチャンク 8 版をスカラーで書き写したもの (f32 のまま、bf16 無し)。
+    ///
+    /// `kernels_gdn_pf_wy5.cu` の (3)〜(8) と同じ順:
+    ///   A[i][j] = (k_i.k_j) Rdec[i][j]   (j < i)
+    ///   G[i][j] = (q_i.k_j) Rdec[i][j]   (j <= i、対角は 1)
+    ///   P_i = lam_i (k_i.S0) / QP_i = lam_i (q_i.S0)
+    ///   D_i = b_i (V_i - P_i - sum_{j<i} A[i][j] D_j)
+    ///   o_i = QP_i + sum_{j<=i} G[i][j] D_j
+    ///   S1 = lam_last S0 + sum_t rl_t K_t D_t
+    ///
+    /// task 3506: c64 との**チャンクごとの状態**の比較に使う。
+    #[allow(clippy::too_many_arguments)]
+    fn wy5_scan(
+        dk: usize,
+        dv: usize,
+        n: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        eg: &[f32],
+        b: &[f32],
+        s0: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        const CW: usize = 8;
+        let mut s = s0.to_vec();
+        let mut o = vec![0.0f32; n * dv];
+        for t0 in (0..n).step_by(CW) {
+            let len = (n - t0).min(CW);
+            let mut lam = vec![0.0f32; len];
+            let mut rl = vec![0.0f32; len];
+            let mut rdec = vec![0.0f32; len * len];
+            {
+                // Rdec[i][j] = prod_{m=j+1..i} eg_m (j < i)
+                for i in 0..len {
+                    rdec[i * len + i] = 1.0;
+                    let mut r = 1.0f32;
+                    for j in (0..i).rev() {
+                        r *= eg[t0 + j + 1];
+                        rdec[i * len + j] = r;
+                    }
+                }
+                // lam_i = prod_{m<=i} eg / rl_i = prod_{m>i} eg / lam_last
+                let mut acc = 1.0f32;
+                for i in 0..len {
+                    acc *= eg[t0 + i];
+                    lam[i] = acc;
+                }
+                acc = 1.0;
+                for i in (0..len).rev() {
+                    rl[i] = acc;
+                    acc *= eg[t0 + i];
+                }
+            }
+            let mut a = vec![0.0f32; len * len];
+            let mut g = vec![0.0f32; len * len];
+            for i in 0..len {
+                for j in 0..=i {
+                    let kg = dot(&k[(t0 + i) * dk..(t0 + i + 1) * dk], &k[(t0 + j) * dk..(t0 + j + 1) * dk]);
+                    let qg = dot(&q[(t0 + i) * dk..(t0 + i + 1) * dk], &k[(t0 + j) * dk..(t0 + j + 1) * dk]);
+                    let r = if j == i { 1.0 } else { rdec[i * len + j] };
+                    if j < i {
+                        a[i * len + j] = kg * r;
+                    }
+                    g[i * len + j] = qg * r;
+                }
+            }
+            let mut p = vec![0.0f32; len * dv];
+            let mut qp = vec![0.0f32; len * dv];
+            for i in 0..len {
+                for c in 0..dv {
+                    let mut sk = 0.0f32;
+                    let mut sq = 0.0f32;
+                    for r in 0..dk {
+                        sk += k[(t0 + i) * dk + r] * s[r * dv + c];
+                        sq += q[(t0 + i) * dk + r] * s[r * dv + c];
+                    }
+                    p[i * dv + c] = sk * lam[i];
+                    qp[i * dv + c] = sq * lam[i];
+                }
+            }
+            let mut d = vec![0.0f32; len * dv];
+            for i in 0..len {
+                for c in 0..dv {
+                    let mut acc = v[(t0 + i) * dv + c] - p[i * dv + c];
+                    for j in 0..i {
+                        acc -= a[i * len + j] * d[j * dv + c];
+                    }
+                    d[i * dv + c] = b[t0 + i] * acc;
+                }
+            }
+            for i in 0..len {
+                for c in 0..dv {
+                    let mut acc = qp[i * dv + c];
+                    for j in 0..=i {
+                        acc += g[i * len + j] * d[j * dv + c];
+                    }
+                    o[(t0 + i) * dv + c] = acc;
+                }
+            }
+            let lam_last = lam[len - 1];
+            let mut s1 = vec![0.0f32; dk * dv];
+            for r in 0..dk {
+                for c in 0..dv {
+                    let mut acc = 0.0f32;
+                    for t in 0..len {
+                        acc += rl[t] * k[(t0 + t) * dk + r] * d[t * dv + c];
+                    }
+                    s1[r * dv + c] = acc;
+                }
+            }
+            for e in 0..dk * dv {
+                s[e] = lam_last * s[e] + s1[e];
+            }
+        }
+        (o, s)
+    }
+
+    /// task 3506: wy5 (C=8、f32) と c64 (C=64、bf16 の丸め込み) の
+    /// **チャンクごとの状態**を同じ入力で比べ、bf16 の丸めを超えて最初に
+    /// 食い違うチャンクと要素を探す。
+    ///
+    /// 状態はチャンク境界でだけ意味を持つので、両方の鏡を境界の長さで
+    /// 走らせて比べる (c64 は 64 トークンごと、wy5 は 8 トークンごと)。
+    #[test]
+    fn c64_mirror_matches_wy5_per_chunk() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 512usize; // 64 と 8 の公倍数
+        let mut seed = 777u64;
+        let q: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let k: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * dv).map(|_| lcg(&mut seed)).collect();
+        // 既定モデルの eg は 0.9 級。小さすぎる値は別テストが見る。
+        let eg: Vec<f32> = (0..n).map(|_| 0.90 + 0.09 * lcg(&mut seed).abs()).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+
+        // チャンク境界ごとの状態 (境界の長さで走らせると同じ値になる)。
+        let mut first: Option<(usize, usize, usize, f32)> = None;
+        let mut worst = 0.0f32;
+        for nch in 1..=(n / 64) {
+            let nn = nch * 64;
+            let (_, s_w) = wy5_scan(dk, dv, nn, &q, &k, &v, &eg, &b, &s0);
+            let (_, s_c) = mirror_scan(dk, dv, nn, 64, &q, &k, &v, &eg, &b, &s0);
+            let smax = s_w.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
+            for e in 0..dk * dv {
+                let rel = (s_c[e] - s_w[e]).abs() / smax;
+                worst = worst.max(rel);
+                if rel > 1e-2 && first.is_none() {
+                    first = Some((nch, e / dv, e % dv, rel));
+                }
+            }
+        }
+        println!("wy5 vs c64 (per chunk): 状態の最大相対差 {worst:.2e}");
+        match first {
+            None => {}
+            Some((nch, r, c, rel)) => panic!(
+                "チャンク {nch} (t={}) の状態 [{r}][{c}] で相対差 {rel:.3e} > 1e-2 \
+                 (bf16 の丸めを超えている)",
+                nch * 64
+            ),
+        }
+    }
+
+    /// task 3506: pass 3 の v 列ブロック (32 列ずつ 4 本) が **自分の列だけ**を
+    /// 読み書きすること (t657c の「4 本とも 0..31 列を読む」の再発防止)。
+    ///
+    /// 列は WY の解でも状態更新でも独立なので、v と s0 の列を切り出して
+    /// 走らせた結果は全体を走らせた結果の同じ列と一致しなければならない。
+    /// ブロックが voff を落とすと、切り出した列と合わなくなる。
+    #[test]
+    fn c64_mirror_vblocks_own_their_columns() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 96usize;
+        let mut seed = 31337u64;
+        let q: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let k: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * dv).map(|_| lcg(&mut seed)).collect();
+        let eg: Vec<f32> = (0..n).map(|_| 0.90 + 0.09 * lcg(&mut seed).abs()).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+        let (o_all, s_all) = mirror_scan(dk, dv, n, 32, &q, &k, &v, &eg, &b, &s0);
+        let vb = 4usize; // カーネルの C64_VBLOCKS
+        let vlen = dv / vb;
+        for b_i in 0..vb {
+            let voff = b_i * vlen;
+            let vs: Vec<f32> = (0..n * vlen).map(|e| v[(e / vlen) * dv + voff + e % vlen]).collect();
+            let ss: Vec<f32> = (0..dk * vlen).map(|e| s0[(e / vlen) * dv + voff + e % vlen]).collect();
+            let (o_b, s_b) = mirror_scan(dk, vlen, n, 32, &q, &k, &vs, &eg, &b, &ss);
+            for e in 0..n * vlen {
+                let want = o_all[(e / vlen) * dv + voff + e % vlen];
+                assert_eq!(
+                    o_b[e].to_bits(),
+                    want.to_bits(),
+                    "v ブロック {b_i} の o (t={}, c={}) が全体と違う (voff 落ち)",
+                    e / vlen,
+                    voff + e % vlen
+                );
+            }
+            for e in 0..dk * vlen {
+                let want = s_all[(e / vlen) * dv + voff + e % vlen];
+                assert_eq!(
+                    s_b[e].to_bits(),
+                    want.to_bits(),
+                    "v ブロック {b_i} の状態 [{}, {}] が全体と違う (voff 落ち)",
+                    e / vlen,
+                    voff + e % vlen
+                );
+            }
+        }
+    }
+
+    /// 端数 (n がチャンクの倍数でない) でも参照と合う。
+    #[test]
+    fn c64_mirror_handles_tail() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 37usize; // 32 + 5
+        let mut seed = 99u64;
+        let q: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let k: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * dv).map(|_| lcg(&mut seed)).collect();
+        let eg: Vec<f32> = (0..n).map(|_| 0.9 + 0.09 * lcg(&mut seed).abs()).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+        let (o_ref, s_ref) = ref_scan(dk, dv, n, &q, &k, &v, &eg, &b, &s0);
+        let (o_c, s_c) = mirror_scan(dk, dv, n, 32, &q, &k, &v, &eg, &b, &s0);
+        let omax = (0..n * dv).map(|e| (o_c[e] - o_ref[e]).abs()).fold(0.0f32, f32::max);
+        let rmax = (0..n * dv).map(|e| o_ref[e].abs()).fold(0.0f32, f32::max);
+        assert!(omax / rmax.max(1e-6) < 2e-2, "端数で o が合わない: {omax:.3e}");
+        let smax = (0..dk * dv).map(|e| (s_c[e] - s_ref[e]).abs()).fold(0.0f32, f32::max);
+        let sref = (0..dk * dv).map(|e| s_ref[e].abs()).fold(0.0f32, f32::max);
+        assert!(smax / sref.max(1e-6) < 2e-2, "端数で状態が合わない: {smax:.3e}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // task 407: WY スキャンのバリア削減 (wy7) と P/QP の S 読み直し削減 (wy7q)
 // ---------------------------------------------------------------------------
 //
@@ -5068,7 +6306,17 @@ pub fn gdn_pf_chain(
     // task 407: wy7q / wy7 (バリア削減 + P/QP の S 読み直し削減) が先、次に wy6p /
     // wy6 (占有率。t407a で +45% と分かったので既定 off のまま A/B 用)、
     // 既定は wy5 (wy4 も既定 on のまま後ろに残す)。
-    let pf_scan_wy7q = if gdn_pf_wy7q_on() && gdn_pf_wy7_ok(nt, nk, nv, dk, dv, d_conv, conv_dim) {
+    // task 657: 3 パス版 (C = 64 / 32、BF16 mma) が最優先。既定 off。
+    let pf_c64_chunk = gdn_pf_c64_chunk();
+    let pf_scan_c64 = if gdn_pf_c64_any_on() && gdn_pf_c64_ok(nt, nk, nv, dk, dv, d_conv, conv_dim) {
+        gdn_pf_c64_kernels(pf_c64_chunk)
+    } else {
+        None
+    };
+    let pf_scan_wy7q = if pf_scan_c64.is_none()
+        && gdn_pf_wy7q_on()
+        && gdn_pf_wy7_ok(nt, nk, nv, dk, dv, d_conv, conv_dim)
+    {
         gdn_pf_wy7q_kernels()
     } else {
         None
@@ -5148,6 +6396,7 @@ pub fn gdn_pf_chain(
         None
     };
     if nt >= GDN_CHUNK_MIN_TOKENS
+        && pf_scan_c64.is_none()
         && pf_scan_wy7q.is_none()
         && pf_scan_wy7.is_none()
         && pf_scan_wy6p.is_none()
@@ -5189,6 +6438,10 @@ pub fn gdn_pf_chain(
     let ptrs = GDN_SCRATCH.with(|cell| -> Result<[CUdeviceptr; 6]> {
         let mut s = cell.borrow_mut();
         s.ensure_chain(conv_dim, nv, dk, dv, cs)?;
+        // task 657: 3 パス版の作業域 (ゲートが on のときだけ確保する)。
+        if pf_scan_c64.is_some() {
+            s.ensure_c64(nt, nk, nv, pf_c64_chunk)?;
+        }
         // スキャンカーネルは「書かない領域」を残すので従来どおりゼロ埋め。
         s.buf(GdnBuf::ConvOut).fill_zero()?;
         s.buf(GdnBuf::SsmOut).fill_zero()?;
@@ -5384,7 +6637,17 @@ pub fn gdn_pf_chain(
     {
         let _s = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_PF_SCAN);
         let t_ph = Instant::now();
-        if let Some(fns) = pf_scan_wy7q {
+        if let Some(fns) = pf_scan_c64 {
+            gdn_pf_kprof::begin(gdn_pf_kprof::SCAN);
+            let c64p = GDN_SCRATCH.with(|cell| cell.borrow().c64_ptrs());
+            let nchunks = nt.div_ceil(pf_c64_chunk);
+            gdn_pf_c64_launch(
+                &ctx, fns, pqkv, pz, pb, pa, pst_conv, pst_ssm, ptrs[0], ptrs[1], ptrs[2],
+                ptrs[3], py, ptrs[4], ptrs[5], &c64p, nt, nk, nv, conv_dim, eps, q_scale,
+                pf_c64_chunk, nchunks,
+            )?;
+            gdn_pf_kprof::end(gdn_pf_kprof::SCAN);
+        } else if let Some(fns) = pf_scan_wy7q {
             gdn_pf_kprof::begin(gdn_pf_kprof::SCAN);
             gdn_pf_wy_launch(
                 &ctx, fns, pqkv, pz, pb, pa, pst_conv, pst_ssm, ptrs[0], ptrs[1], ptrs[2],
