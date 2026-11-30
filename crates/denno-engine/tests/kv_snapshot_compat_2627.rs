@@ -356,9 +356,10 @@ fn cross_schedule_restore_is_rejected_and_cache_untouched() {
     }
 }
 
-/// 1 バイト反転の全数走査。無検証で通るのは reserved (52..56) だけ。
+/// 1 バイト反転の全数走査。task 3052 で reserved (52..56) も 0 固定の検証対象に
+/// なったため、無検証で通るバイトは無い (全オフセットが拒否される)。
 #[test]
-fn single_byte_flip_is_caught_except_reserved_header_bytes() {
+fn single_byte_flip_is_always_caught() {
     let dir = TempDir::new("flip");
     let n = 2usize;
     let dim = 2usize;
@@ -385,8 +386,8 @@ fn single_byte_flip_is_caught_except_reserved_header_bytes() {
     }
     assert_eq!(
         ok_offsets,
-        vec![52, 53, 54, 55],
-        "無検証で通るヘッダ領域が reserved 以外に広がった"
+        Vec::<usize>::new(),
+        "無検証で通るヘッダ領域がある (reserved も task 3052 で検証対象)"
     );
 
     // チェックサム欄そのものの反転は必ず BadChecksum。

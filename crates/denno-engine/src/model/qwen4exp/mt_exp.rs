@@ -339,20 +339,12 @@ pub fn mirror_gemv(ty: GgmlType, row: &[u8], xs: &[&[f32]], n_in: usize) -> Vec<
                         for j in 0..4 {
                             let gv = ((g1 >> (8 * j)) & 0xff) as f32;
                             let p = (db * gv) * sgn(sg, j);
-                            if j & 1 == 0 {
-                                acc[r] += p * xv[j];
-                            } else {
-                                acc[r] += p * xv[j];
-                            }
+                            acc[r] += p * xv[j];
                         }
                         for j in 0..4 {
                             let gv = ((g2 >> (8 * j)) & 0xff) as f32;
                             let p = (db * gv) * sgn(sg, j + 4);
-                            if j & 1 == 0 {
-                                acc[r] += p * xv[4 + j];
-                            } else {
-                                acc[r] += p * xv[4 + j];
-                            }
+                            acc[r] += p * xv[4 + j];
                         }
                     }
                 }

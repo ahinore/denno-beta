@@ -61,12 +61,15 @@ fn ptx_has_entry_edge_cases() {
     assert!(ptx_has_entry(ptx, "dno_a"));
     assert!(!ptx_has_entry(ptx, "dno_b"));
 
-    // 接頭辞衝突: `.entry dno_ab(` は `.entry dno_a` を部分文字列として含む。
-    // (既存の contains 判定の意味論。厳密一致ではないことを明示する。)
+    // 接頭辞衝突: `.entry dno_ab(` は `.entry dno_a` を部分文字列として含むが、
+    // 名前の直後が識別子文字なので**別エントリ**として不一致にする
+    // (task 2052 で contains 判定から境界判定へ変更。契約は gate_audit::ptx_has_entry)。
     assert!(
-        ptx_has_entry(".entry dno_ab(", "dno_a"),
-        "接頭辞は一致扱い (既存の contains 意味論)"
+        !ptx_has_entry(".entry dno_ab(", "dno_a"),
+        "接頭辞は別エントリとして不一致"
     );
+    // 短い名前が単独でも居れば一致する。
+    assert!(ptx_has_entry(".entry dno_a(\n.entry dno_ab(\n", "dno_a"));
 
     // 空白が 1 個違うだけで一致しない (書式依存)。
     assert!(
@@ -78,8 +81,8 @@ fn ptx_has_entry_edge_cases() {
     // コメント中の文字列でも一致する (テキスト検索であることの固定)。
     assert!(ptx_has_entry("// .entry dno_a はコメント", "dno_a"));
 
-    // 空の名前は「entry マーカーが 1 つでもあるか」になる。
-    assert!(ptx_has_entry(".entry dno_a(", ""));
+    // 空の名前は常に不一致 (`.entry ` が任意の行に当たるため)。
+    assert!(!ptx_has_entry(".entry dno_a(", ""));
     assert!(!ptx_has_entry("no entries here", ""));
 
     // 同じ入力に対して決定的。
