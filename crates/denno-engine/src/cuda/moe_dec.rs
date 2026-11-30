@@ -1230,6 +1230,77 @@ pub fn maybe_gpu_head_gemv_v5(
 }
 
 
+/// task 1650: 語彙 GEMV (head) を撃ち、**デバイス上で argmax** して token id を
+/// 4 B だけ戻す (`DENNO_CUDA_DEV_ARGMAX`、既定 off)。
+///
+/// カーネルの選択順は [`maybe_gpu_head_gemv_v5`] と 1:1 (dn7 → dn6 → v5)。
+/// 同じ入力を同じカーネルで食うので、返る token id は logits 経路の
+/// `argmax_first` と一致する (差は D2H のバイト数だけ)。
+/// `None` = 撃てなかった (呼び出し側は従来の logits 経路へ)。
+pub fn maybe_gpu_head_argmax(
+    uid: u64,
+    ty: crate::kquant::GgmlType,
+    blocks: &[u8],
+    k: usize,
+    n: usize,
+    x: &[f32],
+) -> Option<u32> {
+    use crate::kquant::GgmlType as T;
+    if !head_fast_enabled() || !cuda_enabled() || !dec_argmax::dev_argmax_enabled() {
+        return None;
+    }
+    if !dec_argmax::dev_argmax_ready() {
+        return None;
+    }
+    if !matches!(ty, T::Q8_0 | T::Q4K) {
+        return None;
+    }
+    if x.len() != k {
+        return None;
+    }
+    let ctx = shared_ctx()?;
+    if ctx.make_current().is_err() {
+        GPU_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    let w = weights_for_gguf(uid, ty, blocks, k, n).ok()?;
+    let dn7_head = if head_dn7_on() {
+        dn7_dec_plan(ty, k, n)
+    } else {
+        None
+    };
+    if let (Some(dn7p), Some(rb)) = (dn7_head, gguf_row_bytes(ty, k)) {
+        if w.buf.bytes() == n * rb {
+            if let Ok(Some(t)) =
+                head_gemv_dn6_argmax(ctx, &w.buf, x, k, n, rb, 1, 1, Some(dn7p))
+            {
+                note_dn7_head_hit();
+                set_last_linear_ran_on_gpu(true);
+                return Some(t);
+            }
+        }
+    }
+    if let (Some((warps, rows)), Some(rb)) =
+        (dn6_gemv_plan(ty, k, n, head_dn6_rows()), gguf_row_bytes(ty, k))
+    {
+        if w.buf.bytes() == n * rb {
+            if let Ok(Some(t)) = head_gemv_dn6_argmax(ctx, &w.buf, x, k, n, rb, warps, rows, None) {
+                note_dn6_head_hit();
+                set_last_linear_ran_on_gpu(true);
+                return Some(t);
+            }
+        }
+    }
+    match dec_argmax::gemv_then_argmax(ctx, ty, &w.buf, x, k, n, GemvKernelMode::V5, false) {
+        Ok(Some(t)) => {
+            set_last_linear_ran_on_gpu(true);
+            Some(t)
+        }
+        _ => None,
+    }
+}
+
+
 // ===========================================================================
 // task 164: decode の expert 層 prologue を 1 回の非同期 H2D にまとめる
 // ===========================================================================

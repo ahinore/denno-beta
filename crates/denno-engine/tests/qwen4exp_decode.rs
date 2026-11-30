@@ -1868,3 +1868,50 @@ fn reset_with_gdn_and_qsa_layers_matches_fresh() {
     d.reset();
     assert_same_logits(&run_steps(&mut d, &long_p, 4), &want, "QSA: 同一系列→reset");
 }
+
+// ---------------------------------------------------------------------------
+// task 1650: `step_greedy` (デバイス argmax 経路の受け皿)
+// ---------------------------------------------------------------------------
+//
+// このコンテナには GPU も PTX も無いので、デバイス経路そのものは撃てない
+// (ゲート `DENNO_CUDA_DEV_ARGMAX` は既定 off、`step_greedy` は logits 経路へ
+// 落ちる)。ここで固定するのは「落ちたときの規則」:
+//   - 返る id は `step` の logits に `argmax_first` を当てたものと同一
+//   - 系列状態の進み方 (tokens / 次ステップの logits) も同一
+// カーネルの token 一致は `cuda::dec_argmax` のミラーテスト (--lib) が持つ。
+
+/// `step` と `step_greedy` を並走させ、毎歩の id と最終状態が一致すること。
+#[test]
+fn step_greedy_matches_step_plus_argmax_first() {
+    let dir = TempDir::new("greedy");
+    let f = open_synth(&dir, "model.gguf", false, None);
+    let mut a = make_decoder(&f, 64);
+    let mut b = make_decoder(&f, 64);
+
+    let mut tok = PROMPT[0];
+    for i in 0..8 {
+        let lg = a.step(tok).expect("step");
+        let want = denno_engine::sampler::argmax_first(&lg) as u32;
+        let got = b.step_greedy(tok).expect("step_greedy");
+        assert_eq!(want, got, "step {i}: step_greedy の id が step+argmax と違う");
+        assert_eq!(a.tokens(), b.tokens(), "step {i}: 食った列が違う");
+        tok = want;
+    }
+    // 8 歩のあと、次に食わせたときの logits も一致する (状態が同じ)。
+    let la = a.step(tok).expect("step (末尾)");
+    let lb = b.step_greedy(tok).expect("step_greedy (末尾)");
+    assert_eq!(
+        denno_engine::sampler::argmax_first(&la) as u32,
+        lb,
+        "末尾の 1 歩で id がずれた"
+    );
+    assert_eq!(a.tokens(), b.tokens());
+}
+
+/// ゲートの既定は off (`DENNO_CUDA_DEV_ARGMAX` を立てない限り従来経路)。
+#[test]
+fn dev_argmax_gate_defaults_off() {
+    if std::env::var("DENNO_CUDA_DEV_ARGMAX").is_err() {
+        assert!(!denno_engine::sampler::dev_argmax_enabled());
+    }
+}

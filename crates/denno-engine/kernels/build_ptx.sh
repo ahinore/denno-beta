@@ -25,7 +25,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ARCH="${DENNO_PTX_ARCH:-compute_75}"
-targets_all=(gdn_chain3 mix_mcol int8 elem gdn gdn_pf moe moe_batch moe_v2 gemm gemm_grouped moe_v3 moe_v4 moe_fp16 exp_iq exp_iq_v2 exp_iq_pf exp_mt pf attn_dec gemm_tc gemm_tc2 gemm_tc3 dec_dev pf2 pf3 gemm_sn gemm_sn2 gemm_sn3 attn_pf2 attn_pf3 moe_v5 mix_dev gdn_scan2 dec_epi mix_pf gdn_pf2 mix_inj mix_split mix_inj2 moe_v5_q5k mix_dev2 mix_up mix_down mix_upmix steer gemm_ba225 router225 gdn_pf3 gdn_pf_wy gdn_pf_wy4 exp_iq_tc exp_iq_v3 exp_iq_lut mix_dev3 seg_k exp_k_pf exp_k_tc mix_inj3 mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5 gdn_pf_wy6 gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)
+targets_all=(gdn_chain3 dec_argmax mix_mcol int8 elem gdn gdn_pf moe moe_batch moe_v2 gemm gemm_grouped moe_v3 moe_v4 moe_fp16 exp_iq exp_iq_v2 exp_iq_pf exp_mt pf attn_dec gemm_tc gemm_tc2 gemm_tc3 dec_dev pf2 pf3 gemm_sn gemm_sn2 gemm_sn3 attn_pf2 attn_pf3 moe_v5 mix_dev gdn_scan2 dec_epi mix_pf gdn_pf2 mix_inj mix_split mix_inj2 moe_v5_q5k mix_dev2 mix_up mix_down mix_upmix steer gemm_ba225 router225 gdn_pf3 gdn_pf_wy gdn_pf_wy4 exp_iq_tc exp_iq_v3 exp_iq_lut mix_dev3 seg_k exp_k_pf exp_k_tc mix_inj3 mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5 gdn_pf_wy6 gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
 # arch を書いたときはその target だけ $ARCH を上書きする)。未知は 1。
@@ -35,6 +35,9 @@ spec() {
         # 同一 (4 アキュムレータ / 対の昇順 1 本) なので -fmad=false。
         mix_mcol)     echo "kernels_mix_mcol.cu|nofmad" ;;
         int8)         echo "kernels_int8.cu|nofmad" ;;
+        # task 1650: デバイス側 greedy argmax (logits の 1 MB D2H を 4 B にする)。
+        # 比較と木だけで丸め演算が無いので -fmad=false (値の比較のみ)。
+        dec_argmax)   echo "kernels_dec_argmax.cu|nofmad" ;;
         elem)         echo "kernels_elem.cu|nofmad" ;;
         gdn)          echo "gdn.cu|nofmad" ;;
         moe)          echo "kernels_moe.cu|nofmad" ;;

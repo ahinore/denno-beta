@@ -30,7 +30,7 @@
 //! このモジュールは古い順のまま渡してよい。
 
 use crate::model::qwen4exp::{
-    one, q4prof, LayerOut, ModelSeqState, Qwen4Exp, Qwen4ExpError, RoleRms, TapTokens,
+    one, q4prof, HeadOut, LayerOut, ModelSeqState, Qwen4Exp, Qwen4ExpError, RoleRms, TapTokens,
 };
 
 /// `qwen4exp.rs` と同じ「1 行 1 件」のエラー型を使う。
@@ -475,6 +475,35 @@ impl Qwen4ExpDecoder {
         on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
         roles: Option<&mut RoleRms>,
     ) -> Result<Vec<f32>> {
+        match self.step_common(token, on_layer, roles, false)? {
+            HeadOut::Logits(v) => Ok(v),
+            HeadOut::Token(_) => Err(one(
+                "内部不整合: greedy=false の step が token を返した",
+            )),
+        }
+    }
+
+    /// task 1650: 貪欲 (temp == 0) の 1 歩。デバイス argmax が撃てれば logits を
+    /// 降ろさずに次の token id を返す (`DENNO_CUDA_DEV_ARGMAX`)。撃てなければ
+    /// 従来どおり logits を降ろして `argmax_first` で決める。どちらでも同じ id。
+    ///
+    /// 前処理・窓・系列状態の進み方は [`Self::step`] と 1 つも変わらない。
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        match self.step_common(token, None, None, true)? {
+            HeadOut::Token(t) => Ok(t),
+            HeadOut::Logits(v) => Ok(crate::sampler::argmax_first(&v) as u32),
+        }
+    }
+
+    /// [`Self::step_inner`] / [`Self::step_greedy`] の共通部分。`greedy` は
+    /// head の出口だけを変える。
+    fn step_common(
+        &mut self,
+        token: u32,
+        on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
+        roles: Option<&mut RoleRms>,
+        greedy: bool,
+    ) -> Result<HeadOut> {
         let max = self.cfg.max_ctx;
         if max == 0 {
             return Err(one("max_ctx が 0 (1 トークンも食わせられない)"));
@@ -508,7 +537,11 @@ impl Qwen4ExpDecoder {
         let ctx: Vec<u32> = self.tokens[start..].to_vec();
         q4prof::dmark(q4prof::D_STEP, d_step);
 
-        let logits = self.model.forward_token_at(&ctx, 0, 1, false, on_layer, roles)?;
+        let out = if greedy {
+            self.model.forward_token_greedy(&ctx, 0, 1, on_layer, roles)?
+        } else {
+            HeadOut::Logits(self.model.forward_token_at(&ctx, 0, 1, false, on_layer, roles)?)
+        };
         // P58: decode 1 トークンぶんの構造テレメトリ (変化した expert 在庫と
         // 100 トークンごとの階層統計)。arch off ならエンジン側で即座に戻る。
         let d_arch = q4prof::dstamp();
@@ -518,7 +551,7 @@ impl Qwen4ExpDecoder {
             self.model.arch_emit_token();
         }
         q4prof::dmark(q4prof::D_ARCH, d_arch);
-        Ok(logits)
+        Ok(out)
     }
 
     /// P109: 1 トークン食わせて logits を返す (spec の逐次経路用)。
