@@ -134,6 +134,76 @@ pub(crate) fn prefill_mix_seq_for(nt: usize) -> bool {
     nt > 1 && nt <= prefill_mix_seq_max() && prefill_mix_seq_enabled()
 }
 
+/// task 3516: 短い prefill の hc mix を **1 トークン経路ではなくバッチ経路**で
+/// 回す (`DENNO_PF_MIX_SMALL_BATCH`、既定 off)。既定モデルの mix は Q8_0 で、
+/// turn2 (nt=19) の台帳では mix 137 ms が純ホスト時間だった。バッチ経路は
+/// 重みの再読み出しが `nt` 回 → `nt/T` 回になる (値はビット一致)。
+pub const PF_MIX_SMALL_BATCH_ENV: &str = "DENNO_PF_MIX_SMALL_BATCH";
+
+/// [`PF_MIX_SMALL_BATCH_ENV`] の解釈 (純関数)。明示的な真値だけ on。
+pub(crate) fn pf_mix_small_batch_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v,
+        Some("1") | Some("on") | Some("true") | Some("yes") | Some("ON") | Some("TRUE") | Some("YES")
+    )
+}
+
+/// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
+#[cfg(test)]
+pub(crate) static PF_MIX_SMALL_BATCH_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// [`PF_MIX_SMALL_BATCH_ENV`] をプロセスで 1 回だけ読む。
+pub(crate) fn pf_mix_small_batch_on() -> bool {
+    #[cfg(test)]
+    match PF_MIX_SMALL_BATCH_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_mix_small_batch_from_value(std::env::var(PF_MIX_SMALL_BATCH_ENV).ok().as_deref())
+    })
+}
+
+/// テスト専用: [`pf_mix_small_batch_on`] を固定する (`None` で env の解釈に戻る)。
+#[cfg(test)]
+pub(crate) fn set_pf_mix_small_batch_for_test(v: Option<bool>) {
+    PF_MIX_SMALL_BATCH_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// task 3516: バッチ prefill の router logits を層で 1 回だけ引く
+/// (`DENNO_PF_ROUTER_PRE`、既定 off)。
+///
+/// experts が VRAM 常駐の経路 (`ExpertCacheSet` あり) はトークンごとに
+/// `router_select` を呼ぶので、`ffn_gate_inp` (F32) の重み 5.2 MB を nt 回読む。
+/// turn2 (nt=19) の台帳では router が 65.7 ms の純ホスト時間だった。
+pub const PF_ROUTER_PRE_ENV: &str = "DENNO_PF_ROUTER_PRE";
+
+/// [`PF_ROUTER_PRE_ENV`] の解釈 (純関数)。明示的な真値だけ on。
+pub(crate) fn pf_router_pre_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v,
+        Some("1") | Some("on") | Some("true") | Some("yes") | Some("ON") | Some("TRUE") | Some("YES")
+    )
+}
+
+/// [`PF_ROUTER_PRE_ENV`] をプロセスで 1 回だけ読む。
+pub(crate) fn pf_router_pre_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_router_pre_from_value(std::env::var(PF_ROUTER_PRE_ENV).ok().as_deref())
+    })
+}
+
 /// task 309: prefill の選択 expert を **GPU の m 行カーネルで回してよいか**。
 ///
 /// IQ 系は従来どおり ([`iq_expert_mode`])。K 系 (Q4_K / Q5_K / Q6_K / Q5_1 /
@@ -343,6 +413,76 @@ pub(crate) fn gemv_rows_batch(
     Ok(())
 }
 
+/// task 3516: F32/F16/BF16 のバッチ GEMV をトークンブロック版で回すか (純粋関数)。
+///
+/// 32 トークン以上は従来どおり常にブロック版。それ未満でも、重みの再読み出し
+/// (`nt` 回) が dequant 1 回 + 1 ブロックの計算より高くつく形だけブロック版へ
+/// 振る。境目は「nt >= 8 かつ 1 呼び出しの積 (nt x n x k) が 2^20 以上」。
+/// どちらの経路も 1 要素は i 昇順の f32 逐次加算なので値はビット一致する。
+pub(crate) fn gemv_f32_blocked_ok(nt: usize, k: usize, n: usize) -> bool {
+    if nt < 2 || n < ROUTER_RB {
+        return false;
+    }
+    if nt / ROUTER_TB >= 2 {
+        return true;
+    }
+    // task 3516: 短い nt をブロック版へ振るのはゲートで切れるようにする
+    // (`DENNO_PF_F32BLK_SMALL`、既定 off。on で短い nt もブロック版)。
+    pf_f32blk_small_on()
+        && nt >= 8
+        && k >= 256
+        && n >= 64
+        && nt.saturating_mul(n).saturating_mul(k) >= 1 << 20
+}
+
+/// task 3516: 短い nt の F32/F16/BF16 バッチ GEMV をトークンブロック版へ
+/// 振るか (`DENNO_PF_F32BLK_SMALL`、**既定 on**。`0` / `off` / `false` で戻る)。
+///
+/// turn2 (nt=19) の router (`ffn_gate_inp` F32 2560x512) は、トークンごとに
+/// 重み 5.2 MB を読み直していた。ブロック版は層あたり 1 回読みになる。端数は
+/// ゼロ詰めした 1 ブロックで回す。lab t3516a: router 段 63.7 -> 21.3 ms、
+/// c2000_turn2 435.6 -> 385.9 ms (-11.4%)、md5 全 COND SAME、errors 0、
+/// decode 9.9 ms/tok 不変。
+pub const PF_F32BLK_SMALL_ENV: &str = "DENNO_PF_F32BLK_SMALL";
+
+/// [`PF_F32BLK_SMALL_ENV`] の解釈 (純関数)。**既定 on**、明示的な偽値だけ off
+/// ([`prefill_mix_seq_from_value`] と同じ規約)。
+pub(crate) fn pf_f32blk_small_from_value(v: Option<&str>) -> bool {
+    !matches!(v, Some("0") | Some("off") | Some("false") | Some("OFF") | Some("FALSE"))
+}
+
+/// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
+#[cfg(test)]
+pub(crate) static PF_F32BLK_SMALL_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// [`PF_F32BLK_SMALL_ENV`] をプロセスで 1 回だけ読む。
+pub(crate) fn pf_f32blk_small_on() -> bool {
+    #[cfg(test)]
+    match PF_F32BLK_SMALL_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_f32blk_small_from_value(std::env::var(PF_F32BLK_SMALL_ENV).ok().as_deref())
+    })
+}
+
+/// テスト専用: [`pf_f32blk_small_on`] を固定する (`None` で env の解釈に戻る)。
+#[cfg(test)]
+pub(crate) fn set_pf_f32blk_small_for_test(v: Option<bool>) {
+    PF_F32BLK_SMALL_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// 量子型のバッチ GEMV を「ブロック 1 回デコード」で回すか (純粋関数)。
 ///
 /// 行数が [`GEMV_BATCH_MIN_ROWS`] 未満の行列は、重みを nt 回デコードし直す
@@ -498,6 +638,81 @@ pub(crate) fn router_block_kernel(wf: &[f32], k: usize, n: usize, xt: &[f32], ou
     }
 }
 
+/// task 3516: `TB` レーンのトークンブロックを行範囲 `r_lo..r_hi` で回す。
+///
+/// 出力は**行優先** (`out_rm[(r - r_lo) * TB + t]`)。行範囲ごとに連続なので、
+/// 行をチャンクに切って rayon で並列化できる ([`gemv_f32_blocked`] の端数
+/// ブロック用)。1 要素の演算列は [`router_block_kernel`] と同じ (i 昇順の f32
+/// 逐次加算) なので、`TB` と行の分割をどう選んでも値は変わらない。
+///
+/// `TB` を const にするのは、内側の `for t in 0..TB` を固定長にして AVX2 の
+/// ベクトル化を効かせるため (実行時の `tb` だと 4 倍以上遅い)。
+fn router_block_kernel_rm_c<const TB: usize>(
+    wf: &[f32],
+    k: usize,
+    n: usize,
+    r_lo: usize,
+    r_hi: usize,
+    xt: &[f32],
+    out_rm: &mut [f32],
+) {
+    let r_hi = r_hi.min(n);
+    let mut r0 = r_lo;
+    while r0 < r_hi {
+        let rb = (r_hi - r0).min(ROUTER_RB);
+        let mut acc = [[0f32; TB]; ROUTER_RB];
+        for i in 0..k {
+            let xv = &xt[i * TB..i * TB + TB];
+            for r in 0..rb {
+                let w = wf[(r0 + r) * k + i];
+                let a = &mut acc[r];
+                for t in 0..TB {
+                    a[t] += w * xv[t];
+                }
+            }
+        }
+        for r in 0..rb {
+            let base = (r0 + r - r_lo) * TB;
+            out_rm[base..base + TB].copy_from_slice(&acc[r][..TB]);
+        }
+        r0 += rb;
+    }
+}
+
+/// 端数トークン 1 ブロックを `TB` レーンで回して `outs` へ戻す。
+fn gemv_f32_rem_block<const TB: usize>(
+    wf: &[f32],
+    k: usize,
+    n: usize,
+    xt: &[f32],
+    rem: usize,
+    off: usize,
+    outs: &mut [f32],
+) {
+    let mut rm = vec![0f32; n * TB];
+    #[cfg(feature = "par")]
+    {
+        use rayon::prelude::*;
+        let nth = rayon::current_num_threads().max(1);
+        let rows = (n / nth).max(1);
+        rm.par_chunks_mut(rows * TB).enumerate().for_each(|(ci, chunk)| {
+            let r0 = ci * rows;
+            let r1 = (r0 + rows).min(n);
+            if r0 < r1 {
+                router_block_kernel_rm_c::<TB>(wf, k, n, r0, r1, xt, chunk);
+            }
+        });
+    }
+    #[cfg(not(feature = "par"))]
+    router_block_kernel_rm_c::<TB>(wf, k, n, 0, n, xt, &mut rm);
+    for t in 0..rem {
+        let o = &mut outs[(off + t) * n..(off + t + 1) * n];
+        for r in 0..n {
+            o[r] = rm[r * TB + t];
+        }
+    }
+}
+
 /// F32 行列積のトークンブロック版: `out[t*n + r] = dot(row_r, x_t)`。
 ///
 /// # 速くなる理由
@@ -556,8 +771,34 @@ pub(crate) fn gemv_f32_blocked(
     for (b, o) in blocks.into_iter().enumerate() {
         router_block_kernel(wf, k, n, &xt[b * ROUTER_TB * k..(b + 1) * ROUTER_TB * k], o);
     }
-    // 3. 端数のトークン (nt % 32) は従来どおり 1 トークンずつ。
-    for t in nb * ROUTER_TB..nt {
+    // 3. 端数のトークン (nt % 32)。
+    let rem = nt - nb * ROUTER_TB;
+    if rem == 0 {
+        return;
+    }
+    let off = nb * ROUTER_TB;
+    // task 3516: 端数が 2 本以上あるなら 8 の倍数へゼロ詰めして 1 ブロックで回す
+    // (1 本ずつだと重みを rem 回読み直す)。行はチャンクに切って並列化する。
+    // ゼロ詰めのレーンは 0 を積むだけで、使うレーンの値は 1 本ずつの経路と
+    // 同じ演算列 (i 昇順の f32 逐次加算) なので結果はビット一致する。
+    if rem >= 2 && k >= 256 && n >= 64 {
+        let tb = ((rem + 7) / 8 * 8).min(ROUTER_TB);
+        let mut xt = vec![0f32; tb * k];
+        for t in 0..rem {
+            let src = &xs[(off + t) * k..(off + t + 1) * k];
+            for i in 0..k {
+                xt[i * tb + t] = src[i];
+            }
+        }
+        match tb {
+            8 => gemv_f32_rem_block::<8>(wf, k, n, &xt, rem, off, outs),
+            16 => gemv_f32_rem_block::<16>(wf, k, n, &xt, rem, off, outs),
+            24 => gemv_f32_rem_block::<24>(wf, k, n, &xt, rem, off, outs),
+            _ => gemv_f32_rem_block::<ROUTER_TB>(wf, k, n, &xt, rem, off, outs),
+        }
+        return;
+    }
+    for t in off..nt {
         let x = &xs[t * k..(t + 1) * k];
         let o = &mut outs[t * n..(t + 1) * n];
         for r in 0..n {
@@ -696,7 +937,9 @@ pub(crate) fn gemv_batch_inner(
             let ty = w.ty();
             // P33: ルータ級の形 (32 トークン × 2 ブロック以上) はトークンブロック版。
             // 重みの再読み出しが nt 回 → nt/32 回になる。値は同じ (doc 参照)。
-            if nt / ROUTER_TB >= 2 && n >= ROUTER_RB {
+            // task 3516: 端数ブロックをゼロ詰めで回せるようにしたので、短い
+            // prefill (nt < 32) でも「重み 1 回読み」の方が安い形はこちらへ振る。
+            if gemv_f32_blocked_ok(nt, k, n) {
                 let wf = dequant_rows_f32(ty, bytes, rb, k, n);
                 gemv_f32_blocked(&wf, k, n, xs, nt, outs);
                 #[cfg(test)]
@@ -3112,6 +3355,17 @@ pub(crate) fn moe_ffn_quant_batch_full(
                 return Ok(v);
             }
         }
+        // task 3516: router の logits を層で 1 回だけ引く (`DENNO_PF_ROUTER_PRE`)。
+        // トークンごとに `ffn_gate_inp` (F32 2560x512 = 5.2 MB) を読み直す代わりに、
+        // nt 本ぶんをトークンブロックの GEMV 1 回で作る。logits は同じ演算列
+        // (i 昇順の f32 逐次加算) なので softmax 以降の結果はビット一致する。
+        let mut pre_logits: Vec<f32> = Vec::new();
+        if pf_router_pre_on() && nt >= 2 && lw.gate_inp.k() == e {
+            pre_logits = vec![0.0f32; nt * ne];
+            gemv_batch(&lw.gate_inp, xs, nt, &mut pre_logits)
+                .map_err(|err| one(format!("層 {}: ffn_gate_inp (pre): {err}", lw.il)))?;
+        }
+        let pre_on = pre_logits.len() == nt * ne && ne > 0;
         // P56: RouterTopK はチャンク末尾の 1 トークンだけ送る (キャッシュ経路は
         // トークンごとに逐次版へ落ちるので、末尾以外は emit_router=false)。
         for t in 0..nt {
@@ -3120,7 +3374,12 @@ pub(crate) fn moe_ffn_quant_batch_full(
             let rr: Option<&mut RoleRms> =
                 if t + 1 == nt { roles.as_deref_mut() } else { None };
             let er = emit_router && t + 1 == nt;
-            out.extend_from_slice(&moe_ffn_quant_full(
+            let pl = if pre_on {
+                Some(&pre_logits[t * ne..(t + 1) * ne])
+            } else {
+                None
+            };
+            out.extend_from_slice(&moe_ffn_quant_full_pre(
                 p,
                 lw,
                 &xs[t * e..(t + 1) * e],
@@ -3130,6 +3389,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
                 rr,
                 er,
                 iv,
+                pl,
             )?);
         }
         return Ok(out);

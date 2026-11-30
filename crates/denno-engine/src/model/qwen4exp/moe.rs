@@ -964,6 +964,38 @@ pub(crate) fn moe_ffn_quant_full_opts(
     )
 }
 
+/// task 3516: [`moe_ffn_quant_full`] に router の logits を渡す版
+/// (バッチ prefill が層の全トークンぶんの logits を 1 回で作ったとき用)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_ffn_quant_full_pre(
+    p: &Qwen4ExpParams,
+    lw: &LayerW,
+    x: &[f32],
+    cache: Option<&ExpertCacheSet>,
+    par: bool,
+    route: Route,
+    roles: Option<&mut RoleRms>,
+    emit_router: bool,
+    iv: IvView<'_>,
+    pre_logits: Option<&[f32]>,
+) -> Result<Vec<f32>> {
+    moe_ffn_quant_impl_pre(
+        p,
+        lw,
+        x,
+        cache,
+        par,
+        route,
+        roles,
+        emit_router,
+        expert_loop_enabled(),
+        expert_flat_decode_enabled(),
+        iv,
+        None,
+        pre_logits,
+    )
+}
+
 /// task 3025: 多トークン検証の 1 トークンぶん。
 ///
 /// ルータの結果と routed expert の寄与は、呼び出し側が層の全トークンぶん
@@ -1352,8 +1384,29 @@ pub(crate) fn router_select(
     x: &[f32],
     iv: IvView<'_>,
     emit_router: bool,
+    roles: Option<&mut RoleRms>,
+    router_early: bool,
+) -> Result<RouterOut> {
+    router_select_pre(p, lw, x, iv, emit_router, roles, router_early, None)
+}
+
+/// task 3516: [`router_select`] の logits を呼び出し側が渡す版。
+///
+/// `pre_logits` が `Some(ne 要素)` のときは `ffn_gate_inp` の GEMV を回さず、
+/// その値で softmax 以降を続ける。バッチ prefill が層の全トークンぶんの logits を
+/// 1 回の GEMV で作ってから、トークンごとにこの関数へ渡すために使う
+/// (残りの処理 = 剪定・top-k・再正規化・テレメトリは [`router_select`] と同一)。
+#[allow(clippy::too_many_arguments)]
+#[allow(unused_variables)]
+pub(crate) fn router_select_pre(
+    p: &Qwen4ExpParams,
+    lw: &LayerW,
+    x: &[f32],
+    iv: IvView<'_>,
+    emit_router: bool,
     mut roles: Option<&mut RoleRms>,
     router_early: bool,
+    pre_logits: Option<&[f32]>,
 ) -> Result<RouterOut> {
     let ne = p.n_expert;
     let k = p.n_expert_used;
@@ -1376,6 +1429,14 @@ pub(crate) fn router_select(
     #[cfg(feature = "cuda")]
     if router_early {
         router_done = crate::cuda::maybe_gpu_router_gemv_finish(&mut probs);
+    }
+    if !router_done {
+        if let Some(pl) = pre_logits {
+            if pl.len() == probs.len() {
+                probs.copy_from_slice(pl);
+                router_done = true;
+            }
+        }
     }
     if !router_done {
         lw.gate_inp
@@ -1568,12 +1629,39 @@ pub(crate) fn moe_ffn_quant_impl(
     cache: Option<&ExpertCacheSet>,
     par: bool,
     route: Route,
+    roles: Option<&mut RoleRms>,
+    emit_router: bool,
+    loop_on: bool,
+    flat_decode: bool,
+    iv: IvView<'_>,
+    mt: Option<&MtPre<'_>>,
+) -> Result<Vec<f32>> {
+    moe_ffn_quant_impl_pre(
+        p, lw, x, cache, par, route, roles, emit_router, loop_on, flat_decode, iv, mt, None,
+    )
+}
+
+/// task 3516: [`moe_ffn_quant_impl`] に router の logits を渡す版。
+///
+/// バッチ prefill が層の全トークンぶんの logits を 1 回の GEMV で作ったとき、
+/// トークンごとの呼び出しで `ffn_gate_inp` を読み直さないために使う。
+/// logits 以外の処理 (softmax / 剪定 / top-k / 再正規化 / テレメトリ / experts) は
+/// 従来と同一の経路。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_ffn_quant_impl_pre(
+    p: &Qwen4ExpParams,
+    lw: &LayerW,
+    x: &[f32],
+    cache: Option<&ExpertCacheSet>,
+    par: bool,
+    route: Route,
     mut roles: Option<&mut RoleRms>,
     emit_router: bool,
     loop_on: bool,
     flat_decode: bool,
     iv: IvView<'_>,
     mt: Option<&MtPre<'_>>,
+    pre_logits: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
     let t_router = std::time::Instant::now();
     // task 278: 層 0 の入口 = トークンの境目。`DENNO_SEG_PROF` の積算を 1 行で出す
@@ -1626,7 +1714,16 @@ pub(crate) fn moe_ffn_quant_impl(
     let (sel, weights) = match mt {
         Some(m) => (m.sel.to_vec(), m.weights.to_vec()),
         None => {
-            let r = router_select(p, lw, x, iv, emit_router, roles.as_deref_mut(), router_early)?;
+            let r = router_select_pre(
+                p,
+                lw,
+                x,
+                iv,
+                emit_router,
+                roles.as_deref_mut(),
+                router_early,
+                pre_logits,
+            )?;
             (r.sel, r.weights)
         }
     };
