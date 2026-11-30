@@ -1456,33 +1456,31 @@ impl Engine {
         // 対して行う (決定的)。判定対象は未送出部分 (sent_len 以降)。
         // マーカー長は最長 12 バイト程度なので、末尾の「マーカーの prefix に
         // なり得る部分」は holdback で保持し、確定後に送出する。
-        if let Some((at, marker)) = find_stop_marker(&sess.text, sess.sent_len) {
-            // 打ち切り位置より手前の未送出テキストは確定済み (マーカーを含まない)
-            // なので先に流す。ここを落とすとストリームの連結が非ストリームの
-            // text より短くなる (マーカー直前の改行・本文などが欠落する)。
-            if at > sess.sent_len {
-                on_delta(&sess.text[sess.sent_len..at]);
-            }
-            sess.text.truncate(at);
-            sess.sent_len = sess.text.len();
-            sess.stop_reason = StopReason::StopSequence;
-            sess.stop_sequence = Some(marker);
-            return Ok(true);
-        }
-
-        // stop_sequences チェック(未送出部分の中で最も早い出現で打ち切り)。
-        // s53: クライアント指定 stop は上記ロールラベルと併用し、テキスト上の
-        // 最も早い停止位置で打ち切る (既送出分に打ち切り位置が来ることはない)。
-        if let Some((idx, seq)) = sess
+        //
+        // task 3277: クライアント指定 stop も同じ未送出部分で探し、**テキスト上で
+        // 最も早い出現**で打ち切る (同位置は組込マーカー優先)。別々に判定して
+        // マーカーを先に見ると、同じ decode ステップで両方が確定したときに
+        // 後方のマーカーが勝ち、手前の stop 文字列が本文に漏れる。
+        let client_stop = sess
             .stop_sequences
             .iter()
             .filter(|s| !s.is_empty())
-            .filter_map(|s| sess.text[sess.sent_len..].find(s.as_str()).map(|i| (i, s.clone())))
-            .min_by_key(|(i, _)| *i)
-        {
-            let at = sess.sent_len + idx;
-            // stop の手前の未送出テキスト (stop 直前の空白など) は確定済みなので
-            // 流してから打ち切る。落とすとストリームと非ストリームで text がずれる。
+            .filter_map(|s| {
+                sess.text[sess.sent_len..]
+                    .find(s.as_str())
+                    .map(|i| (sess.sent_len + i, s.clone()))
+            })
+            .min_by_key(|(i, _)| *i);
+        let marker = find_stop_marker(&sess.text, sess.sent_len);
+        let hit = match (marker, client_stop) {
+            (Some((mi, ms)), Some((ci, cs))) => Some(if mi <= ci { (mi, ms) } else { (ci, cs) }),
+            (Some(m), None) => Some(m),
+            (None, c) => c,
+        };
+        if let Some((at, seq)) = hit {
+            // 打ち切り位置より手前の未送出テキストは確定済み (停止語を含まない)
+            // なので先に流す。ここを落とすとストリームの連結が非ストリームの
+            // text より短くなる (停止語直前の改行・本文などが欠落する)。
             if at > sess.sent_len {
                 on_delta(&sess.text[sess.sent_len..at]);
             }
