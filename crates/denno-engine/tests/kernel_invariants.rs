@@ -4150,8 +4150,9 @@ fn kernel_source_4byte_smem_casts_are_aligned_on_all_kernels() {
         "s_sm[r0 * PF_BK + kk] の 8 バイト錨 (32B) が 2 件記録されていない: {f2:?}"
     );
     // 実カーネルに「間接キャスト」は無い (増えたら判定を通すこと)。
+    // task 657: 3 パス版の f32 ビュー 4 本 (`float* sAd = (float*)(sQ + ...)` 等)。
     assert_eq!(
-        sc.indirect_seen, 0,
+        sc.indirect_seen, 4,
         "smem への間接キャスト (`int *p = (int*)&sA[..]`) を {} 件検出した: 判定は \
          classify_cast が行うので、期待値を更新して緑を確認すること",
         sc.indirect_seen
@@ -12790,7 +12791,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
     );
     // 選択順: wy7q -> wy7 -> wy6p -> wy6 -> wy5 -> wy4。
     let picks = [
-        ("wy7q", "let pf_scan_wy7q = if gdn_pf_wy7q_on()"),
+        ("wy7q", "let pf_scan_wy7q = if pf_scan_c64.is_none()"),
         ("wy7", "let pf_scan_wy7 = if pf_scan_wy7q.is_none()"),
         ("wy6p", "let pf_scan_wy6p = if pf_scan_wy7q.is_none()"),
         ("wy6", "let pf_scan_wy6 = if pf_scan_wy6p.is_none()"),
@@ -15747,7 +15748,7 @@ fn t945_cuda_kv_q8_is_wired() {
         .map(|x| x.0)
         .expect("targets_all");
     assert!(
-        targets.trim_end().ends_with("attn_dec6 attn_kvq8"),
+        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_pf_c64"),
         "targets_all の末尾に attn_kvq8 が無い: {targets}"
     );
 

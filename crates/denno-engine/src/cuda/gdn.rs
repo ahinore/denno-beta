@@ -4748,6 +4748,217 @@ mod gdn_c64_mirror_tests {
         }
     }
 
+    /// wy5 のチャンク 8 版をスカラーで書き写したもの (f32 のまま、bf16 無し)。
+    ///
+    /// `kernels_gdn_pf_wy5.cu` の (3)〜(8) と同じ順:
+    ///   A[i][j] = (k_i.k_j) Rdec[i][j]   (j < i)
+    ///   G[i][j] = (q_i.k_j) Rdec[i][j]   (j <= i、対角は 1)
+    ///   P_i = lam_i (k_i.S0) / QP_i = lam_i (q_i.S0)
+    ///   D_i = b_i (V_i - P_i - sum_{j<i} A[i][j] D_j)
+    ///   o_i = QP_i + sum_{j<=i} G[i][j] D_j
+    ///   S1 = lam_last S0 + sum_t rl_t K_t D_t
+    ///
+    /// task 3506: c64 との**チャンクごとの状態**の比較に使う。
+    #[allow(clippy::too_many_arguments)]
+    fn wy5_scan(
+        dk: usize,
+        dv: usize,
+        n: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        eg: &[f32],
+        b: &[f32],
+        s0: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        const CW: usize = 8;
+        let mut s = s0.to_vec();
+        let mut o = vec![0.0f32; n * dv];
+        for t0 in (0..n).step_by(CW) {
+            let len = (n - t0).min(CW);
+            let mut lam = vec![0.0f32; len];
+            let mut rl = vec![0.0f32; len];
+            let mut rdec = vec![0.0f32; len * len];
+            {
+                // Rdec[i][j] = prod_{m=j+1..i} eg_m (j < i)
+                for i in 0..len {
+                    rdec[i * len + i] = 1.0;
+                    let mut r = 1.0f32;
+                    for j in (0..i).rev() {
+                        r *= eg[t0 + j + 1];
+                        rdec[i * len + j] = r;
+                    }
+                }
+                // lam_i = prod_{m<=i} eg / rl_i = prod_{m>i} eg / lam_last
+                let mut acc = 1.0f32;
+                for i in 0..len {
+                    acc *= eg[t0 + i];
+                    lam[i] = acc;
+                }
+                acc = 1.0;
+                for i in (0..len).rev() {
+                    rl[i] = acc;
+                    acc *= eg[t0 + i];
+                }
+            }
+            let mut a = vec![0.0f32; len * len];
+            let mut g = vec![0.0f32; len * len];
+            for i in 0..len {
+                for j in 0..=i {
+                    let kg = dot(&k[(t0 + i) * dk..(t0 + i + 1) * dk], &k[(t0 + j) * dk..(t0 + j + 1) * dk]);
+                    let qg = dot(&q[(t0 + i) * dk..(t0 + i + 1) * dk], &k[(t0 + j) * dk..(t0 + j + 1) * dk]);
+                    let r = if j == i { 1.0 } else { rdec[i * len + j] };
+                    if j < i {
+                        a[i * len + j] = kg * r;
+                    }
+                    g[i * len + j] = qg * r;
+                }
+            }
+            let mut p = vec![0.0f32; len * dv];
+            let mut qp = vec![0.0f32; len * dv];
+            for i in 0..len {
+                for c in 0..dv {
+                    let mut sk = 0.0f32;
+                    let mut sq = 0.0f32;
+                    for r in 0..dk {
+                        sk += k[(t0 + i) * dk + r] * s[r * dv + c];
+                        sq += q[(t0 + i) * dk + r] * s[r * dv + c];
+                    }
+                    p[i * dv + c] = sk * lam[i];
+                    qp[i * dv + c] = sq * lam[i];
+                }
+            }
+            let mut d = vec![0.0f32; len * dv];
+            for i in 0..len {
+                for c in 0..dv {
+                    let mut acc = v[(t0 + i) * dv + c] - p[i * dv + c];
+                    for j in 0..i {
+                        acc -= a[i * len + j] * d[j * dv + c];
+                    }
+                    d[i * dv + c] = b[t0 + i] * acc;
+                }
+            }
+            for i in 0..len {
+                for c in 0..dv {
+                    let mut acc = qp[i * dv + c];
+                    for j in 0..=i {
+                        acc += g[i * len + j] * d[j * dv + c];
+                    }
+                    o[(t0 + i) * dv + c] = acc;
+                }
+            }
+            let lam_last = lam[len - 1];
+            let mut s1 = vec![0.0f32; dk * dv];
+            for r in 0..dk {
+                for c in 0..dv {
+                    let mut acc = 0.0f32;
+                    for t in 0..len {
+                        acc += rl[t] * k[(t0 + t) * dk + r] * d[t * dv + c];
+                    }
+                    s1[r * dv + c] = acc;
+                }
+            }
+            for e in 0..dk * dv {
+                s[e] = lam_last * s[e] + s1[e];
+            }
+        }
+        (o, s)
+    }
+
+    /// task 3506: wy5 (C=8、f32) と c64 (C=64、bf16 の丸め込み) の
+    /// **チャンクごとの状態**を同じ入力で比べ、bf16 の丸めを超えて最初に
+    /// 食い違うチャンクと要素を探す。
+    ///
+    /// 状態はチャンク境界でだけ意味を持つので、両方の鏡を境界の長さで
+    /// 走らせて比べる (c64 は 64 トークンごと、wy5 は 8 トークンごと)。
+    #[test]
+    fn c64_mirror_matches_wy5_per_chunk() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 512usize; // 64 と 8 の公倍数
+        let mut seed = 777u64;
+        let q: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let k: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * dv).map(|_| lcg(&mut seed)).collect();
+        // 既定モデルの eg は 0.9 級。小さすぎる値は別テストが見る。
+        let eg: Vec<f32> = (0..n).map(|_| 0.90 + 0.09 * lcg(&mut seed).abs()).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+
+        // チャンク境界ごとの状態 (境界の長さで走らせると同じ値になる)。
+        let mut first: Option<(usize, usize, usize, f32)> = None;
+        let mut worst = 0.0f32;
+        for nch in 1..=(n / 64) {
+            let nn = nch * 64;
+            let (_, s_w) = wy5_scan(dk, dv, nn, &q, &k, &v, &eg, &b, &s0);
+            let (_, s_c) = mirror_scan(dk, dv, nn, 64, &q, &k, &v, &eg, &b, &s0);
+            let smax = s_w.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
+            for e in 0..dk * dv {
+                let rel = (s_c[e] - s_w[e]).abs() / smax;
+                worst = worst.max(rel);
+                if rel > 1e-2 && first.is_none() {
+                    first = Some((nch, e / dv, e % dv, rel));
+                }
+            }
+        }
+        println!("wy5 vs c64 (per chunk): 状態の最大相対差 {worst:.2e}");
+        match first {
+            None => {}
+            Some((nch, r, c, rel)) => panic!(
+                "チャンク {nch} (t={}) の状態 [{r}][{c}] で相対差 {rel:.3e} > 1e-2 \
+                 (bf16 の丸めを超えている)",
+                nch * 64
+            ),
+        }
+    }
+
+    /// task 3506: pass 3 の v 列ブロック (32 列ずつ 4 本) が **自分の列だけ**を
+    /// 読み書きすること (t657c の「4 本とも 0..31 列を読む」の再発防止)。
+    ///
+    /// 列は WY の解でも状態更新でも独立なので、v と s0 の列を切り出して
+    /// 走らせた結果は全体を走らせた結果の同じ列と一致しなければならない。
+    /// ブロックが voff を落とすと、切り出した列と合わなくなる。
+    #[test]
+    fn c64_mirror_vblocks_own_their_columns() {
+        let (dk, dv) = (16usize, 16usize);
+        let n = 96usize;
+        let mut seed = 31337u64;
+        let q: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let k: Vec<f32> = (0..n * dk).map(|_| lcg(&mut seed) * 0.3).collect();
+        let v: Vec<f32> = (0..n * dv).map(|_| lcg(&mut seed)).collect();
+        let eg: Vec<f32> = (0..n).map(|_| 0.90 + 0.09 * lcg(&mut seed).abs()).collect();
+        let b: Vec<f32> = (0..n).map(|_| 0.5 + 0.4 * lcg(&mut seed).abs()).collect();
+        let s0: Vec<f32> = (0..dk * dv).map(|_| lcg(&mut seed)).collect();
+        let (o_all, s_all) = mirror_scan(dk, dv, n, 32, &q, &k, &v, &eg, &b, &s0);
+        let vb = 4usize; // カーネルの C64_VBLOCKS
+        let vlen = dv / vb;
+        for b_i in 0..vb {
+            let voff = b_i * vlen;
+            let vs: Vec<f32> = (0..n * vlen).map(|e| v[(e / vlen) * dv + voff + e % vlen]).collect();
+            let ss: Vec<f32> = (0..dk * vlen).map(|e| s0[(e / vlen) * dv + voff + e % vlen]).collect();
+            let (o_b, s_b) = mirror_scan(dk, vlen, n, 32, &q, &k, &vs, &eg, &b, &ss);
+            for e in 0..n * vlen {
+                let want = o_all[(e / vlen) * dv + voff + e % vlen];
+                assert_eq!(
+                    o_b[e].to_bits(),
+                    want.to_bits(),
+                    "v ブロック {b_i} の o (t={}, c={}) が全体と違う (voff 落ち)",
+                    e / vlen,
+                    voff + e % vlen
+                );
+            }
+            for e in 0..dk * vlen {
+                let want = s_all[(e / vlen) * dv + voff + e % vlen];
+                assert_eq!(
+                    s_b[e].to_bits(),
+                    want.to_bits(),
+                    "v ブロック {b_i} の状態 [{}, {}] が全体と違う (voff 落ち)",
+                    e / vlen,
+                    voff + e % vlen
+                );
+            }
+        }
+    }
+
     /// 端数 (n がチャンクの倍数でない) でも参照と合う。
     #[test]
     fn c64_mirror_handles_tail() {
