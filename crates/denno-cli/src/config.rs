@@ -311,13 +311,13 @@ fn parse_value(rest: &str, origin: &str, n: usize, key: &str) -> Result<Value, S
         match body.parse::<i64>() {
             Ok(v) => Ok(Value::Int(v)),
             Err(_) => Err(format!(
-                "{origin}:{n}: 整数として読めない: {}",
+                "{origin}:{n}: `{key}` の値 {} は整数として読めない",
                 show_config_value(key, body)
             )),
         }
     } else {
         Err(format!(
-            "{origin}:{n}: 値 {} は未対応。文字列は `\"...\"`、数値は 10 進整数で書く",
+            "{origin}:{n}: `{key}` の値 {} は未対応。文字列は `\"...\"`、数値は 10 進整数で書く",
             show_config_value(key, body)
         ))
     }
