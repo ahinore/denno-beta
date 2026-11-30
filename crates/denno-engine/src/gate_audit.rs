@@ -410,6 +410,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_INJ2_PTX",
         on: crate::cuda::mix_inj2_on,
     },
+    // task 3515 (br1650 の task 1650 を移植): decode の貪欲 head をデバイスで
+    // argmax して 4 B だけ戻す (1 MB の logits D2H を消す)。PTX が無ければ
+    // 従来の logits 経路へ fail closed。
+    GatePtx {
+        env: "DENNO_CUDA_DEV_ARGMAX",
+        ptx: "kernels_dec_argmax.ptx",
+        entries: &["dno_argmax_partial", "dno_argmax_final"],
+        path_env: "DENNO_DEV_ARGMAX_PTX",
+        on: crate::cuda::dev_argmax_enabled,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -481,15 +491,6 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         entries: &["dno_mix_gemv_q8_0_mcol"],
         path_env: "DENNO_MIX_MCOL_PTX",
         on: crate::cuda::dec_mt_mcol_on,
-    },
-    // task 1650: decode の貪欲 head をデバイスで argmax する。PTX が無いと
-    // logits の D2H + ホスト argmax へ (fail closed)。
-    GatePtx {
-        env: "DENNO_CUDA_DEV_ARGMAX",
-        ptx: "kernels_dec_argmax.ptx",
-        entries: &["dno_argmax_partial", "dno_argmax_final"],
-        path_env: "DENNO_DEV_ARGMAX_PTX",
-        on: crate::cuda::dev_argmax_enabled,
     },
     // 3025: 多トークン検証の MoE 段。無いと単行経路へ。
     GatePtx {
@@ -595,11 +596,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_DEC_MT_MCOL",
         parse: crate::cuda::dec_mt_mcol_from_value,
     },
-    // task 1650: 貪欲 (temp == 0) の head をデバイスで argmax して 4 B だけ戻す。
-    OffGate {
-        env: "DENNO_CUDA_DEV_ARGMAX",
-        parse: crate::cuda::dev_argmax_from_value,
-    },
     // task 3020: 多トークン検証 (`forward_verify_m`、m = 2..=4) の full attention
     // 層を、pf のデバイス連鎖 (qkv 射影 + qk-norm + rope + KV 追記 + 因果
     // multi-query attention + 出力射影) で閉じる。既定 off。
@@ -612,12 +608,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_CUDA_DEC_MT_EXP",
         parse: crate::cuda::exp_mt::dec_mt_exp_from_value,
-    },
-    // task 3105: 起動時に組んだ decoder を最初のリクエストへ持ち越し、
-    // 起動時と最初のリクエストでモデルを 2 回組む無駄を除く。既定 off。
-    OffGate {
-        env: "DENNO_CUDA_FAST_INIT",
-        parse: crate::model::start_warm::fast_init_from,
     },
 ];
 
@@ -641,7 +631,13 @@ pub fn default_off_gate_probe() -> Vec<(&'static str, bool)> {
 /// `DENNO_CUDA_GEMM` は CUDA オフロード自体の入切 (`0` だけが off)。既定 off の
 /// 台帳には入れないが、kernel_invariants の「全 `DENNO_CUDA_*` が分類済み」の
 /// 検査のためにここへ明示する。
-pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &["DENNO_CUDA_GEMM", "DENNO_CUDA_GDN_DEC_V2"];
+pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &[
+    "DENNO_CUDA_GEMM",
+    "DENNO_CUDA_GDN_DEC_V2",
+    // task 3515: 起動時の二重構築を除く (PTX を読まないので DEFAULT_ON_GATES には
+    // 載せない)。
+    "DENNO_CUDA_FAST_INIT",
+];
 
 /// 真偽ではなく値を持つ env (台帳の分類用。既定 off の判定対象外)。
 pub const VALUE_ENVS: &[&str] = &[

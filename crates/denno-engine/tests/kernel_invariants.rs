@@ -17248,6 +17248,27 @@ fn t2155_every_cuda_mtp_env_is_classified() {
         quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES")
             .into_iter()
             .collect();
+    // task 3515: 既定 on で PTX を読むゲートは DEFAULT_ON_GATES に載る。
+    // 分類の検査はそちらも見る (DEV_ARGMAX のような「既定 on の PTX ゲート」を
+    // 未分類にしない)。表の中の `env: "..."` だけを拾う (`entries` の配列で
+    // 打ち切らないよう、`\n];` までを範囲にする)。
+    let on_gates: std::collections::BTreeSet<String> = {
+        let start = GATE_AUDIT_SRC
+            .find("pub const DEFAULT_ON_GATES")
+            .expect("DEFAULT_ON_GATES が無い");
+        let body = &GATE_AUDIT_SRC[start..];
+        let end = body.find("\n];").map(|e| e + 3).unwrap_or(body.len());
+        let body = &body[..end];
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = body;
+        while let Some(i) = rest.find("env: \"") {
+            let after = &rest[i + 6..];
+            let Some(q) = after.find('"') else { break };
+            out.insert(after[..q].to_string());
+            rest = &after[q + 1..];
+        }
+        out
+    };
     let values: std::collections::BTreeSet<String> =
         quoted_list_after(GATE_AUDIT_SRC, "pub const VALUE_ENVS")
             .into_iter()
@@ -17256,7 +17277,12 @@ fn t2155_every_cuda_mtp_env_is_classified() {
     assert!(off.len() >= 7, "既定 off の台帳が {} 本", off.len());
     let unclassified: Vec<&String> = found
         .iter()
-        .filter(|n| !off.contains(*n) && !on_switches.contains(*n) && !values.contains(*n))
+        .filter(|n| {
+            !off.contains(*n)
+                && !on_switches.contains(*n)
+                && !on_gates.contains(*n)
+                && !values.contains(*n)
+        })
         .collect();
     assert!(
         unclassified.is_empty(),
@@ -17340,9 +17366,15 @@ fn t2155_default_off_gates_parse_off_on_unset() {
 #[test]
 fn t2155_cuda_gemm_switch_is_the_only_default_on_switch() {
     let switches = quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES");
+    // task 3515: 起動時の二重構築を除く DENNO_CUDA_FAST_INIT を足した
+    // (PTX を読まないので DEFAULT_ON_GATES ではなくこちら)。
     assert_eq!(
         switches,
-        vec!["DENNO_CUDA_GEMM".to_string(), "DENNO_CUDA_GDN_DEC_V2".to_string()]
+        vec![
+            "DENNO_CUDA_GEMM".to_string(),
+            "DENNO_CUDA_GDN_DEC_V2".to_string(),
+            "DENNO_CUDA_FAST_INIT".to_string()
+        ]
     );
     assert!(
         cuda_rs().contains("std::env::var(\"DENNO_CUDA_GEMM\").ok().as_deref() != Some(\"0\")"),

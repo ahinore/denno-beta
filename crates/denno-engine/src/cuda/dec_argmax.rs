@@ -35,8 +35,13 @@ pub const ARGMAX_MAX_BLOCKS: usize = 256;
 
 /// ゲートの解釈 (純関数)。
 pub fn dev_argmax_from_value(v: Option<&str>) -> bool {
+    // task 3515: 既定 on (lab t3515a の台帳で head 段 60.0 -> 53.7 ms/128tok、
+    // sample 1.9 -> 0.0、decode 中央値 9.8 不変、md5 全 COND SAME、errors 0)。
+    // 切り戻しは `DENNO_CUDA_DEV_ARGMAX=0`。未設定は on、typo は off。
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no" | "") => false,
+        None => true,
         _ => false,
     }
 }
@@ -617,10 +622,13 @@ mod tests {
         assert!(dev_argmax_from_value(Some("on")));
         assert!(dev_argmax_from_value(Some("true")));
         assert!(dev_argmax_from_value(Some(" yes ")));
-        // 既定 off
-        assert!(!dev_argmax_from_value(None));
-        for v in ["0", "off", "false", "no", "", "2", "dn7"] {
+        // task 3515: 既定 on (未設定は on、明示的な偽値と typo は off)。
+        assert!(dev_argmax_from_value(None));
+        for v in ["0", "off", "false", "no", ""] {
             assert!(!dev_argmax_from_value(Some(v)), "v={v} は off のはず");
+        }
+        for v in ["2", "dn7"] {
+            assert!(!dev_argmax_from_value(Some(v)), "v={v} は typo なので off");
         }
         set_for_test(Some(true));
         assert!(dev_argmax_enabled());
