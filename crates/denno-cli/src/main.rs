@@ -62,19 +62,24 @@ enum Commands {
         /// 設定ファイルの `dir`)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// 待ち受けアドレス (既定 127.0.0.1)
+        /// 待ち受けアドレス (既定 127.0.0.1。未指定なら環境変数
+        /// `DENNO_FLASH_HOST`、設定ファイルの `host`)
         #[arg(long)]
         host: Option<String>,
-        /// 待ち受けポート (既定 8098)
+        /// 待ち受けポート (既定 8098。未指定なら環境変数
+        /// `DENNO_FLASH_PORT`、設定ファイルの `port`)
         #[arg(long)]
         port: Option<u16>,
         /// コンテキスト長 (KV / GDN 状態の容量、既定 4096)
         #[arg(long)]
         max_ctx: Option<usize>,
-        /// クライアントに広告するモデルID (既定 qwen3.8-flash-next)
+        /// クライアントに広告するモデルID (既定 qwen3.8-flash-next。未指定なら
+        /// 環境変数 `DENNO_FLASH_NAME`、設定ファイルの `name`)
         #[arg(long)]
         name: Option<String>,
-        /// 1 リクエストの生成上限 (max_tokens 未指定時の既定でもある。既定 512)
+        /// 1 リクエストの生成上限 (max_tokens 未指定時の既定でもある。既定 512。
+        /// 未指定なら環境変数 `DENNO_FLASH_MAX_TOKENS`、設定ファイルの
+        /// `max_tokens`)
         #[arg(long)]
         max_tokens: Option<usize>,
         /// task 796: MTP (nextn) head の safetensors。未指定なら
@@ -257,7 +262,7 @@ enum Commands {
         repo: String,
         #[arg(long, default_value = "127.0.0.1")] host: String,
         #[arg(long, default_value_t = 8080)] port: u16,
-        /// クライアントに広告するモデルID
+        /// クライアントに広告するモデルID (未指定なら positional の repo 名)
         #[arg(long)] name: Option<String>,
         /// 設定すると x-api-key 認証を要求
         #[arg(long)] api_key: Option<String>,
@@ -265,6 +270,9 @@ enum Commands {
         /// `DENNO_API_KEYS` の和が受理される (どれか 1 つに一致すれば通る)。
         /// 未指定かつ他も空なら従来どおり認証なし。
         #[arg(long, value_name = "KEYS")] api_keys: Option<String>,
+        /// 後方互換のため受理するだけで、サーバーへは渡さない。リクエストが
+        /// max_tokens を省略したときの既定は 1024、明示値は 4096 で clamp される。
+        /// 既定値 256 はこのフラグ自身の解析値。
         #[arg(long, default_value_t = 256)] max_tokens: usize,
         /// デフォルト seed(固定すると決定論的)
         #[arg(long)] seed: Option<u64>,
@@ -278,11 +286,13 @@ enum Commands {
         /// P4: リクエストキューの上限 (実行中 1 件の他に待ち行列に入れられる数)。
         /// 同時受け付けがこれを超えると過負荷応答 (Anthropic 503 /
         /// OpenAI 429 / Ollama 503、いずれも Retry-After 付き) を返す。
-        /// 未指定時は DENNO_MAX_QUEUE_DEPTH、それも無ければ 32
+        /// 未指定時は DENNO_MAX_QUEUE_DEPTH、それも無ければ 32。
+        /// 0 は 1 に、上限 65536 を超える値は 65536 に丸める
         #[arg(long = "max-queue-depth", visible_alias = "max-queue", value_name = "N")]
         max_queue_depth: Option<usize>,
         /// P873: リクエストの壁時計上限 (秒)。0 = 無効 (既定)。
         /// 超えたリクエストは生成を打ち切り、KV スロットを解放してエラーを返す。
+        /// 上限 86400 秒を超える値は 86400 に丸める。
         /// 未指定時は DENNO_REQUEST_TIMEOUT_SECS
         #[arg(long, value_name = "SECS")]
         request_timeout_secs: Option<u64>,
@@ -309,7 +319,8 @@ enum Commands {
         cors_origin: Option<String>,
         /// task 946: HTTP リクエストボディの上限 (MiB)。上限を超えると
         /// 413 + JSON エラー封筒で返す。未指定時は DENNO_MAX_BODY_MB、
-        /// それも無ければ 16 MiB。
+        /// それも無ければ 16 MiB。env / 設定ファイル経由の 0 は 1 に、
+        /// 上限 4096 を超える値は 4096 に丸める
         #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
         max_body_mb: Option<u64>,
     },
