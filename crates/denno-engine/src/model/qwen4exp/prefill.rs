@@ -1908,7 +1908,7 @@ pub(crate) const PF_ROUTER_GPU_MIN_TOK: usize = 64;
 // f32 GEMM / top-k に載せる。**既定 off**。採否は lab の実測で決める。
 
 /// task 3571: 短いチャンクを常駐連鎖 / GPU router に載せるゲート
-/// (`DENNO_PF_SMALL_DEV`、既定 off)。
+/// (`DENNO_PF_SMALL_DEV`、**既定 on**。`=0` で従来経路)。
 pub const PF_SMALL_DEV_ENV: &str = "DENNO_PF_SMALL_DEV";
 
 /// task 3571: 短いチャンクで常駐連鎖 / GPU router を受ける最小トークン数。
@@ -1918,12 +1918,13 @@ pub(crate) const PF_SMALL_DEV_MIN_TOK: usize = 8;
 
 /// task 3571: `DENNO_PF_SMALL_DEV` の解釈 (純関数)。明示的な真値だけ on。
 pub(crate) fn pf_small_dev_from_value(v: Option<&str>) -> bool {
+    // **既定 on** (lab t3571b/t3571c/t3571e で採用)。明示的な偽値だけ off。
     match v {
-        Some(s) => matches!(
+        None => true,
+        Some(s) => !matches!(
             s.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
+            "0" | "off" | "false" | "no" | ""
         ),
-        None => false,
     }
 }
 
@@ -1944,7 +1945,7 @@ pub(crate) fn set_pf_small_dev_for_test(v: Option<bool>) {
     );
 }
 
-/// task 3571: 短いチャンクを常駐連鎖に載せるか (`DENNO_PF_SMALL_DEV`、既定 off)。
+/// task 3571: 短いチャンクを常駐連鎖に載せるか (`DENNO_PF_SMALL_DEV`、**既定 on**)。
 pub(crate) fn pf_small_dev_on() -> bool {
     #[cfg(test)]
     {
@@ -5028,15 +5029,16 @@ mod lm_dev_tests {
     /// task 3571: `DENNO_PF_SMALL_DEV` の真理値表と下限トークン数の決定。
     #[test]
     fn pf_small_dev_truth_table_and_min_tok() {
-        // 解釈: 明示的な真値だけ on。未設定・偽値は off。
+        // 解釈: 既定 on。明示的な偽値だけ off。
         assert!(pf_small_dev_from_value(Some("1")));
         assert!(pf_small_dev_from_value(Some("on")));
         assert!(pf_small_dev_from_value(Some("TRUE")));
         assert!(pf_small_dev_from_value(Some("yes")));
+        assert!(pf_small_dev_from_value(None));
         assert!(!pf_small_dev_from_value(Some("0")));
         assert!(!pf_small_dev_from_value(Some("off")));
+        assert!(!pf_small_dev_from_value(Some("false")));
         assert!(!pf_small_dev_from_value(Some("")));
-        assert!(!pf_small_dev_from_value(None));
 
         // ゲート off: 常駐連鎖 / router の下限は従来の 64。
         set_pf_small_dev_for_test(Some(false));
@@ -7809,6 +7811,9 @@ mod p788_tests {
     /// decode 側の遅延初期化に任せる)。
     #[test]
     fn pf788_ctx_init_boundary() {
+        // task 3571: 常駐連鎖の下限が既定 on で 8 に下がったので、このテストは
+        // 従来の 64 境界を確かめるため small-dev を明示的に切る。
+        set_pf_small_dev_for_test(Some(false));
         for nt in [64usize, 65, 67, 127, 128, 129, 506, 512, 1536, 8192] {
             assert!(
                 Qwen4Exp::pf_init_ctx_first(nt),
@@ -7826,5 +7831,6 @@ mod p788_tests {
         assert!(!Qwen4Exp::pf_init_ctx_first(
             Qwen4Exp::PF_RESIDENT_MIN_TOK - 1
         ));
+        set_pf_small_dev_for_test(None);
     }
 }

@@ -4266,6 +4266,8 @@
     #[test]
     fn pf182_router_batch_gate_wiring() {
         let _m = moe_test_guard();
+        // task 3571: small-dev を切って従来の 64 境界を確かめる。
+        crate::model::qwen4exp::set_pf_small_dev_for_test(Some(false));
         let dir = TempDir::new("pf182_router");
         let path = write_expert_gguf(&dir);
         let f = GgufFile::open(&path).expect("open");
@@ -4319,6 +4321,7 @@
             "nt={nt2} で router の GPU 入口に入った"
         );
         set_pf182_for_test(PF182_GATE_ROUTER, None);
+        crate::model::qwen4exp::set_pf_small_dev_for_test(None);
     }
 
     /// task 182: ルータの丸めが top-k の**選択**を変えるのは、k 番目と k+1 番目の

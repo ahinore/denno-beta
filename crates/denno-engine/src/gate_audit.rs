@@ -348,6 +348,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF2_PTX",
         on: crate::model::qwen4exp::pf_full_dev_on,
     },
+    // task 3571: 短い prefill チャンク (8..64 トークン) も常駐連鎖 / full 層の
+    // デバイス連鎖に載せる。mix は kernels_pf.ptx、attn は kernels_pf2.ptx を使う
+    // (どちらも上の行が既に監査する)。ここは attn 側 (pf2) を代表として載せる。
+    GatePtx {
+        env: "DENNO_PF_SMALL_DEV",
+        ptx: "kernels_pf2.ptx",
+        entries: &["dno_pf2_qknorm_rope", "dno_pf2_gate_mul"],
+        path_env: "DENNO_PF2_PTX",
+        on: crate::model::qwen4exp::pf_small_dev_on,
+    },
     GatePtx {
         env: "DENNO_PF_FULL_FUSED",
         ptx: "kernels_pf3.ptx",
