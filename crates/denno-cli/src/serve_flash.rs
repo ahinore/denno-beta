@@ -4190,54 +4190,133 @@ fn save_stats_on_stop(why: &str) {
 /// 1. `DRAINING` を立てる (以後の POST は 503)
 /// 2. `IN_FLIGHT` が 0 になるのを `drain_timeout()` まで待つ
 /// 3. expert 使用回数を保存
-/// の順に行う。tokio の signal ハンドラ本体は async-signal-safe な書き込みだけで、
-/// 待ちと保存は通常の文脈 (このスレッド) で行う。
+/// の順に行う。
+///
+/// task 3544: ハンドラは async-signal-safe な `extern "C"` 関数を
+/// **同期的に** `sigaction` で設置する。以前は別スレッド内で tokio の
+/// signal を登録していたため、登録が終わる前に届いたシグナルが既定動作で
+/// プロセスを即殺していた (起動ログの大きな write で詰まっている間に届くと
+/// 特に起きやすい)。ハンドラは受信番号を atomic に記録し、self-pipe へ
+/// 1 バイト書くだけ。drain 本体 (待ちと保存) は通常の文脈のスレッドで行う。
+#[cfg(unix)]
+static SIGNAL_SEEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// task 3544: ハンドラが drain スレッドを起こす self-pipe の write 端 (-1 = 未設置)。
+#[cfg(unix)]
+static SIGNAL_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// task 3544: シグナル番号 → ログ表記。
+#[cfg(unix)]
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGINT => "SIGINT",
+        _ => "signal",
+    }
+}
+
+/// task 3544: 起動中に停止シグナルを受けたか (受けた番号、無ければ None)。
+#[cfg(unix)]
+fn startup_signal_seen() -> Option<i32> {
+    match SIGNAL_SEEN.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        sig => Some(sig),
+    }
+}
+
+/// task 3544: シグナルの記録だけを行う async-signal-safe ハンドラ。
+/// atomic の更新と `write(2)` 以外はしない (アロケートもロックもしない)。
+#[cfg(unix)]
+extern "C" fn flash_signal_handler(sig: libc::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    // 最初の 1 本だけ記録する。
+    let _ = SIGNAL_SEEN.compare_exchange(0, sig, SeqCst, SeqCst);
+    let fd = SIGNAL_PIPE_W.load(SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        // SAFETY: fd はハンドラ設置前に用意した self-pipe の write 端。
+        unsafe {
+            libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+/// task 3544: drain してから使用回数を保存して `exit(0)` する共通経路。
+///
+/// シグナル受信スレッドと、起動失敗時にシグナルを先に受けていた場合の
+/// `run` の両方から呼ばれる。どちらが先に `exit(0)` しても結果は同じ。
+#[cfg(unix)]
+fn drain_and_exit(sig: &str) -> ! {
+    use std::sync::atomic::Ordering::SeqCst;
+    DRAINING.store(true, SeqCst);
+    metrics::set_drain_state(true, IN_FLIGHT.load(SeqCst));
+    let timeout = drain_timeout();
+    eprintln!(
+        "[flash] {sig}: drain 開始 (新規 POST は 503、進行中を最大 {:.1}s 待つ)",
+        timeout.as_secs_f64()
+    );
+    // task 1681: 待ちの判定とループは denno-server と同じもの
+    // (`wait_for_idle`) を使う。上限 0 はアイドルなら成功、そうでなければ
+    // 待たずに打ち切り — 両サーバで同じ境界。
+    let idle = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(rt) => rt.block_on(denno_server::wait_for_idle(
+            || IN_FLIGHT.load(SeqCst) == 0,
+            timeout,
+            std::time::Duration::from_millis(denno_server::DRAIN_POLL_MS),
+        )),
+        Err(_) => IN_FLIGHT.load(SeqCst) == 0,
+    };
+    if !idle {
+        let n = IN_FLIGHT.load(SeqCst);
+        eprintln!("[flash] drain 上限超過: 進行中 {n} 本のまま終了する");
+    }
+    save_stats_on_stop(sig);
+    std::process::exit(0);
+}
+
 #[cfg(unix)]
 fn spawn_sigterm_saver() {
+    use std::sync::atomic::Ordering::SeqCst;
+    // task 3544: self-pipe を先に用意する (write 端は非ブロッキング)。
+    let mut fds = [0i32; 2];
+    // SAFETY: fds は要素数 2 の有効な配列。
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    // SAFETY: fds[1] は直前に作った有効な write 端。
+    unsafe {
+        let fl = libc::fcntl(fds[1], libc::F_GETFL);
+        if fl >= 0 {
+            libc::fcntl(fds[1], libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+    SIGNAL_PIPE_W.store(fds[1], SeqCst);
+    // task 3544: ハンドラを**同期的に**設置する。ここが返った時点で
+    // SIGTERM / SIGINT は必ず記録される (登録前の既定動作による即殺が無い)。
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = flash_signal_handler as *const () as usize;
+    sa.sa_flags = libc::SA_RESTART;
+    // SAFETY: sa_mask を空にし、自前の extern "C" ハンドラを入れる。
+    unsafe {
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+    let rfd = fds[0];
     let _ = std::thread::Builder::new()
         .name("sigterm-save".to_string())
-        .spawn(|| {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
+        .spawn(move || {
+            // self-pipe に 1 バイト来るまで待つ。シグナル本体はハンドラが
+            // 既に記録しているので、ここでは番号を読むだけで良い。
+            let mut b = 0u8;
+            // SAFETY: rfd はこのスレッドが所有する self-pipe の read 端。
+            let n = unsafe { libc::read(rfd, &mut b as *mut u8 as *mut libc::c_void, 1) };
+            if n < 0 {
                 return;
-            };
-            rt.block_on(async {
-                use tokio::signal::unix::{signal, SignalKind};
-                let Ok(mut term) = signal(SignalKind::terminate()) else {
-                    return;
-                };
-                let Ok(mut int) = signal(SignalKind::interrupt()) else {
-                    return;
-                };
-                let sig = tokio::select! {
-                    _ = term.recv() => "SIGTERM",
-                    _ = int.recv() => "SIGINT",
-                };
-                DRAINING.store(true, std::sync::atomic::Ordering::SeqCst);
-                metrics::set_drain_state(true, IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst));
-                let timeout = drain_timeout();
-                eprintln!(
-                    "[flash] {sig}: drain 開始 (新規 POST は 503、進行中を最大 {:.1}s 待つ)",
-                    timeout.as_secs_f64()
-                );
-                // task 1681: 待ちの判定とループは denno-server と同じもの
-                // (`drain_step` / `wait_for_idle`) を使う。上限 0 はアイドルなら
-                // 成功、そうでなければ待たずに打ち切り — 両サーバで同じ境界。
-                let idle = denno_server::wait_for_idle(
-                    || IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0,
-                    timeout,
-                    std::time::Duration::from_millis(denno_server::DRAIN_POLL_MS),
-                )
-                .await;
-                if !idle {
-                    let n = IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst);
-                    eprintln!("[flash] drain 上限超過: 進行中 {n} 本のまま終了する");
-                }
-                save_stats_on_stop(sig);
-                std::process::exit(0);
-            });
+            }
+            drain_and_exit(signal_name(SIGNAL_SEEN.load(SeqCst)));
         });
 }
 
@@ -4360,7 +4439,27 @@ fn apply_auto_config(
     Ok(line)
 }
 
+/// task 3544: 起動中に停止シグナルを先に受けていたら、起動エラーの exit 1 では
+/// なく drain の exit 0 を選ぶ。ハンドラは受信を async-signal-safe に記録する
+/// ので、ここでの判定はスケジューリングに依存しない。
 pub fn run(cfg: FlashConfig) -> Result<()> {
+    match run_inner(cfg) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(unix)]
+            if let Some(sig) = startup_signal_seen() {
+                let name = signal_name(sig);
+                eprintln!(
+                    "[flash] 起動エラー ({e:#}) だが {name} を先に受けた: drain して終了する"
+                );
+                drain_and_exit(name);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn run_inner(cfg: FlashConfig) -> Result<()> {
     // task 2806: 待ち受けを**最初に**取る。以前はモデルを読み終えてから bind
     // していたため、ポート衝突や解決できない --host が「27B の読み込みと
     // 起動時ロード (数十秒) の後」に分かっていた。ここで失敗させれば、
