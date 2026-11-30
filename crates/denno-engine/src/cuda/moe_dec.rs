@@ -2635,11 +2635,15 @@ pub fn sh_gu_shape_ok(k: usize, n: usize, rows: usize, lanes: usize) -> bool {
 }
 
 
-/// 融合カーネルを 1 発積む (grid = ceil(n_out / rows)、block = rows * lanes)。
+/// task 3610: 束に控えた形 (関数 / rows / lanes) で融合 1 発を積む。
+///
+/// task 576 の融合発行 (`launch_sh_gu`) と同じ引数・同じ grid / block。違うのは、
+/// カーネルを引かずに控えた `CUfunction` を使う点だけ (発行されるカーネルは同一)。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn launch_sh_gu(
+pub(crate) fn launch_sh_gu_shape(
     ctx: &CudaCtx,
     stream: CUstream,
+    g: ShGuShape,
     wg: CUdeviceptr,
     wu: CUdeviceptr,
     x: CUdeviceptr,
@@ -2647,13 +2651,10 @@ pub(crate) fn launch_sh_gu(
     n_in: usize,
     n_out: usize,
     row_bytes: usize,
-    rows: usize,
-    lanes: usize,
 ) -> Result<()> {
-    let k = sh_gu_kernels().ok_or_else(|| anyhow!("sh_gu のカーネルが無い"))?;
     let (mut pwg, mut pwu, mut px, mut pa) = (wg, wu, x, act);
     let (mut ni, mut no, mut rb) = (n_in as c_int, n_out as c_int, row_bytes as c_int);
-    let (mut rw, mut ln) = (rows as c_int, lanes as c_int);
+    let (mut rw, mut ln) = (g.rows as c_int, g.lanes as c_int);
     let mut args = [
         &mut pwg as *mut _ as *mut c_void,
         &mut pwu as *mut _ as *mut c_void,
@@ -2668,9 +2669,9 @@ pub(crate) fn launch_sh_gu(
     unsafe {
         ctx.launch_async_on(
             stream,
-            k.f,
-            (n_out.div_ceil(rows) as u32, 1, 1),
-            ((rows * lanes) as u32, 1, 1),
+            g.f,
+            (n_out.div_ceil(g.rows) as u32, 1, 1),
+            ((g.rows * g.lanes) as u32, 1, 1),
             0,
             &mut args,
         )
@@ -2678,22 +2679,210 @@ pub(crate) fn launch_sh_gu(
 }
 
 
-/// `[sh-gu]` の 1 行 (ゲート off なら `None`)。テスト用にも公開する。
+/// `[sh-gu]` の 1 行 (どちらのゲートも off なら `None`)。テスト用にも公開する。
+///
+/// task 3610: 束 (`DENNO_DEC_SH_PREBIND`) の状態と当たり / 外れの通算も同じ行に
+/// 載せる。新しい env を足さずに「ゲートが届いたか」「束が効いたか」を
+/// サーバのログだけで判別できるようにするため。
 pub fn sh_gu_line() -> Option<String> {
-    if !sh_gu_on() {
+    if !sh_gu_on() && !sh_prebind_on() {
         return None;
     }
     let f = SH_GU_FUSED.load(std::sync::atomic::Ordering::Relaxed);
     let b = SH_GU_FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
     Some(format!(
-        "[sh-gu] fused={f} fallback={b} ptx={}",
-        if sh_gu_loaded() { "ok" } else { "none" }
+        "[sh-gu] fused={f} fallback={b} ptx={} pre={} hits={} miss={}",
+        if sh_gu_loaded() { "ok" } else { "none" },
+        if sh_prebind_on() { "on" } else { "off" },
+        sh_prof::hits(),
+        sh_prof::misses(),
     ))
 }
 
 
+// ---------------------------------------------------------------------------
+// task 3610: 共有 expert の層ごとの束 (`DENNO_DEC_SH_PREBIND`、既定 on)
+// ---------------------------------------------------------------------------
+//
+// 動機 (P3515 の台帳): `shared` 段 0.45 ms/token のうち `sh_begin` が 0.29。
+// 中身は毎層「3 本の計画引き + 重みの解決 (登録簿の mutex / LRU の pin) + 融合
+// 発行 (`sh_gu`) の門番」で、どれも層ごとに固定の値。最初の 1 回だけ解いて
+// 層ごとに控え、以後は発行と転送だけにする。計画・重み・カーネル・引数・発行順は
+// 1 つも変えない (値はビット一致)。
+//
+// P307 の `DENNO_SH_BEGIN_CACHE` は計画と重みだけを控えた (lab t307a: 0.42 ->
+// 0.41)。ここでは融合発行の形 (関数 / rows / lanes) と門番の結果も控える。
+
+/// task 3610: 束 (`DENNO_DEC_SH_PREBIND`) の当たり / 外れの通算。
+///
+/// 層あたり 1 回の `fetch_add` だけで、`[sh-gu]` の 1 行に出す。束が効いているか
+/// (silently に従来経路へ落ちていないか) をサーバのログだけで判別するために置く。
+pub(crate) mod sh_prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn note_hit() {
+        HITS.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn note_miss() {
+        MISS.fetch_add(1, Relaxed);
+    }
+
+    /// 当たり / 外れの通算 (テストと `[sh-gu]` の 1 行)。
+    pub(crate) fn hits() -> u64 {
+        HITS.load(Relaxed)
+    }
+
+    pub(crate) fn misses() -> u64 {
+        MISS.load(Relaxed)
+    }
+}
+
+
+/// 融合 1 発 (`dno_dec_sh_gateup_silu`) の形。
+#[derive(Clone, Copy)]
+pub(crate) struct ShGuShape {
+    f: CUfunction,
+    rows: usize,
+    lanes: usize,
+}
+
+/// 1 層ぶんの束 (計画・重みのデバイスポインタ・融合発行の形)。
+struct ShPrebindEntry {
+    /// 控えたときの登録簿の世代 ([`crate::cuda::gguf_reg_gen`])
+    gen: u64,
+    /// (uid, k, n, ty) x 3 (gate / up / down)。1 つでも違えば作り直す。
+    sig: [(u64, usize, usize, crate::kquant::GgmlType); 3],
+    /// 入力長 (層で固定)
+    k_x: usize,
+    plans: [MoeGemvPlan; 3],
+    wptrs: [CUdeviceptr; 3],
+    /// **握り続ける**重み (pin が立ったまま = 退避されない)
+    _pins: Vec<GgufWRef>,
+    /// 融合 1 発の形 (`None` = 2 発 + silu の経路)
+    gu: Option<ShGuShape>,
+}
+
+thread_local! {
+    static SH_PREBIND: std::cell::RefCell<Vec<Option<ShPrebindEntry>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 束から (計画 3 本, 重みのデバイスポインタ 3 本, 融合の形) を引く。
+///
+/// `None` = 束が無い / 世代が変わった / 形が違う。呼び出し側は従来経路で解く。
+pub(crate) fn sh_prebind_lookup(
+    layer: usize,
+    jobs: &[&SharedGemvJob<'_>; 3],
+    k_x: usize,
+) -> Option<([MoeGemvPlan; 3], [CUdeviceptr; 3], Option<ShGuShape>)> {
+    let gen = crate::cuda::gguf_reg_gen();
+    SH_PREBIND.with(|cell| {
+        let v = cell.borrow();
+        let e = match v.get(layer)?.as_ref() {
+            Some(e) => e,
+            None => {
+                sh_prof::note_miss();
+                return None;
+            }
+        };
+        if e.gen != gen || e.k_x != k_x {
+            sh_prof::note_miss();
+            return None;
+        }
+        for (i, j) in jobs.iter().enumerate() {
+            let s = e.sig[i];
+            if s.0 != j.uid || s.1 != j.k || s.2 != j.n || s.3 != j.ty {
+                return None;
+            }
+        }
+        sh_prof::note_hit();
+        Some((e.plans, e.wptrs, e.gu))
+    })
+}
+
+/// 束へ 1 層ぶん入れる (既にあれば置き換える)。
+pub(crate) fn sh_prebind_insert(
+    layer: usize,
+    jobs: &[&SharedGemvJob<'_>; 3],
+    k_x: usize,
+    plans: [MoeGemvPlan; 3],
+    wptrs: [CUdeviceptr; 3],
+    pins: Vec<GgufWRef>,
+    gu: Option<ShGuShape>,
+) {
+    if layer == usize::MAX {
+        return;
+    }
+    let gen = crate::cuda::gguf_reg_gen();
+    SH_PREBIND.with(|cell| {
+        let mut v = cell.borrow_mut();
+        if v.len() <= layer {
+            v.resize_with(layer + 1, || None);
+        }
+        // 世代が変わっていたら丸ごと捨てる (解放済みの `&'static` を踏まない)。
+        if v.iter().flatten().any(|e| e.gen != gen) {
+            v.iter_mut().for_each(|s| *s = None);
+        }
+        v[layer] = Some(ShPrebindEntry {
+            gen,
+            sig: [
+                (jobs[0].uid, jobs[0].k, jobs[0].n, jobs[0].ty),
+                (jobs[1].uid, jobs[1].k, jobs[1].n, jobs[1].ty),
+                (jobs[2].uid, jobs[2].k, jobs[2].n, jobs[2].ty),
+            ],
+            k_x,
+            plans,
+            wptrs,
+            _pins: pins,
+            gu,
+        });
+    });
+}
+
+/// 融合 1 発の形 (門番の条件は [`shared_expert_enqueue`] の中と同じ)。
+fn sh_gu_plan_for(
+    gate: &SharedGemvJob<'_>,
+    up: &SharedGemvJob<'_>,
+    plans: &[MoeGemvPlan; 3],
+) -> Option<ShGuShape> {
+    if !sh_gu_on() {
+        return None;
+    }
+    let both_q8 = gate.ty == crate::kquant::GgmlType::Q8_0
+        && up.ty == crate::kquant::GgmlType::Q8_0;
+    let same = gate.k == up.k
+        && gate.n == up.n
+        && plans[0].rows_per_block == plans[1].rows_per_block
+        && plans[0].lanes == plans[1].lanes
+        && plans[0].rb == plans[1].rb;
+    let v5q8 = gemv_v5_kernels().map(|k| k.f[0]);
+    let kk = sh_gu_kernels()?;
+    if both_q8
+        && same
+        && Some(plans[0].f) == v5q8
+        && Some(plans[1].f) == v5q8
+        && sh_gu_shape_ok(gate.k, gate.n, plans[0].rows_per_block, plans[0].lanes)
+    {
+        Some(ShGuShape {
+            f: kk.f,
+            rows: plans[0].rows_per_block,
+            lanes: plans[0].lanes,
+        })
+    } else {
+        None
+    }
+}
+
 /// task 187: shared expert の 4 発 (gate/up/silu/down) をサイドストリームへ積む。
+///
+/// task 3610: `layer` は層番号 (束 [`SH_PREBIND`] の引き当て)。`usize::MAX` を
+/// 渡すと束を使わない。
 pub fn shared_expert_begin(
+    layer: usize,
     x: &[f32],
     gate: &SharedGemvJob<'_>,
     up: &SharedGemvJob<'_>,
@@ -2753,7 +2942,27 @@ pub fn shared_expert_begin(
     let mut wptrs: [CUdeviceptr; 3] = [0; 3];
     let mut uploaded = false;
     let mut cached = false;
-    if sh_begin_cache_on() {
+    // task 3610: 束 (`DENNO_DEC_SH_PREBIND`) があれば、計画引き・登録簿・
+    // 融合の門番を全部飛ばして発行だけする。
+    if sh_prebind_on() {
+        if let Some((plans, wptrs, gu)) = sh_prebind_lookup(layer, &jobs, x.len()) {
+            return sh_shared_enqueue(
+                ctx,
+                l,
+                x,
+                &jobs,
+                &plans,
+                &wptrs,
+                false,
+                Some(epi),
+                gu,
+                Vec::new(),
+            );
+        }
+    }
+    // task 3610: 束が on のときは P307 のキャッシュを使わない (束が上位互換で、
+    // 同じ層を 2 つのキャッシュが持つと食い違う)。
+    if sh_begin_cache_on() && !sh_prebind_on() {
         if let Some((p, w)) = sh_cache_lookup(&jobs) {
             plans.extend_from_slice(&p);
             wptrs = w;
@@ -2788,14 +2997,42 @@ pub fn shared_expert_begin(
         }
         // task 307: 控えておく (握り続ける = 以後この経路は plan も登録簿も触らない)。
         // 所有権はキャッシュへ移す (この回の in-flight 中もキャッシュが生かす)。
-        if sh_begin_cache_on() {
+        if sh_begin_cache_on() && !sh_prebind_on() {
             sh_cache_insert(&jobs, &plans, pins);
             pins = Vec::new();
         }
     }
+    let plans3: [MoeGemvPlan; 3] = match plans.as_slice() {
+        [a, b, c] => [*a, *b, *c],
+        _ => return SharedPending::none(),
+    };
+    let gu = sh_gu_plan_for(&jobs[0], &jobs[1], &plans3);
+    // task 3610: この回で解いた値を層の束へ入れる (重みは束が握り続ける)。
+    if sh_prebind_on() && pins.len() == 3 {
+        let p3 = std::mem::take(&mut pins);
+        sh_prebind_insert(layer, &jobs, x.len(), plans3, wptrs, p3, gu);
+    }
+    sh_shared_enqueue(ctx, l, x, &jobs, &plans3, &wptrs, uploaded, Some(epi), gu, pins)
+}
+
+
+/// [`shared_expert_begin`] の末尾 (thread_local の状態を借りて積み、pins を預ける)。
+#[allow(clippy::too_many_arguments)]
+fn sh_shared_enqueue(
+    ctx: &CudaCtx,
+    l: &CudaLib,
+    x: &[f32],
+    jobs: &[&SharedGemvJob<'_>; 3],
+    plans: &[MoeGemvPlan; 3],
+    wptrs: &[CUdeviceptr; 3],
+    uploaded: bool,
+    epi: Option<&DecEpiKernels>,
+    gu: Option<ShGuShape>,
+    pins: Vec<GgufWRef>,
+) -> SharedPending {
     SHARED_OVERLAP.with(|cell| {
         let mut s = cell.borrow_mut();
-        match shared_expert_enqueue(&mut s, ctx, l, x, &jobs, &plans, &wptrs, uploaded, epi) {
+        match shared_expert_enqueue(&mut s, ctx, l, x, jobs, plans, wptrs, uploaded, epi, gu) {
             Ok(()) => {
                 s.pins = pins;
                 s.in_flight = 1;
@@ -2826,7 +3063,8 @@ fn shared_expert_enqueue(
     plans: &[MoeGemvPlan],
     wptrs: &[CUdeviceptr; 3],
     uploaded: bool,
-    epi: &DecEpiKernels,
+    epi: Option<&DecEpiKernels>,
+    gu: Option<ShGuShape>,
 ) -> Result<()> {
     if s.broken || s.in_flight != 0 {
         bail!("重ね打ちは使わない (in_flight={})", s.in_flight);
@@ -2878,51 +3116,20 @@ fn shared_expert_enqueue(
     }
     // gate → up → silu*up → down (すべて同じサイドストリーム)。
     // task 576: ゲート + 形 + PTX が揃っていれば gate/up/silu を 1 発に畳む。
+    // task 3610: 束 (`DENNO_DEC_SH_PREBIND`) が形を控えていれば、門番を引き直さず
+    // その形でそのまま積む。
     let mut gu_fused = false;
-    if sh_gu_on() {
-        let both_q8 = gate.ty == crate::kquant::GgmlType::Q8_0
-            && up.ty == crate::kquant::GgmlType::Q8_0;
-        let same = gate.k == up.k
-            && gate.n == up.n
-            && plans[0].rows_per_block == plans[1].rows_per_block
-            && plans[0].lanes == plans[1].lanes
-            && plans[0].rb == plans[1].rb;
-        let v5q8 = gemv_v5_kernels().map(|k| k.f[0]);
-        if both_q8
-            && same
-            && Some(plans[0].f) == v5q8
-            && Some(plans[1].f) == v5q8
-            && sh_gu_shape_ok(gate.k, gate.n, plans[0].rows_per_block, plans[0].lanes)
-            && sh_gu_kernels().is_some()
-        {
-            match launch_sh_gu(
-                ctx,
-                stream,
-                wptrs[0],
-                wptrs[1],
-                dx,
-                dact,
-                gate.k,
-                gate.n,
-                plans[0].rb,
-                plans[0].rows_per_block,
-                plans[0].lanes,
-            ) {
-                Ok(()) => {
-                    gu_fused = true;
-                    SH_GU_FUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(err) => {
-                    let _ = shared_overlap_drain(s);
-                    s.broken = true;
-                    bail!("sh_gu の起動に失敗: {err:#}");
-                }
-            }
-        } else {
-            SH_GU_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+    if let Some(g) = gu {
+        launch_sh_gu_shape(ctx, stream, g, wptrs[0], wptrs[1], dx, dact, gate.k, gate.n, plans[0].rb)?;
+        gu_fused = true;
+        SH_GU_FUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if sh_gu_on() {
+        SH_GU_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if !gu_fused {
+        let Some(epi) = epi else {
+            bail!("silu カーネルが無い (融合発行も不可)");
+        };
         ctx.launch_moe_gemv_on(&plans[0], wptrs[0], dx, dg, gate.k, gate.n, stream)?;
         ctx.launch_moe_gemv_on(&plans[1], wptrs[1], dx, du, up.k, up.n, stream)?;
         unsafe {

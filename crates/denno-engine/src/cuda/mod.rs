@@ -6552,11 +6552,39 @@ pub(crate) fn sh_begin_cache_on() -> bool {
 }
 
 
+/// task 3610: `DENNO_DEC_SH_PREBIND` の解釈 (純関数)。**既定 on**。
+///
+/// 共有 expert の重みのデバイスポインタ・計画・融合発行の形を層ごとに 1 回だけ
+/// 解いて控える。明示的な偽値 (`0` / `off` / `false` / `no`) だけ off。
+pub(crate) fn parse_sh_prebind(raw: Option<&str>) -> bool {
+    match raw {
+        None => true,
+        Some(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            !matches!(s.as_str(), "" | "0" | "off" | "false" | "no")
+        }
+    }
+}
+
+
+/// task 3610: 共有 expert の束 (`DENNO_DEC_SH_PREBIND`) を使うか。
+pub(crate) fn sh_prebind_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_sh_prebind(std::env::var("DENNO_DEC_SH_PREBIND").ok().as_deref()))
+}
+
+
 /// task 307: 重みの登録簿から 1 本でも外されたら増える世代。
 ///
 /// [`GGUF_REG_GEN`] が変わったら、控えている `&'static GpuGgufW` は解放済みに
 /// なり得るのでキャッシュを丸ごと捨てる (`gguf_unregister` が増やす)。
 static GGUF_REG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+
+/// task 3610: [`GGUF_REG_GEN`] の現在値 (共有 expert の束が古くなったかの判定)。
+pub(crate) fn gguf_reg_gen() -> u64 {
+    GGUF_REG_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 
 /// task 307: uid の組でキャッシュを引く。無ければ `None`。

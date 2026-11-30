@@ -273,6 +273,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_SH_GU_PTX",
         on: crate::cuda::sh_gu_on,
     },
+    // task 3610: 共有 expert の層ごとの束 (既定 on)。使う PTX は
+    // `DENNO_DEC_SH_GU` の融合 1 発と v5 GEMV で、束が on でも融合の PTX が
+    // 欠ければ従来の 2 発 + silu に落ちる (遅い)。同じ WARN が出るよう台帳に載せる。
+    GatePtx {
+        env: "DENNO_DEC_SH_PREBIND",
+        ptx: "kernels_sh_gu.ptx",
+        entries: &["dno_dec_sh_gateup_silu"],
+        path_env: "DENNO_SH_GU_PTX",
+        on: crate::cuda::sh_prebind_on,
+    },
     GatePtx {
         env: "DENNO_GDN_SCAN2",
         ptx: "kernels_gdn_scan2.ptx",
@@ -845,6 +855,24 @@ mod tests {
         // 起動ログの WARN が出ないこと (PTX が実在し、エントリ名も一致する)。
         let warn = check_gate(g);
         assert!(warn.is_none(), "{warn:?}");
+    }
+
+    /// task 3610: 共有 expert の束 (既定 on) が台帳に載っていること。
+    ///
+    /// 台帳から消すと、`kernels_sh_gu.ptx` が欠けた木で WARN が出ないまま
+    /// 融合が外れ、shared 段の起動が 96 -> 192 本/token に戻る。
+    #[test]
+    fn shared_expert_prebind_is_listed() {
+        let rows: Vec<&GatePtx> = DEFAULT_ON_GATES
+            .iter()
+            .filter(|g| g.env == "DENNO_DEC_SH_PREBIND")
+            .collect();
+        assert_eq!(rows.len(), 1, "DENNO_DEC_SH_PREBIND の行が台帳に無い/重複");
+        let g = rows[0];
+        assert_eq!(g.ptx, "kernels_sh_gu.ptx");
+        assert_eq!(g.entries, &["dno_dec_sh_gateup_silu"]);
+        assert!((g.on)(), "DENNO_DEC_SH_PREBIND が既定 on でない");
+        assert!(check_gate(g).is_none(), "{:?}", check_gate(g));
     }
 
     /// すべてのゲート関数が「未設定 = 既定 on」を返すこと。
