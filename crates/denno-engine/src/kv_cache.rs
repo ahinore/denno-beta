@@ -274,8 +274,21 @@ impl KvCache {
     /// キャッシュを len トークンまで縮める (prefix cache 用)。
     /// 縮められた領域の行は stale になるが、attention は 0..len+n しか
     /// 参照しないため読まれることはない。次の forward で上書きされる。
+    ///
+    /// P3262: GDN 状態スロットを持つキャッシュ (= 再帰モデル) は巻き戻せない。
+    /// GDN の conv/ssm 状態は位置スライスできず「取得時点の系列長」に紐づくので、
+    /// KV 行だけ縮めると `len` と SSM 状態の位置が食い違う (以後の forward が
+    /// 静かに別計算になる)。engine は recurrent モデルで truncate しない契約
+    /// (`install_session` は純拡張のみ live 再利用) だが、API でも塞いでおく。
+    /// 同じ長さへの truncate は no-op なので許す。
     pub fn truncate(&mut self, len: usize) {
         assert!(len <= self.len, "KV cache truncate: {len} > {}", self.len);
+        assert!(
+            len == self.len || self.gdn.iter().all(|g| g.is_none()),
+            "KV cache truncate: GDN 状態スロットを持つキャッシュは巻き戻せない \
+             (len {} -> {len}。再帰状態は位置スライス不可なので reset + 再 prefill する)",
+            self.len
+        );
         self.len = len;
     }
 
@@ -419,6 +432,11 @@ impl KvCache {
     /// `gdn_snapshot` の状態を GDN スロットへ復元する (A4)。
     /// 層数が一致しない場合・状態とスロットの形状が不一致の場合は panic
     /// (同一モデルのキャッシュ間の復元なので不一致はバグのみ)。
+    ///
+    /// P3262: 検証を**全層ぶん先に**済ませてからコピーする。旧実装は層ループの
+    /// 中で assert しながら copy していたため、後方の層で不一致に当たると
+    /// 先行層だけが復元済みという半端な状態が残った (KV 側 `restore` の P2447、
+    /// `PrefixCache::restore_into` の P2632 と同じ穴)。失敗時は状態不変。
     pub fn gdn_restore(&mut self, states: &[Option<(Vec<f32>, Vec<f32>)>]) {
         assert_eq!(
             states.len(),
@@ -438,7 +456,7 @@ impl KvCache {
                 continue;
             };
             let slot = self.gdn[i]
-                .as_mut()
+                .as_ref()
                 .unwrap_or_else(|| panic!("GDN state restore: layer {i} にスロットが無い"));
             assert_eq!(
                 slot.0.len(),
@@ -450,8 +468,14 @@ impl KvCache {
                 ssm.len(),
                 "GDN state restore: ssm len mismatch (layer {i})"
             );
-            slot.0.copy_from_slice(conv);
-            slot.1.copy_from_slice(ssm);
+        }
+        for (i, st) in states.iter().enumerate() {
+            let Some((conv, ssm)) = st else { continue };
+            let (hc, hs) = self.gdn[i]
+                .as_mut()
+                .expect("gdn_restore: 検証済みのスロットが消えた");
+            hc.copy_from_slice(conv);
+            hs.copy_from_slice(ssm);
         }
         // s90 (P1-1): ホストの GDN 状態が正に戻った (エントリ復元) → 常駐の正本を捨てる。
         #[cfg(feature = "cuda")]
