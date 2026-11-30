@@ -304,6 +304,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_GDN_PF2_PTX",
         on: crate::cuda::gdn_pf2_on,
     },
+    // task 3536: GDN prefill の 3 パス (C=64) スキャン。task 3506 で text を直し、
+    // task 3536 で「暖かい対」の wall 勝ち (-3.6% / -3.5%) を確認して既定 on。
+    GatePtx {
+        env: "DENNO_PF_GDN_C64",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_pre", "dno_gdn_c64_wy", "dno_gdn_c64_scan"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_on,
+    },
     GatePtx {
         env: "DENNO_PF_FULL_DEV",
         ptx: "kernels_pf2.ptx",

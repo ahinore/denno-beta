@@ -18054,9 +18054,28 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
         cuda.contains("pub(crate) const GDN_C64_VBLOCKS: usize = 4;"),
         "GDN_C64_VBLOCKS が 4 でない"
     );
-    // ゲートは既定 off で、両方の env 名が実装にあること。
+    // ゲートは task 3536 から既定 on。両方の env 名が実装にあること。
     assert!(cuda.contains("\"DENNO_PF_GDN_C64\""), "C64 の env が無い");
     assert!(cuda.contains("\"DENNO_PF_GDN_C32\""), "C32 の env が無い");
+    assert!(
+        cuda.contains("pub const DEFAULT_GDN_C64: bool = true;"),
+        "C64 が既定 on でない (task 3536 の採否)"
+    );
+    assert!(
+        cuda.contains("pub const DEFAULT_GDN_C64: bool = true;")
+            && cuda.contains("Some(s) if s.is_empty() => DEFAULT_GDN_C64"),
+        "空文字が既定 (on) に落ちない"
+    );
+    // 既定 on の台帳 (gate_audit) に載っている (PTX 欠けを起動時に WARN する)。
+    let audit_src = include_str!("../src/gate_audit.rs");
+    assert!(
+        audit_src.contains("env: \"DENNO_PF_GDN_C64\""),
+        "DENNO_PF_GDN_C64 が既定 on の台帳に無い"
+    );
+    assert!(
+        audit_src.contains("ptx: \"kernels_gdn_pf_c64.ptx\""),
+        "台帳が c64 の PTX を見ていない"
+    );
     assert!(
         cuda.contains("let pf_scan_c64 = if gdn_pf_c64_any_on()"),
         "選択が gdn_pf_c64_any_on() でゲートされていない"

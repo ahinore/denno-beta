@@ -3895,17 +3895,33 @@ pub(crate) fn c64_scan_smem_bytes(chunk: usize) -> usize {
         + GDN_C64_DK * GDN_C64_DV * 4
 }
 
-/// `DENNO_PF_GDN_C64` の解釈 (純関数)。**既定 off**。`0`/`off`/`false`/`no`/空だけが off。
+/// `DENNO_PF_GDN_C64` が未設定のときの既定 (**task 3536 から on**)。
+///
+/// lab t3536a の実測 (3,826 cold、同じ run の中で同じ条件を 2 回続けて測った
+/// 「暖かい」対): c64 1,811.8 / 1,818.0 ms 対 wy5 1,879.8 / 1,884.8 ms
+/// (-3.6% / -3.5%)。ssm 段 -33 ms、mix 段 -32 ms、experts 段は不変。
+/// 交互 A/B では「直前に別の条件を走らせた」回だけ専門家の page cache が
+/// 冷えて +0.26〜1.4 s 乗る (disk read 158〜1,295 MB)。それはカーネルの
+/// 性質ではなく A/B の交互配置の性質 (同じ条件を続けると消える)。
+pub const DEFAULT_GDN_C64: bool = true;
+
+/// `DENNO_PF_GDN_C64` の解釈 (純関数)。未設定・空は [`DEFAULT_GDN_C64`]。
+/// `0`/`off`/`false`/`no` だけが off。
 pub(crate) fn gdn_pf_c64_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_C64,
+        Some(s) if s.is_empty() => DEFAULT_GDN_C64,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+/// `DENNO_PF_GDN_C32` の解釈 (純関数)。**既定 off のまま**
+/// (C=32 は lab t657b/c 以来測っていない。C64 の既定とは切り離す)。
+pub(crate) fn gdn_pf_c32_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
         None => false,
         Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
     }
-}
-
-/// `DENNO_PF_GDN_C32` の解釈 (純関数)。**既定 off**。
-pub(crate) fn gdn_pf_c32_from_value(v: Option<&str>) -> bool {
-    gdn_pf_c64_from_value(v)
 }
 
 #[cfg(test)]
@@ -3939,12 +3955,12 @@ pub(crate) fn set_gdn_pf_c32_for_test(v: Option<bool>) {
     );
 }
 
-/// 3 パスのスキャン (C = 64) を使うか (既定 off)。
+/// 3 パスのスキャン (C = 64) を使うか (task 3536 から既定 on)。
 ///
-/// **既定 off のまま**。lab t657b / t657c は scan の GPU 時間こそ
-/// 193.6 -> 126.1 ms (3,826)、709.1 -> 473.8 ms (14k) と -33% だったが、
-/// どちらも生成 text が壊れた (BROKEN)。t657c の後に pass 3 の U の voff
-/// 落ちを直したが未測定。text を lab で確認するまで on にしないこと。
+/// task 657 では text が壊れていたので既定 off だった。task 3506 が pass 3 の
+/// voff 落ちを直し、lab t3506b で全 COND の text が sane / errors 0 を確認。
+/// task 3536 が「暖かい対」で wall の勝ちを確認して既定 on にした
+/// ([`DEFAULT_GDN_C64`] の doc に実測)。`DENNO_PF_GDN_C64=0` で wy5 へ戻る。
 pub(crate) fn gdn_pf_c64_on() -> bool {
     #[cfg(test)]
     {
@@ -4304,15 +4320,19 @@ mod gdn_c64_tests {
     use super::*;
 
     #[test]
-    fn c64_gate_defaults_off() {
-        assert!(!gdn_pf_c64_from_value(None));
-        for v in ["0", "off", "false", "no", "", " OFF "] {
+    fn c64_gate_defaults_on() {
+        assert!(gdn_pf_c64_from_value(None), "未設定の既定は on");
+        assert!(gdn_pf_c64_from_value(Some("")), "空も既定 (on)");
+        for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!gdn_pf_c64_from_value(Some(v)), "{v:?}");
         }
         for v in ["1", "on", "true", "yes", "anything"] {
             assert!(gdn_pf_c64_from_value(Some(v)), "{v:?}");
         }
-        assert!(!gdn_pf_c64_on(), "未設定の既定は off");
+        assert!(gdn_pf_c64_on(), "未設定の既定は on");
+        // C32 は切り離して既定 off のまま。
+        assert!(!gdn_pf_c32_from_value(None));
+        assert!(gdn_pf_c32_from_value(Some("1")));
     }
 
     #[test]
@@ -4323,11 +4343,13 @@ mod gdn_c64_tests {
         set_gdn_pf_c64_for_test(Some(false));
         assert!(!gdn_pf_c64_on());
         set_gdn_pf_c64_for_test(None);
-        assert!(!gdn_pf_c64_on());
+        assert!(gdn_pf_c64_on(), "env 未設定の既定は on");
     }
 
     #[test]
     fn c32_force_switches() {
+        // C64 は既定 on なので、C32 単独の意味を見るために明示的に落とす。
+        set_gdn_pf_c64_for_test(Some(false));
         set_gdn_pf_c32_for_test(Some(true));
         assert!(gdn_pf_c32_on());
         assert!(gdn_pf_c64_any_on());
@@ -4336,6 +4358,7 @@ mod gdn_c64_tests {
         assert!(!gdn_pf_c32_on());
         assert!(!gdn_pf_c64_any_on());
         set_gdn_pf_c32_for_test(None);
+        set_gdn_pf_c64_for_test(None);
     }
 
     #[test]
