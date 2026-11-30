@@ -18507,8 +18507,18 @@ fn task3611_gdn_pf_c64_scan_lite_is_wired() {
         "SMEM2 の env が無い"
     );
     assert!(
-        cuda.contains("pub const DEFAULT_GDN_C64_SMEM2: bool = false;"),
-        "SMEM2 の既定が off でない (lab 前)"
+        cuda.contains("pub const DEFAULT_GDN_C64_SMEM2: bool = true;"),
+        "SMEM2 の既定が on でない (task 3611 の採否)"
+    );
+    // 既定 on の台帳 (gate_audit) に載っている (PTX 欠けを起動時に WARN する)。
+    let audit_src = include_str!("../src/gate_audit.rs");
+    assert!(
+        audit_src.contains("env: \"DENNO_PF_GDN_C64_SMEM2\""),
+        "DENNO_PF_GDN_C64_SMEM2 が既定 on の台帳に無い"
+    );
+    assert!(
+        audit_src.contains("entries: &[\"dno_gdn_c64_scan_lite\"]"),
+        "台帳の entry が lite でない"
     );
     // 選択はゲート越しで、落ちたらパディング版 -> 無パディング版の順。
     for s in [

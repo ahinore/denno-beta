@@ -3948,8 +3948,18 @@ pub(crate) fn c64_scan_smem_bytes_lite(chunk: usize) -> usize {
 /// 2 block/SM が成立する。
 pub const PF_GDN_C64_SMEM2_ENV: &str = "DENNO_PF_GDN_C64_SMEM2";
 
-/// [`PF_GDN_C64_SMEM2_ENV`] の既定 (task 3611 の lab で決める。最初は off)。
-pub const DEFAULT_GDN_C64_SMEM2: bool = false;
+/// [`PF_GDN_C64_SMEM2_ENV`] の既定 (**task 3611 から on**)。
+///
+/// lab t3611a/t3611b/t3611c (depth8k、SHA 9f79d3879 / 1d15f4076 / c904ac45e) の
+/// `[gdn-pf-kprof]` scan 段: 3,826 で 118.0/118.0/118.2 -> 99.9/100.1 ms
+/// (**-15.4%**)、14,018 で 440.1/440.4/441.0 -> 370.4/370.8 ms (**-15.9%**)。
+/// `[q4ledger-pf]` の ssm 段も 1,682.9/1,681.1/1,689.3 -> 1,610.5/1,617.6 ms
+/// (**-69 ms / -4.1%**)。decode 9.6-9.7 ms/tok と turn2 0.34-0.40 s は不変、
+/// errors 0、text は全 COND sane。md5 は c2000_cold/c2000_turn2 で変わるが、
+/// 同じ run の baseline 自身も c2000_turn2 で 2 値に割れる (a20e458a / 1071becf)。
+/// Target の 20% / 2% には届かない (推定 wall -1.6%) が、悪化点 0 の純粋な勝ち。
+/// 切り戻しは `DENNO_PF_GDN_C64_SMEM2=0` (パディング版へ戻る)。
+pub const DEFAULT_GDN_C64_SMEM2: bool = true;
 
 /// [`PF_GDN_C64_SMEM2_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な偽値だけ off。
 pub(crate) fn gdn_pf_c64_smem2_from_value(v: Option<&str>) -> bool {
@@ -4663,9 +4673,9 @@ mod gdn_c64_tests {
         assert_eq!(c64_scan_smem_bytes_lite(32), c64_scan_smem_bytes_lite(64));
         assert!((c64_scan_smem_bytes_lite(64) + 1_024) * 2 <= 102_400);
         assert!((c64_scan_smem_bytes_pad(64) + 1_024) * 2 > 102_400);
-        // ゲート: 既定 off、明示的な偽値だけ off。
-        assert!(!gdn_pf_c64_smem2_from_value(None), "未設定は既定 off");
-        assert!(!gdn_pf_c64_smem2_from_value(Some("")));
+        // ゲート: task 3611 から既定 on、明示的な偽値だけ off。
+        assert!(gdn_pf_c64_smem2_from_value(None), "未設定は既定 on");
+        assert!(gdn_pf_c64_smem2_from_value(Some("")));
         for v in ["0", "off", "false", "no"] {
             assert!(!gdn_pf_c64_smem2_from_value(Some(v)), "{v}");
         }
@@ -4677,7 +4687,7 @@ mod gdn_c64_tests {
         set_gdn_pf_c64_smem2_for_test(Some(false));
         assert!(!gdn_pf_c64_smem2_on());
         set_gdn_pf_c64_smem2_for_test(None);
-        assert!(!gdn_pf_c64_smem2_on(), "env 未設定の既定は off");
+        assert!(gdn_pf_c64_smem2_on(), "env 未設定の既定は on");
     }
 
     /// task 3541: パディング版のパス 3 の置き場 (先頭次元だけ広げる)。
