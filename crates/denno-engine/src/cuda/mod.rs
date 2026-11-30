@@ -70,7 +70,7 @@ mod pf_chain;
 // task 1377: PDL (`cuLaunchKernelEx` + PROGRAMMATIC_STREAM_SERIALIZATION)。
 pub(crate) mod pdl;
 // task 860: Q/K 正規化 + RoPE + KV 行追記の融合 (`DENNO_CUDA_FUSED_QKV_POST`)。
-mod qkv_post;
+pub(crate) mod qkv_post;
 #[cfg(test)] mod tests;
 
 pub use self::attn::*;

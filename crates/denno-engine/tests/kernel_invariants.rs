@@ -17511,10 +17511,12 @@ fn t2155_unreferenced_ptx_files_are_legacy_only() {
     );
 }
 
-/// ホストが名前で引かない PTX entry は、名前を実行時に組む 2 系統だけ。
+/// ホストが名前で引かない PTX entry は、名前を実行時に組む系統だけ。
 ///
-/// `_v3` (`IQ_V3_SLOTS`) と `_lut` (`IQ_LUT_SLOTS`) は `format!` で
-/// `<カーネル名><接尾辞>` を作るので、ソースに完全名が現れない。
+/// `_v3` (`IQ_V3_SLOTS`) は `format!` で `<カーネル名><接尾辞>` を作るので、
+/// ソースに完全名が現れない。task 3110 で `_lut` (`IQ_LUT_SLOTS`) の完全名を
+/// `gate_audit::OPT_IN_PTX_GATES` に載せた (起動時の opt-in 監査が PTX の
+/// エントリを名前で引く) ので、未参照は `_v3` の 2 本だけになった。
 #[test]
 fn t2155_unreferenced_ptx_entries_are_suffix_composed() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -17563,8 +17565,8 @@ fn t2155_unreferenced_ptx_entries_are_suffix_composed() {
     }
     assert_eq!(
         dead.len(),
-        4,
-        "ホストが引かない entry が {} 本 (接尾辞で組む 4 本の契約): {dead:?}",
+        2,
+        "ホストが引かない entry が {} 本 (接尾辞で組む 2 本の契約): {dead:?}",
         dead.len()
     );
 }

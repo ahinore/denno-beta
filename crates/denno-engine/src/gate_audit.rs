@@ -21,6 +21,12 @@
 //! 2 行足した。`DENNO_DEC_EXPGU` も既定 on だが、使うのは `DENNO_EXPERT_BATCH` と
 //! 同じ `kernels_moe_batch.ptx` (同じ 4 エントリ) なので行を分けない — ファイルが
 //! 欠ければ EXPERT_BATCH の行が WARN を出す。
+//!
+//! task 3110 で、既定 off のうち **on にしたとき PTX を読む** ゲートの台帳
+//! [`OPT_IN_PTX_GATES`] を足した。既定 off のゲートは起動時監査の対象外だったので、
+//! `DENNO_CUDA_*=1` にしても PTX が無ければ静かに従来経路へ落ちていた。
+//! [`opt_in_audit_lines`] は on のゲートがある回だけ summary を出す
+//! (全部 off なら 0 行 = 既定の起動ログは不変)。
 
 /// 1 行 = ゲート 1 本が必要とする PTX。
 #[cfg(feature = "cuda")]
@@ -387,6 +393,102 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 ];
 
 // ---------------------------------------------------------------------------
+// task 3110: 既定 off のうち PTX を必要とする opt-in ゲートの台帳
+// ---------------------------------------------------------------------------
+//
+// `DEFAULT_ON_GATES` は既定 on のゲートだけを持つ。既定 off のゲートは、
+// 明示的に on にしたときにだけ PTX が要るので起動時監査の対象外だった。
+// そのため `DENNO_CUDA_*=1` にしたのに PTX が無い / エントリが無い場合、
+// 呼び出し側が静かに従来経路へ落ちても起動ログには何も出ない。
+//
+// ここには「on にしたとき PTX を読む」opt-in ゲートだけを載せる。on の
+// ゲートが 1 本も無ければ監査行は出さない (既定の起動ログは 1 行のまま)。
+//
+// 載せない opt-in ゲート (PTX を読まない):
+//   - `DENNO_CUDA_KV_Q8_KEEP_F32` (KV_Q8 の値スイッチ)
+//   - `DENNO_CUDA_GDN_POOL` (状態の連結レイアウトだけ)
+//   - `DENNO_CUDA_L2_PERSIST` / `DENNO_CUDA_PDL` (ドライバ API)
+//   - `DENNO_CUDA_PF_CHUNK_AUTO` (チャンク形の選択だけ)
+//   - `DENNO_CUDA_DEC_MT_ATTN` (既定 on の pf 系 PTX を使う。欠落は
+//     `pf2_warn` が既に出す)
+//   - `DENNO_CUDA_FAST_INIT` (起動時の構築を 1 回にするだけ)
+#[cfg(feature = "cuda")]
+pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
+    // 1602: decode の KV ミラーを bf16 で持つ。PTX が無いと f32 の第 3 版へ。
+    GatePtx {
+        env: "DENNO_CUDA_KV_BF16",
+        ptx: "kernels_attn_dec6.ptx",
+        entries: &["dno_attn_flashdec_t2b", "dno_kv_f32_to_bf16_d"],
+        path_env: "DENNO_KV_BF16_PTX",
+        on: crate::cuda::kv_bf16_on,
+    },
+    // 2470: decode の KV を Q8_0 で持つ。PTX が無いと f32 の attention へ。
+    GatePtx {
+        env: "DENNO_CUDA_KV_Q8",
+        ptx: "kernels_attn_kvq8.ptx",
+        entries: &["dno_attn_kvq8_decode", "dno_kvq8_pack_row"],
+        path_env: "DENNO_CUDA_KV_Q8_PTX",
+        on: crate::cuda::kv_q8::gate_on,
+    },
+    // 860: qk-norm + rope + KV 行追記の融合。PTX が無いと従来の 2 段へ。
+    GatePtx {
+        env: "DENNO_CUDA_FUSED_QKV_POST",
+        ptx: "kernels_qkv_post.ptx",
+        entries: &["dno_dec_qknorm_rope_kv"],
+        path_env: "DENNO_QKV_POST_PTX",
+        on: crate::cuda::qkv_post::fused_qkv_post_on,
+    },
+    // int8 mma の prefill GEMM。PTX が無いと従来の GEMM へ。
+    GatePtx {
+        env: "DENNO_CUDA_MMA_I8",
+        ptx: "kernels_gemm_tc3.ptx",
+        entries: &["dno_gemm_tc3_i8_w"],
+        path_env: "DENNO_CUDA_MMA_I8_PTX",
+        on: crate::cuda::mma_i8_on,
+    },
+    // 940: IQ3_XXS / IQ3_S の decode GEMV を LUT 版で回す。無いと v2/v3 へ。
+    GatePtx {
+        env: "DENNO_CUDA_IQ3_LUT_OPT",
+        ptx: "kernels_exp_iq_lut.ptx",
+        entries: &["dno_exp_gemv_iq3xxs_lut", "dno_exp_gemv_iq3s_lut"],
+        path_env: "DENNO_EXP_IQ_LUT_PTX",
+        on: crate::model::exp_iq::iq_lut_enabled,
+    },
+    // 3015: 多トークン検証の Q8_0 多列 GEMV。無いと従来の GEMM へ。
+    GatePtx {
+        env: "DENNO_CUDA_DEC_MT_MCOL",
+        ptx: "kernels_mix_mcol.ptx",
+        entries: &["dno_mix_gemv_q8_0_mcol"],
+        path_env: "DENNO_MIX_MCOL_PTX",
+        on: crate::cuda::dec_mt_mcol_on,
+    },
+    // 3025: 多トークン検証の MoE 段。無いと単行経路へ。
+    GatePtx {
+        env: "DENNO_CUDA_DEC_MT_EXP",
+        ptx: "kernels_exp_mt.ptx",
+        entries: &[
+            "dno_exp_gemv_mt_iq2s",
+            "dno_exp_gemv_mt_iq3xxs",
+            "dno_exp_gemv_mt_iq4xs",
+            "dno_exp_gemv_mt_iq4nl",
+        ],
+        path_env: "DENNO_EXP_MT_PTX",
+        on: dec_mt_exp_on,
+    },
+];
+
+/// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
+///
+/// `cuda::exp_mt` は値の解釈関数だけを公開しているので、ここで env を読む。
+/// 監査は起動時に 1 回だけ呼ぶ (ホットパスではない)。
+#[cfg(feature = "cuda")]
+fn dec_mt_exp_on() -> bool {
+    crate::cuda::exp_mt::dec_mt_exp_from_value(
+        std::env::var("DENNO_CUDA_DEC_MT_EXP").ok().as_deref(),
+    )
+}
+
+// ---------------------------------------------------------------------------
 // task 2155: 既定 off の実験ゲートの台帳
 // ---------------------------------------------------------------------------
 //
@@ -583,14 +685,15 @@ fn check_gate(g: &GatePtx) -> Option<String> {
     None
 }
 
-/// 起動時に出す行。1 行目の summary + 問題のあるゲートごとに 1 行。
+/// 台帳 1 枚を監査する。summary 1 行 + 問題のあるゲートごとに 1 行。
 ///
-/// 起動は止めない (PTX が無ければ従来経路で動く。黙って落ちるのをやめるのが目的)。
+/// `skip_empty` が true のとき、on のゲートが 1 本も無ければ空を返す
+/// (opt-in の台帳は既定で空のまま = 起動ログを増やさない)。
 #[cfg(feature = "cuda")]
-pub fn audit_lines() -> Vec<String> {
+fn audit_table(table: &[GatePtx], label: &str, skip_empty: bool) -> Vec<String> {
     let mut on = 0usize;
     let mut warn = Vec::new();
-    for g in DEFAULT_ON_GATES {
+    for g in table {
         if !(g.on)() {
             continue;
         }
@@ -599,18 +702,44 @@ pub fn audit_lines() -> Vec<String> {
             warn.push(line);
         }
     }
+    if skip_empty && on == 0 {
+        return Vec::new();
+    }
     let mut lines = Vec::with_capacity(1 + warn.len());
     lines.push(format!(
-        "[gates] 既定 on の PTX 監査: {on} 本のゲートを確認 / 欠落 {} 本",
+        "[gates] {label} の PTX 監査: {on} 本のゲートを確認 / 欠落 {} 本",
         warn.len()
     ));
     lines.extend(warn);
     lines
 }
 
+/// 起動時に出す行。1 行目の summary + 問題のあるゲートごとに 1 行。
+///
+/// 起動は止めない (PTX が無ければ従来経路で動く。黙って落ちるのをやめるのが目的)。
+#[cfg(feature = "cuda")]
+pub fn audit_lines() -> Vec<String> {
+    audit_table(DEFAULT_ON_GATES, "既定 on", false)
+}
+
+/// 明示的に on にした opt-in ゲートの監査行 (task 3110)。
+///
+/// 既定 off のゲートは 1 本も on でなければ空を返す。on のゲートがある回だけ
+/// `[gates] 既定 off の PTX 監査: N 本のゲートを確認 / 欠落 M 本` を出す。
+#[cfg(feature = "cuda")]
+pub fn opt_in_audit_lines() -> Vec<String> {
+    audit_table(OPT_IN_PTX_GATES, "既定 off", true)
+}
+
 /// cuda feature 無しでは GPUkernel が無いので監査もしない。
 #[cfg(not(feature = "cuda"))]
 pub fn audit_lines() -> Vec<String> {
+    Vec::new()
+}
+
+/// cuda feature 無しでは opt-in の台帳も無い。
+#[cfg(not(feature = "cuda"))]
+pub fn opt_in_audit_lines() -> Vec<String> {
     Vec::new()
 }
 
@@ -731,6 +860,81 @@ mod tests {
         );
         assert!(line.contains("no_such_kernels_file.ptx"), "{line}");
         assert!(line.contains("従来経路へ落ちる"), "{line}");
+    }
+
+    /// task 3110: opt-in 台帳は既定 off の台帳の部分集合で、各行の PTX が実在する。
+    ///
+    /// ここが赤くなったら「opt-in ゲートが既定 on になった」か「PTX が消えた」。
+    #[test]
+    fn opt_in_ledger_is_a_subset_of_default_off() {
+        assert!(
+            OPT_IN_PTX_GATES.len() >= 7,
+            "opt-in 台帳が {} 本しかない",
+            OPT_IN_PTX_GATES.len()
+        );
+        for g in OPT_IN_PTX_GATES {
+            assert!(
+                DEFAULT_OFF_GATES.iter().any(|o| o.env == g.env),
+                "{} が既定 off の台帳に無い (分類漏れ)",
+                g.env
+            );
+            assert!(
+                !DEFAULT_ON_GATES.iter().any(|o| o.env == g.env),
+                "{} が既定 on の台帳にも載っている",
+                g.env
+            );
+            assert!(!(g.on)(), "{} が未設定で on (既定 off でない)", g.env);
+            let warn = check_gate(g);
+            assert!(warn.is_none(), "{warn:?}");
+        }
+    }
+
+    /// 同じ env / PTX / entries の組を opt-in 台帳に 2 回載せない。
+    #[test]
+    fn opt_in_ledger_rows_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for g in OPT_IN_PTX_GATES {
+            assert!(
+                seen.insert((g.env, g.ptx, g.entries.join(","))),
+                "{} / {} が重複",
+                g.env,
+                g.ptx
+            );
+        }
+    }
+
+    /// 既定 (opt-in は全部 off) では opt-in の監査行を出さない。
+    /// serve の起動ログが 1 行のままであることの固定。
+    #[test]
+    fn opt_in_audit_is_silent_when_all_off() {
+        assert!(
+            opt_in_audit_lines().is_empty(),
+            "既定で opt-in の監査行が出た: {:?}",
+            opt_in_audit_lines()
+        );
+    }
+
+    /// on にしたゲートの PTX が無ければ 1 行の WARN になる (発火の確認)。
+    /// opt-in の監査も既定 on の監査と同じ `check_gate` を通る。
+    #[test]
+    fn opt_in_audit_reports_missing_ptx_when_enabled() {
+        let fake = [GatePtx {
+            env: "DENNO_TEST_OPT_IN_MISSING",
+            ptx: "no_such_kernels_file.ptx",
+            entries: &["dno_test"],
+            path_env: "",
+            on: || true,
+        }];
+        let lines = audit_table(&fake, "既定 off", true);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("既定 off の PTX 監査: 1 本"), "{lines:?}");
+        assert!(lines[0].ends_with("欠落 1 本"), "{lines:?}");
+        assert!(
+            lines[1].starts_with("[gates] WARN DENNO_TEST_OPT_IN_MISSING"),
+            "{lines:?}"
+        );
+        // 空の表は行を出さない。
+        assert!(audit_table(&[], "既定 off", true).is_empty());
     }
 
     /// task 2155: 既定 off の台帳は空でなく、未設定で全部 false。

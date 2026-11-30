@@ -135,9 +135,19 @@ fn quoted_list(text: &str) -> Vec<String> {
 
 /// `DEFAULT_ON_GATES` の行を読む。
 fn registry_rows() -> Vec<Row> {
+    rows_after("pub const DEFAULT_ON_GATES")
+}
+
+/// task 3110: `OPT_IN_PTX_GATES` (既定 off のうち PTX を読むゲート) の行を読む。
+fn opt_in_rows() -> Vec<Row> {
+    rows_after("pub const OPT_IN_PTX_GATES")
+}
+
+/// `const_name` で始まる台帳の `GatePtx { .. }` 行を、出現順に読む。
+fn rows_after(const_name: &str) -> Vec<Row> {
     let start = GATE_AUDIT_SRC
-        .find("pub const DEFAULT_ON_GATES")
-        .expect("DEFAULT_ON_GATES が無い");
+        .find(const_name)
+        .unwrap_or_else(|| panic!("{const_name} が無い"));
     let table = &GATE_AUDIT_SRC[start..];
     let table = match table.find("\n];") {
         Some(e) => &table[..e + 3],
@@ -523,4 +533,106 @@ fn prof_sample_parser_is_total_and_saturating() {
         parse_sample_every(Some(" 42 ")),
         parse_sample_every(Some(" 42 "))
     );
+}
+
+// ---------------------------------------------------------------------------
+// task 3110: 既定 off のうち PTX を読む opt-in ゲートの台帳 (OPT_IN_PTX_GATES)
+//
+// 既定 on の台帳は起動時に監査されるが、opt-in ゲートは on にしたときだけ
+// PTX を読むので、台帳が無いと「on にしたのに静かに従来経路へ落ちる」を
+// 起動ログで見つけられない。ここは cuda feature 無しでも読める形で固定する。
+// ---------------------------------------------------------------------------
+
+/// `DEFAULT_OFF_GATES` のテーブル本文。
+fn default_off_table_text() -> &'static str {
+    let start = GATE_AUDIT_SRC
+        .find("pub const DEFAULT_OFF_GATES")
+        .expect("DEFAULT_OFF_GATES が無い");
+    let table = &GATE_AUDIT_SRC[start..];
+    match table.find("\n];") {
+        Some(e) => &table[..e + 3],
+        None => table,
+    }
+}
+
+/// 台帳は非空で、各行の形が既定 on の台帳と同じ。
+#[test]
+fn task3110_opt_in_rows_are_well_formed() {
+    let rows = opt_in_rows();
+    assert!(rows.len() >= 7, "opt-in 台帳が {} 行しかない", rows.len());
+    for r in &rows {
+        assert!(r.env.starts_with("DENNO_"), "env 名が変: {:?}", r.env);
+        assert!(r.ptx.ends_with(".ptx"), "ptx 名が変: {:?}", r.ptx);
+        assert!(!r.ptx.contains('/'), "ptx はファイル名だけ: {:?}", r.ptx);
+        assert!(!r.entries.is_empty(), "{}: entries が空", r.env);
+        for name in &r.entries {
+            assert!(name.starts_with("dno_"), "{}: {name:?}", r.env);
+        }
+        assert!(
+            r.path_env.is_empty()
+                || (r.path_env.starts_with("DENNO_") && r.path_env.ends_with("_PTX")),
+            "{}: path_env の形が変: {:?}",
+            r.env,
+            r.path_env
+        );
+    }
+}
+
+/// opt-in 台帳の env はすべて既定 off の台帳に載っている (分類漏れを落とす)。
+/// 既定 on の台帳とは交差しない。
+#[test]
+fn task3110_opt_in_envs_are_default_off() {
+    let off = default_off_table_text();
+    let on_rows = registry_rows();
+    for r in opt_in_rows() {
+        let needle = format!("\"{}\"", r.env);
+        assert!(
+            off.contains(&needle),
+            "{} が既定 off の台帳に無い (opt-in の分類漏れ)",
+            r.env
+        );
+        assert!(
+            !on_rows.iter().any(|o| o.env == r.env),
+            "{} が既定 on の台帳にも載っている",
+            r.env
+        );
+    }
+}
+
+/// env と `DENNO_*_PTX` は gate_audit.rs 以外の実ソースで読まれている。
+#[test]
+fn task3110_opt_in_envs_are_read_by_real_source() {
+    let src = other_sources();
+    for r in opt_in_rows() {
+        let mut names = vec![r.env.clone()];
+        if !r.path_env.is_empty() {
+            names.push(r.path_env.clone());
+        }
+        for name in names {
+            let needle = format!("\"{name}\"");
+            assert!(
+                src.iter().any(|(_, t)| t.contains(&needle)),
+                "{name} は台帳にだけあり、実ソースで読まれていない"
+            );
+        }
+    }
+}
+
+/// PTX はツリーに実在し、entries は完全な名前で載っている。
+#[test]
+fn task3110_opt_in_ptx_entries_exist_with_exact_names() {
+    let kernels = Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    for r in opt_in_rows() {
+        let path = kernels.join(&r.ptx);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} が読めない: {e}", path.display()));
+        for name in &r.entries {
+            assert!(
+                ptx_has_entry(&text, name),
+                "{}: {} に {name} が完全な名前で無い",
+                r.env,
+                r.ptx
+            );
+        }
+    }
 }

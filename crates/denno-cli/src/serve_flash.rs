@@ -4459,6 +4459,11 @@ pub fn run(cfg: FlashConfig) -> Result<()> {
     for line in denno_engine::gate_audit::audit_lines() {
         eprintln!("{line}");
     }
+    // task 3110: 明示的に on にした opt-in ゲート (DENNO_CUDA_*) の PTX も
+    // 起動時に監査する。1 本も on でなければ何も出さない (既定のログは不変)。
+    for line in denno_engine::gate_audit::opt_in_audit_lines() {
+        eprintln!("{line}");
+    }
     let parts = shards(&cfg.dir)?;
     eprintln!(
         "[flash] {} 分割ファイル: {:?}",
