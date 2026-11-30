@@ -1337,7 +1337,8 @@ pub(crate) fn hc_mix_quant_batch(
     // [`PREFILL_MIX_SEQ_MAX`]。既定 off)。値は CPU では batch 経路とビット一致
     // (テスト `prefill_mix_seq_matches_batch`)、`DENNO_MIX_GPU=1` のときは
     // decode と同じ GPU 経路になるので丸めだけが変わる (許容 1e-4 + 1e-5)。
-    if prefill_mix_seq_for(nt) {
+    // task 3516: ゲート on なら短い nt でもバッチ経路 (重み 1 回読み) を使う。
+    if prefill_mix_seq_for(nt) && !pf_mix_small_batch_on() {
         let mut mixed = Vec::with_capacity(nt);
         let mut injs = Vec::with_capacity(nt * hp.hc);
         for r in ress.iter() {

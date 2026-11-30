@@ -5687,4 +5687,247 @@
             mix_kprof::set_for_test(false);
             set_prefill_mix_seq_for_test(None);
         }
+
+        /// task 3516: 2 本のゲートの真理値表と、短い nt の分岐が実際に切り替わる
+        /// こと (発火の確認)。
+        #[test]
+        fn t3516_small_nt_gates_truth_table() {
+            // ゲートの上書きはプロセス共通なので、他の prefill テストと直列にする。
+            let _g = crate::model::linear_gguf::par_test_lock();
+            // `DENNO_PF_F32BLK_SMALL`: 明示的な真値だけ on。
+            for v in [None, Some("0"), Some("off"), Some("false"), Some("x")] {
+                assert!(!pf_f32blk_small_from_value(v), "off のはず: {v:?}");
+            }
+            for v in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+                assert!(pf_f32blk_small_from_value(v), "on のはず: {v:?}");
+            }
+            // `DENNO_PF_MIX_SMALL_BATCH`: 同じ規約。
+            for v in [None, Some("0"), Some("off"), Some("false")] {
+                assert!(!pf_mix_small_batch_from_value(v), "off のはず: {v:?}");
+            }
+            for v in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+                assert!(pf_mix_small_batch_from_value(v), "on のはず: {v:?}");
+            }
+            // router 形 (k=2560 / n=512) の nt=19 はゲートで切り替わる。
+            let (nt, k, n) = (19usize, 2560usize, 512usize);
+            set_pf_f32blk_small_for_test(Some(false));
+            assert!(!gemv_f32_blocked_ok(nt, k, n), "off ではブロック版へ振らない");
+            set_pf_f32blk_small_for_test(Some(true));
+            assert!(gemv_f32_blocked_ok(nt, k, n), "on ではブロック版へ振る");
+            // 32 トークン以上は従来どおり常にブロック版 (ゲートに依らない)。
+            set_pf_f32blk_small_for_test(Some(false));
+            assert!(gemv_f32_blocked_ok(64, k, n));
+            // 形が小さいものは on でも振らない。
+            set_pf_f32blk_small_for_test(Some(true));
+            assert!(!gemv_f32_blocked_ok(nt, 320, 4), "inject 級の形は対象外");
+            assert!(!gemv_f32_blocked_ok(1, k, n));
+            set_pf_f32blk_small_for_test(None);
+            // mix のゲート: 発火で 1 トークン経路が選ばれなくなる。
+            set_prefill_mix_seq_for_test(Some(true));
+            set_pf_mix_small_batch_for_test(Some(false));
+            assert!(prefill_mix_seq_for(19), "off なら 1 トークン経路");
+            set_pf_mix_small_batch_for_test(Some(true));
+            assert!(
+                prefill_mix_seq_for(19) && pf_mix_small_batch_on(),
+                "on ならバッチ経路へ切り替わる"
+            );
+            set_pf_mix_small_batch_for_test(None);
+            set_prefill_mix_seq_for_test(None);
+        }
+
+        /// task 3516: `gemv_f32_blocked` の端数ブロック (nt < 32) が 1 トークン
+        /// 経路とビット一致すること。`nt` を 2..=40 で振り、境目 (8/16/24/32) と
+        /// 端数 (ゼロ詰め) の両方を通す。
+        #[test]
+        fn t3516_gemv_f32_blocked_small_nt_bit_identical() {
+            use crate::model::linear_gguf::par_test_lock;
+            let _g = par_test_lock();
+            // k>=256 / n>=64 でないと端数ブロックの経路に入らない (実 router 形に近い値)。
+            let (k, n) = (320usize, 64usize);
+            let wf: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * 1e-3)
+                .collect();
+            for nt in 2..=40usize {
+                let xs: Vec<f32> = (0..nt * k)
+                    .map(|i| ((i * 13 % 71) as f32 - 35.0) * 2e-3)
+                    .collect();
+                let mut got = vec![0f32; nt * n];
+                gemv_f32_blocked(&wf, k, n, &xs, nt, &mut got);
+                // 1 トークンずつ (i 昇順の f32 逐次加算) の参照。
+                let mut want = vec![0f32; nt * n];
+                for t in 0..nt {
+                    for r in 0..n {
+                        let row = &wf[r * k..(r + 1) * k];
+                        let x = &xs[t * k..(t + 1) * k];
+                        let mut acc = 0.0f32;
+                        for i in 0..k {
+                            acc += row[i] * x[i];
+                        }
+                        want[t * n + r] = acc;
+                    }
+                }
+                for i in 0..nt * n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "nt={nt} i={i} got={} want={}",
+                        got[i],
+                        want[i]
+                    );
+                }
+            }
+        }
+
+        /// task 3516: turn2 (短い追いかけ) の CPU 経路の実形マイクロベンチ。
+        ///
+        /// 既定モデルの mix は Q8_0 (down 10240->320 / up 320->10240 / inject
+        /// 10240->4)、router は F32 (2560->512)。turn2 の台帳では mix 137 ms、
+        /// router 66 ms が純ホスト時間で、どちらも「重みを nt 回読み直す」経路。
+        /// nt=19 で (a) 現行の 1 トークン経路、(b) バッチ経路、(c) router の
+        /// トークンブロック版を比べる (GPU 無しの CPU 値)。
+        ///
+        /// cargo test --release -p denno-engine --features cuda --lib \
+        ///   -- --ignored --nocapture --test-threads=1 bench_turn2_cpu_paths
+        #[test]
+        #[ignore = "task 3516 の実形 CPU マイクロベンチ (手動)"]
+        fn bench_turn2_cpu_paths() {
+            use crate::model::linear_gguf::par_test_lock;
+            let _g = par_test_lock();
+            let hp = HyperParams {
+                hc: 4,
+                n_embd: 2560,
+                low_rank: 320,
+                eps: 1e-6,
+            };
+            let (e, hc, lr) = (hp.n_embd, hp.hc, hp.low_rank);
+            let hc_dim = hc * e;
+            let mk = |k: usize, n: usize, seed: u32| {
+                GgufLinear::from_slice(GgmlType::Q8_0, k, n, &q8_0_weights(k, n, seed))
+                    .expect("q8 linear")
+                    .with_fast_q8(true)
+            };
+            let down = mk(hc_dim, lr, 3);
+            let up = mk(lr, hc_dim, 5);
+            let inject = mk(hc_dim, hc, 7);
+            let norm: Vec<f32> = (0..hc_dim).map(|i| 0.9 + ((i % 13) as f32) * 0.01).collect();
+            let nt = 19usize;
+            let ress: Vec<HyperStreams> = (0..nt)
+                .map(|t| HyperStreams {
+                    data: (0..hc_dim)
+                        .map(|i| (((i * 7 + t * 13) % 23) as f32 - 11.0) * 0.03)
+                        .collect(),
+                    hc,
+                    n_embd: e,
+                })
+                .collect();
+            let mut scratch = MixScratch::default();
+            // 実機では層をまたぐ間に L3 から重みが落ちる (48 層 x 数 MB)。ここでは
+            // 128 MiB を書いて L3 を流してから測る (cold の再現)。
+            let mut flush = vec![0f32; 32 * 1024 * 1024];
+            let flush_l3 = |buf: &mut Vec<f32>| {
+                for (i, v) in buf.iter_mut().enumerate() {
+                    *v = (i & 7) as f32;
+                }
+                std::hint::black_box(&*buf);
+            };
+            // (a) 1 トークン経路 (現行 turn2 の既定: nt <= 64)
+            set_prefill_mix_seq_for_test(Some(true));
+            set_pf_mix_small_batch_for_test(Some(false));
+            for _ in 0..2 {
+                let _ = hc_mix_quant_batch(&ress, &norm, &down, &up, Some(&inject), &hp, &mut scratch)
+                    .expect("warm");
+            }
+            let reps = 8;
+            let mut seq_ns = 0f64;
+            for _ in 0..reps {
+                flush_l3(&mut flush);
+                let t = std::time::Instant::now();
+                let (m, i) = hc_mix_quant_batch(
+                    &ress, &norm, &down, &up, Some(&inject), &hp, &mut scratch,
+                )
+                .expect("seq");
+                seq_ns += t.elapsed().as_secs_f64() * 1e3;
+                std::hint::black_box((&m, &i));
+            }
+            let seq_ms = seq_ns / reps as f64;
+            // (b) バッチ経路 (task 3516 のゲート on)
+            set_prefill_mix_seq_for_test(Some(true));
+            set_pf_mix_small_batch_for_test(Some(true));
+            for _ in 0..2 {
+                let _ = hc_mix_quant_batch(&ress, &norm, &down, &up, Some(&inject), &hp, &mut scratch)
+                    .expect("warm2");
+            }
+            let mut batch_ns = 0f64;
+            for _ in 0..reps {
+                flush_l3(&mut flush);
+                let t = std::time::Instant::now();
+                let (m, i) = hc_mix_quant_batch(
+                    &ress, &norm, &down, &up, Some(&inject), &hp, &mut scratch,
+                )
+                .expect("batch");
+                batch_ns += t.elapsed().as_secs_f64() * 1e3;
+                std::hint::black_box((&m, &i));
+            }
+            let batch_ms = batch_ns / reps as f64;
+            set_prefill_mix_seq_for_test(None);
+            set_pf_mix_small_batch_for_test(None);
+            println!("mix nt={nt}: seq(1tok) {seq_ms:.2} ms / batch {batch_ms:.2} ms");
+            // router: F32 2560->512、1 トークン経路 vs トークンブロック
+            let ne = 512usize;
+            let k = e;
+            let mut wbytes = Vec::with_capacity(k * ne * 4);
+            for i in 0..k * ne {
+                let v = ((i % 61) as f32 - 30.0) * 1e-3;
+                wbytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let router = GgufLinear::from_slice(GgmlType::F32, k, ne, &wbytes).expect("router");
+            let xs: Vec<f32> = (0..nt * k)
+                .map(|i| (((i * 5) % 37) as f32 - 18.0) * 0.01)
+                .collect();
+            let mut outs = vec![0f32; nt * ne];
+            router.gemv(&xs[..k], &mut outs[..ne]).expect("warm router");
+            let reps = 16;
+            let mut pt_ns = 0f64;
+            for _ in 0..reps {
+                flush_l3(&mut flush);
+                let t = std::time::Instant::now();
+                for t2 in 0..nt {
+                    router
+                        .gemv(&xs[t2 * k..(t2 + 1) * k], &mut outs[t2 * ne..(t2 + 1) * ne])
+                        .expect("router 1tok");
+                }
+                pt_ns += t.elapsed().as_secs_f64() * 1e3;
+            }
+            let r_pt = pt_ns / reps as f64;
+            set_pf_f32blk_small_for_test(Some(false));
+            let mut old_ns = 0f64;
+            for _ in 0..reps {
+                flush_l3(&mut flush);
+                let t = std::time::Instant::now();
+                gemv_batch(&router, &xs, nt, &mut outs).expect("router batch");
+                old_ns += t.elapsed().as_secs_f64() * 1e3;
+            }
+            let r_old = old_ns / reps as f64;
+            set_pf_f32blk_small_for_test(Some(true));
+            let mut outs2 = vec![0f32; nt * ne];
+            let mut new_ns = 0f64;
+            for _ in 0..reps {
+                flush_l3(&mut flush);
+                let t = std::time::Instant::now();
+                gemv_batch(&router, &xs, nt, &mut outs2).expect("router batch2");
+                new_ns += t.elapsed().as_secs_f64() * 1e3;
+            }
+            let r_new = new_ns / reps as f64;
+            set_pf_f32blk_small_for_test(None);
+            for i in 0..nt * ne {
+                assert_eq!(
+                    outs[i].to_bits(),
+                    outs2[i].to_bits(),
+                    "router blocked が 1 トークン経路と違う (i={i})"
+                );
+            }
+            println!(
+                "router nt={nt}: 1tok {r_pt:.3} ms / gemv_batch(old) {r_old:.3} / gemv_batch(blk) {r_new:.3} ms"
+            );
+        }
     }
