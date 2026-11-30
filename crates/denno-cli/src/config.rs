@@ -788,11 +788,16 @@ pub mod diag {
         // ように後ろに語が続く名前を `ends_with` だけで判定すると漏れる。
         // `KEYRING` / `MONKEY` のような 1 語は語分割で一致しないので巻き込まない。
         let key_segment = k.split('_').any(|s| s == "KEY" || s == "KEYS");
+        // `PASSWORD` だけでなく `PASS` / `PASSPHRASE` / `PASSWD` も伏せる
+        // (task 3389: `DENNO_DB_PASS` が素通りしていた)。`KEYRING` / `MONKEY`
+        // を巻き込まないため `KEY` は語単位のまま、区切り無しの `APIKEY` だけ
+        // 別途拾う。
         k.contains("API_KEY")
+            || k.contains("APIKEY")
             || key_segment
             || k.contains("SECRET")
             || k.contains("TOKEN")
-            || k.contains("PASSWORD")
+            || k.contains("PASS")
             || k.contains("AUTH")
             || k.ends_with("_KEY")
             || k.ends_with("_KEYS")
