@@ -28,6 +28,7 @@
 //!
 //! 数値経路・決定論への影響は構造的にゼロ (ロギングのみ・推論/サンプリングに触れない)。
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -210,20 +211,76 @@ const SENSITIVE_QUERY_NAMES: &[&str] = &[
 const REDACTED: &str = "REDACTED";
 
 /// クエリパラメータ名が秘匿対象か (ASCII 大文字小文字を無視)。
+///
+/// task 3321: 名前はパーセントデコードしてから比較し、配列記法の接尾辞
+/// (`token[]`) も落とす。サーバはクエリを復号しない (ハンドラはクエリを
+/// 一切読まない) が、ログ側は「復号すれば秘匿対象になる名前」も伏せる。
+/// これにより `api%5Fkey=...` / `%74oken=...` のような符号化で秘匿を
+/// すり抜けられない。非機密名は 1 文字も変えない。
 pub fn is_sensitive_query_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let decoded = percent_decode(name);
+    let mut base = decoded.as_ref();
+    while let Some(stripped) = base.strip_suffix("[]") {
+        base = stripped;
+    }
+    let lower = base.to_ascii_lowercase();
     SENSITIVE_QUERY_NAMES.contains(&lower.as_str())
+}
+
+/// `%XX` を 1 バイトへ戻す。不正な形 (`%zz` / 末尾の `%`) はそのまま残し、
+/// 復号結果が UTF-8 にならない場合は入力をそのまま返す。
+fn percent_decode(input: &str) -> Cow<'_, str> {
+    if !input.contains('%') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => Cow::Owned(s),
+        Err(_) => Cow::Borrowed(input),
+    }
 }
 
 /// クエリ文字列 (`?` の後ろ) のうち、秘匿対象パラメータの値だけを
 /// `REDACTED` に置き換える。名前・順序・区切り (`&`) はそのまま保つ。
 /// 秘匿対象が無ければ入力と同一の文字列を返す。
+///
+/// task 3321: 名前の判定は [`is_sensitive_query_name`] に委ねる
+/// (パーセントデコード + 配列接尾辞)。生の `=` を持たない pair が復号後に
+/// `name=value` になる場合 (`token%3Dsecret`) も、秘匿対象なら伏せる。
 pub fn redact_query(query: &str) -> String {
     query
         .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, _)) if is_sensitive_query_name(name) => format!("{name}={REDACTED}"),
-            _ => pair.to_string(),
+        .map(|pair| {
+            if let Some((name, _)) = pair.split_once('=') {
+                return if is_sensitive_query_name(name) {
+                    format!("{name}={REDACTED}")
+                } else {
+                    pair.to_string()
+                };
+            }
+            // 生の `=` が無い pair: 復号して `name=value` になるか見る。
+            let decoded = percent_decode(pair);
+            if let Some((name, _)) = decoded.split_once('=') {
+                if is_sensitive_query_name(name) {
+                    return format!("{name}={REDACTED}");
+                }
+            }
+            pair.to_string()
         })
         .collect::<Vec<_>>()
         .join("&")
