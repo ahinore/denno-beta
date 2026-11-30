@@ -658,9 +658,15 @@ pub fn sum_model_bytes<I: IntoIterator<Item = u64>>(lens: I) -> u64 {
 
 /// expert のテンソル型から量子の分類を決める (純関数)。
 ///
-/// 4 bit 系 (Q4_K / Q5_K / Q5_1 / Q6_K / Q4_0 / Q4_1 / Q5_0) が 1 本でも
-/// あれば Q4、それ以外 (IQ 系 / Q2 / Q3) は Q3。expert が無い (dense のみ)
-/// モデルは `None`。
+/// 4 bit 以上の非 IQ 量子 (Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0 / Q4_0 / Q4_1 /
+/// Q5_0) が 1 本でもあれば Q4、それ以外 (IQ 系 / Q2 / Q3) は Q3。expert が
+/// 無い (dense のみ) モデルは `None`。
+///
+/// task 3282: 以前は Q8_0 が「それ以外」の枝に落ちて Q3 (dense 68%) 扱いに
+/// なっていた。Q8_0 は 8 bit で 4 bit 系より expert が重いので、dense の割合は
+/// Q4 側 (51%) のほうが近い。Q8_0 の expert を持つモデルで dense を過大評価し、
+/// expert 予算を実際より小さく見積もっていた (7B 級 + 16 GiB で expert 2,270
+/// 対 3,476 MiB)。IQ2 / IQ3 / IQ4 / Q4_K / Q6_K の分類は変えない。
 pub fn quant_from_expert_types<I: IntoIterator<Item = crate::kquant::GgmlType>>(
     types: I,
 ) -> Option<ModelQuant> {
@@ -671,7 +677,7 @@ pub fn quant_from_expert_types<I: IntoIterator<Item = crate::kquant::GgmlType>>(
         any = true;
         if matches!(
             t,
-            T::Q4K | T::Q5K | T::Q5_1 | T::Q6K | T::Q4_0 | T::Q4_1 | T::Q5_0
+            T::Q4K | T::Q5K | T::Q5_1 | T::Q6K | T::Q8_0 | T::Q4_0 | T::Q4_1 | T::Q5_0
         ) {
             q4 = true;
         }
