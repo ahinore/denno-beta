@@ -425,8 +425,22 @@ fn clap_long_names(src: &str) -> BTreeSet<String> {
     }
 
     let mut pending = false;
+    // 複数行の `#[arg(\n long,\n num_args = 2,\n ...\n )]` を 1 つの属性として読み飛ばす
+    // (task 3379 の bench --compare がこの形で、行ごとに読むとフィールド名を見失った)。
+    let mut in_attr = false;
     for line in src.lines() {
         let t = line.trim();
+        if in_attr {
+            if t.ends_with(")]") {
+                in_attr = false;
+                pending = true;
+            }
+            continue;
+        }
+        if t.starts_with("#[arg(") && !t.contains(")]") {
+            in_attr = true;
+            continue;
+        }
         if t.starts_with("#[arg") {
             pending = true;
             // `#[arg(long)] field: Type,` のように同じ行にフィールドがある形。

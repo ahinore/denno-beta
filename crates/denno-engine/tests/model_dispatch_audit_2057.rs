@@ -331,15 +331,19 @@ fn llama_zero_heads_is_descriptive_error_not_div_by_zero() {
     }
 }
 
+/// 2026-11-30: head_dim を config が明示するとき、heads*head_dim と hidden_size の
+/// 不一致は正しい形 (Qwen3-0.6B は 16*128=2048 != 1024)。task 2057 はこれを拒否して
+/// GitHub CI の exactness (Qwen3-0.6B のロード) を壊したので、形状検証は通し、
+/// 先の重みファイルの段で止まることを固定する。
 #[test]
-fn llama_head_dim_mismatch_is_rejected() {
+fn llama_explicit_head_dim_may_differ_from_hidden() {
     let dir = TempDir::new("llama_dh");
     let mut cfg = llama_cfg("qwen3");
-    cfg["head_dim"] = serde_json::json!(3); // 2 * 3 != hidden 8
+    cfg["head_dim"] = serde_json::json!(3); // 2 * 3 != hidden 8 だが明示なので正
     dir.write_config(&cfg);
     let m = format!("{:#}", load_err(dir.path(), "dh"));
-    assert!(m.contains("head_dim(3)"), "{m}");
-    assert!(m.contains("hidden_size(8)"), "{m}");
+    assert!(!m.contains("hidden_size(8)"), "明示の head_dim を形状不正にした: {m}");
+    assert!(m.contains("重みファイル"), "形状検証の先 (重み) で止まるはず: {m}");
 }
 
 #[test]

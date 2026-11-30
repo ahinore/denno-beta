@@ -76,6 +76,11 @@ impl LlamaQwen2 {
         // 一致を要求するのは head_dim を hidden/heads から導くときだけ。
         if cfg["head_dim"].as_u64().is_none() {
             validate_hidden_matches_heads(e, heads, dh)?;
+        } else if heads.checked_mul(dh).is_none() {
+            // 明示の head_dim でも、q 射影の幅が usize を超えるものは重みを開く前に拒否する。
+            bail!(
+                "config.json の形状が不正: num_attention_heads({heads}) * head_dim({dh}) が usize を超える"
+            );
         }
         // ff=0 は MLP の幅が潰れる (gate/up が空・down の入力 0 次元) = 静かな
         // ゼロ出力になるので、重みを開く前に拒否する。
