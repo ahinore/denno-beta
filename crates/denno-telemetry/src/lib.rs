@@ -142,13 +142,19 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
     }
     // 通常: mantissa を 13bit 丸め (RNE)
     let half = 1u32 << 12;
-    let mut m16 = mant >> 13;
+    let mut m16 = mant >> 13; // 0..=0x3ff (10 bit)
     let rem = mant & 0x1fff;
     if rem > half || (rem == half && (m16 & 1) == 1) {
         m16 += 1;
     }
-    if m16 == 0x800 {
-        // 丸めで桁上がり → exponent +1, mantissa 0
+    if m16 == 0x400 {
+        // 丸めで桁上がり (0x3ff -> 0x400) → exponent +1, mantissa 0。
+        // 0x400 は指数フィールドの LSB と衝突するので、OR で足すのではなく
+        // 指数を明示的に +1 する (旧実装は `m16 == 0x800` を見ていて到達不能、
+        // かつ偶数指数のとき結果が半分になっていた。task 3247)。
+        if exp == 15 {
+            return sign | 0x7c00; // 2^16 は f16 で Inf
+        }
         return sign | (((exp + 16) as u16) << 10);
     }
     sign | (((exp + 15) as u16) << 10) | m16 as u16
@@ -2688,6 +2694,40 @@ mod tests {
         assert_eq!(f16_bits_to_f32(f32_to_f16_bits(1e10)), f32::INFINITY);
         // 非正規の往復 (最小非正規 → f32 → 最小非正規)
         assert_eq!(f32_to_f16_bits(f16_bits_to_f32(0x0001)), 0x0001);
+    }
+
+    /// task 3247: 正規域で仮数が丸め上がり (0x3ff -> 0x400) したとき指数を +1
+    /// する。旧実装は `m16 == 0x800` (到達不能) しか見ておらず、偶数指数で結果が
+    /// 半分になっていた。half クレート相当の期待値と突き合わせる。
+    #[test]
+    fn f16_encoder_carries_mantissa_into_exponent() {
+        // 各指数で「上位 10 bit が全 1・下位 13 bit が >= 0x1000」の帯を確認。
+        for e in -14i32..=15 {
+            let ebits = (e + 127) as u32;
+            // 桁上がりする仮数 (上位 10 bit 全 1 かつ下位 13 bit >= 0x1000):
+            // 0x7ff000 はちょうどタイ (m16 奇数で切り上げ)、0x7fffff は明確に上。
+            for m in [0x7ff000u32, 0x7ff800, 0x7fffff] {
+                let x = f32::from_bits((ebits << 23) | m);
+                // 期待値: 指数 +1・仮数 0 (2^16 に達する exp=15 は Inf)。
+                let want = if e == 15 {
+                    0x7c00u16
+                } else {
+                    (((e + 16) as u16) << 10)
+                };
+                assert_eq!(
+                    f32_to_f16_bits(x),
+                    want,
+                    "carry exp={e} mant={m:#08x}"
+                );
+            }
+            // 桁上がりしない境界は指数そのまま。
+            let x = f32::from_bits((ebits << 23) | 0x7fdfff);
+            assert_eq!(
+                f32_to_f16_bits(x),
+                (((e + 15) as u16) << 10) | 0x3ff,
+                "no-carry exp={e}"
+            );
+        }
     }
 
     #[test]
