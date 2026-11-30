@@ -402,6 +402,45 @@ where
     }
 }
 
+/// P3296: `max_tokens` / `max_completion_tokens` の型違い・i64 範囲外に
+/// `error.param` を付けるため、メッセージの先頭にフィールド名を置く
+/// (負値の 400 と param の有無を揃える)。
+fn de_token_count<'de, D>(d: D, name: &str) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) => Ok(Some(v)),
+            // 小数・i64 範囲外の整数。値は redact_quoted_values の対象外だが
+            // 数値なので秘匿対象にならない。
+            None => Err(serde::de::Error::custom(format!(
+                "{name}: invalid value: {n}, expected i64"
+            ))),
+        },
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "{name}: invalid type: {other}, expected i64"
+        ))),
+    }
+}
+
+/// P3296: `max_tokens` (chat / 旧 completions 共通) の型検証。
+fn de_opt_max_tokens<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_token_count(d, "max_tokens")
+}
+
+/// P3296: `max_completion_tokens` の型検証。
+fn de_opt_max_completion_tokens<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_token_count(d, "max_completion_tokens")
+}
+
 /// P986: `seed` は 64bit 整数のみ。文字列・小数・bool・配列は 400 で
 /// `error.param = "seed"` を付ける (OpenAI クライアントが直せるように)。
 fn de_opt_seed<'de, D>(d: D) -> Result<Option<i64>, D::Error>
@@ -535,7 +574,10 @@ pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<OaMessage>,
     /// 生成上限。負値は 400 (P966: param 名付き invalid_request_error にするため i64 で受ける)
+    /// P3296: 型違い / i64 範囲外も `param` 付きの 400 ([`de_opt_max_tokens`])。
+    #[serde(default, deserialize_with = "de_opt_max_tokens")]
     pub max_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_max_completion_tokens")]
     pub max_completion_tokens: Option<i64>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -1087,6 +1129,8 @@ fn count_to_usize(v: Option<i64>) -> Option<usize> {
 /// P981: 本文デコード失敗を OpenAI エラーへ。`logprobs` / `top_logprobs` の
 /// 型違いだけはフィールド名が分かるので `param` を持たせる (OpenAI 互換
 /// クライアントは `error.param` を見て直す実装がある)。他は従来どおり param 無し。
+/// P3296: `max_tokens` / `max_completion_tokens` の型違いも `param` を持つ
+/// (負値の 400 と揃える)。
 fn oa_body_error(e: serde_json::Error) -> OaError {
     let msg = crate::json_body_error_message(&e);
     let err = OaError::invalid(msg.clone());
@@ -1104,6 +1148,12 @@ fn oa_body_error(e: serde_json::Error) -> OaError {
     } else if rest.starts_with("seed ") {
         // P986: seed の型違い
         err.with_param("seed")
+    } else if rest.starts_with("max_completion_tokens: ") {
+        // P3296: max_completion_tokens の型違い / i64 範囲外
+        err.with_param("max_completion_tokens")
+    } else if rest.starts_with("max_tokens: ") {
+        // P3296: max_tokens の型違い / i64 範囲外 (負値と同じ param を持つ)
+        err.with_param("max_tokens")
     } else if rest.starts_with("best_of ") {
         // P2781: 旧 Completions の best_of の型違い
         err.with_param("best_of")
@@ -1773,7 +1823,10 @@ pub struct CompletionRequest {
     /// 文字列 or 1 要素の文字列配列。複数プロンプト (batch) とトークン ID 配列は 400。
     pub prompt: Value,
     /// 生成上限。負値は 400 (P966: param 名付き invalid_request_error にするため i64 で受ける)
+    /// P3296: 型違い / i64 範囲外も `param` 付きの 400 ([`de_opt_max_tokens`])。
+    #[serde(default, deserialize_with = "de_opt_max_tokens")]
     pub max_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_max_completion_tokens")]
     pub max_completion_tokens: Option<i64>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
