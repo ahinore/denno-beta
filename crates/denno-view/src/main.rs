@@ -242,6 +242,11 @@ const TRACE_MAX_LINE: usize = 1 << 20;
 /// メタデータのサイズで弾き、読み出し後に伸びていた場合も同じ上限で断る。
 const TRACE_MAX_FILE: u64 = 64 << 20;
 
+/// 一覧に載せるトレース数の上限。数十万ファイルのディレクトリでも応答サイズと
+/// ソート費用を抑える。名前順に並べた先頭 500 件だけを返すので、同じディレクトリ
+/// なら常に同じ 500 件になる (readdir 順に依存しない)。
+const TRACE_MAX_ENTRIES: usize = 500;
+
 /// トレース名の上限 (バイト)。
 const TRACE_NAME_MAX: usize = 128;
 
@@ -265,7 +270,8 @@ fn trace_error(message: &str, kind: &str) -> Vec<u8> {
 }
 
 /// `GET /traces` の実体。ディレクトリ未設定は 404、空/不在は空一覧を返す
-/// (空ディレクトリは正常系。列挙は `*.jsonl` の通常ファイルだけを名前順に)。
+/// (空ディレクトリは正常系。列挙は `*.jsonl` の通常ファイルだけを名前順に、
+/// 最大 [`TRACE_MAX_ENTRIES`] 件まで)。
 fn trace_listing(dir: Option<&std::path::Path>) -> (u16, serde_json::Value) {
     let Some(dir) = dir else {
         return (
@@ -310,6 +316,9 @@ fn trace_listing(dir: Option<&std::path::Path>) -> (u16, serde_json::Value) {
         }
     }
     entries.sort();
+    // 上限を超える分は名前順の後ろを落とす (readdir 順ではなくソート後なので、
+    // 同じディレクトリなら返る 500 件は常に同じ)。
+    entries.truncate(TRACE_MAX_ENTRIES);
     let traces: Vec<serde_json::Value> = entries
         .iter()
         .map(|(name, size)| serde_json::json!({ "name": name, "size": size }))
