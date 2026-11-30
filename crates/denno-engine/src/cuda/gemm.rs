@@ -6752,10 +6752,21 @@ pub(crate) fn q4_fdec_chunk_auto(t_total: usize) -> usize {
 /// block 数は `n_split x n_kv`。n_kv = 4 のモデルなら 256 key 分割で
 /// 14,139 -> 56 分割 = 224 block (SM 170) になり、全 SM が働く。
 pub(crate) fn q4_fdec_split(t_total: usize, chunk_keys: usize) -> (usize, usize) {
+    q4_fdec_split_min(t_total, chunk_keys, ATTN_FLASHDEC_CHUNK_MIN)
+}
+
+
+/// [`q4_fdec_split`] の 1 分割 key 数の下限を指定する版 (task 3502: bf16-only は
+/// 16 key まで割れる)。カーネル側の式は同じ。
+pub(crate) fn q4_fdec_split_min(
+    t_total: usize,
+    chunk_keys: usize,
+    min_keys: usize,
+) -> (usize, usize) {
     if t_total == 0 {
         return (1, 1);
     }
-    let keys = chunk_keys.max(ATTN_FLASHDEC_CHUNK_MIN);
+    let keys = chunk_keys.max(min_keys.max(1));
     let n = t_total.div_ceil(keys).clamp(1, ATTN_FDEC_SPLIT_MAX);
     let chunk = t_total.div_ceil(n).max(1);
     (t_total.div_ceil(chunk).max(1), chunk)
@@ -7172,7 +7183,8 @@ fn dec6_ptx_path() -> std::path::PathBuf {
 pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
     static K: OnceLock<Option<Dec6Kernels>> = OnceLock::new();
     K.get_or_init(|| {
-        if !kv_bf16_on() {
+        // task 3502: `DENNO_DEC_KV_BF16_ONLY` も bf16 のミラーを使う。
+        if !super::attn::kv_bf16_effective() {
             return None;
         }
         let path = dec6_ptx_path();
@@ -7262,6 +7274,23 @@ pub(crate) fn dec6_log(len: usize, n_split: usize, tile: usize) {
     }
     if LAST.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
         eprintln!("[attn-dec6] len={len} n_split={n_split} tile={tile} (K/V は bf16)");
+    }
+}
+
+
+/// task 3502: bf16-only の分割選択を 1 回だけログる (発火の証拠)。
+pub(crate) fn dec6_only_log(len: usize, n_split: usize, chunk: usize, n_kv: usize, sm: usize) {
+    static LAST: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+    if LAST.load(std::sync::atomic::Ordering::Relaxed) == n_split {
+        return;
+    }
+    if LAST.swap(n_split, std::sync::atomic::Ordering::Relaxed) != n_split {
+        eprintln!(
+            "[attn-dec6-only] len={len} n_split={n_split} chunk={chunk} \
+             blocks={} n_kv={n_kv} sm={sm} (K/V は bf16 だけ)",
+            n_split.saturating_mul(n_kv)
+        );
     }
 }
 

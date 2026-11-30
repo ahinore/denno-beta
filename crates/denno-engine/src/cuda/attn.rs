@@ -691,7 +691,7 @@ pub(crate) mod dec_full_dev {
         // task 1602: decode の KV ミラーを bf16 で持つ回か (`DENNO_CUDA_KV_BF16`、
         // 既定 off)。第 3 版 (タイル) が選ばれる形のときだけ。他の経路 (split /
         // prefill / 短い文脈) は f32 のミラーのまま。
-        let kv_bf16 = kv_bf16_on()
+        let kv_bf16 = kv_bf16_effective()
             && dec6_kernels().is_some()
             && attn_flashdec_enabled()
             && a.len >= attn_flashdec_min_ctx()
@@ -1683,7 +1683,19 @@ pub(crate) mod dec_full_dev {
         // 既定 (t179a の log と同じ) は「1024 未満は split・以上は flashdec」。
         if attn_flashdec_enabled() && len >= attn_flashdec_min_ctx() {
             if let Some(k) = fdec_kernels() {
-                let (n_split, chunk) = q4_fdec_split(len, attn_flashdec_chunk_for(len));
+                // task 3502: bf16-only の回は block 数 (n_split x n_kv) が SM の
+                // 2 波以上になるよう、文脈長から 1 分割の key 数を選ぶ。
+                let chunk_keys = if bf16 && dec_kv_bf16_only_on() {
+                    dec_bf16_only_chunk(len, n_kv, gemv_sm_count(), dec_kv_bf16_waves())
+                } else {
+                    attn_flashdec_chunk_for(len)
+                };
+                let split_min = if bf16 && dec_kv_bf16_only_on() {
+                    DEC_BF16_ONLY_CHUNK_MIN
+                } else {
+                    ATTN_FLASHDEC_CHUNK_MIN
+                };
+                let (n_split, chunk) = q4_fdec_split_min(len, chunk_keys, split_min);
                 // task 448: タイル版 (K/V を shared へ協調ロード) を先に試す。
                 // decode の実サーバ経路はここ (デバイス連鎖) なので、門もここで見る。
                 // 形か PTX が欠けたら v1 (`dno_attn_flashdec`) で回す。
@@ -1721,6 +1733,9 @@ pub(crate) mod dec_full_dev {
                     (k8.f_dec, fdt_smem_bytes(tile, dh) as u32)
                 } else if let Some(k6) = dec6_k {
                     dec6_log(len, n_split, tile);
+                    if dec_kv_bf16_only_on() {
+                        dec6_only_log(len, n_split, chunk, n_kv, gemv_sm_count());
+                    }
                     (k6.f_t2b, fdt_smem_bytes(tile, dh) as u32)
                 } else if let Some(k2) = t2_k {
                     fdt2_log(len, n_split, tile);
@@ -4828,6 +4843,127 @@ pub(crate) static KV_BF16_FORCE: std::sync::atomic::AtomicI8 =
     std::sync::atomic::AtomicI8::new(-1);
 
 
+// ---- task 3502: decode の KV ミラーを bf16 だけにする -----------------------
+//
+// `DENNO_CUDA_KV_BF16` (task 1602) は decode の bf16 ミラーを **f32 と同居**
+// させていた (prefill が f32 を読み直すため)。prefill の間は f32 と bf16 が
+// 同時に載り、ピークが f32 + bf16 になる (14k で +403 MB)。このゲートは
+// decode の間だけ bf16 を持ち、prefill が来たら bf16 を手放して f32 だけに
+// する (ピーク = f32 単独)。分割数も文脈長から「SM の 2 波以上」を狙って
+// 選ぶ (16 B ロードは dec6 カーネルが既に使っている)。
+//
+// 既定 off (lab で目標を満たしたら既定 on にする)。
+
+/// `DENNO_DEC_KV_BF16_ONLY` の解釈 (純関数)。明示的な真値だけ on。
+pub(crate) fn parse_dec_kv_bf16_only(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+/// テスト用: bf16-only ゲートを差し替える (`None` で env の解釈に戻す)。
+#[cfg(test)]
+#[doc(hidden)]
+pub fn set_dec_kv_bf16_only_for_test(on: Option<bool>) {
+    DEC_KV_BF16_ONLY_FORCE.store(
+        match on {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+
+/// decode の KV ミラーを bf16 だけにするか (`DENNO_DEC_KV_BF16_ONLY`、既定 off)。
+pub(crate) fn dec_kv_bf16_only_on() -> bool {
+    #[cfg(test)]
+    {
+        let f = DEC_KV_BF16_ONLY_FORCE.load(std::sync::atomic::Ordering::Relaxed);
+        if f >= 0 {
+            return f == 1;
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_dec_kv_bf16_only(std::env::var("DENNO_DEC_KV_BF16_ONLY").ok().as_deref())
+    })
+}
+
+
+/// テスト用のゲート (-1 = env を見る)。
+#[cfg(test)]
+pub(crate) static DEC_KV_BF16_ONLY_FORCE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+
+/// decode が bf16 の KV ミラーを使うか (`DENNO_CUDA_KV_BF16` または
+/// `DENNO_DEC_KV_BF16_ONLY` のどちらかが on)。
+pub(crate) fn kv_bf16_effective() -> bool {
+    kv_bf16_on() || dec_kv_bf16_only_on()
+}
+
+
+/// task 3502: bf16-only の decode で狙う波数 (block 数 = n_split x n_kv) の既定。
+pub(crate) const DEC_BF16_ONLY_WAVES_DEFAULT: usize = 2;
+
+/// task 3502: bf16-only の 1 分割 key 数の下限。f32 の 32 より小さい
+/// (bf16 は 1 key あたりの読みが半分なので、同じ block 数でも 1 分割を小さくできる)。
+pub(crate) const DEC_BF16_ONLY_CHUNK_MIN: usize = 16;
+
+
+/// `DENNO_DEC_KV_BF16_WAVES` の解釈 (純関数)。0 = 既存 auto (110 分割)、
+/// 1..=16 = 目標の波数。未設定・不正は既定 2。
+pub(crate) fn parse_dec_kv_bf16_waves(v: Option<&str>) -> usize {
+    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(16),
+        None => DEC_BF16_ONLY_WAVES_DEFAULT,
+    }
+}
+
+
+/// `DENNO_DEC_KV_BF16_WAVES` の実値 (1 回だけ読む)。
+pub(crate) fn dec_kv_bf16_waves() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        parse_dec_kv_bf16_waves(std::env::var("DENNO_DEC_KV_BF16_WAVES").ok().as_deref())
+    })
+}
+
+
+/// task 3502: 文脈長から bf16-only の 1 分割 key 数を決める (純関数)。
+///
+/// `n_split = ceil(len / chunk)`、block 数 = `n_split * n_kv`。block 数が
+/// `waves * sm` 以上になるように分割を増やす。上限は `ATTN_FDEC_SPLIT_MAX`
+/// (256) と `ATTN_FLASHDEC_AUTO_CHUNK_MAX`。`waves == 0` は既存 auto と同じ。
+pub(crate) fn dec_bf16_only_chunk(t_total: usize, n_kv: usize, sm: usize, waves: usize) -> usize {
+    if waves == 0 {
+        return q4_fdec_chunk_auto(t_total);
+    }
+    if t_total == 0 || n_kv == 0 || sm == 0 {
+        return ATTN_FLASHDEC_CHUNK_DEFAULT;
+    }
+    let target_splits = (waves * sm).div_ceil(n_kv).max(1);
+    let target_splits = target_splits.min(ATTN_FDEC_SPLIT_MAX);
+    let mut chunk = t_total
+        .div_ceil(target_splits)
+        .clamp(DEC_BF16_ONLY_CHUNK_MIN, ATTN_FLASHDEC_AUTO_CHUNK_MAX);
+    // chunk の切り上げで split が 1 本足りないことがある (14k x 2 波で 169 < 170)。
+    // 1 減らして目標の block 数を満たす (下限は割らない)。
+    let want_blocks = waves * sm;
+    if chunk > DEC_BF16_ONLY_CHUNK_MIN
+        && t_total.div_ceil(chunk).saturating_mul(n_kv) < want_blocks
+        && t_total.div_ceil(chunk - 1).saturating_mul(n_kv) >= want_blocks
+    {
+        chunk -= 1;
+    }
+    chunk
+}
+
+
 /// `DENNO_ATTN_FLASHDEC_KHX` の解釈 (純関数)。**既定 off**。
 ///
 /// grid を (n_kv, n_split) に入れ替えて、同じ row の kv head 0/1 の半分
@@ -5224,7 +5360,7 @@ fn q4_attn_mirror_sync(
         // 0 にして次の `have` で全行 H2D させる (古い行数を信じない)。
         m.state.len[layer] = 0;
     }
-    if kv_bf16_on() {
+    if kv_bf16_effective() {
         // task 1602: bf16 のミラーは decode 専用。prefill が来たら手放して
         // 次の decode で f32 から落とし直す (prefill は f32 を読む)。
         if pf {
@@ -5411,6 +5547,16 @@ pub(crate) fn q4_attn_mirror_stage_dev(
     let idx = q4_attn_mirror_entry(&mut ms, cache_id, n_layer, kv_dim);
     let r = (|| -> Result<()> {
         let m = &mut ms[idx].1;
+        // task 3502: bf16-only の回は prefill が f32 を正本にするので、bf16 の
+        // ミラーは手放す (ピークを f32 単独に戻す。次の decode で f32 から
+        // 落とし直す = 変換カーネル 1 本、D2D の再シードだけ)。
+        if dec_kv_bf16_only_on() {
+            for l in 0..m.state.len.len() {
+                m.k16[l] = None;
+                m.v16[l] = None;
+                m.len16[l] = 0;
+            }
+        }
         let new_cap = q4_mirror_cap(t_total, m.state.cap);
         if new_cap > m.state.cap {
             // 成長は旧バッファの有効行を D2D で温存する (task 174 の余白込み)。
@@ -10499,6 +10645,78 @@ mod q4_attn_tests {
         // (n_kv = 2 のモデルで block 数 = n_split x 2)。
         let (ns, _) = q4_fdec_split(14139, ATTN_FLASHDEC_CHUNK_DEFAULT);
         assert!(ns * 2 >= 340, "14k の block が足りない: {ns} x 2");
+    }
+
+    /// task 3502: bf16-only のゲートは明示的な真値だけ on (未設定は off)。
+    #[test]
+    fn dec_kv_bf16_only_gate_parses() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!parse_dec_kv_bf16_only(v), "{v:?} が on になった");
+        }
+        for v in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+            assert!(parse_dec_kv_bf16_only(v), "{v:?} が off のまま");
+        }
+    }
+
+    /// task 3502: 波数の解釈。0 = 既存 auto、未設定は 2、上限 16。
+    #[test]
+    fn dec_kv_bf16_waves_parses() {
+        assert_eq!(parse_dec_kv_bf16_waves(None), DEC_BF16_ONLY_WAVES_DEFAULT);
+        assert_eq!(parse_dec_kv_bf16_waves(Some("0")), 0);
+        assert_eq!(parse_dec_kv_bf16_waves(Some("3")), 3);
+        assert_eq!(parse_dec_kv_bf16_waves(Some(" 4 ")), 4);
+        assert_eq!(parse_dec_kv_bf16_waves(Some("99")), 16);
+        assert_eq!(parse_dec_kv_bf16_waves(Some("x")), DEC_BF16_ONLY_WAVES_DEFAULT);
+    }
+
+    /// task 3502: bf16-only の分割は block 数 (n_split x n_kv) を SM の
+    /// `waves` 倍以上にし、上限 (ATTN_FDEC_SPLIT_MAX) を超えないこと。
+    #[test]
+    fn dec_bf16_only_chunk_reaches_requested_waves() {
+        let sm = 170usize;
+        for (t, n_kv) in [(3826usize, 2usize), (14018, 2), (14150, 2), (8000, 2), (2000, 2)] {
+            for waves in [1usize, 2, 3] {
+                let chunk = dec_bf16_only_chunk(t, n_kv, sm, waves);
+                let (ns, c) = q4_fdec_split_min(t, chunk, DEC_BF16_ONLY_CHUNK_MIN);
+                assert!(chunk >= DEC_BF16_ONLY_CHUNK_MIN, "chunk={chunk} t={t}");
+                assert!(chunk <= ATTN_FLASHDEC_AUTO_CHUNK_MAX, "chunk={chunk} t={t}");
+                assert_eq!(c, t.div_ceil(ns), "kernel の chunk と不一致");
+                let blocks = ns * n_kv;
+                assert!(
+                    blocks <= ATTN_FDEC_SPLIT_MAX * n_kv,
+                    "上限超え: {blocks} (t={t} waves={waves})"
+                );
+                // 16 行まで割れる長さで、分割の上限に当たらないときは目標の
+                // block 数を満たす (上限 256 に当たると丸めで 1-2 block 足りない)。
+                let target = (waves * sm).div_ceil(n_kv);
+                if t / DEC_BF16_ONLY_CHUNK_MIN >= target
+                    && target + 2 <= ATTN_FDEC_SPLIT_MAX
+                {
+                    assert!(
+                        blocks >= waves * sm,
+                        "t={t} waves={waves}: block {blocks} < {}",
+                        waves * sm
+                    );
+                }
+            }
+        }
+        // 14k x 2 波は 340 block 以上 (chunk 82 -> 171 分割 x 2)。
+        let (ns, _) = q4_fdec_split_min(
+            14018,
+            dec_bf16_only_chunk(14018, 2, sm, 2),
+            DEC_BF16_ONLY_CHUNK_MIN,
+        );
+        assert!(ns * 2 >= 340, "14k の block が足りない: {ns} x 2");
+        // waves = 0 は既存 auto と同じ。
+        assert_eq!(
+            dec_bf16_only_chunk(14018, 2, sm, 0),
+            q4_fdec_chunk_auto(14018)
+        );
+        // SM 不明 (0) は既定 chunk に落ちる (壊れない)。
+        assert_eq!(
+            dec_bf16_only_chunk(14018, 2, 0, 2),
+            ATTN_FLASHDEC_CHUNK_DEFAULT
+        );
     }
 
     /// task 160: flash decoding のゲートの解釈 (純関数)。

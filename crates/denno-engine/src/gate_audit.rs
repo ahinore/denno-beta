@@ -422,6 +422,15 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_KV_BF16_PTX",
         on: crate::cuda::kv_bf16_on,
     },
+    // 3502: bf16 だけの decode ミラー。PTX は 1602 と同じ dec6 を使う
+    // (無いと f32 の第 3 版へ)。
+    GatePtx {
+        env: "DENNO_DEC_KV_BF16_ONLY",
+        ptx: "kernels_attn_dec6.ptx",
+        entries: &["dno_attn_flashdec_t2b", "dno_kv_f32_to_bf16_d"],
+        path_env: "DENNO_KV_BF16_PTX",
+        on: crate::cuda::dec_kv_bf16_only_on,
+    },
     // 2470: decode の KV を Q8_0 で持つ。PTX が無いと f32 の attention へ。
     GatePtx {
         env: "DENNO_CUDA_KV_Q8",
@@ -519,6 +528,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_CUDA_KV_BF16",
         parse: crate::cuda::parse_kv_bf16,
+    },
+    // task 3502: decode の KV ミラーを bf16 だけにする (prefill は f32 だけ)。
+    // 分割も文脈長から SM の 2 波以上を狙って選ぶ。既定 off。
+    OffGate {
+        env: "DENNO_DEC_KV_BF16_ONLY",
+        parse: crate::cuda::parse_dec_kv_bf16_only,
     },
     // task 2470: decode full attention の KV を Q8_0 で持つ原型 (f32 の 26.6 %)。
     OffGate {
@@ -618,6 +633,7 @@ pub const VALUE_ENVS: &[&str] = &[
     "DENNO_CUDA_MMA_I8_PTX",
     "DENNO_CUDA_KV_Q8_MB",
     "DENNO_CUDA_KV_Q8_PTX",
+    "DENNO_DEC_KV_BF16_WAVES",
     "DENNO_MTP_PATH",
     "DENNO_MTP_STATS",
     "DENNO_MTP_KV_MAX_POS",
