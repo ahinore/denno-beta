@@ -608,7 +608,16 @@ fn randomized_multi_cache_writes_never_alias_or_leak() {
             }
             3 => {
                 let n = rng.usize_below(caches[target].len() + 1);
-                caches[target].truncate(n);
+                let gdn = (0..layers).any(|l| caches[target].has_gdn_slot(l));
+                if gdn && n < caches[target].len() {
+                    // task 3262: GDN 状態スロットを持つキャッシュは巻き戻せない
+                    // (SSM 状態は位置スライス不可)。API は短い truncate を panic で
+                    // 拒否するので、テストは同じ長さへの no-op truncate だけを回す。
+                    let len = caches[target].len();
+                    caches[target].truncate(len);
+                } else {
+                    caches[target].truncate(n);
+                }
             }
             _ => caches[target].reset(),
         }

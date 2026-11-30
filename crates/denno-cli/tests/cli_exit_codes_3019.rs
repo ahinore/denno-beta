@@ -315,10 +315,27 @@ fn version_json_is_machine_readable() {
         .get("build_sha")
         .and_then(|x| x.as_str())
         .unwrap_or_default();
-    assert!(
-        !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()),
-        "build_sha が 16 進文字列でない: {text}"
-    );
+    if sha == "unknown" {
+        // build.rs は `git rev-parse` が失敗したときだけ "unknown" を埋める。
+        // ビルド時に git が見えなかった (= .git が無い / DENNO_BUILD_SHA 未設定)
+        // 場合に限り許す。テスト木に .git があるのに "unknown" なら失敗。
+        let git_ok = std::process::Command::new("git")
+            .args(["rev-parse", "--short=12", "HEAD"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let build_env = option_env!("DENNO_BUILD_SHA");
+        assert!(
+            !git_ok && build_env.is_none(),
+            "build_sha が unknown (git={git_ok}, DENNO_BUILD_SHA={build_env:?}): {text}"
+        );
+    } else {
+        assert!(
+            !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "build_sha が 16 進文字列でない: {text}"
+        );
+    }
     assert!(
         v.get("target_arch").and_then(|x| x.as_str()).is_some(),
         "target_arch が無い: {text}"

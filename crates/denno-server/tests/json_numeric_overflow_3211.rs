@@ -321,17 +321,20 @@ async fn integer_slots_reject_floats_and_out_of_range_values() {
             "invalid value: integer `-1`",
         ),
         // --- OpenAI: max_tokens / max_completion_tokens / n は i64 ---
+        // task 3296: max_tokens / max_completion_tokens は param を付けるため
+        // deserializer で受ける。文言は serde の "floating point" ではなく
+        // "invalid value: <値>, expected i64" になる。
         (
             Proto::OpenAi,
             "max_tokens 1e308",
             oai(r#","max_tokens":1e308"#),
-            "floating point",
+            "expected i64",
         ),
         (
             Proto::OpenAi,
             "max_tokens 1.5",
             oai(r#","max_tokens":1.5"#),
-            "floating point",
+            "expected i64",
         ),
         (
             Proto::OpenAi,
@@ -343,13 +346,13 @@ async fn integer_slots_reject_floats_and_out_of_range_values() {
             Proto::OpenAi,
             "max_tokens i64::MAX+1",
             oai(r#","max_tokens":9223372036854775808"#),
-            "invalid value: integer",
+            "expected i64",
         ),
         (
             Proto::OpenAi,
             "max_completion_tokens 1e308",
             oai(r#","max_completion_tokens":1e308"#),
-            "floating point",
+            "expected i64",
         ),
         (
             Proto::OpenAi,

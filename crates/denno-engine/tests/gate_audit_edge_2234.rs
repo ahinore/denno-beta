@@ -144,16 +144,22 @@ fn audit_lines_is_deterministic_and_well_formed() {
     }
 }
 
-/// summary の書式 (接頭辞 / 欠落本数) をソース側でも固定する。
+/// summary の書式 (ラベル / 接頭辞 / 欠落本数) をソース側でも固定する。
 ///
 /// cuda 無しのビルドでは runtime の summary を見られないので、ここで
-/// 「接頭辞 + ` / 欠落 {} 本`」の形が消えていないことを縛る。
+/// 「ラベル + ` の PTX 監査: {on} 本のゲートを確認 / 欠落 {} 本`」の形が
+/// 消えていないことを縛る。task 3110 で既定 on / 既定 off の 2 台帳を
+/// 同じ `audit_table` で出すようになり、ラベルが引数化された。
 #[test]
 fn audit_summary_format_is_fixed_in_source() {
     assert!(
         GATE_AUDIT_SRC
-            .contains("\"[gates] 既定 on の PTX 監査: {on} 本のゲートを確認 / 欠落 {} 本\""),
+            .contains("\"[gates] {label} の PTX 監査: {on} 本のゲートを確認 / 欠落 {} 本\""),
         "summary の書式文字列が変わった"
+    );
+    assert!(
+        GATE_AUDIT_SRC.contains("audit_table(DEFAULT_ON_GATES, \"既定 on\", false)"),
+        "既定 on の summary ラベルが変わった"
     );
     assert!(
         GATE_AUDIT_SRC.contains("lines.push(format!("),
