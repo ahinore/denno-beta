@@ -1189,8 +1189,21 @@ async fn pump_upstream(
                 tracing::warn!("connect failed: {e} (retrying in 2s)");
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(upstream_reconnect_delay()).await;
     }
+}
+
+/// 上流 WS の再接続バックオフ (既定 2000 ms)。
+///
+/// task 3579: 再接続の実時間をテストから短くできるようにする
+/// (`VIEW_UPSTREAM_RECONNECT_MS`)。既定は従来どおり 2 秒。
+fn upstream_reconnect_delay() -> std::time::Duration {
+    let ms = std::env::var("VIEW_UPSTREAM_RECONNECT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(2000);
+    std::time::Duration::from_millis(ms)
 }
 
 /// POST /chat — ブラウザのチャットを上流 denno の /v1/messages へ中継する。

@@ -500,9 +500,11 @@ fn keepalive_floor_clamps_zero_and_tiny_intervals() {
         let mut sse = Sse::connect(&view.addr());
         sse.consume_hello();
 
-        let blocks = sse.blocks_for(Duration::from_millis(1200));
+        // task 3579: 下限 10 ms のクランプは 400 ms の窓でも十分観測できる
+        // (期待 ~40 本 / 判定は >= 3 本)。既定 15000 ms との区別も保てる。
+        let blocks = sse.blocks_for(Duration::from_millis(400));
         let keepalives = blocks.iter().filter(|b| is_keepalive(b)).count();
-        // 下限 10 ms なら 1.2 秒でおよそ 100 本。0 ms のままなら無制限に
+        // 下限 10 ms なら 400 ms でおよそ 40 本。0 ms のままなら無制限に
         // 近い本数になるので上限で下限クランプを検出する。
         assert!(
             keepalives >= 3,
@@ -528,8 +530,9 @@ fn invalid_keepalive_falls_back_to_default_interval() {
         let mut sse = Sse::connect(&view.addr());
         sse.consume_hello();
 
-        // 既定 15000 ms なら 700 ms の窓では 1 本も来ない。
-        let blocks = sse.blocks_for(Duration::from_millis(700));
+        // 既定 15000 ms なら 200 ms の窓では 1 本も来ない (task 3579: 窓は
+        // 「下限 10 ms より十分長く、既定 15000 ms より十分短い」で足りる)。
+        let blocks = sse.blocks_for(Duration::from_millis(200));
         let keepalives = blocks.iter().filter(|b| is_keepalive(b)).count();
         assert_eq!(
             keepalives, 0,

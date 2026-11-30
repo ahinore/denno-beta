@@ -443,7 +443,9 @@ fn malformed_ws_client_messages_are_dropped_or_closed_without_killing_the_server
     ws.send_masked(OP_BINARY, b"\x00\xffDNTLjunk-not-a-frame");
     ws.send_masked(OP_BINARY, &[0u8; 32]);
     ws.send_masked(OP_PING, b"ping-1711");
-    let (frames, closed) = ws.read_frames(Duration::from_secs(2));
+    // task 3579: Pong が来たことと「閉じていない」ことを確かめる窓。閉じる
+    // 実装なら read_frames は EOF で即返るので、開いたままの待ちだけが残る。
+    let (frames, closed) = ws.read_frames(Duration::from_millis(300));
     assert!(!closed, "バイナリを捨てただけで接続を切った");
     assert!(
         frames.iter().any(|(op, p)| *op == OP_PONG && p == b"ping-1711"),
@@ -486,7 +488,7 @@ fn malformed_ws_client_messages_are_dropped_or_closed_without_killing_the_server
     assert_eq!(v.get("/healthz").status, 200, "WS の後もサーバーが生きている");
     let mut ws = Ws::connect(&v.addr());
     ws.send_masked(OP_PING, b"after");
-    let (frames, closed) = ws.read_frames(Duration::from_secs(2));
+    let (frames, closed) = ws.read_frames(Duration::from_millis(300));
     assert!(!closed, "新しい接続が閉じられた");
     assert!(
         frames.iter().any(|(op, p)| *op == OP_PONG && p == b"after"),

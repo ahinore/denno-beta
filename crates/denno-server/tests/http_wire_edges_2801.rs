@@ -231,13 +231,28 @@ impl RawConn {
     /// サーバが接続を閉じたか (EOF まで読み切れるか) を確かめる。
     async fn is_closed(&mut self) -> bool {
         let mut tmp = [0u8; 1024];
-        match timeout(Duration::from_secs(2), self.stream.read(&mut tmp)).await {
+        match timeout(probe_window(), self.stream.read(&mut tmp)).await {
             Ok(Ok(0)) => true,
             Ok(Ok(_)) => false,
             Ok(Err(_)) => true,
             Err(_) => false, // タイムアウト = 開いたまま
         }
     }
+}
+
+/// ソケットが開いたままかを確かめる観測窓 (task 3579)。
+///
+/// サーバは応答を書き終えた直後に (閉じる接続なら) 同期的に close するので、
+/// 閉じる接続なら EOF はすぐ読める。開いたままの接続だけが窓いっぱい待つ。
+/// 既定 250 ms は「閉じるなら即 EOF」という性質に対する十分な余裕で、
+/// `DENNO_TEST_SOCKET_PROBE_MS` で延ばせる。
+fn probe_window() -> Duration {
+    let ms = std::env::var("DENNO_TEST_SOCKET_PROBE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(250);
+    Duration::from_millis(ms)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
