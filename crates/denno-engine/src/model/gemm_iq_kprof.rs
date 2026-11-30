@@ -57,22 +57,28 @@ static EXP_TOTAL: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub fn on() -> bool {
     #[cfg(test)]
-    if FORCE.load(Ordering::Relaxed) {
+    if FORCE.with(|c| c.get()) {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DENNO_GEMM_IQ_KPROF").is_some())
 }
 
-/// テストが env を立てずに計測経路を通すための強制フラグ
-/// (env は `OnceLock` なのでプロセス内で 1 回しか読めない)。
+// テストが env を立てずに計測経路を通すための強制フラグ
+// (env は `OnceLock` なのでプロセス内で 1 回しか読めない)。
+//
+// スレッドローカル: libtest はテストごとにスレッドを立てて並列に走らせるので、
+// プロセス全体のフラグにすると、あるテストが強制 on にした間に別のテストが回す
+// GEMM まで同じ累積へ積まれ、`calls=2` の照合が並列度次第で落ちる。
 #[cfg(test)]
-static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// 計測をテストから強制する (`false` で env の解釈に戻る)。
 #[cfg(test)]
 pub fn set_for_test(v: bool) {
-    FORCE.store(v, Ordering::Relaxed);
+    FORCE.with(|c| c.set(v));
 }
 
 /// `m` (expert あたりトークン数) のビン番号。純粋関数 (テストで固定する)。

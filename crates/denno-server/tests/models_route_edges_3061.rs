@@ -28,9 +28,10 @@
 //! 5. 順序: 別名は「既定 (model_id, 末尾, model_dir) → env の出現順」で
 //!    決定的 (ソートはしない)。同じプロセス内の一覧応答はバイト一致する。
 //!
-//! `DENNO_MODEL_ALIASES` はプロセス全体に効くため、環境変数を触るテストは
-//! [`ENV_LOCK`] で直列化し、[`EnvGuard`] の Drop で必ず消す。
-//! (`--test-threads=1` 前提。並列にすると env を触らないテストが影響を受ける。)
+//! `DENNO_MODEL_ALIASES` はプロセス全体に効くため、このファイルのテストは
+//! すべて [`TEST_LOCK`] で直列化する ([`EnvGuard`] の Drop で必ず消す)。
+//! 環境変数を触らないテストも、隣が env を立てている間に `app()` を組むと
+//! 別名が混ざるので同じロックを取る (既定の `--test-threads` でも決定的)。
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -49,8 +50,15 @@ const MODEL_ID: &str = "Qwen/Qwen2.5-0.5B-Instruct";
 const MODEL_TAIL: &str = "Qwen2.5-0.5B-Instruct";
 const MODEL_DIR: &str = "qwen-test-dir";
 
-/// 環境変数を触るテストを 1 本ずつに絞るためのロック。
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+/// このファイルのテストを 1 本ずつに絞るためのロック
+/// (`DENNO_MODEL_ALIASES` はプロセス全体の static なので、env を触らない
+/// テストも含めて直列化する)。
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// テスト本体の間ずっと保持するロック。
+fn test_lock() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// `DENNO_MODEL_ALIASES` を設定し、Drop で必ず消すガード。
 struct EnvGuard {
@@ -59,7 +67,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn set(raw: &str) -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = test_lock();
         std::env::set_var("DENNO_MODEL_ALIASES", raw);
         Self { _lock: lock }
     }
@@ -208,6 +216,7 @@ fn aliases_of(model: &Value) -> Vec<String> {
 
 #[tokio::test]
 async fn encoded_slash_and_dots_resolve_the_full_model_id() {
+    let _t = test_lock();
     let app = app();
     let list = get(&app, "/v1/models").await;
     assert_eq!(list.status, StatusCode::OK, "body = {}", list.text());
@@ -235,6 +244,7 @@ async fn encoded_slash_and_dots_resolve_the_full_model_id() {
 
 #[tokio::test]
 async fn encoded_leading_and_trailing_slash_stay_inside_the_segment() {
+    let _t = test_lock();
     let app = app();
     // `%2F` はセグメント区切りにならない。復号後の前後の `/` は ID の一部で、
     // どの別名とも一致しないのでハンドラの 404 (fallback ではない)。
@@ -251,6 +261,7 @@ async fn encoded_leading_and_trailing_slash_stay_inside_the_segment() {
 
 #[tokio::test]
 async fn plus_in_path_is_a_literal_plus_not_a_space() {
+    let _t = test_lock();
     let app = app();
     // 生の `+` も `%2B` も同じ文字 `+`。空白 (`%20`) とは別物。
     for uri in ["/v1/models/a+b", "/v1/models/a%2Bb", "/v1/models/qwen-test-dir+"] {
@@ -269,6 +280,7 @@ async fn plus_in_path_is_a_literal_plus_not_a_space() {
 
 #[tokio::test]
 async fn dot_segments_are_ordinary_unknown_ids() {
+    let _t = test_lock();
     let app = app();
     for (raw, decoded) in [
         (".", "."),
@@ -287,6 +299,7 @@ async fn dot_segments_are_ordinary_unknown_ids() {
 
 #[tokio::test]
 async fn traversal_payloads_are_reflected_but_never_read() {
+    let _t = test_lock();
     let app = app();
     // 復号後の文字列がそのまま 404 メッセージに載り、ファイルは読まれない。
     // 500 にも 200 にもならないこと、内部パスやファイル内容が漏れないことを固定。
@@ -312,6 +325,7 @@ async fn traversal_payloads_are_reflected_but_never_read() {
 
 #[tokio::test]
 async fn raw_dotdot_with_real_slashes_is_router_fallback() {
+    let _t = test_lock();
     let app = app();
     // 生の `/` はセグメント区切りなので、`..` がハンドラに届かず
     // ルータ fallback (`unknown_route`) になる。エンコード版との差を固定。
@@ -323,6 +337,7 @@ async fn raw_dotdot_with_real_slashes_is_router_fallback() {
 
 #[tokio::test]
 async fn invalid_utf8_percent_escape_is_a_json_400_envelope() {
+    let _t = test_lock();
     let app = app();
     // task 3061: 以前は axum の Path 抽出器が `400 text/plain`
     // ("Invalid URL: Invalid UTF-8 in `id`") を返していた。この経路の
@@ -360,6 +375,7 @@ async fn invalid_utf8_percent_escape_is_a_json_400_envelope() {
 
 #[tokio::test]
 async fn malformed_percent_escape_stays_literal() {
+    let _t = test_lock();
     let app = app();
     // `%zz` や末尾の単独 `%` は不正なエスケープだが、axum は復号せず
     // そのまま文字列として渡す (400 にはならない)。
@@ -375,6 +391,7 @@ async fn malformed_percent_escape_stays_literal() {
 
 #[tokio::test]
 async fn unknown_model_envelope_is_exact_and_redacts_credentials() {
+    let _t = test_lock();
     let app = app();
     let ghost = get(&app, "/v1/models/ghost-3061").await;
     assert_handler_404(&ghost, "model: ghost-3061 not found");
@@ -391,6 +408,7 @@ async fn unknown_model_envelope_is_exact_and_redacts_credentials() {
 
 #[tokio::test]
 async fn handler_404_and_router_404_are_distinguishable() {
+    let _t = test_lock();
     let app = app();
     // 経路が存在する (= `:id` に 1 セグメントで届く) → ハンドラ 404。
     let handler = get(&app, "/v1/models/ghost-3061").await;
@@ -420,6 +438,7 @@ async fn handler_404_and_router_404_are_distinguishable() {
 
 #[tokio::test]
 async fn default_aliases_equal_to_canonical_are_dropped() {
+    let _t = test_lock();
     // model_id と model_dir が canonical と同じなら、別名は空。
     // canonical 名を aliases に重複して出さない。
     let app = app_with(CANONICAL, CANONICAL, CANONICAL);
@@ -435,6 +454,7 @@ async fn default_aliases_equal_to_canonical_are_dropped() {
 
 #[tokio::test]
 async fn model_id_tail_equal_to_model_dir_appears_once() {
+    let _t = test_lock();
     // model_id の末尾セグメントと model_dir が同じ → 別名は 2 件だけ。
     let app = app_with(CANONICAL, "org/qwen-test-dir", MODEL_DIR);
     let list = get(&app, "/v1/models").await;
@@ -516,6 +536,7 @@ async fn alias_with_plus_percent_and_slash_resolves() {
 
 #[tokio::test]
 async fn list_and_by_id_are_byte_deterministic() {
+    let _t = test_lock();
     let router = app();
     let first = get(&router, "/v1/models").await;
     assert_eq!(first.status, StatusCode::OK, "body = {}", first.text());

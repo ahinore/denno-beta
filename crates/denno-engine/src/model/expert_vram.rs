@@ -3315,34 +3315,18 @@ mod tests {
         assert_eq!(dynamic_clamp_cap(12345), 12345, "未適用なら素通し");
     }
 
-    /// env を触るテストを直列化し、終わったら元へ戻す。
-    static DYN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct EnvGuard(Vec<(&'static str, Option<String>)>);
-
-    impl EnvGuard {
-        fn new(names: &[&'static str]) -> Self {
-            EnvGuard(names.iter().map(|n| (*n, std::env::var(n).ok())).collect())
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (n, v) in &self.0 {
-                match v {
-                    Some(v) => std::env::set_var(n, v),
-                    None => std::env::remove_var(n),
-                }
-            }
-        }
-    }
-
     /// env のフラグで入口が開き、縮小 → 復帰の 2 方向が実際に適用される
     /// (分岐が発火した証拠を数える)。
+    ///
+    /// env を触るテストは終わったら元へ戻す (直列化はクレート共有の
+    /// `crate::env_test_lock()`、復元は `crate::EnvTestGuard` で行う)。
     #[test]
     fn note_context_applies_shrink_and_grow_only_when_enabled() {
-        let _g = DYN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _env = EnvGuard::new(&[
+        // env (`DENNO_EXPERT_VRAM_MB` 等) はプロセス全体。自前の錠では
+        // `external_reserve_without_budget_is_unguarded` や auto_config の env
+        // テストと直列化できないので、クレート共有の錠を使う。
+        let _g = crate::env_test_lock();
+        let _env = crate::EnvTestGuard::capture(&[
             EXPERT_VRAM_DYNAMIC_ENV,
             EXPERT_VRAM_MB_ENV,
             EXPERT_VRAM_DYNAMIC_MIN_MB_ENV,
@@ -3868,6 +3852,10 @@ mod tests {
     #[cfg(not(feature = "cuda"))]
     #[test]
     fn external_reserve_without_budget_is_unguarded() {
+        // 予算は env (`DENNO_EXPERT_VRAM_MB` / `DENNO_GPU_WEIGHT_MB`) から毎回読む。
+        // 他のテストが同じ env を書き換えている最中だと、下の 2 回の読みが
+        // 食い違う (host の速さではなく並列度に依存)。env を触るテストと直列化する。
+        let _env = crate::env_test_lock();
         let r = reserve_external(3_000_000).expect("予算が無いときは必ず借りられる");
         assert!(!r.is_guarded(), "会計なし (予算未初期化)");
         assert_eq!(r.bytes(), 3_000_000);

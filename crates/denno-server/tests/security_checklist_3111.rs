@@ -25,7 +25,7 @@
 //! 決定論的 (DummyModel)。GPU / ネットワーク / 実時間に依存しない。
 
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -173,6 +173,7 @@ fn assert_not_internal_error(r: &Resp, label: &str) {
 
 #[test]
 fn credential_redaction_covers_path_and_non_sensitive_query_values() {
+    let _gate = log_gate();
     // パスセグメントの資格情報。
     let p = "/v1/models/sk-3111path4f8a2c9e7b1d";
     let out = redact_path_and_query(p);
@@ -200,6 +201,7 @@ fn credential_redaction_covers_path_and_non_sensitive_query_values() {
 
 #[test]
 fn request_id_sanitizer_is_bounded_and_drops_credentials() {
+    let _gate = log_gate();
     // 制御文字・空白・非 ASCII・引用符は捨てる。
     assert_eq!(sanitize_request_id("req-\tabc"), Some("req-abc".to_string()));
     assert_eq!(sanitize_request_id("req-日本語"), Some("req-".to_string()));
@@ -217,11 +219,17 @@ fn request_id_sanitizer_is_bounded_and_drops_credentials() {
 // 1. ログに秘密を載せない
 
 /// アクセスログ (text / JSON) のどちらでも秘密が現れない。並列実行で
-/// プロセス static を奪い合わないよう、切り替えるテストはこのロックを取る。
+/// アクセスログの形式 (プロセス static) と捕獲バッファを奪い合わないよう、
+/// このファイルのテストは全部このロックで直列化する。
 static LOG_GATE: Mutex<()> = Mutex::new(());
 
 fn log_gate() -> MutexGuard<'static, ()> {
-    LOG_GATE.lock().unwrap_or_else(|e| e.into_inner())
+    let g = LOG_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    // ロックを取った最初の 1 回で subscriber を入れる。tracing の callsite は
+    // 最初に踏んだときの subscriber で有効/無効が固定されるので、リクエストを
+    // 投げた後で入れるとログが 1 行も出ない (並列実行で実際に空になった)。
+    let _ = capture();
+    g
 }
 
 #[derive(Clone, Default)]
@@ -230,6 +238,31 @@ struct Capture(Arc<Mutex<Vec<u8>>>);
 impl Capture {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+/// このバイナリ専用のグローバル subscriber。ログは同期で [`Capture`] へ書かれる。
+static CAPTURE: OnceLock<Capture> = OnceLock::new();
+
+fn capture() -> &'static Capture {
+    CAPTURE.get_or_init(|| {
+        let cap = Capture::default();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(cap.clone())
+            .with_max_level(tracing::Level::INFO)
+            .init();
+        cap
+    })
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
     }
 }
 
@@ -254,30 +287,24 @@ fn access_log_never_carries_credentials_from_path_query_or_headers() {
     let _gate = log_gate();
     denno_server::set_access_log_json(false);
 
-    let cap = Capture::default();
-    let sink = cap.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || sink.clone())
-        .finish();
+    let cap = capture();
+    cap.clear();
 
     let uri = format!("/v1/models/{PATH_SECRET}?model={QUERY_SECRET}&api_key={KEY_SECRET}&limit=3");
-    tracing::subscriber::with_default(subscriber, || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", HDR_AUTH)
+            .header("x-api-key", HDR_KEY)
+            .body(Body::empty())
             .unwrap();
-        rt.block_on(async {
-            let req = Request::builder()
-                .method("GET")
-                .uri(uri)
-                .header("authorization", HDR_AUTH)
-                .header("x-api-key", HDR_KEY)
-                .body(Body::empty())
-                .unwrap();
-            let resp = app().oneshot(req).await.unwrap();
-            let _ = resp.into_body().collect().await.unwrap().to_bytes();
-        });
+        let resp = app().oneshot(req).await.unwrap();
+        let _ = resp.into_body().collect().await.unwrap().to_bytes();
     });
     denno_server::set_access_log_json(false);
 
@@ -294,6 +321,7 @@ fn access_log_never_carries_credentials_from_path_query_or_headers() {
 
 #[test]
 fn json_access_log_line_redacts_path_credentials() {
+    let _gate = log_gate();
     // access_log_line は redact_path_and_query を通すので、JSON でも同じ。
     let line = denno_server::access_log_line(
         "GET",
@@ -333,6 +361,7 @@ fn assert_no_identifying_headers(r: &Resp, label: &str) {
 
 #[tokio::test]
 async fn header_hygiene_is_uniform_across_route_classes() {
+    let _gate = log_gate();
     let a = app();
     let limit = 512;
     let small = small_body_app(limit);
@@ -484,6 +513,7 @@ async fn header_hygiene_is_uniform_across_route_classes() {
 /// 推論パスの定義が変わっていないこと (ヘッダ衛生の前提)。
 #[test]
 fn inference_path_classification_is_stable() {
+    let _gate = log_gate();
     for p in [
         "/v1/messages",
         "/v1/messages/count_tokens",
@@ -504,6 +534,7 @@ fn inference_path_classification_is_stable() {
 
 #[tokio::test]
 async fn error_classes_never_reflect_secrets() {
+    let _gate = log_gate();
     // 401: 送った鍵は本文にもヘッダにも出ない。
     let auth = auth_app("sk-3111server-key-9f8e7d");
     let wrong = "sk-3111wrongkey4f8a2c9e7b1d";
@@ -589,6 +620,7 @@ async fn error_classes_never_reflect_secrets() {
 
 #[tokio::test]
 async fn adversarial_inputs_stay_bounded_and_never_panic() {
+    let _gate = log_gate();
     let limit = 1024usize;
     let small = small_body_app(limit);
 

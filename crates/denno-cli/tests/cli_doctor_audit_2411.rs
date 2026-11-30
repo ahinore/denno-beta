@@ -433,18 +433,38 @@ fn text_matches_json_for_every_section() {
     );
 
     // メモリ: JSON のバイト数とテキストの GiB 表記が同じ値から作られる。
-    for (key, label) in [
-        ("total_bytes", "搭載            "),
-        ("available_bytes", "空き (available) "),
-    ] {
-        match v["memory"][key].as_u64() {
-            Some(b) => assert!(
-                t.contains(&format!("{label}{}", gib(b))),
-                "memory.{key} mismatch ({}):\n{t}",
-                gib(b)
-            ),
-            None => assert!(t.contains("(不明)"), "{t}"),
+    // `total_bytes` は 2 回の起動で変わらないので厳密に一致させる。
+    // `available_bytes` は起動のたびに取り直す値なので、テキストと JSON を
+    // 別プロセスで走らせるこのテストでは、負荷時に 2 回の観測の間で動く
+    // (テキスト側は 0.1 GiB 丸め)。形が同じであること + 丸め幅に観測ずれを
+    // 足した範囲で照合する。
+    match v["memory"]["total_bytes"].as_u64() {
+        Some(b) => assert!(
+            t.contains(&format!("搭載            {}", gib(b))),
+            "memory.total_bytes mismatch ({}):\n{t}",
+            gib(b)
+        ),
+        None => assert!(t.contains("(不明)"), "{t}"),
+    }
+    match v["memory"]["available_bytes"].as_u64() {
+        Some(b) => {
+            let prefix = "空き (available) ";
+            let line = t
+                .lines()
+                .map(|l| l.trim_start())
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("memory.available_bytes の行が無い:\n{t}"));
+            let shown: f64 = line[prefix.len()..]
+                .trim_end_matches(" GiB")
+                .parse()
+                .unwrap_or_else(|_| panic!("memory.available_bytes の書式が違う: {line:?}"));
+            let want = b as f64 / (1024.0 * 1024.0 * 1024.0);
+            assert!(
+                (shown - want).abs() <= 1.0,
+                "memory.available_bytes mismatch (json {want:.1} GiB, text {shown:.1} GiB):\n{t}"
+            );
         }
+        None => assert!(t.contains("(不明)"), "{t}"),
     }
 
     // ディスク

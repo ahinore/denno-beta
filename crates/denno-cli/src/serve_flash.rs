@@ -5733,7 +5733,12 @@ mod flash_tests {
     // ---- task 825: analyze / export / import のハンドラ -------------------
 
     /// steer のグローバル (init / スナップショット) を触るテストの直列化。
-    static STEER825_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ///
+    /// `serve_flash_synth` の steer テストとも同じ錠を使う (`pub(super)`):
+    /// どちらもプロセス全体の `steer` 状態と `DENNO_STEER_DIR` を書き換えるので、
+    /// 別々の錠では互いを止められない (並列実行で片方の init が他方の
+    /// スナップショットを消す)。
+    pub(super) static STEER825_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// 小さな形 (4 層) で A/B の 2 スナップショットを用意する。
     fn steer825_fixture() -> std::path::PathBuf {
@@ -5993,13 +5998,16 @@ mod flash_tests {
     fn recipe_export_import_handlers_round_trip() {
         // ステアリングのグローバルを触るので、合成モデルの HTTP テスト
         // (`flash_synth`) と同じロックを同じ順で取る。
-        let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 錠の順序は `REUSE_ENV_LOCK` → `IV_LOCK` → `STEER825_LOCK` に統一する
+        // (flash_synth 側の steer テストと同じ。逆順に取ると並列実行で
+        // デッドロックしうる)。
         let _r = super::flash_synth::REUSE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _i = super::flash_synth::IV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = steer825_fixture();
         recipe833_apply();
 
@@ -6102,13 +6110,16 @@ mod flash_tests {
     /// 起動時のレシピ: ファイルを読み、1 行を返し、実際に適用する。
     #[test]
     fn apply_steer_recipe_loads_file_and_logs_one_line() {
-        let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 錠の順序は `REUSE_ENV_LOCK` → `IV_LOCK` → `STEER825_LOCK` に統一する
+        // (flash_synth 側の steer テストと同じ。逆順に取ると並列実行で
+        // デッドロックしうる)。
         let _r = super::flash_synth::REUSE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _i = super::flash_synth::IV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = steer825_fixture();
         recipe833_apply();
         let emb = recipe_export(&json!({"name": "rc_start", "embed_snapshots": true}))

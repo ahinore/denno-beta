@@ -121,9 +121,16 @@ fn slot_busy(engine: &Arc<Mutex<Engine>>) -> usize {
     engine.lock().unwrap().slot_busy_count()
 }
 
-async fn wait_idle(sched: &Scheduler, secs: u64) {
-    wait_until("会計が 0 に戻る", secs, || {
-        sched.pending() == 0 && sched.in_flight() == 0
+/// 会計と engine のスロットがすべて 0 に戻るまで待つ。
+///
+/// worker は `in_flight` を減らしてから `release_run`(スロット解放) を呼ぶので、
+/// 会計だけを見ると「スロット解放前」の窓を観測しうる。scheduler.rs が保証する
+/// 不変条件は `in_flight == 0` / `pending == 0` / `slot_busy_count() == 0` の
+/// 3 つ同時なので、3 つとも観測可能な状態として揃うまで待つ
+/// (host の速さに依存しない)。
+async fn wait_idle(engine: &Arc<Mutex<Engine>>, sched: &Scheduler, secs: u64) {
+    wait_until("会計とスロットが 0 に戻る", secs, || {
+        sched.pending() == 0 && sched.in_flight() == 0 && slot_busy(engine) == 0
     })
     .await;
 }
@@ -251,7 +258,7 @@ async fn drop_at_full_buffer<T>(
 
     let started = Instant::now();
     drop(rx);
-    wait_idle(sched, WAIT.as_secs()).await;
+    wait_idle(engine, sched, WAIT.as_secs()).await;
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "{label}: 閉鎖検知が遅い ({:?}) — 送信期限を待っている可能性",
@@ -319,7 +326,7 @@ async fn drop_after_partial_drain<T>(
     let mut rx = submit();
     drain_n(&mut rx, 3, label).await;
     drop(rx);
-    wait_idle(sched, WAIT.as_secs()).await;
+    wait_idle(engine, sched, WAIT.as_secs()).await;
     assert_aborted_cleanly(sched, engine, label, 1, 0);
     followup_completes(sched, engine, label, 1).await;
 }
@@ -377,7 +384,7 @@ async fn drop_before_any_event<T>(
 ) {
     let rx = submit();
     drop(rx);
-    wait_idle(sched, WAIT.as_secs()).await;
+    wait_idle(engine, sched, WAIT.as_secs()).await;
     assert_aborted_cleanly(sched, engine, label, 1, 0);
     followup_completes(sched, engine, label, 1).await;
 }
@@ -452,7 +459,7 @@ async fn slow_reader_completes<T>(
             Poll::Closed => break,
         }
     }
-    wait_idle(sched, WAIT.as_secs()).await;
+    wait_idle(engine, sched, WAIT.as_secs()).await;
     let st = sched.stats();
     assert_eq!(
         st.completed, 1,
@@ -521,13 +528,13 @@ async fn ollama_ndjson_slow_reader_with_capacity_one_completes() {
 // 4. 零リーク: 反復打ち切りでスレッドが増えず、drop でワーカーが終了する
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
-fn thread_count() -> usize {
-    std::fs::read_dir("/proc/self/task")
-        .map(|it| it.filter_map(|e| e.ok()).count())
-        .unwrap_or(0)
-}
-
+/// `denno-scheduler` という名前のスレッド数 (プロセス全体)。
+///
+/// プロセス全体のスレッド数を数えてはいけない: libtest はテストごとにワーカー
+/// スレッドを立てては畳むので、`--test-threads=N` では数がテストの途中で
+/// 変わる (host の速さにも左右される)。Scheduler のワーカーは
+/// `denno-scheduler` と命名されているので、名前で数えれば他のスレッドの
+/// 出入りに影響されない。
 #[cfg(target_os = "linux")]
 fn scheduler_thread_count() -> usize {
     std::fs::read_dir("/proc/self/task")
@@ -548,7 +555,13 @@ fn scheduler_thread_count() -> usize {
 async fn repeated_aborted_streams_do_not_leak_scheduler_threads() {
     let _g = serial().await;
 
-    let before_spawn = thread_count();
+    // 直前のテストの Scheduler は drop で送信側を閉じるだけなので、ワーカーの
+    // 終了はこのテストの開始に間に合わないことがある (固定 sleep では測れない)。
+    // 終了という観測可能な状態を期限付きで待ってから基準を取る。
+    wait_until("前のテストのワーカースレッド終了", 10, || {
+        scheduler_thread_count() == 0
+    })
+    .await;
     assert_eq!(
         scheduler_thread_count(),
         0,
@@ -558,11 +571,10 @@ async fn repeated_aborted_streams_do_not_leak_scheduler_threads() {
     let engine = engine(DELAY_MS);
     let sched = scheduler(&engine);
     wait_until("ワーカースレッドの起動", 5, || scheduler_thread_count() == 1).await;
-    let after_spawn = thread_count();
     assert_eq!(
-        after_spawn,
-        before_spawn + 1,
-        "Scheduler::spawn でスレッドが 1 本だけ増えない"
+        scheduler_thread_count(),
+        1,
+        "Scheduler::spawn でワーカースレッドが 1 本だけ増えない"
     );
 
     let cycles = 12usize;
@@ -596,7 +608,7 @@ async fn repeated_aborted_streams_do_not_leak_scheduler_threads() {
             }
         }
 
-        wait_idle(&sched, WAIT.as_secs()).await;
+        wait_idle(&engine, &sched, WAIT.as_secs()).await;
         assert_eq!(slot_busy(&engine), 0, "cycle {cycle}: スロットが漏れる");
         assert_eq!(sched.in_flight(), 0, "cycle {cycle}: in_flight");
         assert_eq!(sched.pending(), 0, "cycle {cycle}: pending");
@@ -604,11 +616,6 @@ async fn repeated_aborted_streams_do_not_leak_scheduler_threads() {
             scheduler_thread_count(),
             1,
             "cycle {cycle}: ワーカースレッドが増減した"
-        );
-        assert_eq!(
-            thread_count(),
-            after_spawn,
-            "cycle {cycle}: バックグラウンドスレッドが増えた"
         );
     }
 
@@ -623,10 +630,9 @@ async fn repeated_aborted_streams_do_not_leak_scheduler_threads() {
     // Scheduler を drop すると送信側が閉じ、ワーカーは recv の Err で終了する。
     drop(sched);
     wait_until("ワーカースレッドの終了", 10, || scheduler_thread_count() == 0).await;
-    wait_until("スレッド数が元に戻る", 10, || thread_count() <= before_spawn).await;
     assert_eq!(
-        thread_count(),
-        before_spawn,
-        "Scheduler を drop してもバックグラウンドスレッドが残る"
+        scheduler_thread_count(),
+        0,
+        "Scheduler を drop してもワーカースレッドが残る"
     );
 }

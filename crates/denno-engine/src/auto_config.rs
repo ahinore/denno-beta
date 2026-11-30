@@ -691,17 +691,31 @@ pub fn quant_from_expert_types<I: IntoIterator<Item = crate::kquant::GgmlType>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// env を触るテストは直列化する (`--test-threads=1` 前提だが、
-    /// 他モジュールの env テストと混ざらないよう自前の錠を持つ)。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
+    /// env を触るテストは直列化する。錠はクレート共有 (`crate::env_test_lock`)。
+    /// 自前の錠では「別モジュールのテストが同じ env を読む」競争を止められない。
     fn lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::env_test_lock()
     }
 
     const GB: u64 = 1024;
+
+    /// [`plan_env_pairs`] が書き得る env。書き換えるテストはこれを丸ごと
+    /// 保存・復元する (`crate::EnvTestGuard`)。1 つでも戻し忘れると、錠を
+    /// 解放した後に走る別テスト (並列度で順序が変わる) がその値を見て落ちる。
+    const PLAN_ENV_KEYS: &[&str] = &[
+        "DENNO_VRAM_RESERVE_MB",
+        "DENNO_GPU_WEIGHT_MB",
+        "DENNO_EXPERT_VRAM_MB",
+        "DENNO_EXPERT_GPU",
+        "DENNO_EXPERT_IQ_GPU",
+        "DENNO_EXPERT_GPU_MIN_HIT",
+        "DENNO_PF_PREAD_THREADS",
+        "DENNO_PF_CHUNK",
+        "DENNO_EXPERT_RAM_MB",
+        "DENNO_MIX_GPU",
+        "DENNO_ROUTER_GPU",
+    ];
 
     /// 8 / 10 / 12 / 16 / 24 / 32 GB x Q3 / Q4 の全 12 通り。
     fn cases() -> Vec<(u64, u64, u64, ModelQuant)> {
@@ -938,19 +952,9 @@ mod tests {
     #[test]
     fn env_pairs_explicit_user_values_win() {
         let _g = lock();
-        for k in [
-            "DENNO_VRAM_RESERVE_MB",
-            "DENNO_GPU_WEIGHT_MB",
-            "DENNO_EXPERT_VRAM_MB",
-            "DENNO_EXPERT_GPU",
-            "DENNO_EXPERT_IQ_GPU",
-            "DENNO_EXPERT_GPU_MIN_HIT",
-            "DENNO_PF_PREAD_THREADS",
-            "DENNO_PF_CHUNK",
-            "DENNO_EXPERT_RAM_MB",
-            "DENNO_MIX_GPU",
-            "DENNO_ROUTER_GPU",
-        ] {
+        // 書き換えた env はこのテストの外へ漏らさない (並列度で実行順が変わるため)。
+        let _env = crate::EnvTestGuard::capture(PLAN_ENV_KEYS);
+        for k in PLAN_ENV_KEYS {
             std::env::remove_var(k);
         }
         let c = plan_gpu_config(10 * 1024, 64 * GB, 111_000_000_000, ModelQuant::Q4);
@@ -1001,22 +1005,7 @@ mod tests {
         std::env::set_var("DENNO_EXPERT_VRAM_MB", "AUTO");
         let (applied6, _k6) = apply_env_pairs(&pairs);
         assert!(applied6.contains(&"DENNO_EXPERT_VRAM_MB"));
-
-        for k in [
-            "DENNO_VRAM_RESERVE_MB",
-            "DENNO_GPU_WEIGHT_MB",
-            "DENNO_EXPERT_VRAM_MB",
-            "DENNO_EXPERT_GPU",
-            "DENNO_EXPERT_IQ_GPU",
-            "DENNO_EXPERT_GPU_MIN_HIT",
-            "DENNO_PF_PREAD_THREADS",
-            "DENNO_PF_CHUNK",
-            "DENNO_EXPERT_RAM_MB",
-            "DENNO_MIX_GPU",
-            "DENNO_ROUTER_GPU",
-        ] {
-            std::env::remove_var(k);
-        }
+        // 復元は `_env` (EnvTestGuard) の Drop に任せる。
     }
 
     #[test]
@@ -1059,6 +1048,9 @@ mod tests {
     #[test]
     fn auto_gpu_flags_respect_explicit_env() {
         let _g = lock();
+        // このテストも `plan_env_pairs` の全キーを書く (DENNO_EXPERT_VRAM_MB=22000 /
+        // DENNO_GPU_WEIGHT_MB=12000 など)。戻し忘れると後続のテストが落ちる。
+        let _env = crate::EnvTestGuard::capture(PLAN_ENV_KEYS);
         for k in ["DENNO_MIX_GPU", "DENNO_ROUTER_GPU"] {
             std::env::remove_var(k);
         }
@@ -1081,10 +1073,7 @@ mod tests {
         assert!(kept2.contains(&"DENNO_ROUTER_GPU"));
         assert_eq!(std::env::var("DENNO_MIX_GPU").unwrap(), "0");
         assert_eq!(std::env::var("DENNO_ROUTER_GPU").unwrap(), "off");
-
-        for k in ["DENNO_MIX_GPU", "DENNO_ROUTER_GPU"] {
-            std::env::remove_var(k);
-        }
+        // 復元は `_env` (EnvTestGuard) の Drop に任せる。
     }
 
     #[test]

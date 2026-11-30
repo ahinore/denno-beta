@@ -385,7 +385,9 @@ fn http_limit_env_truth_table_is_deterministic() {
 #[test]
 fn missing_dir_names_the_three_sources() {
     let cwd = TempDir::new("cwd_missing_dir");
-    let out = denno(cwd.path(), &[], &["serve-flash"]);
+    // port 0 (ephemeral) を渡す: 既定 8098 だと、同じバイナリの並列テストが
+    // 先に listen していて「dir の診断」より前に address in use で落ちる。
+    let out = denno(cwd.path(), &[], &["serve-flash", "--port", "0"]);
     assert_clean_failure(&out, &["`dir` が決まらない", "--dir", "DENNO_FLASH_DIR"]);
     // 一時ファイルを残さない。
     assert_eq!(cwd.entries(), Vec::<String>::new(), "cwd にファイルが残った");
@@ -397,7 +399,7 @@ fn nonexistent_dir_is_reported_with_path() {
     let cwd = TempDir::new("cwd_missing_path");
     let missing = cwd.path().join("no-such-dir");
     let arg = missing.to_string_lossy().to_string();
-    let out = denno(cwd.path(), &[], &["serve-flash", "--dir", &arg]);
+    let out = denno(cwd.path(), &[], &["serve-flash", "--dir", &arg, "--port", "0"]);
     assert_clean_failure(&out, &["を読めない", "no-such-dir"]);
     // 失敗した起動はディレクトリを作らない / 残さない。
     assert_eq!(cwd.entries(), Vec::<String>::new(), "残骸: {:?}", cwd.entries());
@@ -409,7 +411,17 @@ fn dir_without_gguf_is_reported_and_left_untouched() {
     let d = TempDir::new("nogguf");
     d.write("notes.txt", "hello\n");
     d.write("model.bin", "not a gguf\n");
-    let out = denno(d.path(), &[], &["serve-flash", "--dir", &d.path().to_string_lossy()]);
+    let out = denno(
+        d.path(),
+        &[],
+        &[
+            "serve-flash",
+            "--dir",
+            &d.path().to_string_lossy(),
+            "--port",
+            "0",
+        ],
+    );
     assert_clean_failure(&out, &["に .gguf が無い"]);
     assert_eq!(
         d.entries(),
@@ -447,7 +459,11 @@ fn fake_gguf_file_fails_without_panic() {
 fn dir_pointing_at_a_file_is_reported() {
     let d = TempDir::new("dirisfile");
     let f = d.write("a.txt", "hi\n");
-    let out = denno(d.path(), &[], &["serve-flash", "--dir", &f.to_string_lossy()]);
+    let out = denno(
+        d.path(),
+        &[],
+        &["serve-flash", "--dir", &f.to_string_lossy(), "--port", "0"],
+    );
     assert_clean_failure(&out, &["を読めない", "a.txt"]);
     assert_eq!(d.entries(), vec!["a.txt".to_string()]);
 }
@@ -468,7 +484,11 @@ fn unreadable_dir_is_reported() {
         let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755));
         return;
     }
-    let out = denno(d.path(), &[], &["serve-flash", "--dir", &sub.to_string_lossy()]);
+    let out = denno(
+        d.path(),
+        &[],
+        &["serve-flash", "--dir", &sub.to_string_lossy(), "--port", "0"],
+    );
     let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755));
     assert_clean_failure(&out, &["を読めない", "locked"]);
     assert_eq!(d.entries(), vec!["locked".to_string()]);
@@ -736,7 +756,7 @@ fn diagnostics_go_to_stderr_not_stdout() {
     let d = TempDir::new("stdout");
     let out = denno(d.path(), &[], &["serve-flash", "--print-config"]);
     // --print-config だけは stdout に出す (仕様)。ここでは失敗経路を見る。
-    let out2 = denno(d.path(), &[], &["serve-flash"]);
+    let out2 = denno(d.path(), &[], &["serve-flash", "--port", "0"]);
     assert_clean_failure(&out2, &["`dir` が決まらない"]);
     assert!(
         stdout_of(&out2).is_empty(),
@@ -754,7 +774,7 @@ fn long_dir_argument_is_echoed_verbatim() {
     let d = TempDir::new("longpath");
     let long = d.path().join("x".repeat(200));
     let arg = long.to_string_lossy().to_string();
-    let out = denno(d.path(), &[], &["serve-flash", "--dir", &arg]);
+    let out = denno(d.path(), &[], &["serve-flash", "--dir", &arg, "--port", "0"]);
     assert_clean_failure(&out, &["を読めない", &"x".repeat(200)]);
 }
 
