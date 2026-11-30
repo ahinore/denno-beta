@@ -391,6 +391,71 @@ pub fn sum_zc_reset() {
 }
 
 // ---------------------------------------------------------------------------
+// task 3570: 層ごとのホスト仕事を削る (`DENNO_DEC_EXP_HOSTFAST`)
+// ---------------------------------------------------------------------------
+//
+// P3515 の台帳では experts 段が cpu 2.97 / gpu 0.00 で「ホスト側の投入」と
+// 読めていたが、sum 経路は `enter(EXPERT)` を開いていなかったので GPU 時間が
+// どこにも積まれていなかった (台帳の穴)。t3570a で `EXPERT` を開き直して
+// 読むと、段の内訳は「GPU の鎖 + 層ごとの確保と解放」だった。
+//
+// このゲートは**カーネルも発行回数も変えず**、層ごとに作っていた作業域を
+// スレッドローカルの使い回しに置き換えるだけ:
+//
+// - VRAM 参照 (`keys` / `lookup_many` の戻り Vec) を呼び出し側の器へ書く
+// - ポインタ表 (`pg` / `pu` / `pd`) と segment 表を器へ書く
+// - 和の出力 / ミス出力 / 重み / 位置表 / `is_hit` を使い回す
+//
+// 値は 1 ビットも変わらない (同じカーネル・同じ引数・同じ並び。器の寿命だけ
+// が伸びる)。明示的な偽値 (`0` / `off` / `false` / `no`) だけ切る。
+pub const HOSTFAST_ENV: &str = "DENNO_DEC_EXP_HOSTFAST";
+
+/// [`HOSTFAST_ENV`] の解釈 (純関数)。`"1"` / `"true"` / `"on"` だけが真。
+pub fn hostfast_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn hostfast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hostfast_from_value(std::env::var(HOSTFAST_ENV).ok().as_deref()))
+}
+
+/// 使い回しの器で回した層の数 (**分岐が発火した証拠**)。
+static HOSTFAST_LAYERS: AtomicU64 = AtomicU64::new(0);
+
+/// 1 層ぶんを数える。
+pub fn note_hostfast_layer() {
+    HOSTFAST_LAYERS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 器で回した層の数。
+pub fn hostfast_layers() -> u64 {
+    HOSTFAST_LAYERS.load(Ordering::Relaxed)
+}
+
+/// 積算を 0 に戻す (リクエスト終端)。
+pub fn hostfast_reset() {
+    HOSTFAST_LAYERS.store(0, Ordering::Relaxed);
+}
+
+/// 1 リクエストぶんの 1 行 (0 層なら `None`)。`[exp-hostfast] layers=N`。
+pub fn hostfast_line() -> Option<String> {
+    hostfast_line_with(hostfast_enabled(), hostfast_layers())
+}
+
+/// [`hostfast_line`] の本体 (ゲートの真偽を引数で受ける = テストで両側を踏める)。
+fn hostfast_line_with(on: bool, layers: u64) -> Option<String> {
+    if !on || layers == 0 {
+        return None;
+    }
+    Some(format!("[exp-hostfast] layers={layers}"))
+}
+
+// ---------------------------------------------------------------------------
 // task 388: ミスの CPU 計算を GPU の起動と重ねる (`DENNO_DEC_MISS_SPAWN`)
 // ---------------------------------------------------------------------------
 //
@@ -1146,6 +1211,36 @@ mod tests {
         for v in ["", "1", "on", "true", "yes", "2", "abc"] {
             assert!(sum_zc_from_value(Some(v)), "{v:?} は on (偽値だけ切る)");
         }
+    }
+
+    /// task 3570: `DENNO_DEC_EXP_HOSTFAST` は**既定 off**。明示的な真値だけ on。
+    #[test]
+    fn hostfast_gate_defaults_off() {
+        assert!(!hostfast_from_value(None), "未設定は off");
+        for v in ["", "0", "off", "false", "no", "2", "abc"] {
+            assert!(!hostfast_from_value(Some(v)), "{v:?} は off");
+        }
+        for v in ["1", "on", "TRUE", " true "] {
+            assert!(hostfast_from_value(Some(v)), "{v:?} は on");
+        }
+    }
+
+    /// task 3570: 器を使い回した層数を数える (0 層なら行を出さない)。
+    #[test]
+    fn hostfast_line_counts_layers() {
+        hostfast_reset();
+        assert!(hostfast_line_with(true, 0).is_none(), "0 層なら出さない");
+        note_hostfast_layer();
+        note_hostfast_layer();
+        assert_eq!(hostfast_layers(), 2, "数える");
+        let line = hostfast_line_with(true, 2).expect("ゲート on なら出る");
+        assert!(line.contains("layers=2"), "{line}");
+        assert!(
+            hostfast_line_with(false, 2).is_none(),
+            "ゲート off は数えていても出さない"
+        );
+        hostfast_reset();
+        assert_eq!(hostfast_layers(), 0);
     }
 
     /// task 356: 和の ZC の積算 (0 層なら行を出さない / 数えると出る)。

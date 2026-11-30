@@ -165,13 +165,32 @@ pub fn seg_table_shared_x(ids: &[u16], n_out: usize) -> Vec<u32> {
 /// (`act` は expert の並びに詰まっている)。
 pub fn seg_table_per_act(ids: &[u16], n_in: usize, n_out: usize) -> Vec<u32> {
     let mut t = Vec::with_capacity(ids.len() * 4);
+    seg_table_per_act_into(ids, n_in, n_out, &mut t);
+    t
+}
+
+/// task 3570: [`seg_table_shared_x`] を呼び出し側の器へ書く (長さは `ids*4`)。
+pub fn seg_table_shared_x_into(ids: &[u16], n_out: usize, t: &mut Vec<u32>) {
+    t.clear();
+    t.reserve(ids.len() * 4);
+    for (i, &eid) in ids.iter().enumerate() {
+        t.push(eid as u32);
+        t.push(1); // m = 1 (decode)
+        t.push(0); // x_off = 0 (全 expert 共通の入力)
+        t.push((i * n_out) as u32);
+    }
+}
+
+/// task 3570: [`seg_table_per_act`] を呼び出し側の器へ書く (長さは `ids*4`)。
+pub fn seg_table_per_act_into(ids: &[u16], n_in: usize, n_out: usize, t: &mut Vec<u32>) {
+    t.clear();
+    t.reserve(ids.len() * 4);
     for (i, &eid) in ids.iter().enumerate() {
         t.push(eid as u32);
         t.push(1);
         t.push((i * n_in) as u32);
         t.push((i * n_out) as u32);
     }
-    t
 }
 
 /// `act = silu(g) * u` (要素ごと)。
@@ -477,6 +496,23 @@ mod tests {
         assert!(!batch_from_value(Some("off")));
         assert!(!batch_from_value(Some("false")));
         assert!(!batch_from_value(Some(" 0 ")));
+    }
+
+    /// task 3570: 器を渡す版は戻り値版と同じ表を作る (使い回しで中身が変わらない)。
+    #[test]
+    fn seg_table_into_matches_returning_version() {
+        let ids: Vec<u16> = vec![7, 0, 255, 3];
+        let want = seg_table_shared_x(&ids, 640);
+        let mut got: Vec<u32> = vec![99; 3]; // 古い中身は clear で消える
+        seg_table_shared_x_into(&ids, 640, &mut got);
+        assert_eq!(got, want, "shared_x");
+        let want = seg_table_per_act(&ids, 640, 2560);
+        let mut got: Vec<u32> = vec![99; 5];
+        seg_table_per_act_into(&ids, 640, 2560, &mut got);
+        assert_eq!(got, want, "per_act");
+        // 2 回目 (器が温まっている) も同じ。
+        seg_table_shared_x_into(&ids, 640, &mut got);
+        assert_eq!(got, seg_table_shared_x(&ids, 640));
     }
 
     /// task 278: 新経路は lab の採否 (yes) で**既定 on**。明示的な偽値だけ切る。

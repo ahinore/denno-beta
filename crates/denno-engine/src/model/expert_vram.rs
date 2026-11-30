@@ -1790,9 +1790,9 @@ pub fn resident_by_layer() -> Vec<(u16, Vec<u16>)> {
 #[cfg(feature = "cuda")]
 pub use gpu::{
     acquire, acquire_deferred, acquire_host, acquire_soft, cache_usage, check_enabled,
-    fallback_breakdown, fallbacks, init, keys, lookup, lookup_many, note_check, peek_many,
-    policy, policy_line, policy_stats, take_alloc_error, take_check, touch_many, touch_many_count,
-    Acquired, CheckAcc, ExpertDev, ExpertShape,
+    fallback_breakdown, fallbacks, init, keys, lookup, lookup_many, lookup_many_into, note_check,
+    peek_many, policy, policy_line, policy_stats, take_alloc_error, take_check, touch_many,
+    touch_many_count, Acquired, CheckAcc, ExpertDev, ExpertShape,
 };
 
 /// task 794: CUDA 無しのビルドには VRAM の expert キャッシュが無い (方針は `None`)。
@@ -2599,6 +2599,41 @@ mod gpu {
             out.push(Some(Arc::clone(dev)));
         }
         Ok(out)
+    }
+
+    /// [`lookup_many`] の**器を渡す**版 (task 3570)。decode は 1 層 1 回これを
+    /// 呼ぶので、戻り `Vec` の確保と解放を層ごとにしない。中身は `lookup_many`
+    /// と 1 対 1 (同じ順に `get_mut` して同じ `Arc` を積む)。
+    pub fn lookup_many_into(
+        keys: &[ExpertKey],
+        shapes: [ExpertShape; 3],
+        out: &mut Vec<Option<Arc<ExpertDev>>>,
+    ) -> Result<()> {
+        out.clear();
+        let Some(cache) = CACHE.get() else {
+            out.resize(keys.len(), None);
+            return Ok(());
+        };
+        let mut g = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("expert VRAM LRU のロックが poisoned"))?;
+        out.reserve(keys.len());
+        for key in keys {
+            let Some(dev) = g.get_mut(key) else {
+                out.push(None);
+                continue;
+            };
+            if dev.shapes != shapes {
+                bail!(
+                    "expert VRAM: 同じ鍵 {:?} に別の形が来た (登録済み {:?} / 今回 {:?})",
+                    key,
+                    dev.shapes,
+                    shapes
+                );
+            }
+            out.push(Some(Arc::clone(dev)));
+        }
+        Ok(())
     }
 
     /// [`lookup_many`] の**触らない**版 (task 148)。prefill が見るだけで
