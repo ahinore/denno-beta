@@ -3904,18 +3904,19 @@ pub(crate) fn c64_scan_smem_bytes(chunk: usize) -> usize {
 pub(crate) fn c64_scan_smem_bytes_pad(chunk: usize) -> usize {
     let _ = chunk;
     const MAXC: usize = 64;
-    let ldk = GDN_C64_DK + 8;
+    // 転置して書く 2 本 (sST / sDT) だけを +8 する。実機の opt-in 上限が
+    // 99 KiB (101,376 B) なので、全部を広げると 108,032 B で撃てない
+    // (lab t3541c で「上限超過 → 無パディング版へ」を観測した)。
+    let lds2 = GDN_C64_DK + 8;
     let ldc = MAXC + 8;
-    let ldv = GDN_C64_DV + 4;
-    let ldvb = GDN_C64_DV + 8;
-    3 * MAXC * ldk * 2
-        + MAXC * ldc * 2
-        + MAXC * ldv * 4
-        + GDN_C64_DV * ldk * 2
+    3 * MAXC * GDN_C64_DK * 2
+        + MAXC * MAXC * 2
+        + MAXC * GDN_C64_DV * 4
+        + GDN_C64_DV * lds2 * 2
         + GDN_C64_DV * ldc * 2
-        + MAXC * ldvb * 2
+        + MAXC * GDN_C64_DV * 2
         + 2 * MAXC * 4
-        + GDN_C64_DK * ldv * 4
+        + GDN_C64_DK * GDN_C64_DV * 4
 }
 
 /// `DENNO_PF_GDN_C64_PAD`: パス 3 を**パディング版**で撃つ (task 3541、既定 off)。
@@ -4500,15 +4501,15 @@ mod gdn_c64_tests {
 
     /// task 3541: パディング版のパス 3 の置き場 (先頭次元だけ広げる)。
     ///
-    /// 無パディング版より 9,216 B 広い (98,816 -> 108,032)。動的 smem の
-    /// 実機上限 (RTX 5090 は 227 KiB) には余裕があるが、旧アーキ (100 KiB) では
-    /// 撃てないので、ホストは上限を超えたら無パディング版へ落とす。
+    /// 無パディング版より 1,024 B 広い (98,816 -> 99,840)。実機の opt-in 上限は
+    /// 99 KiB (101,376 B) なので、転置して書く 2 本 (sST / sDT) だけを広げる。
+    /// 全部を広げた 108,032 B は撃てない (lab t3541c で観測)。
     #[test]
     fn c64_scan_smem_pad_matches_kernel_layout() {
-        assert_eq!(c64_scan_smem_bytes_pad(64), 108_032);
+        assert_eq!(c64_scan_smem_bytes_pad(64), 99_840);
         assert_eq!(c64_scan_smem_bytes_pad(32), c64_scan_smem_bytes_pad(64));
         assert!(c64_scan_smem_bytes_pad(64) > c64_scan_smem_bytes(64));
-        assert!(c64_scan_smem_bytes_pad(64) <= 163_840);
+        assert!(c64_scan_smem_bytes_pad(64) <= 101_376);
         // ゲートの真理値表: 明示的な真値だけ on。
         assert!(!gdn_pf_c64_pad_from_value(None), "未設定は既定 off");
         for v in ["", "0", "off", "false", "no", "dn7"] {
