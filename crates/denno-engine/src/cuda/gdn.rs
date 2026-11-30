@@ -4319,6 +4319,11 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
                     }
                     None => f_c64_scan_lite = std::ptr::null_mut(),
                 }
+                // 2 block/SM が本当に成立するかを読めるようにする (num_regs が
+                // 128 を超えると 256 スレッド x 2 ブロックがレジスタで落ちる)。
+                if !f_c64_scan_lite.is_null() {
+                    log_kernel_attr(lib, f_c64_scan_lite, "dno_gdn_c64_scan_lite");
+                }
             }
         }
         // task 3541: パディング版の動的 smem の opt-in (要る量が違う)。
