@@ -71,7 +71,12 @@ impl LlamaQwen2 {
         // 壊れた config.json は重みを開く前に拒否する (0 除算・形状の潰れを
         // ロード後の panic にしない)。
         validate_attn_config(e, heads, kv_heads, dh, vocab, ctx)?;
-        validate_hidden_matches_heads(e, heads, dh)?;
+        // head_dim を config が明示するモデル (Qwen3 など) は heads*head_dim が
+        // hidden_size と違うのが正しい (Qwen3-0.6B: 16*128=2048 != 1024)。
+        // 一致を要求するのは head_dim を hidden/heads から導くときだけ。
+        if cfg["head_dim"].as_u64().is_none() {
+            validate_hidden_matches_heads(e, heads, dh)?;
+        }
         // ff=0 は MLP の幅が潰れる (gate/up が空・down の入力 0 次元) = 静かな
         // ゼロ出力になるので、重みを開く前に拒否する。
         if ff == 0 {
