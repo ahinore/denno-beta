@@ -235,7 +235,15 @@ enum Commands {
         timeout: u64,
         /// P897: 2 つの JSON レポートを比較して差分表を出す (ベンチは実行しない)。
         /// 使い方: --compare base.json new.json
-        #[arg(long, num_args = 2, value_names = ["BASE", "NEW"])]
+        /// task 3379: 2 回以上の指定は clap の usage エラー (終了コード 2) にする。
+        /// 既定の Append だと 4 値以上が main の bail (終了コード 1) まで通り、
+        /// 解析エラーの終了コードが他のフラグと揃わない。
+        #[arg(
+            long,
+            num_args = 2,
+            value_names = ["BASE", "NEW"],
+            action = clap::ArgAction::Set
+        )]
         compare: Option<Vec<PathBuf>>,
         /// P897: --compare 時に、この % を超える悪化を退行とみなす非 0 で終わる
         #[arg(long)]
