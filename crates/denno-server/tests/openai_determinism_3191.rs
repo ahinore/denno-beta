@@ -70,9 +70,17 @@ impl Model for UniformModel {
 }
 
 fn app_and_engine(engine: Engine) -> (Router, Arc<Mutex<Engine>>) {
+    app_and_engine_with_queue(engine, 8)
+}
+
+/// 待ち行列上限を明示してルータを組む。
+fn app_and_engine_with_queue(
+    engine: Engine,
+    max_queue: usize,
+) -> (Router, Arc<Mutex<Engine>>) {
     let info = EngineInfo::from_engine(&engine);
     let engine = Arc::new(Mutex::new(engine));
-    let scheduler = Scheduler::spawn(engine.clone(), 8);
+    let scheduler = Scheduler::spawn(engine.clone(), max_queue);
     let state = Arc::new(AppState {
         engine: engine.clone(),
         info,
@@ -90,6 +98,11 @@ fn app_from_engine(engine: Engine) -> Router {
     app_and_engine(engine).0
 }
 
+/// 待ち行列上限を明示したルータ (同時実行テスト用)。
+fn app_with_queue(engine: Engine, max_queue: usize) -> Router {
+    app_and_engine_with_queue(engine, max_queue).0
+}
+
 /// greedy で EOS 停止するダミー (`finish_reason = "stop"`)。
 fn stop_app() -> Router {
     app_from_engine(dummy_engine("denno-test", None).unwrap())
@@ -97,13 +110,22 @@ fn stop_app() -> Router {
 
 /// EOS を引かない一様モデル (`finish_reason = "length"`)。
 fn length_app() -> Router {
+    length_app_with_queue(8)
+}
+
+/// `length_app` の待ち行列上限を明示する版。
+///
+/// 同時実行テストは「そのテストが流す本数」より大きい queue を渡す
+/// (既定の 8 では 12 本同時で 429 になる。レート制限は仕様なので
+/// テスト側で上限を上げる)。
+fn length_app_with_queue(max_queue: usize) -> Router {
     let engine = Engine::from_parts(
         Box::new(UniformModel),
         dummy_tokenizer().unwrap(),
         "denno-test",
         None,
     );
-    app_from_engine(engine)
+    app_with_queue(engine, max_queue)
 }
 
 async fn post(app: &Router, body: Value) -> (StatusCode, Value) {
@@ -711,7 +733,9 @@ async fn interleaved_prompts_do_not_change_repeated_output() {
 /// 単独実行の出力と一致する (同時実行が互いを汚さない)。
 #[tokio::test]
 async fn concurrent_mixed_requests_match_solo_baselines() {
-    let app = length_app();
+    // 12 本を同時に流すので、待ち行列上限をその本数より大きくする
+    // (既定 8 だと 429 server busy になる。上限自体はレート制限の仕様)。
+    let app = length_app_with_queue(64);
     let max_tokens = 8usize;
 
     let mut bodies = Vec::new();

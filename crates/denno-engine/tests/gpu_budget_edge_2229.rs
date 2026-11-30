@@ -29,14 +29,21 @@ fn mib_half_up(bytes: u64) -> u64 {
 }
 
 /// `flash_budget` の KV 項を u128 で厳密に計算し、飽和させた参照値。
+///
+/// `usize::MAX` 同士の積は u128 でも溢れる (2^192 オーダー) ので、
+/// 途中の乗算をすべて飽和させる (テスト側の参照実装のバグだった)。
 fn kv_reference(full_layers: usize, kv_dim: usize, max_ctx: usize) -> u64 {
-    let exact = full_layers as u128 * max_ctx as u128 * kv_dim as u128 * 2 * 4;
+    let exact = (full_layers as u128)
+        .saturating_mul(max_ctx as u128)
+        .saturating_mul(kv_dim as u128)
+        .saturating_mul(2)
+        .saturating_mul(4);
     exact.min(u64::MAX as u128) as u64
 }
 
 /// `flash_budget` の staging 項を u128 で厳密に計算し、飽和させた参照値。
 fn staging_reference(max_k: u64, max_n: u64) -> u64 {
-    let exact = (max_k as u128 + max_n as u128) * 4;
+    let exact = (max_k as u128 + max_n as u128).saturating_mul(4);
     exact.min(u64::MAX as u128) as u64
 }
 

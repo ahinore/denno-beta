@@ -528,25 +528,67 @@ fn spawn_blocked_in_startup(d: &Path) -> Option<(TempDir, Child)> {
         .spawn()
         .expect("spawn denno");
     // 起動 (env 診断 + bind + handler 設置 + parts 一覧の整形) を待つ。
-    std::thread::sleep(Duration::from_millis(500));
-    if child.try_wait().expect("try_wait").is_some() {
-        let out = child.wait_with_output().expect("collect");
-        eprintln!(
-            "skip: stderr パイプが詰まらずに終わった (rc={:?})\nstderr 末尾:\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .rev()
-                .take(3)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        return None;
+    // 固定 sleep では負荷の高いホストで「まだ handler 設置前」「もう一覧を
+    // 書き終えて open_split へ進んだ」のどちらにも転ぶ (exit 1 で flaky)。
+    // Linux では子が stderr (fd 2) への write でブロックしたことを /proc で
+    // 観測してから返す — これが「handler 設置済み + 起動が詰まった」の
+    // 明示的な同期点になる。
+    if !wait_until_stderr_blocked(&mut child, HANG_GUARD) {
+        if child.try_wait().expect("try_wait").is_some() {
+            let out = child.wait_with_output().expect("collect");
+            eprintln!(
+                "skip: stderr パイプが詰まらずに終わった (rc={:?})\nstderr 末尾:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            return None;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("起動が {:?} 以内に stderr で詰まらなかった", HANG_GUARD);
     }
     // 詰まった状態を保ったまま返す (呼び側が signal を送ってから読み始める)。
     // TempDir も一緒に返す: 子がブロックしている間に dir を消すと、signal の
     // あとで子が「開けない」で早く終わり、drain の exit(0) と競合する。
     Some((many, child))
+}
+
+/// 子が stderr (fd 2) への write でブロックするまで待つ。
+///
+/// Linux の `/proc/<pid>/syscall` はブロック中の syscall 番号と第 1 引数
+/// (fd) を出す。write (1) + fd 2 なら「起動ログの巨大な 1 行でパイプが
+/// 詰まった」状態で、SIGTERM/SIGINT ハンドラは既に設置済み。
+/// それ以外の OS は従来どおり固定 sleep にフォールバックする。
+#[cfg(target_os = "linux")]
+fn wait_until_stderr_blocked(child: &mut Child, timeout: Duration) -> bool {
+    let path = format!("/proc/{}/syscall", child.id());
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(s) = std::fs::read_to_string(&path) {
+            let mut it = s.split_whitespace();
+            let nr = it.next().unwrap_or("");
+            let fd = it.next().unwrap_or("");
+            if nr == "1" && fd == "0x2" {
+                return true;
+            }
+        }
+        if child.try_wait().map(|s| s.is_some()).unwrap_or(true) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn wait_until_stderr_blocked(child: &mut Child, timeout: Duration) -> bool {
+    std::thread::sleep(Duration::from_millis(500).min(timeout));
+    child.try_wait().map(|s| s.is_none()).unwrap_or(false)
 }
 
 /// signal を送り、stderr を読み切って終了コードを返す。上限を超えたら殺す。
