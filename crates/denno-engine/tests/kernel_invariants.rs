@@ -9384,13 +9384,14 @@ fn dec_router_early_splits_begin_and_finish() {
         "into が begin -> finish に分かれていない"
     );
     // 呼び出し側: begin が SharedExpertOverlap::begin より前にある。
-    let f = fn_body(qwen4exp_src(), "fn moe_ffn_quant_impl(");
+    // task 3516: 本体は `moe_ffn_quant_impl_pre` へ移した (impl は薄いラッパ)。
+    let f = fn_body(qwen4exp_src(), "fn moe_ffn_quant_impl_pre(");
     let early = f.find("maybe_gpu_router_gemv_begin(").expect("begin の呼び出しが無い");
     let shed = f.find("SharedExpertOverlap::begin(lw, x)").expect("shared の enqueue が無い");
     assert!(early < shed, "ルータの begin が共有 expert の後ろにある");
     // task 3025: ルータは `router_select` へ切り出した (中身は移動のみ) ので、
     // finish はそちらにある。
-    let rs = fn_body(qwen4exp_src(), "fn router_select(");
+    let rs = fn_body(qwen4exp_src(), "fn router_select_pre(");
     assert!(
         rs.contains("maybe_gpu_router_gemv_finish(&mut probs)"),
         "finish の呼び出しが無い"

@@ -5694,11 +5694,11 @@
         fn t3516_small_nt_gates_truth_table() {
             // ゲートの上書きはプロセス共通なので、他の prefill テストと直列にする。
             let _g = crate::model::linear_gguf::par_test_lock();
-            // `DENNO_PF_F32BLK_SMALL`: 明示的な真値だけ on。
-            for v in [None, Some("0"), Some("off"), Some("false"), Some("x")] {
+            // `DENNO_PF_F32BLK_SMALL`: 既定 on、明示的な偽値だけ off (t3516a で採用)。
+            for v in [Some("0"), Some("off"), Some("false")] {
                 assert!(!pf_f32blk_small_from_value(v), "off のはず: {v:?}");
             }
-            for v in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+            for v in [None, Some("1"), Some("on"), Some("true"), Some("yes"), Some("x")] {
                 assert!(pf_f32blk_small_from_value(v), "on のはず: {v:?}");
             }
             // `DENNO_PF_MIX_SMALL_BATCH`: 同じ規約。

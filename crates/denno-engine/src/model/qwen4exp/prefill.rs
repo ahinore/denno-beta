@@ -436,19 +436,19 @@ pub(crate) fn gemv_f32_blocked_ok(nt: usize, k: usize, n: usize) -> bool {
 }
 
 /// task 3516: 短い nt の F32/F16/BF16 バッチ GEMV をトークンブロック版へ
-/// 振るか (`DENNO_PF_F32BLK_SMALL`、既定 off)。
+/// 振るか (`DENNO_PF_F32BLK_SMALL`、**既定 on**。`0` / `off` / `false` で戻る)。
 ///
 /// turn2 (nt=19) の router (`ffn_gate_inp` F32 2560x512) は、トークンごとに
-/// 重み 5.2 MB を読み直していた (台帳の router 65.7 ms の大半)。ブロック版は
-/// 層あたり 1 回読みになる。端数はゼロ詰めした 1 ブロックで回す。
+/// 重み 5.2 MB を読み直していた。ブロック版は層あたり 1 回読みになる。端数は
+/// ゼロ詰めした 1 ブロックで回す。lab t3516a: router 段 63.7 -> 21.3 ms、
+/// c2000_turn2 435.6 -> 385.9 ms (-11.4%)、md5 全 COND SAME、errors 0、
+/// decode 9.9 ms/tok 不変。
 pub const PF_F32BLK_SMALL_ENV: &str = "DENNO_PF_F32BLK_SMALL";
 
-/// [`PF_F32BLK_SMALL_ENV`] の解釈 (純関数)。明示的な真値だけ on。
+/// [`PF_F32BLK_SMALL_ENV`] の解釈 (純関数)。**既定 on**、明示的な偽値だけ off
+/// ([`prefill_mix_seq_from_value`] と同じ規約)。
 pub(crate) fn pf_f32blk_small_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v,
-        Some("1") | Some("on") | Some("true") | Some("yes") | Some("ON") | Some("TRUE") | Some("YES")
-    )
+    !matches!(v, Some("0") | Some("off") | Some("false") | Some("OFF") | Some("FALSE"))
 }
 
 /// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。

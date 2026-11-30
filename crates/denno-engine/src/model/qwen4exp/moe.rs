@@ -1397,6 +1397,7 @@ pub(crate) fn router_select(
 /// 1 回の GEMV で作ってから、トークンごとにこの関数へ渡すために使う
 /// (残りの処理 = 剪定・top-k・再正規化・テレメトリは [`router_select`] と同一)。
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_variables)]
 pub(crate) fn router_select_pre(
     p: &Qwen4ExpParams,
     lw: &LayerW,
