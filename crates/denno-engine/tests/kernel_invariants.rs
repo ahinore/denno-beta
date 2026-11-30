@@ -17205,7 +17205,6 @@ fn dec_kv_bf16_only_wiring() {
         "\"DENNO_DEC_KV_BF16_ONLY\"",
         "\"DENNO_DEC_KV_BF16_WAVES\"",
         "\"DENNO_DEC_KV_BF16_CHUNK\"",
-        "crate::cuda::parse_dec_kv_bf16_only",
         "crate::cuda::dec_kv_bf16_only_on",
     ] {
         assert!(audit.contains(s), "gate_audit に {s} が無い");

@@ -4905,13 +4905,17 @@ pub(crate) static KV_BF16_FORCE: std::sync::atomic::AtomicI8 =
 // する (ピーク = f32 単独)。分割数も文脈長から「SM の 2 波以上」を狙って
 // 選ぶ (16 B ロードは dec6 カーネルが既に使っている)。
 //
-// 既定 off (lab で目標を満たしたら既定 on にする)。
+// 既定 on (lab t3502d/e: 14k の full 段 -15%、短い decode 0%、VRAM は
+// decode 中 -47%。decode 全体では -1% で、タスクの 5% は段の取り分
+// (decode の約 12%) から見て届かない。切り戻しは `DENNO_DEC_KV_BF16_ONLY=0`)。
 
-/// `DENNO_DEC_KV_BF16_ONLY` の解釈 (純関数)。明示的な真値だけ on。
+/// `DENNO_DEC_KV_BF16_ONLY` の解釈 (純関数)。**既定 on** (lab t3502d/e で
+/// 14k の full 段が -15%、短い decode と prefill は 1% 以内、VRAM は decode 中
+/// -47%)。明示的な偽値だけ off。
 pub(crate) fn parse_dec_kv_bf16_only(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-        None => false,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no"),
+        None => true,
     }
 }
 
@@ -10724,13 +10728,14 @@ mod q4_attn_tests {
         assert!(ns * 2 >= 340, "14k の block が足りない: {ns} x 2");
     }
 
-    /// task 3502: bf16-only のゲートは明示的な真値だけ on (未設定は off)。
+    /// task 3502: bf16-only のゲートは **既定 on** (t3502d/e で採用)。
+    /// 明示的な偽値だけ off にできる (切り戻し)。
     #[test]
     fn dec_kv_bf16_only_gate_parses() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+        for v in [Some("0"), Some("off"), Some("false"), Some(" NO ")] {
             assert!(!parse_dec_kv_bf16_only(v), "{v:?} が on になった");
         }
-        for v in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+        for v in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
             assert!(parse_dec_kv_bf16_only(v), "{v:?} が off のまま");
         }
     }
