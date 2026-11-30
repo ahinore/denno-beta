@@ -17167,6 +17167,36 @@ fn dec_kv_bf16_only_wiring() {
         "bf16 のミラーを解放していない"
     );
 
+    // 2 段 combine: .cu の定義と PTX の引数 (7 本)、ホストの配線。
+    let cu4 = std::fs::read_to_string(dir.join("kernels_attn_dec4.cu"))
+        .expect("kernels_attn_dec4.cu が無い");
+    assert!(
+        cu4.contains("extern \"C\" __global__ void dno_attn_flashdec_cbg_chunk("),
+        "dno_attn_flashdec_cbg_chunk の定義が無い"
+    );
+    let ptx4 = std::fs::read_to_string(dir.join("kernels_attn_dec4.ptx"))
+        .expect("kernels_attn_dec4.ptx が無い");
+    let m4 = ptx_kernels(&ptx4);
+    assert_eq!(
+        m4.get("dno_attn_flashdec_cbg_chunk"),
+        Some(&7),
+        "cbg_chunk の引数 (PTX 再生成が必要)"
+    );
+    assert_eq!(
+        m4.get("dno_attn_flashdec_cbg"),
+        Some(&6),
+        "cbg の引数が変わった"
+    );
+    for s in [
+        "DENNO_DEC_KV_BF16_CHUNK",
+        "FCBG_CHUNK_NARGS",
+        "fn fcbg_chunk_kernels(",
+        "dno_attn_flashdec_cbg_chunk",
+        "s.part2",
+    ] {
+        assert!(cuda_rs().contains(s), "cuda 側に {s} が無い");
+    }
+
     let audit = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gate_audit.rs"),
     )
@@ -17174,6 +17204,7 @@ fn dec_kv_bf16_only_wiring() {
     for s in [
         "\"DENNO_DEC_KV_BF16_ONLY\"",
         "\"DENNO_DEC_KV_BF16_WAVES\"",
+        "\"DENNO_DEC_KV_BF16_CHUNK\"",
         "crate::cuda::parse_dec_kv_bf16_only",
         "crate::cuda::dec_kv_bf16_only_on",
     ] {
