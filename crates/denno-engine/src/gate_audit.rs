@@ -28,6 +28,9 @@
 //! [`opt_in_audit_lines`] は on のゲートがある回だけ summary を出す
 //! (全部 off なら 0 行 = 既定の起動ログは不変)。
 
+// task 3584: 環境変数名の全登録簿。`gate_audit` の一部として再公開する。
+pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_GATES};
+
 /// 1 行 = ゲート 1 本が必要とする PTX。
 #[cfg(feature = "cuda")]
 #[derive(Debug)]
