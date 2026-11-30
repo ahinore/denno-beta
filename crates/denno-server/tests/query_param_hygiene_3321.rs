@@ -210,6 +210,7 @@ const NOISE: &str =
 
 #[tokio::test]
 async fn unknown_query_params_do_not_change_get_responses() {
+    let _gate = gate();
     for path in [
         "/health",
         "/ready",
@@ -283,6 +284,7 @@ fn post_bodies() -> Vec<(&'static str, Value)> {
 
 #[tokio::test]
 async fn unknown_query_params_do_not_change_post_responses() {
+    let _gate = gate();
     for (path, body) in post_bodies() {
         let make = |uri: &str| post_json(uri, &body);
         assert_same_response(app, make, path, NOISE).await;
@@ -295,6 +297,7 @@ const SERVER_KEY: &str = "sk-332...c0de";
 
 #[tokio::test]
 async fn api_key_query_never_authenticates() {
+    let _gate = gate();
     let app = auth_app(SERVER_KEY);
     // ヘッダ無し・クエリだけ → 401 (クエリは認証情報として読まれない)。
     let r = send(
@@ -502,16 +505,24 @@ fn capture() -> &'static Capture {
     })
 }
 
-/// アクセスログ形式はプロセス全体の static。切り替えるテストを直列化する。
-static FORMAT_GATE: Mutex<()> = Mutex::new(());
+/// アクセスログ形式とログの捕獲先はプロセス全体の static。リクエストを投げる
+/// テストは全部このロックで直列化する (並列に走ると、あるテストの JSON ログ行が
+/// 別のテストの捕獲バッファに混ざり、`path` の照合が別リクエストを拾う)。
+///
+/// ロックを取るときに必ず [`capture`] を初期化する。tracing の callsite は
+/// プロセスで最初に踏んだときの subscriber で有効/無効が固定されるため、
+/// 「誰かがリクエストを投げた後で」subscriber を入れるとログが 1 行も出ない。
+static TEST_GATE: Mutex<()> = Mutex::new(());
 
-fn format_gate() -> MutexGuard<'static, ()> {
-    FORMAT_GATE.lock().unwrap_or_else(|e| e.into_inner())
+fn gate() -> MutexGuard<'static, ()> {
+    let g = TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = capture();
+    g
 }
 
 #[tokio::test]
 async fn router_text_log_redacts_query_secrets_on_success_and_404() {
-    let _gate = format_gate();
+    let _gate = gate();
     let cap = capture();
     set_access_log_json(false);
     let app = app();
@@ -574,7 +585,7 @@ async fn router_text_log_redacts_query_secrets_on_success_and_404() {
 
 #[tokio::test]
 async fn json_log_and_metrics_never_carry_query_values() {
-    let _gate = format_gate();
+    let _gate = gate();
     let cap = capture();
     set_access_log_json(true);
     let app = app();
@@ -619,6 +630,7 @@ async fn json_log_and_metrics_never_carry_query_values() {
 
 #[tokio::test]
 async fn error_envelopes_never_echo_query_params() {
+    let _gate = gate();
     let app = app();
     const Q: &str = "CANARY_ERR_3321";
     let noise = format!("token={Q}&api_key={Q}&secret={Q}&noise={Q}");

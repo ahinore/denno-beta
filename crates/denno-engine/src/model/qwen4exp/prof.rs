@@ -567,8 +567,6 @@ pub mod q4prof {
 /// (`serve_flash::prof_flash_q4` がそうする)。
 pub mod mix_kprof {
     use std::sync::atomic::{AtomicU64, Ordering};
-    #[cfg(test)]
-    use std::sync::atomic::AtomicBool;
     use std::sync::OnceLock;
 
     /// 区間: grouped RMS 正規化 (入力の整形)。
@@ -593,22 +591,31 @@ pub mod mix_kprof {
     static NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     static CALLS: AtomicU64 = AtomicU64::new(0);
 
-    /// テストが env を立てずに区間計測を通すための強制フラグ
-    /// (env は `OnceLock` なのでプロセス内で 1 回しか読めない)。
+    // テストが env を立てずに区間計測を通すための強制フラグ
+    // (env は `OnceLock` なのでプロセス内で 1 回しか読めない)。
+    //
+    // スレッドローカルにしてある: libtest はテストごとにスレッドを立てて並列に
+    // 走らせるので、プロセス全体のフラグにすると、あるテストが強制 on にした
+    // 間に別のテストが回す GEMV まで同じ累積へ積まれ、`calls=1` の照合が
+    // 落ちる (host の速さではなく並列度に依存する)。計上するのは常に
+    // `hc_mix_quant` を回している呼び出しスレッド自身。
     #[cfg(test)]
-    static FORCE: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// 区間計測をテストから強制する (`false` で env の解釈に戻る)。
+    /// 効くのはこの呼び出しスレッドだけ。
     #[cfg(test)]
     pub fn set_for_test(v: bool) {
-        FORCE.store(v, Ordering::Relaxed);
+        FORCE.with(|c| c.set(v));
     }
 
     /// 区間計測が有効か (既定 off)。
     #[inline]
     pub fn on() -> bool {
         #[cfg(test)]
-        if FORCE.load(Ordering::Relaxed) {
+        if FORCE.with(|c| c.get()) {
             return true;
         }
         static ON: OnceLock<bool> = OnceLock::new();

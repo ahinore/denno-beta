@@ -13074,8 +13074,9 @@ mod tests {
     /// サンプリングも発火する。m=3 は端数 = トークン 3 個の tail 経路)。
     #[test]
     fn gemm_iq_kprof_line_format() {
-        static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = L.lock().unwrap_or_else(|e| e.into_inner());
+        // kprof の累積はプロセス全体の static。他のテストが同じ計器へ積まないよう、
+        // MoE のゲート / 計器を触るテストと同じ共有ロックで直列化する。
+        let _g = moe_test_lock();
         if !q4k_fused_supported() {
             return;
         }

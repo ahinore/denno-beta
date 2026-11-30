@@ -726,19 +726,25 @@ fn keepalive_timing_within_bounds_and_framing() {
     let (view, _tx) = start_stack();
     let addr = view.addr();
 
+    // 環境変数で 60 ms に設定済み。tokio の timeout は早くは発火しないので、
+    // 各 keepalive は [k*下限, k*上限] の範囲で届くはず。
+    //
+    // 基準は接続前の 1 点 (`t0`) だけにする。読むたびに `prev` をリセットして
+    // 差分を取ると、ホストが混んでクライアントのスレッドが止まった間に 2 枚が
+    // ソケットに溜まり、次の `next_block()` が即座に返って「間隔 17 ms」に
+    // 見える (サーバの周期は正しい)。接続からの経過時間で見れば、遅れは
+    // 経過を増やす方向にしか効かないので、下限も上限も host の速さに依らない。
+    const LOWER: Duration = Duration::from_millis(40);
+    const UPPER: Duration = Duration::from_millis(1_500);
+    let t0 = Instant::now();
     let (_, mut sse) = Sse::connect(&addr);
     sse.consume_hello();
 
-    // 環境変数で 60 ms に設定済み。tokio の timeout は早くは発火しないので、
-    // 各間隔は [下限, 上限] に入るはず。負荷で遅れる分だけ上限を広く取る。
-    const LOWER: Duration = Duration::from_millis(40);
-    const UPPER: Duration = Duration::from_millis(1_500);
-    let mut prev = Instant::now();
     let mut intervals = Vec::new();
     for i in 0..5 {
         let block = sse.next_block();
-        let elapsed = prev.elapsed();
-        prev = Instant::now();
+        let since_connect = t0.elapsed();
+        let nth = i as u32 + 1;
         assert!(
             block.trim_end() == ": keepalive",
             "keepalive[{i}] の形式が崩れている: {block:?}"
@@ -748,21 +754,23 @@ fn keepalive_timing_within_bounds_and_framing() {
             "keepalive[{i}] のフレームがちょうど `: keepalive\\n\\n` でない: {block:?}"
         );
         assert!(
-            elapsed >= LOWER,
-            "keepalive[{i}] の間隔が短すぎる: {elapsed:?} (< {LOWER:?})"
+            since_connect >= LOWER * nth,
+            "keepalive[{i}] が早すぎる: 接続から {since_connect:?} (< {:?})",
+            LOWER * nth
         );
         assert!(
-            elapsed <= UPPER,
-            "keepalive[{i}] の間隔が長すぎる: {elapsed:?} (> {UPPER:?})"
+            since_connect <= UPPER * nth,
+            "keepalive[{i}] が遅すぎる: 接続から {since_connect:?} (> {:?})",
+            UPPER * nth
         );
-        intervals.push(elapsed);
+        intervals.push(since_connect);
     }
 
     // 無フレームのクライアントは frame を 1 枚も受けない (keepalive のみ)。
     // ここまでの block はすべてコメントだった = イベントは出ていない。
     assert!(
-        intervals.iter().all(|d| *d >= LOWER),
-        "keepalive 間隔に下限未満がある: {intervals:?}"
+        intervals.windows(2).all(|w| w[1] > w[0]),
+        "keepalive の到着が単調でない: {intervals:?}"
     );
 
     drop(sse);

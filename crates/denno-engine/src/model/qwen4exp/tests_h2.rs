@@ -2012,6 +2012,7 @@
         /// `DENNO_MIX_KPROF` の区間計測が全区間で回る (強制 on で確認)。
         #[test]
         fn mix_kprof_counts_every_region() {
+            let _g = moe_test_guard();
             let (hp, norm, down, up, inject, res) = mix_q8_case(2, 32, 32);
             mix_kprof::set_for_test(true);
             mix_kprof::reset();
@@ -2058,6 +2059,7 @@
         #[test]
         #[ignore = "実形状の CPU マイクロベンチ (手動)"]
         fn mix_kprof_decode_real_shape_dump() {
+            let _g = moe_test_guard();
             use crate::model::linear_gguf::par_test_lock;
             let _g = par_test_lock();
             let hp = HyperParams { hc: 4, n_embd: 2560, low_rank: 320, eps: 1e-6 };
@@ -2277,6 +2279,7 @@
         /// あることも同時に確認する (expert GEMV 等が混ざらないことの証拠)。
         #[test]
         fn mix_kprof_rowpar_counts_down_and_up() {
+            let _g = moe_test_guard();
             use mix_kprof::rowpar;
             let (hp, norm, down, up, inject, res) = mix_q8_case(2, 320, 320);
             mix_kprof::set_for_test(true);
@@ -2314,6 +2317,7 @@
         /// 見ない (ホストで変わる)。
         #[test]
         fn mix_kprof_rowpar_skew_fields_on_fired_region() {
+            let _g = moe_test_guard();
             use mix_kprof::rowpar;
             let (hp, norm, down, up, inject, res) = mix_q8_case(2, 320, 320);
             mix_kprof::set_for_test(true);
@@ -2361,6 +2365,7 @@
         /// start_sum=120us -> tstart = 120/4 = 30us、spread = 250-150 = 100us。
         #[test]
         fn mix_kprof_rowpar_skew_line_format_is_deterministic() {
+            let _g = moe_test_guard();
             use mix_kprof::rowpar;
             mix_kprof::set_for_test(true);
             mix_kprof::reset();
@@ -2399,6 +2404,7 @@
         /// (テストでは GPU を回さない) ので、上限 (calls) だけを見る。
         #[test]
         fn mix_kprof_gemv_line_counts_calls_type_and_gpu() {
+            let _g = moe_test_guard();
             use crate::kquant::GgmlType;
             mix_kprof::set_for_test(true);
             mix_kprof::reset();

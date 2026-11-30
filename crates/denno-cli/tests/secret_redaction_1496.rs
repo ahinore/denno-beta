@@ -105,10 +105,20 @@ fn doctor_shows_numeric_limit_tokens_and_hides_secrets() {
         assert!(red.iter().any(|k| k == key), "{key} missing from {red:?}");
     }
 
-    // 生の秘密も、allowlist に似せた名前の値も出力に出ない
+    // 生の秘密も、allowlist に似せた名前の値も出力に出ない。
+    //
+    // 数値 (999/777) は host の空きメモリ量・バイト数などの無関係な数値に
+    // 部分一致しうる (負荷で `available_bytes` が変わると "999" を含む値に
+    // なる)。JSON の数値は引用符を持たないので、文字列値として現れた
+    // (`"999"` の形) 場合だけを漏洩として検出する。env の値そのものが
+    // `<redacted>` であることは上で既に確認済み。
     let raw = format!("{}{}", stdout(&o), stderr(&o));
-    for leaked in ["sk-LIVE-1496", "hf_LIVE_1496", "Bearer LIVE-1496", "999", "777"] {
+    for leaked in ["sk-LIVE-1496", "hf_LIVE_1496", "Bearer LIVE-1496"] {
         assert!(!raw.contains(leaked), "leaked {leaked}:\n{raw}");
+    }
+    for leaked in ["999", "777"] {
+        let quoted = format!("\"{leaked}\"");
+        assert!(!raw.contains(&quoted), "leaked {leaked}:\n{raw}");
     }
 }
 

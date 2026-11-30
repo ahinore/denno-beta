@@ -38,6 +38,16 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+/// このファイル内のテストを直列化する。メトリクス (`denno_http_requests_total`)
+/// はプロセス全体の計器なので、2 本が同時にリクエストを投げると、片方の
+/// `before` / `after` の差分にもう片方の分が混ざる (host 負荷とは無関係に
+/// 既定の `--test-threads` で落ちる)。計器を読むテストは 1 本ずつに絞る。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
+
 const CONTEXT: usize = 512;
 /// 1 forward あたりの delay (同時性を作るだけ。値は結果に影響しない)。
 const DELAY_MS: u64 = 2;
@@ -574,6 +584,7 @@ fn assert_http_ledger(before: &str, after: &str, admitted: &[&str], rejected: &[
 /// プロトコル別封筒で拒否されることを、6 通りの組で確かめる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn tight_caps_are_shared_equally_across_protocols() {
+    let _g = serial().await;
     let slots = Scheduler::max_active_sessions();
     for queued in KINDS {
         let stop = Arc::new(AtomicBool::new(false));
@@ -624,6 +635,7 @@ async fn tight_caps_are_shared_equally_across_protocols() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn saturated_queue_rejects_every_kind_with_exact_ledger() {
+    let _g = serial().await;
     let stop = Arc::new(AtomicBool::new(false));
     let state = gate_state(&stop, 2);
     let app = denno_server::router(state.clone());
@@ -665,6 +677,7 @@ async fn saturated_queue_rejects_every_kind_with_exact_ledger() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn simultaneous_mixed_protocols_no_cross_leakage() {
+    let _g = serial().await;
     // キューを広げて 6 本とも受理させる (拒否の検証は test 1 / 2 / 4 の担当)。
     let state = dummy_state(8);
     let app = denno_server::router(state.clone());
@@ -737,6 +750,7 @@ async fn simultaneous_mixed_protocols_no_cross_leakage() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn tight_cap_mixed_burst_is_all_or_envelope_and_leak_free() {
+    let _g = serial().await;
     let state = dummy_state(1);
     let app = denno_server::router(state.clone());
 
@@ -825,6 +839,7 @@ async fn tight_cap_mixed_burst_is_all_or_envelope_and_leak_free() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn repeated_mixed_waves_release_every_slot() {
+    let _g = serial().await;
     let stop = Arc::new(AtomicBool::new(false));
     let state = gate_state(&stop, 2);
     let app = denno_server::router(state.clone());

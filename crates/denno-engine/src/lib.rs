@@ -73,3 +73,16 @@ pub fn telemetry_layer_begin(layer: u16) {
 pub fn telemetry_layer_flush() {
     denno_telemetry::layer_flush();
 }
+
+/// テスト用: プロセス全体の env (`DENNO_*`) を書き換えるテストの共有ロック。
+///
+/// env はプロセス全体の状態なので、モジュールごとに自前の錠を持っても
+/// 「別モジュールのテストが同じ env を読む」競争は消えない
+/// (例: `auto_config` のテストが `DENNO_GPU_WEIGHT_MB` を書いている間に
+/// `expert_vram` のテストが同じ値を 2 回読んで照合する)。
+/// 書き換える側と読む側が同じロックを取る。
+#[cfg(test)]
+pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}

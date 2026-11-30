@@ -691,14 +691,11 @@ pub fn quant_from_expert_types<I: IntoIterator<Item = crate::kquant::GgmlType>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// env を触るテストは直列化する (`--test-threads=1` 前提だが、
-    /// 他モジュールの env テストと混ざらないよう自前の錠を持つ)。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
+    /// env を触るテストは直列化する。錠はクレート共有 (`crate::env_test_lock`)。
+    /// 自前の錠では「別モジュールのテストが同じ env を読む」競争を止められない。
     fn lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::env_test_lock()
     }
 
     const GB: u64 = 1024;
