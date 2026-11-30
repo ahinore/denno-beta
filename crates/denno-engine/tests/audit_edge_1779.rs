@@ -46,14 +46,15 @@ fn serial() -> MutexGuard<'static, ()> {
 // gate_audit
 // ---------------------------------------------------------------------------
 
-/// `ptx_has_entry` は `.entry <name>` の部分一致で判定する。
+/// `ptx_has_entry` は `.entry <name>` の完全一致で判定する。
 ///
 /// 空文字・接頭辞衝突・空白差・コメント中の文字列という境界を、
-/// 既存の意味論のまま固定する (挙動は変えない)。
+/// task 2052 以降の意味論で固定する (素の contains ではない)。
 #[test]
 fn ptx_has_entry_edge_cases() {
     // 空の PTX テキストには何も無い。
     assert!(!ptx_has_entry("", "dno_x"));
+    // task 2052: 空の名前は常に不一致 (`.entry ` が任意の行に当たるため)。
     assert!(!ptx_has_entry("", ""), "空テキストは空名でも false");
 
     // 通常の `.visible .entry name(` の形。
@@ -61,11 +62,15 @@ fn ptx_has_entry_edge_cases() {
     assert!(ptx_has_entry(ptx, "dno_a"));
     assert!(!ptx_has_entry(ptx, "dno_b"));
 
-    // 接頭辞衝突: `.entry dno_ab(` は `.entry dno_a` を部分文字列として含む。
-    // (既存の contains 判定の意味論。厳密一致ではないことを明示する。)
+    // 接頭辞衝突: `.entry dno_ab(` は別のエントリ。名前の直後が識別子文字なら
+    // 不一致にする (task 2052 で contains から完全一致へ変更)。
     assert!(
-        ptx_has_entry(".entry dno_ab(", "dno_a"),
-        "接頭辞は一致扱い (既存の contains 意味論)"
+        !ptx_has_entry(".entry dno_ab(", "dno_a"),
+        "接頭辞は不一致 (task 2052 の完全一致)"
+    );
+    assert!(
+        ptx_has_entry(".entry dno_ab(", "dno_ab"),
+        "完全一致は一致扱い"
     );
 
     // 空白が 1 個違うだけで一致しない (書式依存)。
@@ -78,8 +83,8 @@ fn ptx_has_entry_edge_cases() {
     // コメント中の文字列でも一致する (テキスト検索であることの固定)。
     assert!(ptx_has_entry("// .entry dno_a はコメント", "dno_a"));
 
-    // 空の名前は「entry マーカーが 1 つでもあるか」になる。
-    assert!(ptx_has_entry(".entry dno_a(", ""));
+    // task 2052: 空の名前は常に不一致 (マーカーだけでは一致にしない)。
+    assert!(!ptx_has_entry(".entry dno_a(", ""));
     assert!(!ptx_has_entry("no entries here", ""));
 
     // 同じ入力に対して決定的。

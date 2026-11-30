@@ -525,6 +525,13 @@ fn seq_contiguous_across_gap_and_reconnect_restarts_sequence() {
     assert_eq!(head.status, 200);
     slow.consume_hello();
 
+    // pump (mock WS -> broadcast) が全フレームを流し終えたことを観測する
+    // ための別接続 (witness)。slow は洪水の間まったく読まないので、
+    // witness が全枚数を数え終わった時点で slow は必ず ring を超えて遅れる。
+    let (head_w, mut witness) = Sse::connect(&addr);
+    assert_eq!(head_w.status, 200, "witness の status");
+    witness.consume_hello();
+
     // 洪水の前に 1 枚だけ読んでおく (seq 1 を確定させる)。
     tx.send(token(1, 4242, 0)).expect("send first token");
     let first = slow.next_event();
@@ -535,6 +542,27 @@ fn seq_contiguous_across_gap_and_reconnect_restarts_sequence() {
     // 以降は読まずに洪水を流す。ring (1024) を超えて Lagged になる。
     const N: usize = 40_000;
     flood_prefill(&tx, 0, N);
+
+    // pump は非同期なので、witness で「全 N+1 枚 (最初の 1 枚 + 洪水) が
+    // broadcast に載った」ことを確認してから slow を読み始める。これを
+    // しないと pump が遅い環境では slow が洪水の一部を読めてしまい、
+    // 配達数がホスト負荷で変わって flaky になる (sleep では同期できない)。
+    let mut seen = 0u64;
+    while seen < (N + 1) as u64 {
+        let block = witness.next_event();
+        match event_name(&block).as_deref() {
+            Some("frame") => seen += 1,
+            Some("gap") => {
+                let lost = event_data(&block)["lost"]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("gap に lost が無い: {block:?}"));
+                assert!(lost >= 1, "gap の lost が 0: {block:?}");
+                seen += lost;
+            }
+            other => panic!("witness: 想定外のイベント: {other:?}: {block:?}"),
+        }
+    }
+    drop(witness);
 
     // 先に読んだ 1 枚 (seq 1) を含めて順序を検証する。
     let mut log: Vec<Ev> = vec![Ev::Frame(1)];

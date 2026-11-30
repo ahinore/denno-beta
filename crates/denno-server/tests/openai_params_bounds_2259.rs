@@ -314,15 +314,19 @@ async fn f64_overflow_is_a_parse_error_but_f32_overflow_is_param_specific() {
 #[tokio::test]
 async fn integers_beyond_i64_are_rejected_with_the_right_param_scope() {
     let app = app();
-    // i64 の型で受けるフィールドは body パース段階 (param = null)。
+    // i64 の型で受けるフィールドは body パース段階で 400。task 3296 で
+    // max_tokens / max_completion_tokens は param を付ける deserializer を
+    // 通るようになった (n は従来どおり param = null)。
     for field in ["max_tokens", "max_completion_tokens", "n"] {
-        let extra = format!("\"max_tokens\":4,\"{field}\":9223372036854775808");
+        // 対象フィールドを重複させないよう、base は temperature にする。
+        let extra = format!("\"temperature\":0,\"{field}\":9223372036854775808");
         let [c, p] = post_both_raw(&app, &extra).await;
+        let want_param = if field == "n" { None } else { Some(field) };
         for (r, ctx) in [
             (&c, format!("chat {field}=2^63")),
             (&p, format!("completions {field}=2^63")),
         ] {
-            assert_invalid(r, None, &ctx);
+            assert_invalid(r, want_param, &ctx);
         }
     }
 
@@ -413,10 +417,10 @@ async fn zero_max_tokens_produces_no_tokens_and_negative_zero_is_a_type_error() 
     }
 
     // JSON の `-0` は serde_json では浮動小数 (-0.0) として扱われ、i64 では
-    // 受けない (param は body パース段階で null)。
+    // 受けない (task 3296 で param = "max_tokens")。
     let [c, p] = post_both_raw(&app, "\"max_tokens\":-0,\"temperature\":0").await;
-    assert_invalid(&c, None, "chat max_tokens=-0");
-    assert_invalid(&p, None, "completions max_tokens=-0");
+    assert_invalid(&c, Some("max_tokens"), "chat max_tokens=-0");
+    assert_invalid(&p, Some("max_tokens"), "completions max_tokens=-0");
 
     let [c, p] = post_both_raw(&app, "\"max_completion_tokens\":0,\"temperature\":0").await;
     for (r, ctx) in [
@@ -441,10 +445,11 @@ async fn giant_finite_max_tokens_is_clamped_and_still_stops_at_eos() {
     assert_eq!(finish(&p.json), "stop", "{}", p.raw);
 
     // 非整数・文字列は i64 で受けられないので body パース段階の 400。
-    for frag in [
-        "\"max_tokens\":1.5",
-        "\"max_tokens\":\"4\"",
-        "\"max_completion_tokens\":1.5",
+    // task 3296 で max_tokens / max_completion_tokens は param 付きになる。
+    for (frag, param) in [
+        ("\"max_tokens\":1.5", "max_tokens"),
+        ("\"max_tokens\":\"4\"", "max_tokens"),
+        ("\"max_completion_tokens\":1.5", "max_completion_tokens"),
     ] {
         let extra = format!("\"temperature\":0,{frag}");
         let [c, p] = post_both_raw(&app, &extra).await;
@@ -452,7 +457,7 @@ async fn giant_finite_max_tokens_is_clamped_and_still_stops_at_eos() {
             (&c, format!("chat {frag}")),
             (&p, format!("completions {frag}")),
         ] {
-            assert_invalid(r, None, &ctx);
+            assert_invalid(r, Some(param), &ctx);
         }
     }
 }

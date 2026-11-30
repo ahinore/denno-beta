@@ -62,16 +62,27 @@ fn history_shorter_than_order_grows_incrementally() {
     assert!(d.draft(&[1, 2], 4).is_empty(), "2-gram は未登録");
 
     // 差分 feed で i=2 の suffix ([1,2], [2]) が増える。
+    // task 1637: 直前 feed の末尾 max_draft-1 位置は継続が切れているので
+    // 登録し直し、切れた短い継続 [2] は伸びた [2,3] に置き換わる。
     d.feed(&[1, 2, 3]);
     assert_eq!(d.draft(&[1, 2], 4), vec![3], "2-gram で引ける");
-    assert_eq!(d.draft(&[1], 4), vec![2], "[1] の継続は変化しない");
+    assert_eq!(
+        d.draft(&[1], 4),
+        vec![2, 3],
+        "[1] の継続は伸びた候補 [2,3] に置き換わる"
+    );
     assert_eq!(d.draft(&[2], 4), vec![3]);
 
     // i=3 で 3-gram が増えるが、次数 5 にはまだ届かない。
-    // [1,2] は差分 feed で再登録されないので継続は [3] のまま。
+    // task 1637: 末尾の切れた継続は登録し直されるので、[1,2] の継続も
+    // 伸びた [3,4] に置き換わる。
     d.feed(&[1, 2, 3, 4]);
     assert_eq!(d.draft(&[1, 2, 3], 4), vec![4]);
-    assert_eq!(d.draft(&[1, 2], 4), vec![3], "既存の継続は保たれる");
+    assert_eq!(
+        d.draft(&[1, 2], 4),
+        vec![3, 4],
+        "切れていた継続は伸びた候補に置き換わる"
+    );
     assert!(d.draft(&[1, 2, 3, 4], 4).is_empty(), "4-gram は未登録");
 }
 
@@ -256,8 +267,13 @@ fn shrink_feed_rebaseline_keeps_existing_entries() {
     assert_eq!(d.draft(&[1, 2], 4), before, "既存の継続は保たれる");
 
     // さらに伸ばすと差分だけ登録され、辞書は壊れない。
+    // task 1637: 末尾の切れた継続 [3,4] は伸びた [3,4,5] に置き換わる。
     d.feed(&[1, 2, 3, 4, 5]);
     assert_eq!(d.fed(), 5);
     assert_eq!(d.draft(&[4], 4), vec![5]);
-    assert_eq!(d.draft(&[1, 2], 4), before);
+    assert_eq!(
+        d.draft(&[1, 2], 4),
+        vec![3, 4, 5],
+        "既存の継続は伸びた候補に置き換わる"
+    );
 }

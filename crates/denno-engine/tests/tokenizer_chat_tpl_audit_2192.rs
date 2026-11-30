@@ -679,9 +679,9 @@ fn engine_streaming_deltas_match_batch_decode_across_utf8_splits() {
     assert_eq!(out.output_tokens, script.len());
 }
 
-/// 生成が文字の途中で終わった場合 (EOS が未完成バイトの直後) は、flush で
-/// 一括 decode の lossy 結果 (= 末尾 U+FFFD) がそのまま出る。ここだけが
-/// U+FFFD の出る経路で、途中の step では出ない — この非対称を固定する。
+/// 生成が文字の途中で終わった場合 (EOS が未完成バイトの直後) は、flush が
+/// 未完成 UTF-8 列を落とす (task 3062 の `decode_complete_prefix`)。lossy の
+/// U+FFFD は途中 step でも flush でも出さない — この契約を固定する。
 #[test]
 fn engine_flush_reports_truncated_final_char_as_replacement() {
     let tok = byte_tokenizer();
@@ -706,13 +706,13 @@ fn engine_flush_reports_truncated_final_char_as_replacement() {
         .expect("chat");
 
     assert_eq!(
-        out.text, "\u{FFFD}",
-        "未完成バイトの最終テキストが lossy になっていない: {:?}",
+        out.text, "",
+        "未完成バイトの最終テキストは落とす (U+FFFD を出さない): {:?}",
         out.text
     );
     assert_eq!(deltas.concat(), out.text);
-    // 途中 step では何も流れていない (保留のみ)。
-    assert_eq!(deltas.len(), 1, "途中 step で差分が出た: {deltas:?}");
+    // 途中 step でも flush でも差分は出ない (保留したまま捨てる)。
+    assert_eq!(deltas.len(), 0, "未完成列で差分が出た: {deltas:?}");
 }
 
 /// 生成列に special=true の marker が混ざっても、engine の出力テキストには
