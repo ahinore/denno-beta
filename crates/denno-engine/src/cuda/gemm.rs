@@ -7295,6 +7295,69 @@ pub(crate) fn dec6_only_log(len: usize, n_split: usize, chunk: usize, n_kv: usiz
 }
 
 
+/// task 3502: 2 段 combine の 1 段目の引数 (part, part2, group, dh, n_split,
+/// chunk_splits, n_chunk)。`.cu` と一致させる。
+pub(crate) const FCBG_CHUNK_NARGS: usize = 7;
+
+/// task 3502: 1 段目の PTX 側の名前 (テストが .cu と突き合わせる)。
+pub(crate) const FCBG_CHUNK_NAME: &str = "dno_attn_flashdec_cbg_chunk";
+
+
+/// task 3502: 2 段 combine の 1 段目 (`dno_attn_flashdec_cbg_chunk`)。
+/// PTX に entry が無い / 引数が違うときは `None` (呼び出し側は 1 段へ落ちる)。
+pub(crate) fn fcbg_chunk_kernels() -> Option<&'static FcbgChunkKernels> {
+    static K: OnceLock<Option<FcbgChunkKernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        let path = fcbg_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "[attn-dec4] PTX が読めない ({}) : {e} → 1 段 combine へ",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        let text = String::from_utf8_lossy(&image).into_owned();
+        if ptx_entry_params(&text, FCBG_CHUNK_NAME) != Some(FCBG_CHUNK_NARGS) {
+            eprintln!(
+                "[attn-dec4] PTX の {FCBG_CHUNK_NAME} が {FCBG_CHUNK_NARGS} 引数でない \
+                 (再生成が必要) → 1 段 combine へ"
+            );
+            return None;
+        }
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[attn-dec4] cuModuleLoadData 失敗 → 1 段 combine へ");
+                return None;
+            }
+        }
+        let mut f_chunk: CUfunction = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_get_function)(
+                &mut f_chunk,
+                module,
+                b"dno_attn_flashdec_cbg_chunk\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[attn-dec4] PTX に {FCBG_CHUNK_NAME} が無い → 1 段 combine へ");
+                return None;
+            }
+        }
+        eprintln!("[attn-dec4] PTX ok: {FCBG_CHUNK_NAME} nargs={FCBG_CHUNK_NARGS}");
+        Some(FcbgChunkKernels {
+            _module: module,
+            f_chunk,
+        })
+    })
+    .as_ref()
+}
+
+
 /// 融合版の PTX (`kernels_attn_dec4.ptx`)。`DENNO_ATTN_FLASHDEC4_PTX` で差し替え可。
 fn fcbg_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_ATTN_FLASHDEC4_PTX") {

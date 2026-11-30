@@ -1759,14 +1759,38 @@ pub(crate) mod dec_full_dev {
                     fcbg_gate_log(gate != 0);
                     None
                 };
+                // task 3502: bf16-only で分割が多いときは 2 段 combine。区切り
+                // (chunk_splits 本) ごとの部分和を別カーネルで作り、既存の cbg で
+                // 区切りを畳む (24 block の直列ループを 1/区切り に短くする)。
+                // PTX か形が欠けたら 1 段へ落ちる。
+                let chunk_splits = dec_kv_bf16_chunk();
+                let chunk_k = if cbg_k.is_some()
+                    && bf16
+                    && dec_kv_bf16_only_on()
+                    && chunk_splits >= 2
+                    && n_split > chunk_splits
+                {
+                    fcbg_chunk_kernels()
+                } else {
+                    None
+                };
+                let n_chunk = if chunk_k.is_some() {
+                    n_split.div_ceil(chunk_splits)
+                } else {
+                    n_split
+                };
                 nsplit_c = n_split as c_int;
                 let nkv_c = n_kv as c_int;
                 let part_bytes = heads * n_split * (dh + ATTN_FDEC_PART_EXTRA) * 4;
+                let part2_bytes = heads * n_chunk * (dh + ATTN_FDEC_PART_EXTRA) * 4;
                 let gated = cbg_k.is_some();
                 return Q4ATTN_SCRATCH.with(|cell| -> Result<(CUdeviceptr, bool)> {
                     let mut s = cell.borrow_mut();
                     Scratch::ensure(&mut s.out, qd * 4)?;
                     Scratch::ensure(&mut s.part, part_bytes)?;
+                    if chunk_k.is_some() {
+                        Scratch::ensure(&mut s.part2, part2_bytes)?;
+                    }
                     let mut qptr_c = qptr;
                     let aptr = s.out.as_ref().expect("ensure 済み").ptr();
                     let mut aptr_c = aptr;
@@ -1813,14 +1837,43 @@ pub(crate) mod dec_full_dev {
                     }
                     // task 460: 融合版 (combine + ゲート) があれば 1 起動で済ませる。
                     if let Some(kc) = cbg_k {
+                        // task 3502: 2 段 combine のときは、先に区切りごとの部分和を
+                        // 作って cbg の入力を差し替える (縮約の順だけが変わる)。
+                        let (mut cptr, mut nsp_c) = match chunk_k {
+                            Some(kch) => {
+                                let mut p2ptr = s.part2.as_ref().expect("ensure 済み").ptr();
+                                let mut cs_c = chunk_splits as c_int;
+                                let mut nc_c = n_chunk as c_int;
+                                let mut args4: Vec<*mut c_void> = vec![
+                                    &mut partptr as *mut _ as *mut c_void,
+                                    &mut p2ptr as *mut _ as *mut c_void,
+                                    &mut group_c as *mut _ as *mut c_void,
+                                    &mut dh_c as *mut _ as *mut c_void,
+                                    &mut nsplit_c as *mut _ as *mut c_void,
+                                    &mut cs_c as *mut _ as *mut c_void,
+                                    &mut nc_c as *mut _ as *mut c_void,
+                                ];
+                                unsafe {
+                                    ctx.launch_async(
+                                        kch.f_chunk,
+                                        (group as u32, nkv_c as u32, n_chunk as u32),
+                                        (dh as u32, 1, 1),
+                                        0,
+                                        &mut args4,
+                                    )?;
+                                }
+                                (p2ptr, n_chunk as c_int)
+                            }
+                            None => (partptr, nsplit_c),
+                        };
                         let mut gptr_c = gate;
                         let mut args3: Vec<*mut c_void> = vec![
-                            &mut partptr as *mut _ as *mut c_void,
+                            &mut cptr as *mut _ as *mut c_void,
                             &mut aptr_c as *mut _ as *mut c_void,
                             &mut gptr_c as *mut _ as *mut c_void,
                             &mut group_c as *mut _ as *mut c_void,
                             &mut dh_c as *mut _ as *mut c_void,
-                            &mut nsplit_c as *mut _ as *mut c_void,
+                            &mut nsp_c as *mut _ as *mut c_void,
                         ];
                         unsafe {
                             ctx.launch_async(
@@ -4934,6 +4987,27 @@ pub(crate) fn dec_kv_bf16_waves() -> usize {
 }
 
 
+/// task 3502: 2 段 combine の 1 区切りの split 数の既定 (`DENNO_DEC_KV_BF16_CHUNK`)。
+pub(crate) const DEC_BF16_CHUNK_DEFAULT: usize = 8;
+
+/// `DENNO_DEC_KV_BF16_CHUNK` の解釈 (純関数)。0/1 = 1 段 (従来)、2..=64 = 区切り数。
+pub(crate) fn parse_dec_kv_bf16_chunk(v: Option<&str>) -> usize {
+    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(64),
+        None => DEC_BF16_CHUNK_DEFAULT,
+    }
+}
+
+
+/// `DENNO_DEC_KV_BF16_CHUNK` の実値 (1 回だけ読む)。
+pub(crate) fn dec_kv_bf16_chunk() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        parse_dec_kv_bf16_chunk(std::env::var("DENNO_DEC_KV_BF16_CHUNK").ok().as_deref())
+    })
+}
+
+
 /// task 3502: 文脈長から bf16-only の 1 分割 key 数を決める (純関数)。
 ///
 /// `n_split = ceil(len / chunk)`、block 数 = `n_split * n_kv`。block 数が
@@ -5983,6 +6057,8 @@ pub(crate) struct Q4AttnScratch {
     out: Option<DevBuffer>,
     /// task 135: t 分割 decode の部分和 `[heads, n_split, dh + 2]`
     part: Option<DevBuffer>,
+    /// task 3502: 2 段 combine の区切りごとの部分和 `[heads, n_chunk, dh + 2]`
+    part2: Option<DevBuffer>,
 }
 
 
@@ -5992,6 +6068,7 @@ thread_local! {
         sc: None,
         out: None,
         part: None,
+        part2: None,
     });
 }
 
@@ -10669,6 +10746,17 @@ mod q4_attn_tests {
         assert_eq!(parse_dec_kv_bf16_waves(Some("x")), DEC_BF16_ONLY_WAVES_DEFAULT);
     }
 
+    /// task 3502: 2 段 combine の区切り数の解釈 (0/1 = 1 段、上限 64)。
+    #[test]
+    fn dec_kv_bf16_chunk_parses() {
+        assert_eq!(parse_dec_kv_bf16_chunk(None), DEC_BF16_CHUNK_DEFAULT);
+        assert_eq!(parse_dec_kv_bf16_chunk(Some("0")), 0);
+        assert_eq!(parse_dec_kv_bf16_chunk(Some("1")), 1);
+        assert_eq!(parse_dec_kv_bf16_chunk(Some("16")), 16);
+        assert_eq!(parse_dec_kv_bf16_chunk(Some("999")), 64);
+        assert_eq!(parse_dec_kv_bf16_chunk(Some("x")), DEC_BF16_CHUNK_DEFAULT);
+    }
+
     /// task 3502: bf16-only の分割は block 数 (n_split x n_kv) を SM の
     /// `waves` 倍以上にし、上限 (ATTN_FDEC_SPLIT_MAX) を超えないこと。
     #[test]
@@ -10717,6 +10805,112 @@ mod q4_attn_tests {
             dec_bf16_only_chunk(14018, 2, 0, 2),
             ATTN_FLASHDEC_CHUNK_DEFAULT
         );
+    }
+
+    /// task 3502: 2 段 combine (区切りごとの部分和 -> 区切りの縮約) が
+    /// 1 段 combine と同じ値になること。索引 (part / part2 のレイアウト) の
+    /// 写し間違いだけを CPU ミラーで落とす (丸めの順は違うので許容差で比べる)。
+    #[test]
+    fn cbg_chunk_reduction_matches_single_stage() {
+        const LOG2E: f32 = 1.4426950408889634f32;
+        let (n_kv, group, dh, n_split, cs) = (2usize, 3usize, 4usize, 7usize, 3usize);
+        let n_chunk = n_split.div_ceil(cs);
+        let stride = dh + 2;
+        let mut seed = 12345u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+        };
+        // part[(kh, sp, hh), idx]  idx 0 = m, 1 = l, 2.. = acc
+        let mut part = vec![0f32; n_kv * n_split * group * stride];
+        for kh in 0..n_kv {
+            for sp in 0..n_split {
+                for hh in 0..group {
+                    let b = ((kh * n_split + sp) * group + hh) * stride;
+                    part[b] = next() * 2.0; // m
+                    part[b + 1] = next().abs() + 0.5; // l
+                    for d in 0..dh {
+                        part[b + 2 + d] = next();
+                    }
+                }
+            }
+        }
+        let single = |kh: usize, hh: usize, d: usize| -> f32 {
+            let mut mg = f32::NEG_INFINITY;
+            for sp in 0..n_split {
+                let b = ((kh * n_split + sp) * group + hh) * stride;
+                mg = mg.max(part[b]);
+            }
+            let (mut den, mut num) = (0f32, 0f32);
+            for sp in 0..n_split {
+                let b = ((kh * n_split + sp) * group + hh) * stride;
+                let e = ((part[b] - mg) * LOG2E).exp2();
+                den += part[b + 1] * e;
+                num += part[b + 2 + d] * e;
+            }
+            num / den
+        };
+        // 1 段目: 区切りごとの部分和 (カーネルと同じ索引)。
+        let mut part2 = vec![0f32; n_kv * n_chunk * group * stride];
+        for kh in 0..n_kv {
+            for c in 0..n_chunk {
+                for hh in 0..group {
+                    let sp0 = (c * cs).min(n_split);
+                    let sp1 = (sp0 + cs).min(n_split);
+                    let mut mg = -3.402823466e+38f32;
+                    for sp in sp0..sp1 {
+                        let b = ((kh * n_split + sp) * group + hh) * stride;
+                        mg = mg.max(part[b]);
+                    }
+                    let mut den = 0f32;
+                    for sp in sp0..sp1 {
+                        let b = ((kh * n_split + sp) * group + hh) * stride;
+                        let e = ((part[b] - mg) * LOG2E).exp2();
+                        den += part[b + 1] * e;
+                    }
+                    let dst = ((kh * n_chunk + c) * group + hh) * stride;
+                    part2[dst] = mg;
+                    part2[dst + 1] = den;
+                    for d in 0..dh {
+                        let mut acc = 0f32;
+                        for sp in sp0..sp1 {
+                            let b = ((kh * n_split + sp) * group + hh) * stride;
+                            let e = ((part[b] - mg) * LOG2E).exp2();
+                            acc += part[b + 2 + d] * e;
+                        }
+                        part2[dst + 2 + d] = acc;
+                    }
+                }
+            }
+        }
+        // 2 段目: 区切りを cbg と同じ式で畳む (n_split = n_chunk)。
+        for kh in 0..n_kv {
+            for hh in 0..group {
+                for d in 0..dh {
+                    let mut mg = f32::NEG_INFINITY;
+                    for c in 0..n_chunk {
+                        let b = ((kh * n_chunk + c) * group + hh) * stride;
+                        mg = mg.max(part2[b]);
+                    }
+                    let (mut den, mut num) = (0f32, 0f32);
+                    for c in 0..n_chunk {
+                        let b = ((kh * n_chunk + c) * group + hh) * stride;
+                        let e = ((part2[b] - mg) * LOG2E).exp2();
+                        den += part2[b + 1] * e;
+                        num += part2[b + 2 + d] * e;
+                    }
+                    let two = num / den;
+                    let one = single(kh, hh, d);
+                    let tol = 1e-5f32 * one.abs().max(1.0);
+                    assert!(
+                        (one - two).abs() <= tol,
+                        "kh={kh} hh={hh} d={d}: 1 段 {one} / 2 段 {two}"
+                    );
+                }
+            }
+        }
     }
 
     /// task 160: flash decoding のゲートの解釈 (純関数)。

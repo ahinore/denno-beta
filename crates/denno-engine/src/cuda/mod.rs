@@ -9773,6 +9773,14 @@ pub(crate) struct FcbgKernels {
 }
 
 
+/// task 3502: 2 段 combine の 1 段目 (区切りごとの部分和) 1 本。
+pub(crate) struct FcbgChunkKernels {
+    /// モジュールはプロセス終了まで保持する (unload しない)。
+    _module: CUmodule,
+    f_chunk: CUfunction,
+}
+
+
 /// `q4_attn_decode` 内の Result → Option (失敗しても GPU 全体を止めない)。
 pub(crate) fn q4ok<T>(r: Result<T, anyhow::Error>) -> Option<T> {
     match r {
