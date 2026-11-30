@@ -326,6 +326,17 @@ pub fn json_body_error_message(e: &serde_json::Error) -> String {
     format!("invalid request body: {}", redact_quoted_values(&e.to_string()))
 }
 
+/// `i` の直前 3 byte がパーセントエンコード (`%XX`) か。
+///
+/// エンコードされた区切り (`%3D` / `%2F` / `%20` など) の直後にある
+/// 資格情報形トークンも区切りの直後として扱うために使う (task 3354)。
+fn is_percent_escape_end(bytes: &[u8], i: usize) -> bool {
+    i >= 3
+        && bytes[i - 3] == b'%'
+        && bytes[i - 2].is_ascii_hexdigit()
+        && bytes[i - 1].is_ascii_hexdigit()
+}
+
 /// 資格情報の形をした部分文字列を `<redacted>` に置き換える。
 ///
 /// エラー応答は診断のためクライアント入力の一部 (パス・model 識別子・
@@ -365,7 +376,12 @@ pub fn redact_credential_tokens(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         // 直前が英数字 / `_` なら語の途中 (例: `disk-space` の `sk-`) なので伏せない。
-        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        // ただし直前がパーセントエンコード (`%3D` / `%2F` など) の末尾なら
+        // 区切りの直後とみなす (`/v1/nope%3Ftoken%3Dsk-...` の `sk-...`)。
+        // エンコードされた区切りを挟むと資格情報が素通りしていた (task 3354)。
+        let boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+            || is_percent_escape_end(bytes, i);
         let mut end = None;
         if boundary {
             for p in PREFIXES {
