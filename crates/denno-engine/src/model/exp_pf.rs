@@ -118,6 +118,25 @@ pub const STREAM_MIN_TOK_ENV: &str = "DENNO_PF_STREAM_MIN_TOK";
 /// なるが、発行とイベントの固定費が増える。
 pub const STREAM_GROUP_ENV: &str = "DENNO_PF_STREAM_GROUP";
 
+/// task 3612: `DENNO_PF_STAGE_WAIT`: ステージングが 1 枚も取れないときに
+/// 確保をやり直すか (既定 off。lab の結果で決める)。
+///
+/// VRAM が詰まってステージングを確保できない層は、従来そのまま CPU 経路へ
+/// 落ちていた (t3512d/e/f では全層が落ち、14k の応答が空になった)。
+/// on のときは「取れた枚を返す → 要求を半分にする → 期限まで再試行」を回し、
+/// 小さいステージングでもストリーミングを続ける (グループが細るだけで
+/// バイト列・丸め順は変わらない)。
+pub const STAGE_WAIT_ENV: &str = "DENNO_PF_STAGE_WAIT";
+
+/// `DENNO_PF_STAGE_WAIT_MS`: 上の再試行の期限 (ミリ秒、既定 1000、上限 10000)。
+pub const STAGE_WAIT_MS_ENV: &str = "DENNO_PF_STAGE_WAIT_MS";
+
+/// [`STAGE_WAIT_ENV`] の既定値。
+pub const DEFAULT_STAGE_WAIT: bool = false;
+
+/// [`STAGE_WAIT_MS_ENV`] の既定値。
+pub const DEFAULT_STAGE_WAIT_MS: usize = 1000;
+
 /// `DENNO_PF_STREAM_PIN`: 上げの経路 (既定 1)。
 ///
 /// - `0` = pageable のまま同期コピー (task 156 と同じ。新リンク単体の効果を見る)
@@ -1557,6 +1576,38 @@ pub fn stream_min_tok() -> usize {
 pub fn stream_group() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| env_usize(STREAM_GROUP_ENV, DEFAULT_STREAM_GROUP).clamp(1, 256))
+}
+
+/// task 3612: `DENNO_PF_STAGE_WAIT` の解釈 (純関数)。
+/// **`0` / `off` / `false` / `no` だけが偽**、未設定は [`DEFAULT_STAGE_WAIT`]。
+pub fn stage_wait_from_value(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        None | Some("") => DEFAULT_STAGE_WAIT,
+        Some(s) => !matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+/// task 3612: ステージングの確保をやり直すか (プロセスで 1 回だけ env を読む)。
+pub fn stage_wait_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| stage_wait_from_value(std::env::var(STAGE_WAIT_ENV).ok().as_deref()))
+}
+
+/// task 3612: `DENNO_PF_STAGE_WAIT_MS` の解釈 (純関数)。0..=10000 に丸める。
+pub fn stage_wait_ms_from_value(v: Option<&str>) -> usize {
+    match v.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_STAGE_WAIT_MS,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) => n.min(10_000),
+            Err(_) => DEFAULT_STAGE_WAIT_MS,
+        },
+    }
+}
+
+/// task 3612: 再試行の期限 (ミリ秒)。
+pub fn stage_wait_ms() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| stage_wait_ms_from_value(std::env::var(STAGE_WAIT_MS_ENV).ok().as_deref()))
 }
 
 /// 上げの経路 (0 = pageable 同期 / 1 = pinned + 非同期)。
@@ -8445,5 +8496,31 @@ mod tests {
         assert!(onepass_from_value(Some("on")));
         assert!(onepass_from_value(Some("TRUE")));
         assert!(onepass_from_value(Some(" yes ")));
+    }
+
+    /// task 3612: `DENNO_PF_STAGE_WAIT` / `DENNO_PF_STAGE_WAIT_MS` の解釈。
+    /// 既定は off (lab で採れたら on にする)。偽値は 0/off/false/no だけ。
+    #[test]
+    fn stage_wait_gate_truth_table() {
+        assert_eq!(STAGE_WAIT_ENV, "DENNO_PF_STAGE_WAIT");
+        assert_eq!(STAGE_WAIT_MS_ENV, "DENNO_PF_STAGE_WAIT_MS");
+        assert_eq!(stage_wait_from_value(None), DEFAULT_STAGE_WAIT);
+        assert_eq!(stage_wait_from_value(Some("")), DEFAULT_STAGE_WAIT);
+        for v in ["0", "off", "false", "no", " OFF ", "False"] {
+            assert!(!stage_wait_from_value(Some(v)), "{v} が on になった");
+        }
+        for v in ["1", "on", "true", "yes", "x"] {
+            assert!(stage_wait_from_value(Some(v)), "{v} が off になった");
+        }
+        assert_eq!(stage_wait_ms_from_value(None), DEFAULT_STAGE_WAIT_MS);
+        assert_eq!(stage_wait_ms_from_value(Some("")), DEFAULT_STAGE_WAIT_MS);
+        assert_eq!(stage_wait_ms_from_value(Some(" 250 ")), 250);
+        assert_eq!(stage_wait_ms_from_value(Some("0")), 0);
+        assert_eq!(stage_wait_ms_from_value(Some("999999")), 10_000, "上限");
+        assert_eq!(
+            stage_wait_ms_from_value(Some("abc")),
+            DEFAULT_STAGE_WAIT_MS,
+            "解析不能は既定"
+        );
     }
 }

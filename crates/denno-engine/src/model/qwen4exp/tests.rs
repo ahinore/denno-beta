@@ -4793,6 +4793,73 @@
         );
     }
 
+    /// task 3612: prefill の **CPU フォールバック経路** (ステージングが取れない層が
+    /// 落ちる先 = `moe_ffn_quant_batch_tapped` + 常駐キャッシュ) が、参照の CPU 経路
+    /// (同じトークンごとの `moe_ffn_quant_full_opts`、キャッシュ無し) と同じ値を返すこと。
+    ///
+    /// 合成重みは UD-Q4_K_XL の expert と同じ型 (gate/up = Q4_K、down = Q5_1)。
+    /// キャッシュは一部の expert だけ常駐させ、ヒットとミスを混ぜる
+    /// (t3512d/e/f では層が丸ごとフォールバックした状態で本文が壊れた)。
+    #[test]
+    fn task3612_prefill_cpu_fallback_matches_reference_cpu_path() {
+        let _g = moe_test_guard();
+        let dir = TempDir::new("t3612_fallback");
+        let (nl, ne, k) = (1usize, 8usize, 3usize);
+        let path = write_expert_gguf_n(&dir, "1l.gguf", 512, 640, ne, nl);
+        let f = GgufFile::open(&path).expect("open");
+        let p = params_dims(512, 640, ne, k);
+        let lw = layer_at(&f, &p, 0);
+        let lens = expert_lens(&lw);
+        // 4 本だけ常駐 = 選ばれる 3 本のうち何本かはミスになる。
+        let set = ExpertCacheSet::new_with_slots([4, 4, 4], lens, &[path.clone()], 4)
+            .expect("cache set");
+        let nt = 5usize;
+        let xs: Vec<f32> = (0..nt)
+            .flat_map(|t| cache_test_x_seed(p.n_embd, t))
+            .collect();
+        // 参照: キャッシュ無しのトークンごと CPU 経路。
+        let mut want: Vec<f32> = Vec::new();
+        for t in 0..nt {
+            want.extend_from_slice(
+                &moe_ffn_quant_full_opts(
+                    &p,
+                    &lw,
+                    &xs[t * p.n_embd..(t + 1) * p.n_embd],
+                    None,
+                    true,
+                    Route::Cpu,
+                    None,
+                    true,
+                    true,
+                    IvView::none(),
+                )
+                .expect("参照 CPU 経路"),
+            );
+        }
+        let got = moe_ffn_quant_batch_tapped(
+            &p,
+            &lw,
+            &xs,
+            nt,
+            Some(&set),
+            None,
+            true,
+            IvView::none(),
+        )
+        .expect("フォールバック経路");
+        assert_eq!(got.len(), nt * p.n_embd, "出力長");
+        assert!(want.iter().all(|v| v.is_finite()), "参照に NaN/inf");
+        assert!(want.iter().any(|v| *v != 0.0), "参照が全 0");
+        for i in 0..want.len() {
+            let (a, b) = (want[i], got[i]);
+            let d = (a - b).abs();
+            assert!(
+                d <= 1e-4 + 1e-5 * a.abs().max(b.abs()),
+                "要素 {i}: 参照 {a} とフォールバック {b} が離れている (差 {d})"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------
     // H2: prefill のバッチ化 (層優先) — 逐次経路とのビット一致
     //

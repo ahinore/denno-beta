@@ -4119,6 +4119,22 @@ pub fn pf_stage_usage() -> (usize, usize) {
 }
 
 
+/// task 3612: 取れているステージングを全部返す (task 3612 の再試行の前処理)。
+///
+/// プールの区画 (`owned == false`) はビューを落とすだけ、生確保のものは
+/// `Drop` が `cuMemFree` する。**確保に失敗した層でしか呼ばない**。
+pub(crate) fn pf_stage_reset() {
+    PF_STREAM.with(|cell| {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            for s in st.slot.iter_mut() {
+                s.buf = None;
+                s.cap = 0;
+            }
+        }
+    });
+}
+
+
 /// task 248: prefill の arena の (確保バイト, 実際の使用ピーク)。
 ///
 /// 差が大きいほど「過大な作業域」= expert に回せる VRAM (台帳の
