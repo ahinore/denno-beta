@@ -107,7 +107,10 @@ pub fn row_bytes(ty: GgmlType, n_in: usize) -> Result<usize> {
     if bs == 0 || n_in % bs != 0 {
         bail!("n_in={} がブロックサイズ {} で割り切れない (端数は扱わない)", n_in, bs);
     }
-    Ok((n_in / bs) * ts)
+    // task 3272: `(n_in/bs)*ts` は usize で溢れうる (Q8_0 は ts>bs)。
+    (n_in / bs)
+        .checked_mul(ts)
+        .ok_or_else(|| anyhow::anyhow!("1 行のバイト数が usize を溢れる (n_in={n_in}, ty={ty:?})"))
 }
 
 /// 内積 (f32 逐次加算・`0..n` 昇順)。
