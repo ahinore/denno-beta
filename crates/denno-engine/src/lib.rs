@@ -11,6 +11,7 @@
 
 pub mod auto_config;
 pub mod engine;
+pub mod env_gates;
 pub mod gate_audit;
 pub mod gguf;
 pub mod gdn;
