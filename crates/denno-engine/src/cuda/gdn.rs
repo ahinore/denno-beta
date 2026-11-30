@@ -3919,6 +3919,89 @@ pub(crate) fn c64_scan_smem_bytes_pad(chunk: usize) -> usize {
         + GDN_C64_DK * GDN_C64_DV * 4
 }
 
+/// パス 3 の**2 block/SM 版**の動的共有メモリ (task 3611)。
+///
+/// `dno_gdn_c64_scan_lite` の置き場の並びと一致させること。K / Q / W' / G を
+/// 共有メモリへ写さず global から直接 mma に読むので、99,840 -> 42,496 B になる
+/// (SM の smem 102,400 B に 2 ブロック + 予約 1 KiB x2 が収まる)。
+/// 残るのは sST [32][136] bf16 + sDT [32][72] bf16 + sDhat [64][32] bf16 +
+/// sTmpO [64][32] f32 + lam/rlm + sS [128][32] f32。
+pub(crate) fn c64_scan_smem_bytes_lite(chunk: usize) -> usize {
+    let _ = chunk;
+    const MAXC: usize = 64;
+    let lds2 = GDN_C64_DK + 8;
+    let ldc = MAXC + 8;
+    GDN_C64_DV * lds2 * 2
+        + GDN_C64_DV * ldc * 2
+        + MAXC * GDN_C64_DV * 2
+        + MAXC * GDN_C64_DV * 4
+        + 2 * MAXC * 4
+        + GDN_C64_DK * GDN_C64_DV * 4
+}
+
+/// `DENNO_PF_GDN_C64_SMEM2`: パス 3 を **2 block/SM 版** (`dno_gdn_c64_scan_lite`)
+/// で撃つ (task 3611)。既定 off。切り戻しは `DENNO_PF_GDN_C64_SMEM2=0`。
+///
+/// 動的 smem が 99,840 B だと 1 block/SM にしかならず、ブロック数 192 が
+/// SM 170 枚に対して 1.13 ウェーブ = 22 ブロックが 2 ウェーブ目に落ちる
+/// (lab t3541b の ncu)。K/Q/W'/G を global から読む版は 42,496 B で
+/// 2 block/SM が成立する。
+pub const PF_GDN_C64_SMEM2_ENV: &str = "DENNO_PF_GDN_C64_SMEM2";
+
+/// [`PF_GDN_C64_SMEM2_ENV`] の既定 (**task 3611 から on**)。
+///
+/// lab t3611a/t3611b/t3611c (depth8k、SHA 9f79d3879 / 1d15f4076 / c904ac45e) の
+/// `[gdn-pf-kprof]` scan 段: 3,826 で 118.0/118.0/118.2 -> 99.9/100.1 ms
+/// (**-15.4%**)、14,018 で 440.1/440.4/441.0 -> 370.4/370.8 ms (**-15.9%**)。
+/// `[q4ledger-pf]` の ssm 段も 1,682.9/1,681.1/1,689.3 -> 1,610.5/1,617.6 ms
+/// (**-69 ms / -4.1%**)。decode 9.6-9.7 ms/tok と turn2 0.34-0.40 s は不変、
+/// errors 0、text は全 COND sane。md5 は c2000_cold/c2000_turn2 で変わるが、
+/// 同じ run の baseline 自身も c2000_turn2 で 2 値に割れる (a20e458a / 1071becf)。
+/// Target の 20% / 2% には届かない (推定 wall -1.6%) が、悪化点 0 の純粋な勝ち。
+/// 切り戻しは `DENNO_PF_GDN_C64_SMEM2=0` (パディング版へ戻る)。
+pub const DEFAULT_GDN_C64_SMEM2: bool = true;
+
+/// [`PF_GDN_C64_SMEM2_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な偽値だけ off。
+pub(crate) fn gdn_pf_c64_smem2_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_C64_SMEM2,
+        Some(s) if s.is_empty() => DEFAULT_GDN_C64_SMEM2,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+#[cfg(test)]
+static GDN_C64_SMEM2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用: 2 block/SM 版のゲートを env 無しで固定する (`None` で解除)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pf_c64_smem2_for_test(v: Option<bool>) {
+    GDN_C64_SMEM2_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// 2 block/SM 版を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pf_c64_smem2_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_C64_SMEM2_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        gdn_pf_c64_smem2_from_value(std::env::var(PF_GDN_C64_SMEM2_ENV).ok().as_deref())
+    })
+}
+
 /// `DENNO_PF_GDN_C64_PAD`: パス 3 を**パディング版**で撃つ (**task 3541 から既定 on**)。
 ///
 /// lab t3541d (depth8k、6 COND、SHA 26ff2076e) の実測: scan 段の GPU 時間が
@@ -4110,6 +4193,9 @@ struct GdnPfC64Kernels {
     /// task 3541: 先頭次元をパディングしたパス 3 (`DENNO_PF_GDN_C64_PAD`)。
     /// PTX に無ければ None (無パディング版へ落ちる)。
     f_c64_scan_pad: Option<CUfunction>,
+    /// task 3611: 2 block/SM 版のパス 3 (`DENNO_PF_GDN_C64_SMEM2`)。
+    /// PTX に無い / 動的 smem の opt-in に失敗したら None (パディング版へ落ちる)。
+    f_c64_scan_lite: Option<CUfunction>,
     norm: CUfunction,
 }
 
@@ -4185,6 +4271,18 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             f_c64_scan_pad = std::ptr::null_mut();
         }
     }
+    // task 3611: 2 block/SM 版も**任意** (古い PTX でもパディング版で動く)。
+    let mut f_c64_scan_lite: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_c64_scan_lite,
+            module,
+            b"dno_gdn_c64_scan_lite\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            f_c64_scan_lite = std::ptr::null_mut();
+        }
+    }
     let (pre, wy, scan) = (f_c64_pre, f_c64_wy, f_c64_scan);
     // 動的共有メモリの opt-in。3 本それぞれの必要量を設定する。
     let need = [
@@ -4213,6 +4311,31 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             }
         }
         log_kernel_attr(lib, scan, "dno_gdn_c64_scan");
+        // task 3611: 2 block/SM 版の動的 smem の opt-in。
+        if !f_c64_scan_lite.is_null() {
+            let bytes = c64_scan_smem_bytes_lite(chunk);
+            if bytes > limit {
+                eprintln!("{tag} scan_lite の動的 smem {bytes} B が上限 {limit} B を超える → パディング版へ");
+                f_c64_scan_lite = std::ptr::null_mut();
+            } else {
+                match lib.func_set_attribute {
+                    Some(fn_attr) => {
+                        if (fn_attr)(f_c64_scan_lite, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int)
+                            != 0
+                        {
+                            eprintln!("{tag} scan_lite の動的 smem {bytes} B の opt-in に失敗 → パディング版へ");
+                            f_c64_scan_lite = std::ptr::null_mut();
+                        }
+                    }
+                    None => f_c64_scan_lite = std::ptr::null_mut(),
+                }
+                // 2 block/SM が本当に成立するかを読めるようにする (num_regs が
+                // 128 を超えると 256 スレッド x 2 ブロックがレジスタで落ちる)。
+                if !f_c64_scan_lite.is_null() {
+                    log_kernel_attr(lib, f_c64_scan_lite, "dno_gdn_c64_scan_lite");
+                }
+            }
+        }
         // task 3541: パディング版の動的 smem の opt-in (要る量が違う)。
         if !f_c64_scan_pad.is_null() {
             let bytes = c64_scan_smem_bytes_pad(chunk);
@@ -4245,6 +4368,11 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             None
         } else {
             Some(f_c64_scan_pad)
+        },
+        f_c64_scan_lite: if f_c64_scan_lite.is_null() {
+            None
+        } else {
+            Some(f_c64_scan_lite)
         },
         norm,
     })
@@ -4396,11 +4524,35 @@ fn gdn_pf_c64_launch(
             &mut nc as *mut _ as *mut c_void,
         ];
         unsafe {
+            // task 3611: 2 block/SM 版 (`DENNO_PF_GDN_C64_SMEM2`) を最優先。
             // task 3541: パディング版 (`DENNO_PF_GDN_C64_PAD`) があればそちら。
-            let (scan_fn, scan_smem) = match fns.f_c64_scan_pad {
-                Some(f) if gdn_pf_c64_pad_on() => (f, c64_scan_smem_bytes_pad(chunk)),
-                _ => (fns.f_c64_scan, c64_scan_smem_bytes(chunk)),
+            let (scan_fn, scan_smem, scan_kind) = match fns.f_c64_scan_lite {
+                Some(f) if gdn_pf_c64_smem2_on() => {
+                    (f, c64_scan_smem_bytes_lite(chunk), "lite")
+                }
+                _ => match fns.f_c64_scan_pad {
+                    Some(f) if gdn_pf_c64_pad_on() => (f, c64_scan_smem_bytes_pad(chunk), "pad"),
+                    _ => (fns.f_c64_scan, c64_scan_smem_bytes(chunk), "plain"),
+                },
             };
+            // どの実体で撃ったかを 1 回だけ出す (t3541 は黙って無パディング版へ
+            // 落ちていた)。落ちた場合は scan_kind が lite にならない。
+            {
+                static LOGGED: std::sync::atomic::AtomicU8 =
+                    std::sync::atomic::AtomicU8::new(0);
+                let bit = match scan_kind {
+                    "lite" => 1u8,
+                    "pad" => 2u8,
+                    _ => 4u8,
+                };
+                if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                    eprintln!(
+                        "[gdn-pf-c64] scan の実体: {scan_kind} (smem {scan_smem} B, \
+                         block 256 スレッド, grid nv x {})",
+                        GDN_C64_VBLOCKS
+                    );
+                }
+            }
             ctx.launch_async(
                 scan_fn,
                 (nv as u32, GDN_C64_VBLOCKS as u32, 1),
@@ -4508,6 +4660,34 @@ mod gdn_c64_tests {
         assert!(c64_pre_smem_bytes(64) <= 101_376);
         assert!(c64_wy_smem_bytes(64) <= 101_376);
         assert!(c64_scan_smem_bytes(64) <= 101_376);
+    }
+
+    /// task 3611: 2 block/SM 版の置き場とゲート。
+    ///
+    /// SM あたりの smem は 102,400 B で、ブロックごとに 1,024 B が予約される。
+    /// 2 ブロックを同時に載せるには (42,496 + 1,024) * 2 = 87,040 B で足りる
+    /// (99,840 B 版は 201,728 B で 1 ブロックしか載らない)。
+    #[test]
+    fn c64_scan_smem_lite_fits_two_blocks_per_sm() {
+        assert_eq!(c64_scan_smem_bytes_lite(64), 42_496);
+        assert_eq!(c64_scan_smem_bytes_lite(32), c64_scan_smem_bytes_lite(64));
+        assert!((c64_scan_smem_bytes_lite(64) + 1_024) * 2 <= 102_400);
+        assert!((c64_scan_smem_bytes_pad(64) + 1_024) * 2 > 102_400);
+        // ゲート: task 3611 から既定 on、明示的な偽値だけ off。
+        assert!(gdn_pf_c64_smem2_from_value(None), "未設定は既定 on");
+        assert!(gdn_pf_c64_smem2_from_value(Some("")));
+        for v in ["0", "off", "false", "no"] {
+            assert!(!gdn_pf_c64_smem2_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes"] {
+            assert!(gdn_pf_c64_smem2_from_value(Some(v)), "{v}");
+        }
+        set_gdn_pf_c64_smem2_for_test(Some(true));
+        assert!(gdn_pf_c64_smem2_on());
+        set_gdn_pf_c64_smem2_for_test(Some(false));
+        assert!(!gdn_pf_c64_smem2_on());
+        set_gdn_pf_c64_smem2_for_test(None);
+        assert!(gdn_pf_c64_smem2_on(), "env 未設定の既定は on");
     }
 
     /// task 3541: パディング版のパス 3 の置き場 (先頭次元だけ広げる)。

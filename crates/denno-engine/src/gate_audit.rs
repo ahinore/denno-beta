@@ -354,6 +354,14 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PTX",
         on: crate::cuda::gdn_pf_c64_pad_on,
     },
+    // task 3611: パス 3 の 2 block/SM 版 (同じ PTX の別 entry)。既定 on。
+    GatePtx {
+        env: "DENNO_PF_GDN_C64_SMEM2",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_scan_lite"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_smem2_on,
+    },
     GatePtx {
         env: "DENNO_PF_FULL_DEV",
         ptx: "kernels_pf2.ptx",
