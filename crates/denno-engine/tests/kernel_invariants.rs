@@ -4151,8 +4151,9 @@ fn kernel_source_4byte_smem_casts_are_aligned_on_all_kernels() {
     );
     // 実カーネルに「間接キャスト」は無い (増えたら判定を通すこと)。
     // task 657: 3 パス版の f32 ビュー 4 本 (`float* sAd = (float*)(sQ + ...)` 等)。
+    // task 3611: 2 block/SM 版の sTmpO (`float* sTmpO = (float*)(sDhat + ...)`) が +1。
     assert_eq!(
-        sc.indirect_seen, 4,
+        sc.indirect_seen, 5,
         "smem への間接キャスト (`int *p = (int*)&sA[..]`) を {} 件検出した: 判定は \
          classify_cast が行うので、期待値を更新して緑を確認すること",
         sc.indirect_seen
@@ -18463,4 +18464,71 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
         targets.contains("gdn_pf_c64"),
         "targets_all に gdn_pf_c64 が無い"
     );
+}
+
+/// task 3611: 2 block/SM 版の GDN スキャン (`dno_gdn_c64_scan_lite`) の配線。
+///
+/// 99,840 B のパディング版は 1 block/SM で、ブロック 192 が SM 170 枚に対して
+/// 1.13 ウェーブ = 22 ブロックが 2 ウェーブ目に落ちる (lab t3541b の ncu)。
+/// 42,496 B 版が本当に 2 block/SM で撃たれることを、ホストの smem 見積りと
+/// .cu の #define の一致で固定する (t3541 は黙って無パディング版へ落ちていた)。
+#[test]
+fn task3611_gdn_pf_c64_scan_lite_is_wired() {
+    let cuda = cuda_rs();
+    let src = include_str!("../kernels/kernels_gdn_pf_c64.cu");
+    assert!(
+        src.contains("dno_gdn_c64_scan_lite"),
+        "2 block/SM 版の entry が .cu に無い"
+    );
+    assert!(
+        src.contains("c64_scan_lite_body("),
+        "2 block/SM 版の本体が .cu に無い"
+    );
+    assert!(
+        cuda.contains("b\"dno_gdn_c64_scan_lite\\0\""),
+        "cuda/ が dno_gdn_c64_scan_lite を読んでいない"
+    );
+    assert_eq!(
+        cu_kernel_nargs(src, "dno_gdn_c64_scan_lite"),
+        15,
+        "scan_lite の引数 (無パディング版と同じ)"
+    );
+    assert!(
+        src.contains("#define C64_SCAN_SMEM_C64_LITE 42496"),
+        "smem の #define が 42,496 B でない"
+    );
+    // ホスト側の見積りが .cu の #define と一致する。
+    assert!(
+        cuda.contains("pub(crate) fn c64_scan_smem_bytes_lite(chunk: usize) -> usize {"),
+        "ホストの c64_scan_smem_bytes_lite が無い"
+    );
+    assert!(
+        cuda.contains("\"DENNO_PF_GDN_C64_SMEM2\""),
+        "SMEM2 の env が無い"
+    );
+    assert!(
+        cuda.contains("pub const DEFAULT_GDN_C64_SMEM2: bool = false;"),
+        "SMEM2 の既定が off でない (lab 前)"
+    );
+    // 選択はゲート越しで、落ちたらパディング版 -> 無パディング版の順。
+    for s in [
+        "Some(f) if gdn_pf_c64_smem2_on() =>",
+        "Some(f) if gdn_pf_c64_pad_on() =>",
+    ] {
+        assert!(cuda.contains(s), "cuda/ に {s} が無い");
+    }
+    // どの実体で撃ったかを出す (黙って落ちるのを防ぐ)。
+    assert!(
+        cuda.contains("[gdn-pf-c64] scan の実体: {scan_kind}"),
+        "scan の実体のログが無い"
+    );
+    // K/Q/W'/G を共有メモリへ写していない (smem を 56 KB 減らした本体)。
+    let body_at = src.find("c64_scan_lite_body(").expect("本体");
+    let body = &src[body_at..];
+    for gone in ["sK[", "sQ[", "sW[", "sG["] {
+        assert!(
+            !body.contains(gone),
+            "2 block/SM 版が {gone} を共有メモリに持っている"
+        );
+    }
 }
