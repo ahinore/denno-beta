@@ -3280,36 +3280,18 @@ mod tests {
         assert_eq!(dynamic_clamp_cap(12345), 12345, "未適用なら素通し");
     }
 
-    /// env を触るテストは終わったら元へ戻す (直列化はクレート共有の
-    /// `crate::env_test_lock()` で行う)。
-    struct EnvGuard(Vec<(&'static str, Option<String>)>);
-
-    impl EnvGuard {
-        fn new(names: &[&'static str]) -> Self {
-            EnvGuard(names.iter().map(|n| (*n, std::env::var(n).ok())).collect())
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (n, v) in &self.0 {
-                match v {
-                    Some(v) => std::env::set_var(n, v),
-                    None => std::env::remove_var(n),
-                }
-            }
-        }
-    }
-
     /// env のフラグで入口が開き、縮小 → 復帰の 2 方向が実際に適用される
     /// (分岐が発火した証拠を数える)。
+    ///
+    /// env を触るテストは終わったら元へ戻す (直列化はクレート共有の
+    /// `crate::env_test_lock()`、復元は `crate::EnvTestGuard` で行う)。
     #[test]
     fn note_context_applies_shrink_and_grow_only_when_enabled() {
         // env (`DENNO_EXPERT_VRAM_MB` 等) はプロセス全体。自前の錠では
         // `external_reserve_without_budget_is_unguarded` や auto_config の env
         // テストと直列化できないので、クレート共有の錠を使う。
         let _g = crate::env_test_lock();
-        let _env = EnvGuard::new(&[
+        let _env = crate::EnvTestGuard::capture(&[
             EXPERT_VRAM_DYNAMIC_ENV,
             EXPERT_VRAM_MB_ENV,
             EXPERT_VRAM_DYNAMIC_MIN_MB_ENV,

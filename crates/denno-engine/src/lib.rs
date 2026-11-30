@@ -86,3 +86,34 @@ pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
     L.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// テスト用: env を書き換える前に呼ぶと、`Drop` で元の値 (未設定なら削除) へ戻す。
+///
+/// `env_test_lock()` だけでは「書き換えたまま終わるテスト」を防げない。
+/// 錠を持っている間に書いた env を解放後に残すと、後から走るテスト (並列度で
+/// 順序が変わる) がその値を見て落ちる。書き換えるテストは必ずこれで包む。
+#[cfg(test)]
+pub(crate) struct EnvTestGuard {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+#[cfg(test)]
+impl EnvTestGuard {
+    pub(crate) fn capture(names: &[&'static str]) -> Self {
+        EnvTestGuard {
+            saved: names.iter().map(|n| (*n, std::env::var(n).ok())).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvTestGuard {
+    fn drop(&mut self) {
+        for (n, v) in &self.saved {
+            match v {
+                Some(v) => std::env::set_var(n, v),
+                None => std::env::remove_var(n),
+            }
+        }
+    }
+}
