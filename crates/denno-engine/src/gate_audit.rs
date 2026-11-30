@@ -390,6 +390,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_INJ2_PTX",
         on: crate::cuda::mix_inj2_on,
     },
+    // 3502: decode の KV ミラーを bf16 だけにする (prefill は f32 だけ) と
+    // 波数基準の分割。PTX は 1602 と同じ dec6。
+    GatePtx {
+        env: "DENNO_DEC_KV_BF16_ONLY",
+        ptx: "kernels_attn_dec6.ptx",
+        entries: &["dno_attn_flashdec_t2b", "dno_kv_f32_to_bf16_d"],
+        path_env: "DENNO_KV_BF16_PTX",
+        on: crate::cuda::dec_kv_bf16_only_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -618,6 +627,8 @@ pub const VALUE_ENVS: &[&str] = &[
     "DENNO_CUDA_MMA_I8_PTX",
     "DENNO_CUDA_KV_Q8_MB",
     "DENNO_CUDA_KV_Q8_PTX",
+    "DENNO_DEC_KV_BF16_WAVES",
+    "DENNO_DEC_KV_BF16_CHUNK",
     "DENNO_MTP_PATH",
     "DENNO_MTP_STATS",
     "DENNO_MTP_KV_MAX_POS",

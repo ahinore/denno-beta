@@ -3294,6 +3294,10 @@ unsafe impl Send for FcbgKernels {}
 
 unsafe impl Sync for FcbgKernels {}
 
+unsafe impl Send for FcbgChunkKernels {}
+
+unsafe impl Sync for FcbgChunkKernels {}
+
 
 unsafe impl Send for BaGemmFns {}
 

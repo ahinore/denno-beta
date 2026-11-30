@@ -113,3 +113,47 @@ extern "C" __global__ void dno_attn_flashdec_cbg(
     }
     att[(size_t)h * dh + d] = val;
 }
+
+// ---- task 3502: 分割が多いときの 2 段 combine -------------------------------
+//
+// `dno_attn_flashdec_cbg` は block が (group, n_kv) = 24 本しかなく、split を
+// 1 本ずつ直列に畳む。n_split を SM の波数に合わせて増やすと、この直列ループが
+// 段の主なコストになる。ここでは split を `chunk_splits` 本ずつに区切り、
+// 区切りごとに部分和 (m, l, acc) を作る (grid の z が区切り)。
+// その後、既存の `dno_attn_flashdec_cbg` を n_split = 区切りの数で 1 回打てば
+// 同じ softmax になる (丸めの順だけが変わる)。
+//
+// part  [ (n_kv, n_split, group), dh + 2 ]  入力 (flashdec の部分和)
+// part2 [ (n_kv, n_chunk, group), dh + 2 ]  出力 (区切りごとの部分和)
+// grid = (group, n_kv, n_chunk) / block = (dh)
+extern "C" __global__ void dno_attn_flashdec_cbg_chunk(
+    const float *__restrict__ part,
+    float *__restrict__ part2,
+    int group, int dh, int n_split, int chunk_splits, int n_chunk) {
+    const int kh = blockIdx.y;
+    const int hh = blockIdx.x;
+    const int c = blockIdx.z;
+    const int d = threadIdx.x;
+    int sp0 = c * chunk_splits;
+    if (sp0 > n_split) sp0 = n_split;
+    int sp1 = sp0 + chunk_splits;
+    if (sp1 > n_split) sp1 = n_split;
+    const size_t stride = (size_t)(dh + 2);
+    const size_t step = (size_t)group * stride;
+    const float *base = part + ((size_t)(kh * n_split) * group + hh) * stride;
+
+    float mg = -3.402823466e+38f;
+    for (int sp = sp0; sp < sp1; ++sp) mg = fmaxf(mg, base[(size_t)sp * step]);
+    float denom = 0.0f;
+    float num = 0.0f;
+    for (int sp = sp0; sp < sp1; ++sp) {
+        const float *pp = base + (size_t)sp * step;
+        const float e = exp2f((pp[0] - mg) * DNO_CBG_LOG2E);
+        denom = fmaf(pp[1], e, denom);
+        num = fmaf(pp[2 + d], e, num);
+    }
+    float *dst = part2 + ((size_t)(kh * n_chunk + c) * group + hh) * stride;
+    dst[0] = mg;
+    dst[1] = denom;
+    dst[2 + d] = num;
+}
