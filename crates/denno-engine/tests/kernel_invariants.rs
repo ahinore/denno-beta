@@ -18362,6 +18362,25 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
     assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_pre"), 23, "pre の引数");
     assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_wy"), 14, "wy の引数");
     assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_scan"), 15, "scan の引数");
+    // task 3541: パディング版 (同じ引数、同じ本体のテンプレート)。
+    assert!(
+        src.contains("dno_gdn_c64_scan_pad"),
+        "パディング版の entry が .cu に無い"
+    );
+    assert!(
+        cuda.contains("b\"dno_gdn_c64_scan_pad\\0\""),
+        "cuda/ が dno_gdn_c64_scan_pad を読んでいない"
+    );
+    assert_eq!(
+        cu_kernel_nargs(src, "dno_gdn_c64_scan_pad"),
+        15,
+        "scan_pad の引数 (無パディング版と同じ)"
+    );
+    // 本体は 1 本のテンプレートで、2 つの entry がそれを呼ぶ (式の二重管理を避ける)。
+    assert!(
+        src.contains("c64_scan_body<false>(") && src.contains("c64_scan_body<true>("),
+        "テンプレートの実体化が 2 本でない"
+    );
     for line in [
         "#define C64_DK 128",
         "#define C64_DV 32",
@@ -18373,6 +18392,7 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
         "#define C64_SCAN_THREADS 256",
         "#define C64_WY_SMEM_C64 99072",
         "#define C64_SCAN_SMEM_C64 98816",
+        "#define C64_SCAN_SMEM_C64_PAD 99840",
     ] {
         assert!(src.contains(line), "{line} が無い");
     }
