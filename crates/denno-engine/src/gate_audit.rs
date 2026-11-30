@@ -477,6 +477,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_DEC_MT_EXP",
         parse: crate::cuda::exp_mt::dec_mt_exp_from_value,
     },
+    // task 3105: 起動時に組んだ decoder を最初のリクエストへ持ち越し、
+    // 起動時と最初のリクエストでモデルを 2 回組む無駄を除く。既定 off。
+    OffGate {
+        env: "DENNO_CUDA_FAST_INIT",
+        parse: crate::model::start_warm::fast_init_from,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

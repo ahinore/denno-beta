@@ -1021,6 +1021,56 @@ fn flash_no_reuse_resets_decoder_without_rebuilding() {
 }
 
 // ---------------------------------------------------------------------------
+// task 3105: 起動時の二重構築 (DENNO_CUDA_FAST_INIT)
+// ---------------------------------------------------------------------------
+
+/// `DENNO_CUDA_FAST_INIT` の発火テスト。
+///
+/// 既定 (off) は起動時に 1 回組んで捨て、最初のリクエストで 1 回組み直す
+/// (build_model は合計 2 回)。on は起動時に組んだ decoder を保持して最初の
+/// リクエストで組み直さない (build_model は合計 1 回)。出力は両者で一致する
+/// (保持する decoder は空 = 新規構築と同じ)。
+#[test]
+fn fast_init_reuses_startup_decoder_without_rebuild() {
+    let _g = REUSE_ENV_LOCK.lock().unwrap();
+    std::env::remove_var("DENNO_CUDA_FAST_INIT");
+    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+
+    // off (既定): 起動 1 回 + 最初のリクエストで 1 回 = 2 回。
+    let dir_off = TempDir::new("flash-fastinit-off");
+    let mut flash_off = build_flash(&dir_off);
+    let b0 = builds();
+    flash_off.startup_build().expect("startup off");
+    assert_eq!(builds() - b0, 1, "off: 起動時の構築が 1 回でない");
+    assert!(flash_off.dec.is_none(), "off: 起動で decoder を保持した");
+    let g_off = flash_off.generate(&gen_req("hi"), no_emit).expect("gen off");
+    assert_eq!(
+        builds() - b0,
+        2,
+        "off: 最初のリクエストが組み直していない (従来経路が変わった)"
+    );
+    assert!(g_off.n_out > 0, "off: 生成が空 (stop={})", g_off.stop_reason);
+
+    // on: 起動 1 回だけ。最初のリクエストは保持した decoder を使い回す。
+    std::env::set_var("DENNO_CUDA_FAST_INIT", "1");
+    let dir_on = TempDir::new("flash-fastinit-on");
+    let mut flash_on = build_flash(&dir_on);
+    let b1 = builds();
+    flash_on.startup_build().expect("startup on");
+    assert_eq!(builds() - b1, 1, "on: 起動時の構築が 1 回でない");
+    assert!(flash_on.dec.is_some(), "on: 起動で decoder を保持していない");
+    let g_on = flash_on.generate(&gen_req("hi"), no_emit).expect("gen on");
+    assert_eq!(
+        builds() - b1,
+        1,
+        "on: 最初のリクエストが組み直した (二重構築が残っている)"
+    );
+    assert_eq!(g_on.text, g_off.text, "on で出力が変わった (ビット一致でない)");
+
+    std::env::remove_var("DENNO_CUDA_FAST_INIT");
+}
+
+// ---------------------------------------------------------------------------
 // task 131: 生成テキスト末尾の空白と prefix cache
 // ---------------------------------------------------------------------------
 
