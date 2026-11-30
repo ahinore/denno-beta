@@ -68,6 +68,17 @@ impl ExpertSlice {
         let off = e
             .checked_mul(len)
             .ok_or_else(|| anyhow::anyhow!("expert offset が usize を溢れる (e={})", e))?;
+        // task 3252: 範囲の終端 (off + len) も usize で表せることをここで保証する。
+        // [`ExpertSlice::end`] は「テンソル長を超えていないか」の境界検査に使われる
+        // ので、終端が溢れて wrap すると検査そのものが 0 に化ける (範囲外の expert を
+        // 通してしまう)。検証済みの GGUF 次元では起きないが、境界計算の側で閉じる。
+        off.checked_add(len).ok_or_else(|| {
+            anyhow::anyhow!(
+                "expert 範囲の終端 off+len が usize を溢れる (e={}, len={})",
+                e,
+                len
+            )
+        })?;
         Ok(ExpertSlice { off, len })
     }
 
