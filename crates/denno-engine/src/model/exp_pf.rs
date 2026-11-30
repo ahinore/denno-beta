@@ -119,7 +119,7 @@ pub const STREAM_MIN_TOK_ENV: &str = "DENNO_PF_STREAM_MIN_TOK";
 pub const STREAM_GROUP_ENV: &str = "DENNO_PF_STREAM_GROUP";
 
 /// task 3612: `DENNO_PF_STAGE_WAIT`: ステージングが 1 枚も取れないときに
-/// 確保をやり直すか (既定 off。lab の結果で決める)。
+/// 確保をやり直すか (lab t3612a で採ったので既定 on。`0` で切り戻す)。
 ///
 /// VRAM が詰まってステージングを確保できない層は、従来そのまま CPU 経路へ
 /// 落ちていた (t3512d/e/f では全層が落ち、14k の応答が空になった)。
@@ -132,7 +132,7 @@ pub const STAGE_WAIT_ENV: &str = "DENNO_PF_STAGE_WAIT";
 pub const STAGE_WAIT_MS_ENV: &str = "DENNO_PF_STAGE_WAIT_MS";
 
 /// [`STAGE_WAIT_ENV`] の既定値。
-pub const DEFAULT_STAGE_WAIT: bool = false;
+pub const DEFAULT_STAGE_WAIT: bool = true;
 
 /// [`STAGE_WAIT_MS_ENV`] の既定値。
 pub const DEFAULT_STAGE_WAIT_MS: usize = 1000;
@@ -8499,9 +8499,11 @@ mod tests {
     }
 
     /// task 3612: `DENNO_PF_STAGE_WAIT` / `DENNO_PF_STAGE_WAIT_MS` の解釈。
-    /// 既定は off (lab で採れたら on にする)。偽値は 0/off/false/no だけ。
+    /// 既定は on (lab t3612a: 強制フォールバックの 3,826 が 24.9 → 8.8 s、
+    /// 14k が 57.0 → 10.7 s、md5 は base と同一)。偽値は 0/off/false/no だけ。
     #[test]
     fn stage_wait_gate_truth_table() {
+        assert!(DEFAULT_STAGE_WAIT, "lab t3612a で採った既定 on が戻っている");
         assert_eq!(STAGE_WAIT_ENV, "DENNO_PF_STAGE_WAIT");
         assert_eq!(STAGE_WAIT_MS_ENV, "DENNO_PF_STAGE_WAIT_MS");
         assert_eq!(stage_wait_from_value(None), DEFAULT_STAGE_WAIT);

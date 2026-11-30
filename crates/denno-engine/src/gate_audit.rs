@@ -446,6 +446,36 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_DEV_ARGMAX_PTX",
         on: crate::cuda::dev_argmax_enabled,
     },
+    // task 3612: ステージング確保の再試行 (既定 on)。PTX 自体はストリーミング
+    // 経路のものを使うが、**この 2 本が欠けるとストリーミングが黙って CPU 経路へ
+    // 落ちる**ので、既定 on のゲートとして起動時に監査する (欠落を WARN に出す)。
+    GatePtx {
+        env: "DENNO_PF_STAGE_WAIT",
+        ptx: "kernels_exp_iq_pf.ptx",
+        entries: &[
+            "dno_exp_pf_iq2s",
+            "dno_exp_pf_iq3xxs",
+            "dno_exp_pf_iq3s",
+            "dno_exp_pf_iq4xs",
+            "dno_exp_pf_iq4nl",
+            "dno_exp_pf_q2_0",
+        ],
+        path_env: "DENNO_EXP_PF_PTX",
+        on: crate::model::exp_pf::stage_wait_on,
+    },
+    GatePtx {
+        env: "DENNO_PF_STAGE_WAIT",
+        ptx: "kernels_exp_k_pf.ptx",
+        entries: &[
+            "dno_exp_k_pf_q4k",
+            "dno_exp_k_pf_q5k",
+            "dno_exp_k_pf_q6k",
+            "dno_exp_k_pf_q5_1",
+            "dno_exp_k_pf_q8_0",
+        ],
+        path_env: "DENNO_EXP_K_PF_PTX",
+        on: crate::model::exp_pf::stage_wait_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
