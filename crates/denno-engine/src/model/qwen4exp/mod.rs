@@ -4284,7 +4284,8 @@ impl SharedExpertOverlap {
                     k: lw.down_shexp.k(),
                     n: lw.down_shexp.n(),
                 };
-                let pending = crate::cuda::shared_expert_begin(x, &jobs[0], &jobs[1], &down);
+                // task 3610: 層番号を渡す (共有 expert の束 `DENNO_DEC_SH_PREBIND` の引き当て)。
+                let pending = crate::cuda::shared_expert_begin(lw.il, x, &jobs[0], &jobs[1], &down);
                 if !pending.is_empty() {
                     return Self {
                         pending,

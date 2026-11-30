@@ -195,6 +195,71 @@ pub(crate) mod tests {
         }
     }
 
+    /// task 3610: `DENNO_DEC_SH_PREBIND` は既定 on、明示的な偽値だけ off。
+    #[test]
+    fn sh_prebind_gate_truth_table() {
+        assert!(parse_sh_prebind(None), "未設定は既定 on");
+        for v in ["", "0", "off", " OFF ", "false", "no", "No"] {
+            assert!(!parse_sh_prebind(Some(v)), "raw={v:?}");
+        }
+        for v in ["1", "on", "true", "2", "yes"] {
+            assert!(parse_sh_prebind(Some(v)), "raw={v:?}");
+        }
+    }
+
+    /// task 3610: 束 (計画 / 重みのポインタ / 融合の形) の引き当てと発火の計数。
+    ///
+    /// GPU には触らない (計画は `MoeGemvPlan` を直に組む)。当たった回数を
+    /// `sh_prof` の計器で数え、形が 1 つでも違えば外れることを固定する。
+    #[test]
+    fn sh_prebind_bundle_roundtrip_counts_hits() {
+        use crate::kquant::GgmlType;
+        let plan = crate::cuda::MoeGemvPlan {
+            f: std::ptr::null_mut(),
+            rows_per_block: 8,
+            block_dim: 64,
+            shmem: 0,
+            lanes: 8,
+            rb: 2720,
+            grid: 80,
+        };
+        let job = |uid: u64, k: usize, n: usize, ty: GgmlType| crate::cuda::SharedGemvJob {
+            uid,
+            ty,
+            blocks: &[],
+            k,
+            n,
+        };
+        let g = job(11, 2560, 640, GgmlType::Q8_0);
+        let u = job(12, 2560, 640, GgmlType::Q8_0);
+        let d = job(13, 640, 2560, GgmlType::Q8_0);
+        let jobs = [&g, &u, &d];
+        let layer = 7;
+        crate::cuda::moe_dec::sh_prebind_insert(
+            layer,
+            &jobs,
+            2560,
+            [plan; 3],
+            [0x1000, 0x2000, 0x3000],
+            Vec::new(),
+            None,
+        );
+        let got = crate::cuda::moe_dec::sh_prebind_lookup(layer, &jobs, 2560);
+        let (plans, w, gu) = got.expect("同じ形なら当たる");
+        assert_eq!(w, [0x1000, 0x2000, 0x3000]);
+        assert_eq!(plans[1].rb, 2720);
+        assert!(gu.is_none(), "融合の形は控えていない");
+        assert!(crate::cuda::moe_dec::sh_prof::hits() >= 1, "当たりを数えていない");
+        // 入力長が違えば外れる。
+        assert!(crate::cuda::moe_dec::sh_prebind_lookup(layer, &jobs, 2048).is_none());
+        // uid が 1 本でも違えば外れる。
+        let d2 = job(99, 640, 2560, GgmlType::Q8_0);
+        let jobs2 = [&g, &u, &d2];
+        assert!(crate::cuda::moe_dec::sh_prebind_lookup(layer, &jobs2, 2560).is_none());
+        // 束の無い層は外れる。
+        assert!(crate::cuda::moe_dec::sh_prebind_lookup(layer + 1, &jobs, 2560).is_none());
+    }
+
     // -----------------------------------------------------------------------
     // task 576: shared gate+up+silu 融合の真理値表と、索引算術の CPU ミラー
     // -----------------------------------------------------------------------
@@ -417,7 +482,8 @@ pub(crate) mod tests {
         let src = crate::cuda::cuda_src();
         assert!(src.contains("dno_dec_sh_gateup_silu"));
         assert!(src.contains("DENNO_DEC_SH_GU"));
-        assert!(src.contains("launch_sh_gu("));
+        // task 3610: 起動は束 (ShGuShape) 経由の `launch_sh_gu_shape` に移った。
+        assert!(src.contains("launch_sh_gu_shape("));
         let cu = include_str!("../../kernels/kernels_sh_gu.cu");
         assert!(cu.contains("extern \"C\" __global__ void dno_dec_sh_gateup_silu"));
         let sh = include_str!("../../kernels/build_ptx.sh");
