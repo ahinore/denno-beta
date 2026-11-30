@@ -223,11 +223,13 @@ impl PleTable {
             Ok(m) => m.len(),
             Err(e) => return err(format!("{name}: {} の stat に失敗: {e}", path.display())),
         };
-        if off as u64 + total > file_len {
+        // task 3272: 終端は checked で求める (usize -> u64 の加算を wrap させない)。
+        let Some(end) = (off as u64).checked_add(total) else {
+            return err(format!("{name}: 範囲 {off}..(+{total}) の終端が u64 を溢れる"));
+        };
+        if end > file_len {
             return err(format!(
-                "{name}: 範囲 {}..{} がファイル長 {file_len} を超える",
-                off,
-                off as u64 + total
+                "{name}: 範囲 {off}..{end} がファイル長 {file_len} を超える"
             ));
         }
 

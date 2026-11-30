@@ -588,17 +588,26 @@ impl GgufFile {
         if t.dims.is_empty() || t.dims[0] as usize != k || n == 0 {
             return Ok(None);
         }
-        let rows: u64 = t.dims[1..].iter().product();
-        if rows as usize != n {
+        let rows = t.dims[1..]
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d));
+        // task 3272: 次元積が u64 を超える / usize に収まらないときは前提が
+        // 崩れている = 従来経路へ (fail-closed)。`as usize` で黙って切らない。
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        if usize::try_from(rows).ok() != Some(n) {
             return Ok(None);
         }
         let bs = t.ty.blck_size();
         if bs == 0 || k % bs != 0 {
             return Ok(None);
         }
-        let row_bytes = (k / bs) * t.ty.type_size();
+        let Some(row_bytes) = (k / bs).checked_mul(t.ty.type_size()) else {
+            return Ok(None);
+        };
         let bytes = self.tensor_bytes(name)?;
-        if bytes.len() != n * row_bytes {
+        if n.checked_mul(row_bytes) != Some(bytes.len()) {
             return Ok(None);
         }
         Ok(Some((bytes, row_bytes, t.ty)))
@@ -851,8 +860,15 @@ pub fn embed_blocks_eligible(ty: Option<GgmlType>, k: usize, n: usize, nbytes: u
     if ty != Some(GgmlType::Q4_0) || k == 0 || n == 0 || bs == 0 || k % bs != 0 {
         return false;
     }
-    let row_bytes = (k / bs) * GgmlType::Q4_0.type_size();
-    nbytes == (n as u64) * (row_bytes as u64)
+    // task 3272: `(k/bs)*18` は usize で、`n * row_bytes` は u64 で溢れうる。
+    // 溢れは「前提が崩れた」= 従来の f32 表経路へ (fail-closed)。
+    let Some(row_bytes) = (k / bs).checked_mul(GgmlType::Q4_0.type_size()) else {
+        return false;
+    };
+    let Some(row_bytes) = u64::try_from(row_bytes).ok() else {
+        return false;
+    };
+    (n as u64).checked_mul(row_bytes) == Some(nbytes)
 }
 
 /// P42: `token_embd.weight` の生ブロック常駐 (Option B) の戻り値。
@@ -1263,9 +1279,22 @@ impl TensorRef {
         v
     }
 
-    /// 要素数 (Π dims)
+    /// 要素数 (Π dims)。桁溢れは `u64::MAX` に飽和させる。
+    ///
+    /// パース済みのテンソルは `parse_fields` が次元積の桁溢れを拒否しているので
+    /// 飽和しない。`GgufTensorInfo` を手で組む経路 (公開フィールド) でも
+    /// release の wrap / debug の panic を起こさないようにするための防御。
+    /// 溢れを明示的に扱いたいときは [`Self::n_elements_checked`] を使う。
     pub fn n_elements(&self) -> u64 {
-        self.info.dims.iter().product()
+        self.n_elements_checked().unwrap_or(u64::MAX)
+    }
+
+    /// 要素数 (Π dims)。次元積が `u64` を超えるなら `None` (task 3272)。
+    pub fn n_elements_checked(&self) -> Option<u64> {
+        self.info
+            .dims
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
     }
 }
 

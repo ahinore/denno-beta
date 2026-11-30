@@ -755,7 +755,18 @@ where
     if k % bs != 0 {
         return Err(format!("行チャンク量子化: 1 行 {k} 要素がブロックサイズ {bs} の倍数でない"));
     }
-    let row_bytes = (k / bs) * ts;
+    let Some(row_bytes) = (k / bs).checked_mul(ts) else {
+        return Err(format!(
+            "行チャンク量子化: 1 行 {k} 要素 x ブロック {bs}/{ts} B のバイト数が usize を溢れる"
+        ));
+    };
+    // task 3272: 出力先の確保 (`zeros`) より前に総バイト数を検算する。
+    // ここを通せば `n * row_bytes` は usize に収まるので、後段の確保も溢れない。
+    if n.checked_mul(row_bytes).is_none() {
+        return Err(format!(
+            "行チャンク量子化: 行数 {n} x 行バイト {row_bytes} が usize を溢れる"
+        ));
+    }
     let mut dst = match mode {
         QuantMode::Q4_0 => Linear::Q4(Q4Linear::zeros(k, n)),
         QuantMode::Int8 => Linear::Q8(Quant8Linear::zeros(k, n)),
@@ -769,7 +780,18 @@ where
     let mut r0 = 0usize;
     while r0 < n {
         let rows = (n - r0).min(chunk_rows);
-        let want = rows * row_bytes;
+        // task 3272: `rows * row_bytes` / `rows * k` の桁溢れを Err にする
+        // (release で wrap した長さのバッファを作らない)。
+        let Some(want) = rows.checked_mul(row_bytes) else {
+            return Err(format!(
+                "行チャンク量子化: 行数 {rows} x 行バイト {row_bytes} が usize を溢れる"
+            ));
+        };
+        let Some(nelem) = rows.checked_mul(k) else {
+            return Err(format!(
+                "行チャンク量子化: 行数 {rows} x 行長 {k} が usize を溢れる"
+            ));
+        };
         buf.clear();
         buf.resize(want, 0);
         fill(r0, rows, &mut buf)?;
@@ -781,7 +803,7 @@ where
             ));
         }
         // このチャンクだけを f32 へ展開する (ループ末尾で捨てる)。
-        let w = crate::kquant::dequant_row(ty, &buf, rows * k);
+        let w = crate::kquant::dequant_row(ty, &buf, nelem);
         sink(r0, &w);
         match &mut dst {
             Linear::Q4(q) => q.quantize_rows_into(r0, &w),

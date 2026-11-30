@@ -452,9 +452,15 @@ struct Meta {
 }
 
 impl Meta {
+    /// 要素数 (Π shape)。`parse` 時に桁溢れを拒否しているので飽和しない。
     fn n_elem(&self) -> usize {
-        self.shape.iter().product()
+        checked_numel(&self.shape).expect("shape は parse 時に検証済み")
     }
+}
+
+/// shape の総要素数。桁溢れは `None` (task 3272)。
+fn checked_numel(shape: &[usize]) -> Option<usize> {
+    shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
 }
 
 /// 生バイト (`n` 要素) を f32 に展開する。`add` は全要素に足す値。
@@ -545,8 +551,8 @@ impl MtpFile {
                 .iter()
                 .map(|x| {
                     x.as_u64()
-                        .map(|u| u as usize)
-                        .with_context(|| format!("{name}: shape の要素が u64 でない"))
+                        .and_then(|u| usize::try_from(u).ok())
+                        .with_context(|| format!("{name}: shape の要素が usize に収まらない"))
                 })
                 .collect::<Result<_>>()?;
             let offs = v
@@ -562,7 +568,10 @@ impl MtpFile {
                 .as_u64()
                 .with_context(|| format!("{name}: data_offsets[1] が u64 でない"))?
                 as usize;
-            let n: usize = shape.iter().product();
+            // task 3272: 次元積は checked で求める (`product` は release で wrap し、
+            // 小さい n に化けて data_offsets の検証をすり抜ける)。
+            let n = checked_numel(&shape)
+                .with_context(|| format!("{name}: shape {shape:?} の要素数が桁あふれ"))?;
             let want = n
                 .checked_mul(dtype.size())
                 .with_context(|| format!("{name}: 要素数 {n} x {:?} が桁あふれ", dtype))?;
