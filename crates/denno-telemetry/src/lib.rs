@@ -2725,7 +2725,7 @@ mod tests {
                 let want = if e == 15 {
                     0x7c00u16
                 } else {
-                    (((e + 16) as u16) << 10)
+                    ((e + 16) as u16) << 10
                 };
                 assert_eq!(
                     f32_to_f16_bits(x),
