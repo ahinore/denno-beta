@@ -333,6 +333,14 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PTX",
         on: crate::cuda::gdn_pf_c64_on,
     },
+    // task 3541: パス 3 の先頭次元パディング (同じ PTX の別 entry)。既定 on。
+    GatePtx {
+        env: "DENNO_PF_GDN_C64_PAD",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_scan_pad"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_pad_on,
+    },
     GatePtx {
         env: "DENNO_PF_FULL_DEV",
         ptx: "kernels_pf2.ptx",

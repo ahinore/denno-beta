@@ -3919,18 +3919,29 @@ pub(crate) fn c64_scan_smem_bytes_pad(chunk: usize) -> usize {
         + GDN_C64_DK * GDN_C64_DV * 4
 }
 
-/// `DENNO_PF_GDN_C64_PAD`: パス 3 を**パディング版**で撃つ (task 3541、既定 off)。
+/// `DENNO_PF_GDN_C64_PAD`: パス 3 を**パディング版**で撃つ (**task 3541 から既定 on**)。
 ///
-/// 明示的な真値だけ on。PTX に `dno_gdn_c64_scan_pad` が無ければ無パディング版へ
-/// 静かに落ちる (値は同じ)。
+/// lab t3541d (depth8k、6 COND、SHA 26ff2076e) の実測: scan 段の GPU 時間が
+/// 3,826 で 128.8 / 129.0 -> 117.7 / 117.8 / 118.0 ms (**-8.6%**)、14,018 で
+/// 481.3 / 481.1 -> 440.3 / 440.8 / 441.4 ms (**-8.4%**)。壁は 3,826 cold が
+/// 1.81 -> 1.79 s (-1.1%)、14k cold が 4.62 -> 4.56/4.58 s (-0.9/-1.3%)。
+/// decode 9.8 ms/tok と turn2 0.40-0.50 s は不変、md5 は 6 文脈すべて SAME、
+/// errors 0、text sane。**Target の 4% には届かない**が純粋な勝ち (悪化 0)。
+///
+/// PTX に `dno_gdn_c64_scan_pad` が無い / 動的 smem が上限を超えるときは
+/// 無パディング版へ静かに落ちる (値は同じ)。
 pub const PF_GDN_C64_PAD_ENV: &str = "DENNO_PF_GDN_C64_PAD";
 
-/// [`PF_GDN_C64_PAD_ENV`] の解釈 (純関数)。明示的な真値だけ on。
+/// [`PF_GDN_C64_PAD_ENV`] の既定 (task 3541 の lab t3541d で採用)。
+pub const DEFAULT_GDN_C64_PAD: bool = true;
+
+/// [`PF_GDN_C64_PAD_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な偽値だけ off。
 pub(crate) fn gdn_pf_c64_pad_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1") | Some("on") | Some("true") | Some("yes")
-    )
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_C64_PAD,
+        Some(s) if s.is_empty() => DEFAULT_GDN_C64_PAD,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no"),
+    }
 }
 
 #[cfg(test)]
@@ -4510,9 +4521,10 @@ mod gdn_c64_tests {
         assert_eq!(c64_scan_smem_bytes_pad(32), c64_scan_smem_bytes_pad(64));
         assert!(c64_scan_smem_bytes_pad(64) > c64_scan_smem_bytes(64));
         assert!(c64_scan_smem_bytes_pad(64) <= 101_376);
-        // ゲートの真理値表: 明示的な真値だけ on。
-        assert!(!gdn_pf_c64_pad_from_value(None), "未設定は既定 off");
-        for v in ["", "0", "off", "false", "no", "dn7"] {
+        // ゲートの真理値表: task 3541 から既定 on、明示的な偽値だけ off。
+        assert!(gdn_pf_c64_pad_from_value(None), "未設定は既定 on");
+        assert!(gdn_pf_c64_pad_from_value(Some("")), "空は既定 on");
+        for v in ["0", "off", "false", "no"] {
             assert!(!gdn_pf_c64_pad_from_value(Some(v)), "{v}");
         }
         for v in ["1", "on", "true", "yes", " ON "] {
