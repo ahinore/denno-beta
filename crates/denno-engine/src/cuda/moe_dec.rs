@@ -2713,42 +2713,22 @@ pub fn sh_gu_line() -> Option<String> {
 // P307 の `DENNO_SH_BEGIN_CACHE` は計画と重みだけを控えた (lab t307a: 0.42 ->
 // 0.41)。ここでは融合発行の形 (関数 / rows / lanes) と門番の結果も控える。
 
-/// task 3610: `DENNO_DEC_SH_PREBIND_PROF=1` の内訳 (診断用・既定 off)。
+/// task 3610: 束 (`DENNO_DEC_SH_PREBIND`) の当たり / 外れの通算。
 ///
-/// `sh_begin` の中を 5 つに割り、トークンの境目 (層 0 の入口) で 1 行出す。
-/// 何を削るかを決めるための計器で、off は atomic load 1 回。
+/// 層あたり 1 回の `fetch_add` だけで、`[sh-gu]` の 1 行に出す。束が効いているか
+/// (silently に従来経路へ落ちていないか) をサーバのログだけで判別するために置く。
 pub(crate) mod sh_prof {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-    /// 有効か (`DENNO_DEC_SH_PREBIND_PROF=1`)。
-    pub(crate) fn on() -> bool {
-        *ON.get_or_init(|| std::env::var_os("DENNO_DEC_SH_PREBIND_PROF").is_some_and(|v| {
-            let v = v.to_string_lossy();
-            let v = v.trim();
-            v == "1" || v == "on" || v == "true"
-        }))
-    }
-
-    /// 区間の累計 (ns)。
-    pub(crate) static NS: [AtomicU64; 5] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-    ];
-    /// 束の当たり / 外れ / 層の回数。
     static HITS: AtomicU64 = AtomicU64::new(0);
     static MISS: AtomicU64 = AtomicU64::new(0);
-    static LAYERS: AtomicU64 = AtomicU64::new(0);
 
-    /// 区間 `i` に `t` からの経過を足す。
-    pub(crate) fn add(i: usize, t: std::time::Instant) {
-        if on() {
-            NS[i].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-        }
+    pub(crate) fn note_hit() {
+        HITS.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn note_miss() {
+        MISS.fetch_add(1, Relaxed);
     }
 
     /// 当たり / 外れの通算 (テストと `[sh-gu]` の 1 行)。
@@ -2758,44 +2738,6 @@ pub(crate) mod sh_prof {
 
     pub(crate) fn misses() -> u64 {
         MISS.load(Relaxed)
-    }
-
-    /// 当たり / 外れは常に数える (層あたり 1 回の fetch_add。計器の on/off に
-    /// 依らず「束が効いているか」をテストで固定できるようにする)。
-    pub(crate) fn note_hit() {
-        HITS.fetch_add(1, Relaxed);
-    }
-
-    pub(crate) fn note_miss() {
-        MISS.fetch_add(1, Relaxed);
-    }
-
-    pub(crate) fn note_layer() {
-        if on() {
-            LAYERS.fetch_add(1, Relaxed);
-        }
-    }
-
-    /// 1 トークンぶんを 1 行で出して 0 に戻す (層 0 の入口で呼ぶ)。
-    pub(crate) fn flush() {
-        if !on() {
-            return;
-        }
-        let layers = LAYERS.swap(0, Relaxed);
-        if layers == 0 {
-            return;
-        }
-        let per = |i: usize| NS[i].swap(0, Relaxed) as f64 / layers as f64 / 1000.0;
-        eprintln!(
-            "[sh-pre] layers={layers} hits={} miss={} us/layer setup={:.2} xfer={:.2} gu={:.2} down={:.2} d2h={:.2}",
-            HITS.swap(0, Relaxed),
-            MISS.swap(0, Relaxed),
-            per(0),
-            per(1),
-            per(2),
-            per(3),
-            per(4),
-        );
     }
 }
 
@@ -2947,11 +2889,6 @@ pub fn shared_expert_begin(
     down: &SharedGemvJob<'_>,
 ) -> SharedPending {
     OVERLAP_BEGIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // task 3610: トークンの境目 (層 0 の入口) で前のトークンの内訳を 1 行出す。
-    if layer == 0 {
-        sh_prof::flush();
-    }
-    let t_setup = std::time::Instant::now();
     // 形の検査 (全部そろってから GPU に触る)。
     if gate.n == 0
         || up.n == 0
@@ -3009,8 +2946,6 @@ pub fn shared_expert_begin(
     // 融合の門番を全部飛ばして発行だけする。
     if sh_prebind_on() {
         if let Some((plans, wptrs, gu)) = sh_prebind_lookup(layer, &jobs, x.len()) {
-            sh_prof::add(0, t_setup);
-            sh_prof::note_layer();
             return sh_shared_enqueue(
                 ctx,
                 l,
@@ -3077,8 +3012,6 @@ pub fn shared_expert_begin(
         let p3 = std::mem::take(&mut pins);
         sh_prebind_insert(layer, &jobs, x.len(), plans3, wptrs, p3, gu);
     }
-    sh_prof::add(0, t_setup);
-    sh_prof::note_layer();
     sh_shared_enqueue(ctx, l, x, &jobs, &plans3, &wptrs, uploaded, Some(epi), gu, pins)
 }
 
@@ -3176,18 +3109,15 @@ fn shared_expert_enqueue(
             bail!("cuStreamWaitEvent が失敗");
         }
     }
-    let t_xfer = std::time::Instant::now();
     if unsafe { (l.memcpy_htod_async)(dx, px_ptr as *const c_void, bytes_x, stream) }
         != CUDA_SUCCESS
     {
         bail!("cuMemcpyHtoDAsync (shared x) が失敗");
     }
-    sh_prof::add(1, t_xfer);
     // gate → up → silu*up → down (すべて同じサイドストリーム)。
     // task 576: ゲート + 形 + PTX が揃っていれば gate/up/silu を 1 発に畳む。
     // task 3610: 束 (`DENNO_DEC_SH_PREBIND`) が形を控えていれば、門番を引き直さず
     // その形でそのまま積む。
-    let t_gu = std::time::Instant::now();
     let mut gu_fused = false;
     if let Some(g) = gu {
         launch_sh_gu_shape(ctx, stream, g, wptrs[0], wptrs[1], dx, dact, gate.k, gate.n, plans[0].rb)?;
@@ -3227,18 +3157,13 @@ fn shared_expert_enqueue(
             )?;
         }
     }
-    sh_prof::add(2, t_gu);
-    let t_down = std::time::Instant::now();
     ctx.launch_moe_gemv_on(&plans[2], wptrs[2], dact, dout, down.k, down.n, stream)?;
-    sh_prof::add(3, t_down);
-    let t_d2h = std::time::Instant::now();
     if unsafe { (l.memcpy_dtoh_async)(po, dout, down.n * 4, stream) } != CUDA_SUCCESS {
         bail!("cuMemcpyDtoHAsync (shared down) が失敗");
     }
     if unsafe { event_record(ev_done, stream) } != CUDA_SUCCESS {
         bail!("cuEventRecord (done) が失敗");
     }
-    sh_prof::add(4, t_d2h);
     Ok(())
 }
 
