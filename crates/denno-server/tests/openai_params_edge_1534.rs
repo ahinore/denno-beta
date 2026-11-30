@@ -180,7 +180,9 @@ async fn post_sse(app: &Router, body: Value) -> Vec<Value> {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
-        resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("text/event-stream")
     );
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -245,7 +247,7 @@ async fn stop_streaming_truncates_without_leaking_the_stop_word() {
     let mut body = chat_body(json!({"temperature": 0.0, "max_tokens": 32, "stream": true}));
     body["stop"] = json!("t8");
     let chunks = post_sse(&app, body).await;
-    assert_eq!(sse_content(&chunks), "t5 t6 t7");
+    assert_eq!(sse_content(&chunks), "t5 t6 t7 ");
     let last = chunks.last().expect("chunk が無い");
     assert_eq!(last["choices"][0]["finish_reason"], "stop");
 }
@@ -736,10 +738,7 @@ async fn seed_reproducibility_survives_stop_truncation() {
         assert_eq!(s, StatusCode::OK, "body = {v}");
         let text = chat_text(&v).to_string();
         // stop 語 "t3" は本文に残らない (単独トークンとして一致した場合)
-        assert!(
-            !text.contains("t3"),
-            "stop 語が本文に残っている: {text:?}"
-        );
+        assert!(!text.contains("t3"), "stop 語が本文に残っている: {text:?}");
         match &first {
             None => first = Some(text),
             Some(f) => assert_eq!(f, &text, "seed + stop must reproduce"),

@@ -12,14 +12,12 @@
 //!   - マルチバイト UTF-8 の停止語 (1 トークン内 / トークン境界 /
 //!     トークンまたぎ / 複数出現) が char 境界で切り詰められること
 //!   - すべてのケースでストリーミングと非ストリーミングの `finish_reason`
-//!     が一致し、SSE 本文が非ストリーミング本文の prefix であること
+//!     と本文が一致すること
 //!
-//! SSE の既知の差異: 停止語が**同一ステップ内**で一致した場合、エンジンは
-//! そのステップで送出予定だった「停止語より前の本文」を送らないため、SSE
-//! 本文は非ストリーミング本文の**真の prefix** になる (停止語自体は両モード
-//! とも本文に残らない)。本ファイルはこの契約を `assert_prefix_parity` で
-//! 固定し、停止語が前ステップまでに送出済みの場合は `assert_exact_parity`
-//! で完全一致を要求する。
+//! SSE の契約: 停止語が同一ステップ内で一致しても、engine は停止語より前の
+//! 未送出テキストを先に流してから打ち切るため、SSE 本文は非ストリーミング
+//! 本文と完全一致する (task 3299 で修正済み)。本ファイルは `assert_exact_parity`
+//! で本文・`finish_reason` の一致を固定する。
 //!
 //! fixture は他テストと同一 (dummy モデル / ScriptModel + tool トークナイザ)。
 //! greedy 固定で GPU 不要・決定論的。`src/` は変更しない (test-only スコープ)。
@@ -258,9 +256,9 @@ async fn stop_string_truncates_and_keeps_finish_reason_parity() {
     assert_no_replacement(ns_content(&ns));
 
     let chunks = stream(&dummy_app(), body).await;
-    // 停止語 "t8" は直前の空白と同一トークンで届くため、SSE は "t5 t6 t7" まで。
-    assert_prefix_parity(&ns, &chunks);
-    assert_eq!(stream_content(&chunks), "t5 t6 t7");
+    // 停止語 "t8" の直前の空白も engine が先に流すため、SSE も完全一致する。
+    assert_exact_parity(&ns, &chunks);
+    assert_eq!(stream_content(&chunks), "t5 t6 t7 ");
 }
 
 #[tokio::test]
@@ -368,8 +366,8 @@ async fn empty_entries_around_a_real_stop_do_not_change_the_cut() {
     assert_eq!(ns["usage"], reference["usage"]);
 
     let chunks = stream(&dummy_app(), body).await;
-    assert_prefix_parity(&ns, &chunks);
-    assert_eq!(stream_content(&chunks), "t5 t6");
+    assert_exact_parity(&ns, &chunks);
+    assert_eq!(stream_content(&chunks), "t5 t6 ");
 }
 
 // ---------------------------------------------------------------------------
@@ -387,8 +385,8 @@ async fn stop_list_beyond_four_entries_is_fully_honored() {
     assert_eq!(ns_content(&ns), "t5 t6 ", "5 件目が効いていない: {ns}");
 
     let chunks = stream(&dummy_app(), body).await;
-    assert_prefix_parity(&ns, &chunks);
-    assert_eq!(stream_content(&chunks), "t5 t6");
+    assert_exact_parity(&ns, &chunks);
+    assert_eq!(stream_content(&chunks), "t5 t6 ");
 }
 
 #[tokio::test]
@@ -405,8 +403,8 @@ async fn stop_list_beyond_four_entries_uses_the_earliest_match() {
         assert_eq!(ns_content(&ns), "t5 ", "stop = {stop}: {ns}");
 
         let chunks = stream(&dummy_app(), body).await;
-        assert_prefix_parity(&ns, &chunks);
-        assert_eq!(stream_content(&chunks), "t5", "stop = {stop}");
+        assert_exact_parity(&ns, &chunks);
+        assert_eq!(stream_content(&chunks), "t5 ", "stop = {stop}");
     }
 }
 
@@ -443,10 +441,10 @@ async fn utf8_stop_inside_a_single_token_truncates_on_char_boundary() {
         "char 境界で切れていない: {ns}"
     );
 
-    // 同一トークン内の打ち切りなので SSE は停止語より前の本文を送らない。
+    // 同一トークン内でも engine は停止語より前の本文 ("天") を先に流す。
     let chunks = stream(&script_app(&["天気", "eos"]), body).await;
-    assert_prefix_parity(&ns, &chunks);
-    assert_eq!(stream_content(&chunks), "");
+    assert_exact_parity(&ns, &chunks);
+    assert_eq!(stream_content(&chunks), "天");
 }
 
 #[tokio::test]
@@ -544,7 +542,7 @@ async fn stop_match_wins_over_max_tokens_when_it_comes_first() {
     assert_eq!(ns_content(&ns), "t5 ", "ns = {ns}");
 
     let chunks = stream(&dummy_app(), body).await;
-    assert_prefix_parity(&ns, &chunks);
-    assert_eq!(stream_content(&chunks), "t5");
+    assert_exact_parity(&ns, &chunks);
+    assert_eq!(stream_content(&chunks), "t5 ");
     assert_eq!(stream_finish(&chunks), "stop");
 }

@@ -16,10 +16,9 @@
 //!   - すべてのケースで SSE と非ストリーミングの本文 / `stop_reason` /
 //!     `stop_sequence` / `output_tokens` が一致すること
 //!
-//! 例外: 停止語が**同一トークン内**で一致し、そのトークンに停止語より前の本文が
-//! 含まれる場合、SSE はその前置き本文を送出しない (既知の差異)。このケースだけ
-//! 「SSE 本文は非ストリーミング本文の真の prefix」として固定する。
-//! `src/` は変更しない (test-only スコープ)。
+//! 例外なし: 停止語が**同一トークン内**で一致しても、engine は停止語より前の
+//! 本文を先に流してから打ち切るため、SSE 本文は非ストリーミング本文と一致する
+//! (task 3299 で修正済み)。`src/` は変更しない (test-only スコープ)。
 //!
 //! fixture は他の Anthropic テストと同一 (dummy モデル / ScriptModel +
 //! tool トークナイザ)。greedy 固定で GPU 不要・決定論的。
@@ -227,32 +226,6 @@ fn assert_parity(ns: &Value, frames: &[(String, Value)]) {
     );
 }
 
-/// 停止語の一致が**同一トークン内**にある場合の比較。
-///
-/// エンジンは停止を検出したステップで `text[..at]` まで切り詰めて `sent_len` を
-/// 進めるため、そのトークンに含まれる「停止語より前の本文」は SSE へ送出されない。
-/// 非ストリーミングは `out.text` をそのまま返すので、このケースだけ SSE 本文が
-/// 非ストリーミング本文の**真の prefix** になる (停止語 / stop_reason /
-/// output_tokens は一致する)。
-fn assert_prefix_parity(ns: &Value, frames: &[(String, Value)]) {
-    let delta = delta_of(frames);
-    assert_eq!(delta["delta"]["stop_reason"], ns["stop_reason"]);
-    assert_eq!(delta["delta"]["stop_sequence"], ns["stop_sequence"]);
-    assert_eq!(
-        delta["usage"]["output_tokens"], ns["usage"]["output_tokens"],
-        "output_tokens が違う: ns = {ns}"
-    );
-
-    let ns_text = text_of(ns);
-    let st = stream_text(frames);
-    assert!(
-        ns_text.starts_with(&st),
-        "SSE 本文が非ストリーミング本文の prefix でない: {st:?} / {ns_text:?}"
-    );
-    assert!(!st.contains(REPLACEMENT));
-    assert!(!ns_text.contains(REPLACEMENT));
-}
-
 // ---------------------------------------------------------------------------
 // 空文字列エントリ
 // ---------------------------------------------------------------------------
@@ -392,10 +365,10 @@ async fn multibyte_stop_inside_a_single_token_truncates_on_char_boundary() {
     assert_eq!(text_of(&ns).len(), "天".len(), "char 境界で切れていない");
     assert_eq!(ns["usage"]["output_tokens"], 1);
 
-    // SSE は同一ステップ内の「停止語より前の本文」を送出しない (prefix 契約)。
+    // engine は同一ステップ内でも停止語より前の本文 ("天") を先に流す。
     let frames = stream(&script_app(&["天気", "eos"]), body).await;
-    assert_eq!(stream_text(&frames), "");
-    assert_prefix_parity(&ns, &frames);
+    assert_eq!(stream_text(&frames), "天");
+    assert_parity(&ns, &frames);
 }
 
 #[tokio::test]
