@@ -3410,3 +3410,13 @@ unsafe impl Sync for Scan2Kernel {}
 unsafe impl Send for Scan3Kernel {}
 
 unsafe impl Sync for Scan3Kernel {}
+
+// task 3510: conv + scan + gated norm の連鎖カーネル (PTX モジュールと関数ポインタ)。
+unsafe impl Send for Chain3Kernel {}
+
+unsafe impl Sync for Chain3Kernel {}
+
+// task 3040: qkv GEMV と ba matvec の融合版 (PTX モジュールと関数ポインタ)。
+unsafe impl Send for GdnDecV2Kernel {}
+
+unsafe impl Sync for GdnDecV2Kernel {}

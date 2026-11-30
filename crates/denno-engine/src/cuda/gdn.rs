@@ -7006,6 +7006,10 @@ pub(crate) struct GdnDecodeLayerDev {
     y: DevBuffer,
     /// attn_out GEMV の出力 [n_embd]。
     out: DevBuffer,
+    /// task 3510: 連鎖カーネルの norm 用の部分和 [nv * 4] と到着カウンタ [nv]。
+    /// カウンタは 0 で初期化する (カーネルは最後に着いたブロックが 0 に戻す)。
+    chain_part: DevBuffer,
+    chain_cnt: DevBuffer,
     /// 寸法 (初回確定。以後の要求が違ったら fail-closed)。
     n_embd: usize,
     qkv_total: usize,
@@ -7632,6 +7636,11 @@ fn gdn_decode_entry_ensure_locked(
         qkv: DevBuffer::alloc_tagged(req.qkv_total * 4, crate::mem_audit::TAG_GDN_SC)?,
         y: DevBuffer::alloc_tagged(req.nv * req.dv * 4, crate::mem_audit::TAG_GDN_SC)?,
         out: DevBuffer::alloc_tagged(req.n_embd * 4, crate::mem_audit::TAG_GDN_SC)?,
+        chain_part: DevBuffer::from_slice_tagged(
+            &vec![0.0f32; req.nv * 4],
+            crate::mem_audit::TAG_GDN_SC,
+        )?,
+        chain_cnt: DevBuffer::from_slice_tagged(&vec![0i32; req.nv], crate::mem_audit::TAG_GDN_SC)?,
         n_embd: req.n_embd,
         qkv_total: req.qkv_total,
         vd: req.nv * req.dv,
@@ -8033,6 +8042,382 @@ pub(crate) fn gdn_scan_pick(base: CUfunction, dk: usize, dv: usize) -> (CUfuncti
 }
 
 
+// ---- task 3510: decode GDN の連鎖カーネル (conv + scan + gated norm) ---------
+
+/// task 3510: `dno_gdn_chain_v3` の起動形状。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Chain3Plan {
+    pub nsplit: usize,
+    pub grid: usize,
+    pub block: usize,
+    pub shmem: usize,
+}
+
+
+/// task 3510: 連鎖カーネルを撃てる形か (純関数)。
+///
+/// 門番: n == 1 (decode) は呼び出し側が保証する。ここでは
+/// dk == dv == 128 / d_conv == 4 / cs == 3 / nsplit in {1,2,4} /
+/// dv % nsplit == 0 / block = 4*(dv/nsplit) in [128, 512] を見る。
+/// block >= 128 は「q/k の二乗和を dk スレッドで分担する」前提から来る。
+pub(crate) fn gdn_chain3_plan(
+    nv: usize,
+    dk: usize,
+    dv: usize,
+    d_conv: usize,
+    cs: usize,
+    nsplit: usize,
+) -> Option<Chain3Plan> {
+    if dk != 128 || dv != 128 || d_conv != 4 || cs != 3 || nv == 0 {
+        return None;
+    }
+    if !matches!(nsplit, 1 | 2 | 4) || dv % nsplit != 0 {
+        return None;
+    }
+    let cpb = dv / nsplit;
+    let block = 4 * cpb;
+    if !(128..=512).contains(&block) {
+        return None;
+    }
+    let nw = block / 32;
+    // q_sh[4*(dk+1)] | k_sh[4*(dk+1)] | o_sh[cpb] | sc[5] | sums[2*nw]
+    let shmem = (8 * (dk + 1) + cpb + 5 + 2 * nw) * 4;
+    Some(Chain3Plan {
+        nsplit,
+        grid: nv * nsplit,
+        block,
+        shmem,
+    })
+}
+
+
+/// task 3510: `DENNO_DEC_GDN_V3` の解釈 (純関数。1/true/on/yes だけが on)。
+pub(crate) fn gdn_chain3_from_value(v: Option<&str>, default_on: bool) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) if matches!(s.as_str(), "1" | "true" | "on" | "yes") => true,
+        Some(s) if matches!(s.as_str(), "0" | "false" | "off" | "no") => false,
+        _ => default_on,
+    }
+}
+
+
+/// task 3510: 既定 on (lab t3510a: ssm 段 346.7-348.3 -> 342.1-344.6 ms/128tok
+/// = -1.0〜-1.8%、scan カーネル単価 11.6-11.7 -> 9.7 us (-17%)、md5 全 COND SAME、
+/// errors 0)。戻すのは `DENNO_DEC_GDN_V3=0`。
+pub(crate) const GDN_CHAIN3_DEFAULT: bool = true;
+
+
+pub(crate) fn gdn_chain3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        gdn_chain3_from_value(
+            std::env::var("DENNO_DEC_GDN_V3").ok().as_deref(),
+            GDN_CHAIN3_DEFAULT,
+        )
+    })
+}
+
+
+/// task 3510: 列の分割数 (`DENNO_DEC_GDN_V3_SPLIT`、既定 2)。1/2/4 以外は既定。
+///
+/// lab t3510a の scan 単価: nsplit=2 (96 block x 256) 9.7 us / nsplit=4
+/// (192 block x 128) 9.9 us を 2 ラウンドとも同じ向きで観測したので 2 を既定にする
+/// (ブロック数が少ない方が norm の跨ぎ (atomic + 正規化) が軽い)。
+pub(crate) fn gdn_chain3_nsplit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        match std::env::var("DENNO_DEC_GDN_V3_SPLIT")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            Some(n) if matches!(n, 1 | 2 | 4) => n,
+            _ => 2,
+        }
+    })
+}
+
+
+/// task 3510: 連鎖カーネルを撃った回数 (診断。分岐が発火した証拠)。
+pub(crate) static GDN_CHAIN3_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+
+pub(crate) fn gdn_chain3_hits() -> u64 {
+    GDN_CHAIN3_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+static GDN_CHAIN3_KERNEL: OnceLock<Option<Chain3Kernel>> = OnceLock::new();
+
+
+/// 連鎖カーネル (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
+fn gdn_chain3_kernel() -> Option<CUfunction> {
+    GDN_CHAIN3_KERNEL
+        .get_or_init(|| {
+            let path = chain3_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let text = String::from_utf8_lossy(&image).to_string();
+            if ptx_entry_params(&text, GDN_CHAIN3_KERNEL_NAME) != Some(GDN_CHAIN3_NARGS) {
+                eprintln!("[gdn-chain3] PTX の引数が {} 本でない → scan3 へ", GDN_CHAIN3_NARGS);
+                return None;
+            }
+            image.push(0);
+            let lib = lib().ok()?;
+            unsafe {
+                let mut module: CUmodule = std::ptr::null_mut();
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut f: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(
+                    &mut f,
+                    module,
+                    b"dno_gdn_chain_v3\0".as_ptr() as *const c_char,
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if let Some(g) = lib.func_get_attribute {
+                    let mut maxthr: c_int = 0;
+                    if g(&mut maxthr, 0, f) == CUDA_SUCCESS && (maxthr as u32) < 128 {
+                        eprintln!(
+                            "[gdn-chain3] max_threads={maxthr} < 128 → scan3 へ"
+                        );
+                        return None;
+                    }
+                }
+                log_kernel_attr(lib, f, "dno_gdn_chain_v3");
+                Some(Chain3Kernel { module, f })
+            }
+        })
+        .as_ref()
+        .map(|k| k.f)
+}
+
+
+/// task 3510: 連鎖カーネルの名前と引数個数 (PTX の ABI 検査)。
+pub(crate) const GDN_CHAIN3_KERNEL_NAME: &str = "dno_gdn_chain_v3";
+pub(crate) const GDN_CHAIN3_NARGS: usize = 26;
+
+
+// ---------------------------------------------------------------------------
+// task 3040: beta/alpha の F32 matvec を qkv GEMV (dn8) の起動に融合する
+// (`DENNO_CUDA_GDN_DEC_V2`、既定 off)
+// ---------------------------------------------------------------------------
+//
+// lab t3040a の nsys (既定モデル、decode) で GDN 1 層は
+//   qkv dn8 31.0 us / out ~10 us / scan 9.3 us / ba 4.45 us
+// だった。ba (`dno_matvec_f32_r` grid=96 / 256 スレッド) は 983 KB を読むだけの
+// 起動で、ncu は DRAM 12.75% / 0.1 waves と出す = 帯域ではなく**起動とレイテンシ**
+// が本体。qkv 側は同じ DRAM を 1.44 TB/s (公称の約 80%) で流しているので、ba の
+// バイトを同じ起動へ混ぜれば 983 KB / 1.44 TB/s = 0.68 us で済み、起動 1 本
+// (4.45 us) が消える (推定 -3.7 us/層 = ssm 段 -7%)。
+//
+// 融合カーネル `dno_gdn_dec_v2` (kernels_gdn_dec_v2.cu) は dn8 の本体と ba の
+// 内積を**同一の分割・木**で写したものなので、値は従来経路とビット一致する。
+
+/// `DENNO_CUDA_GDN_DEC_V2` の解釈 (純関数)。
+///
+/// task 3510 で既定 on にした (lab t3510a: ssm 段 346.7-348.3 -> 334.9-336.2
+/// ms/128tok = -3.2〜-3.8%、md5 全 COND SAME、errors 0。P3040 の t3040c の
+/// -5.5% と同じ向き)。戻すのは `DENNO_CUDA_GDN_DEC_V2=0`。
+pub(crate) fn gdn_dec_v2_from_value(v: Option<&str>, default_on: bool) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("on") | Some("yes") => true,
+        Some("0") | Some("false") | Some("off") | Some("no") => false,
+        _ => default_on,
+    }
+}
+
+
+/// task 3510: V2 (ba を qkv GEMV の起動へ融合) の既定 (lab t3510a で採否 yes)。
+pub(crate) const GDN_DEC_V2_DEFAULT: bool = true;
+
+
+/// V2 のカーネル名と引数個数 (PTX の ABI 検査に使う)。
+pub(crate) const GDN_DEC_V2_KERNEL_NAME: &str = "dno_gdn_dec_v2";
+pub(crate) const GDN_DEC_V2_NARGS: usize = 11;
+
+
+#[cfg(test)]
+static GDN_DEC_V2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+pub(crate) fn gdn_dec_v2_on() -> bool {
+    #[cfg(test)]
+    match GDN_DEC_V2_FORCE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        gdn_dec_v2_from_value(
+            std::env::var("DENNO_CUDA_GDN_DEC_V2").ok().as_deref(),
+            GDN_DEC_V2_DEFAULT,
+        )
+    })
+}
+
+
+#[cfg(test)]
+fn gdn_dec_v2_set_force_for_test(v: u8) {
+    GDN_DEC_V2_FORCE.store(v, Ordering::Relaxed);
+}
+
+
+/// V2 を撃った層数 (診断)。
+static GDN_DEC_V2_HITS: AtomicU64 = AtomicU64::new(0);
+
+
+/// V2 を撃った回数。
+pub fn gdn_dec_v2_hits() -> u64 {
+    GDN_DEC_V2_HITS.load(Ordering::Relaxed)
+}
+
+
+static GDN_DEC_V2_KERNEL: OnceLock<Option<GdnDecV2Kernel>> = OnceLock::new();
+
+
+/// 融合カーネル (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
+fn gdn_dec_v2_kernel() -> Option<CUfunction> {
+    GDN_DEC_V2_KERNEL
+        .get_or_init(|| {
+            let path = gdn_dec_v2_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let text = String::from_utf8_lossy(&image).to_string();
+            if ptx_entry_params(&text, GDN_DEC_V2_KERNEL_NAME) != Some(GDN_DEC_V2_NARGS) {
+                eprintln!(
+                    "[gdn-v2] PTX の引数が {GDN_DEC_V2_NARGS} 本でない → 従来の 2 起動へ。\
+                     `bash build_ptx.sh gdn_dec_v2` で再生成する"
+                );
+                return None;
+            }
+            image.push(0);
+            let lib = lib().ok()?;
+            unsafe {
+                let mut module: CUmodule = std::ptr::null_mut();
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut f: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(
+                    &mut f,
+                    module,
+                    b"dno_gdn_dec_v2\0".as_ptr() as *const c_char,
+                ) != CUDA_SUCCESS
+                {
+                    eprintln!("[gdn-v2] PTX に {GDN_DEC_V2_KERNEL_NAME} が無い → 従来の 2 起動へ");
+                    return None;
+                }
+                log_kernel_attr(lib, f, GDN_DEC_V2_KERNEL_NAME);
+                Some(GdnDecV2Kernel { module, f })
+            }
+        })
+        .as_ref()
+        .map(|k| k.f)
+}
+
+
+/// 融合 1 発の起動形状 (grid, block, shmem) を決める純関数。
+///
+/// `kernels_gdn_dec_v2.cu` の前提: 先頭 `nba` ブロックが beta/alpha の 1 行
+/// (256 スレッド固定の木)、残りが dn8 の (行, 対)。block は dn8 の値を
+/// **256 未満にしない** (ba の木が 256 スレッド前提)。shared は dn8 の分 +
+/// 末尾 8 float (ba の warp 合計)。
+///
+/// 前提を満たさないときは `None` (呼び出し側は従来の 2 起動へ落ちる)。
+pub(crate) fn gdn_dec_v2_shape(
+    dn8_grid: usize,
+    dn8_block: usize,
+    dn8_shmem: usize,
+    nba: usize,
+    n_in: usize,
+) -> Option<(usize, usize, usize)> {
+    if nba == 0 || n_in == 0 || n_in % 64 != 0 || dn8_grid == 0 {
+        return None;
+    }
+    let block = dn8_block.max(256);
+    if block > 512 || block % 32 != 0 {
+        return None;
+    }
+    Some((dn8_grid + nba, block, dn8_shmem + 32))
+}
+
+
+/// 融合 1 発を撃つ。前提が崩れていたら `Ok(false)` を返す (呼び出し側は従来の
+/// ba + qkv の 2 起動へ落ちる)。
+///
+/// 引数は dn8 の 7 本 + (wba, oba, nba, kba)。`oba` は ba 単位の出力先
+/// (`pba + off*4`)、`nba` 行を 1 行 1 ブロックで計算する。
+#[allow(clippy::too_many_arguments)]
+fn gdn_dec_v2_launch(
+    ctx: &CudaCtx,
+    dp: &MixDn8Plan,
+    w_qkv: CUdeviceptr,
+    x: CUdeviceptr,
+    out_qkv: CUdeviceptr,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    wba: CUdeviceptr,
+    oba: CUdeviceptr,
+    nba: usize,
+    kba: usize,
+) -> Result<bool> {
+    let Some((grid, block, shmem)) = gdn_dec_v2_shape(dp.grid, dp.block, dp.shmem, nba, n_in)
+    else {
+        return Ok(false);
+    };
+    let Some(f) = gdn_dec_v2_kernel() else {
+        return Ok(false);
+    };
+    let (mut pw, mut px, mut po) = (w_qkv, x, out_qkv);
+    let (mut ni, mut no, mut rb) = (n_in as c_int, n_out as c_int, row_bytes as c_int);
+    let mut rw = dp.rows as c_int;
+    let (mut pwb, mut pob) = (wba, oba);
+    let (mut nb, mut kb) = (nba as c_int, kba as c_int);
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut po as *mut _ as *mut c_void,
+        &mut ni as *mut _ as *mut c_void,
+        &mut no as *mut _ as *mut c_void,
+        &mut rb as *mut _ as *mut c_void,
+        &mut rw as *mut _ as *mut c_void,
+        &mut pwb as *mut _ as *mut c_void,
+        &mut pob as *mut _ as *mut c_void,
+        &mut nb as *mut _ as *mut c_void,
+        &mut kb as *mut _ as *mut c_void,
+    ];
+    unsafe {
+        ctx.launch_async(f, (grid as u32, 1, 1), (block as u32, 1, 1), shmem as u32, &mut args)?
+    };
+    Ok(true)
+}
+
+
+/// 融合が効いたことを 1 行だけ出す (同じ行の反復を防ぐ)。
+fn gdn_dec_v2_note_once(nba: usize, nq: usize) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    if DONE.set(()).is_ok() {
+        tracing::info!(
+            "[gdn-v2] ba {nba} 行 + qkv {nq} 行を 1 起動に融合 (DENNO_CUDA_GDN_DEC_V2)"
+        );
+    }
+}
+
+
 /// デコードの ssm 層 1 層ぶんを 1 つの GPU submission にまとめる。
 ///
 /// 成功なら `out: Some(層出力)` を返す。失敗なら `out: None` で従来の CPU
@@ -8381,59 +8766,102 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
             None
         };
         let ba_overlapped = ba_stream.is_some();
-        for (u, off) in req.ba_units {
-            gdn_launch_ba_on(ctx, ba_stream, u, px, pba + (*off * 4) as CUdeviceptr)?;
-            stage_sync!("ba_gemv");
-        }
-        if ba_overlapped {
-            // ba を積み終わった地点を専用ストリームに印す (join は scan の前)。
-            gdn_ba_par_mark_done()?;
-        }
-        for (i, ((u, row), cfg)) in req.qkv_units.iter().zip(qcfg.iter()).enumerate() {
-            // task 496: 先に dn8 (レーン詰め版)。np が 32 の倍数の形は None で dn6 へ。
-            let dn8 = gdn_dn8_plan(u.ty, u.k, u.n, gdn_dn8_rows());
-            if let (Some(dp), Some(rb)) = (dn8, gguf_row_bytes(u.ty, u.k)) {
-                launch_mix_dn8(
-                    ctx,
-                    &dp,
-                    qw[i].buf.ptr(),
-                    px,
-                    e.qkv.ptr() + (*row * 4) as CUdeviceptr,
-                    u.k,
-                    u.n,
-                    rb,
-                )?;
-                MIX_DN8_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                stage_sync!(format!("qkv_gemv[{i}]"));
-                continue;
-            }
-            // task 422: Q8_0 で形が合えば dn6 (1 ブロック rows 行 / 1 レーン 1 対)。
-            match gdn_dn6_plan(u.ty, u.k, u.n) {
-                Some((warps, rows)) => {
-                    launch_mix_dn6(
+        // task 3040: `DENNO_CUDA_GDN_DEC_V2` のときは ba と qkv を 1 起動に畳む。
+        // 前提 (qkv 1 単位 / ba 1 単位 F32 / dn8 の計画 / VRAM の ba 重み) が
+        // 崩れたら従来の 2 起動へ落ちる (値はビット一致)。
+        let mut v2_done = false;
+        if gdn_dec_v2_on()
+            && !sync_dbg
+            && !ba_overlapped
+            && req.ba_units.len() == 1
+            && req.qkv_units.len() == 1
+        {
+            let (bu, boff) = &req.ba_units[0];
+            let (qu, qrow) = &req.qkv_units[0];
+            if bu.ty == crate::kquant::GgmlType::F32 {
+                if let (Some(dp), Some(rb), Some(wba)) = (
+                    gdn_dn8_plan(qu.ty, qu.k, qu.n, gdn_dn8_rows()),
+                    gguf_row_bytes(qu.ty, qu.k),
+                    ba_gpu_weight(bu.uid, bu.ty, bu.blocks, bu.k, bu.n),
+                ) {
+                    v2_done = gdn_dec_v2_launch(
                         ctx,
+                        &dp,
+                        qw[0].buf.ptr(),
+                        px,
+                        e.qkv.ptr() + (*qrow * 4) as CUdeviceptr,
+                        qu.k,
+                        qu.n,
+                        rb,
+                        wba,
+                        pba + (*boff * 4) as CUdeviceptr,
+                        bu.n,
+                        bu.k,
+                    )?;
+                    if v2_done {
+                        MIX_DN8_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        GDN_DEC_V2_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        gdn_dec_v2_note_once(bu.n, qu.n);
+                        stage_sync!("gdn_dec_v2");
+                    }
+                }
+            }
+        }
+        if !v2_done {
+            for (u, off) in req.ba_units {
+                gdn_launch_ba_on(ctx, ba_stream, u, px, pba + (*off * 4) as CUdeviceptr)?;
+                stage_sync!("ba_gemv");
+            }
+            if ba_overlapped {
+                // task 392: 専用ストリームの ba を待ってから scan を積む。
+                gdn_ba_par_mark_done()?;
+            }
+            for (i, ((u, row), cfg)) in req.qkv_units.iter().zip(qcfg.iter()).enumerate() {
+                // task 496: 先に dn8 (レーン詰め版)。np が 32 の倍数の形は None で dn6 へ。
+                let dn8 = gdn_dn8_plan(u.ty, u.k, u.n, gdn_dn8_rows());
+                if let (Some(dp), Some(rb)) = (dn8, gguf_row_bytes(u.ty, u.k)) {
+                    launch_mix_dn8(
+                        ctx,
+                        &dp,
                         qw[i].buf.ptr(),
                         px,
                         e.qkv.ptr() + (*row * 4) as CUdeviceptr,
                         u.k,
                         u.n,
-                        cfg.rb,
-                        warps,
-                        rows,
+                        rb,
                     )?;
-                    MIX_DN6_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    MIX_DN8_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    stage_sync!(format!("qkv_gemv[{i}]"));
+                    continue;
                 }
-                None => gdn_launch_gemv_dev(
-                    ctx,
-                    cfg,
-                    &qw[i].buf,
-                    px,
-                    e.qkv.ptr() + (*row * 4) as CUdeviceptr,
-                    u.k,
-                    u.n,
-                )?,
+                // task 422: Q8_0 で形が合えば dn6 (1 ブロック rows 行 / 1 レーン 1 対)。
+                match gdn_dn6_plan(u.ty, u.k, u.n) {
+                    Some((warps, rows)) => {
+                        launch_mix_dn6(
+                            ctx,
+                            qw[i].buf.ptr(),
+                            px,
+                            e.qkv.ptr() + (*row * 4) as CUdeviceptr,
+                            u.k,
+                            u.n,
+                            cfg.rb,
+                            warps,
+                            rows,
+                        )?;
+                        MIX_DN6_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    None => gdn_launch_gemv_dev(
+                        ctx,
+                        cfg,
+                        &qw[i].buf,
+                        px,
+                        e.qkv.ptr() + (*row * 4) as CUdeviceptr,
+                        u.k,
+                        u.n,
+                    )?,
+                }
+                stage_sync!(format!("qkv_gemv[{i}]"));
             }
-            stage_sync!(format!("qkv_gemv[{i}]"));
         }
         let (mut pq, mut pz) = (
             e.qkv.ptr() + (req.qkv_row_start * 4) as CUdeviceptr,
@@ -8487,15 +8915,77 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
             // task 392: 専用ストリームの ba を待ってから scan を積む。
             gdn_ba_par_join()?;
         }
-        let shmem = ((3 * dk + dv + 5) * 4) as u32;
-        unsafe {
-            ctx.launch_async(
-                f_scan,
-                (req.nv as u32, 1, 1),
-                (scan_thr, 1, 1),
-                shmem,
-                &mut args,
-            )?;
+        // task 3510: conv + scan + gated norm を 1 起動にまとめ、列 (dv) を
+        // nsplit ブロックへ割った連鎖カーネル (`DENNO_DEC_GDN_V3`)。
+        // 形が合わない / PTX が無いときは第 3 版 scan へ落ちる。
+        let chain3 = if gdn_chain3_on() {
+            gdn_chain3_plan(
+                req.nv,
+                req.dk,
+                req.dv,
+                req.d_conv,
+                req.d_conv - 1,
+                gdn_chain3_nsplit(),
+            )
+            .and_then(|p| gdn_chain3_kernel().map(|f| (p, f)))
+        } else {
+            None
+        };
+        if let Some((cp, f3)) = chain3 {
+            let (mut pns, mut ppart, mut pcnt) = (
+                cp.nsplit as c_int,
+                e.chain_part.ptr(),
+                e.chain_cnt.ptr(),
+            );
+            let mut args3 = [
+                &mut pq as *mut _ as *mut c_void,
+                &mut pz as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut pa as *mut _ as *mut c_void,
+                &mut pci as *mut _ as *mut c_void,
+                &mut psi as *mut _ as *mut c_void,
+                &mut pwc as *mut _ as *mut c_void,
+                &mut pwa as *mut _ as *mut c_void,
+                &mut pwd as *mut _ as *mut c_void,
+                &mut pwn as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut pco as *mut _ as *mut c_void,
+                &mut pso as *mut _ as *mut c_void,
+                &mut ni as *mut _ as *mut c_void,
+                &mut nki as *mut _ as *mut c_void,
+                &mut nvi as *mut _ as *mut c_void,
+                &mut dki as *mut _ as *mut c_void,
+                &mut dvi as *mut _ as *mut c_void,
+                &mut cdi as *mut _ as *mut c_void,
+                &mut dci as *mut _ as *mut c_void,
+                &mut csi as *mut _ as *mut c_void,
+                &mut epsi as *mut _ as *mut c_void,
+                &mut qsi as *mut _ as *mut c_void,
+                &mut pns as *mut _ as *mut c_void,
+                &mut ppart as *mut _ as *mut c_void,
+                &mut pcnt as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                ctx.launch_async(
+                    f3,
+                    (cp.grid as u32, 1, 1),
+                    (cp.block as u32, 1, 1),
+                    cp.shmem as u32,
+                    &mut args3,
+                )?;
+            }
+            GDN_CHAIN3_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let shmem = ((3 * dk + dv + 5) * 4) as u32;
+            unsafe {
+                ctx.launch_async(
+                    f_scan,
+                    (req.nv as u32, 1, 1),
+                    (scan_thr, 1, 1),
+                    shmem,
+                    &mut args,
+                )?;
+            }
         }
         scan_launched.set(true);
         stage_sync!("scan");
@@ -8937,4 +9427,101 @@ mod gdn_pool_layout_tests {
         // 128 MiB の窓上限でも全層は入らない (窓は予算で clamp する前提)。
         assert!(total > 128 * 1024 * 1024);
     }
+
+
+#[cfg(test)]
+mod gdn_dec_v2_tests {
+    use super::*;
+
+    /// task 3040 / 3510: `DENNO_CUDA_GDN_DEC_V2` の真理値表。
+    ///
+    /// task 3510 で既定 on になった (lab t3510a)。明示 off の 6 値は既定に関係なく
+    /// off、未設定と空は既定 (今は on) を返す。
+    #[test]
+    fn gdn_dec_v2_from_value_truth_table() {
+        for off in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
+            assert!(!gdn_dec_v2_from_value(off, true), "{off:?}");
+            assert!(!gdn_dec_v2_from_value(off, false), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {
+            assert!(gdn_dec_v2_from_value(on, true), "{on:?}");
+            assert!(gdn_dec_v2_from_value(on, false), "{on:?}");
+        }
+        assert!(gdn_dec_v2_from_value(None, true));
+        assert!(!gdn_dec_v2_from_value(None, false));
+        assert!(gdn_dec_v2_from_value(Some(""), true));
+        assert!(GDN_DEC_V2_DEFAULT, "V2 は lab t3510a で採って既定 on");
+    }
+
+    /// task 3510: 連鎖カーネル (conv + scan + gated norm) の起動形状。
+    ///
+    /// 実形 (nv=48 / dk=dv=128 / d_conv=4 / cs=3) で nsplit = 1/2/4 の
+    /// grid = nv*nsplit・block = 4*(dv/nsplit)・shmem を固定する。形が合わない
+    /// 入力は `None` (従来 scan へ落ちる) ことも固定する。
+    #[test]
+    fn gdn_chain3_plan_shapes() {
+        let p4 = gdn_chain3_plan(48, 128, 128, 4, 3, 4).expect("実形 nsplit=4 は撃てる");
+        assert_eq!(p4.nsplit, 4);
+        assert_eq!(p4.grid, 192);
+        assert_eq!(p4.block, 128);
+        assert_eq!(p4.shmem, (8 * 129 + 32 + 5 + 2 * 4) * 4);
+        let p2 = gdn_chain3_plan(48, 128, 128, 4, 3, 2).unwrap();
+        assert_eq!((p2.grid, p2.block), (96, 256));
+        assert_eq!(p2.shmem, (8 * 129 + 64 + 5 + 2 * 8) * 4);
+        let p1 = gdn_chain3_plan(48, 128, 128, 4, 3, 1).unwrap();
+        assert_eq!((p1.grid, p1.block), (48, 512));
+        assert_eq!(p1.shmem, (8 * 129 + 128 + 5 + 2 * 16) * 4);
+        // 落とす形: d_conv / cs / dk / nsplit。
+        assert!(gdn_chain3_plan(48, 128, 128, 3, 2, 4).is_none());
+        assert!(gdn_chain3_plan(48, 64, 64, 4, 3, 4).is_none());
+        assert!(gdn_chain3_plan(48, 128, 128, 4, 3, 8).is_none());
+        assert!(gdn_chain3_plan(0, 128, 128, 4, 3, 4).is_none());
+        // ゲートの解釈 (既定 off)。
+        assert!(!gdn_chain3_from_value(None, false));
+        assert!(gdn_chain3_from_value(None, true));
+        assert!(gdn_chain3_from_value(Some("1"), false));
+        assert!(!gdn_chain3_from_value(Some("0"), true));
+        assert_eq!(GDN_CHAIN3_NARGS, 26);
+    }
+
+    /// ゲートが env / FORCE で切り替わること (発火を数える側の前提)。
+    #[test]
+    fn gdn_dec_v2_gate_force_roundtrip() {
+        gdn_dec_v2_set_force_for_test(1);
+        assert!(gdn_dec_v2_on());
+        gdn_dec_v2_set_force_for_test(2);
+        assert!(!gdn_dec_v2_on());
+        gdn_dec_v2_set_force_for_test(0);
+    }
+
+    /// 起動形状: 実形 (dn8 grid 2048 / block 320 / shmem 11,680 / ba 96 行)。
+    #[test]
+    fn gdn_dec_v2_shape_real_model() {
+        let (grid, block, shmem) = gdn_dec_v2_shape(2048, 320, 11_680, 96, 2560).unwrap();
+        assert_eq!(grid, 2048 + 96);
+        assert_eq!(block, 320);
+        assert_eq!(shmem, 11_680 + 32);
+        // .cu の前提: items = np * rows = (2560/64) * 8 = 320 = block。
+        assert_eq!(2560 / 64 * 8, 320);
+    }
+
+    /// dn8 の block が 256 未満なら 256 へ上げる (ba の木は 256 スレッド固定)。
+    #[test]
+    fn gdn_dec_v2_shape_raises_small_block() {
+        let (_, block, _) = gdn_dec_v2_shape(10, 64, 1024, 96, 2560).unwrap();
+        assert_eq!(block, 256);
+    }
+
+    /// 前提外は None (呼び出し側は従来の 2 起動へ落ちる)。
+    #[test]
+    fn gdn_dec_v2_shape_rejects_out_of_contract() {
+        assert!(gdn_dec_v2_shape(0, 320, 11_680, 96, 2560).is_none());
+        assert!(gdn_dec_v2_shape(2048, 320, 11_680, 0, 2560).is_none());
+        // n_in が 64 の倍数でない (dn8 の np が立たない)。
+        assert!(gdn_dec_v2_shape(2048, 320, 11_680, 96, 2500).is_none());
+        // block が 512 を超える / 32 の倍数でない。
+        assert!(gdn_dec_v2_shape(2048, 1024, 11_680, 96, 2560).is_none());
+        assert!(gdn_dec_v2_shape(2048, 300, 11_680, 96, 2560).is_none());
+    }
+}
 }

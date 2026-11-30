@@ -8901,7 +8901,7 @@ fn gdn_scan3_kernel_is_wired() {
         .find(|l| l.starts_with("targets_all="))
         .unwrap_or("");
     assert!(
-        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾に gdn_scan3 が無い: {targets}"
     );
 }
@@ -11293,7 +11293,7 @@ fn task397_gdn_pf_wy5_kernel_is_wired() {
     assert!(targets.contains("gdn_pf_wy5"), "targets_all に gdn_pf_wy5 が無い");
     // task 407: 末尾は wy6 / wy6p (自分の分を足すときは必ず末尾に足す)。
     assert!(
-        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾に無い (merge で衝突する)"
     );
     // 書き戻しの非同期化 (`DENNO_PF_GDN_WB_ASYNC`)。
@@ -12838,7 +12838,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
         "build_ptx.sh に wy6p の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
     // kprof: 未完了の段を捨てない (捨てると段の合計が小さく出る)。
@@ -12955,7 +12955,7 @@ fn task407_gdn_pf_wy7_kernel_is_wired() {
         "build_ptx.sh に wy7q の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
 }
@@ -13150,7 +13150,7 @@ fn task418_mix_dn5_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13244,7 +13244,7 @@ fn task422_mix_dn6_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13318,7 +13318,7 @@ fn task496_mix_dn8_lane_packed_gemv_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾に足していない"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13723,7 +13723,7 @@ fn task431_dn7_down_four_lanes_per_pair_is_wired() {
 fn task437_up4_four_lanes_per_pair_up_is_wired() {
     // 新しい .cu と target を足した (PTX は lab が生成して commit する)。
     assert!(
-        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "build_ptx.sh の targets_all に mix_up4 が無い"
     );
     assert!(
@@ -15461,7 +15461,7 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
         "build_ptx.sh に attn_dec5 の spec が無い"
     );
     assert!(
-        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all に attn_dec5 が無い"
     );
     let ptx = root.join("kernels_attn_dec5.ptx");
@@ -15750,7 +15750,7 @@ fn t945_cuda_kv_q8_is_wired() {
         .map(|x| x.0)
         .expect("targets_all");
     assert!(
-        targets.trim_end().ends_with("attn_dec6 attn_kvq8"),
+        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2"),
         "targets_all の末尾に attn_kvq8 が無い: {targets}"
     );
 
@@ -17027,7 +17027,7 @@ fn qkv_post_kernel_wiring() {
         "build_ptx.sh の qkv_post が nofmad でない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾に qkv_post が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・ABI の本数。
@@ -17084,7 +17084,7 @@ fn kv_bf16_mirror_wiring() {
         "build_ptx.sh の attn_dec6 の spec が違う"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾に attn_dec6 が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・変換の呼び出し・
@@ -17436,12 +17436,16 @@ fn t2155_default_off_gates_parse_off_on_unset() {
     }
 }
 
-/// `DENNO_CUDA_GEMM` だけは既定 on の切り替え (CUDA オフロード自体の入切)。
+/// 既定 on の切り替えは `DENNO_CUDA_GEMM` (CUDA オフロード自体の入切) と
+/// task 3510 で既定 on にした `DENNO_CUDA_GDN_DEC_V2` (ba を qkv GEMV へ融合) だけ。
 /// 既定 off の台帳と混ざると「未設定で off」の検査が嘘になる。
 #[test]
 fn t2155_cuda_gemm_switch_is_the_only_default_on_switch() {
     let switches = quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES");
-    assert_eq!(switches, vec!["DENNO_CUDA_GEMM".to_string()]);
+    assert_eq!(
+        switches,
+        vec!["DENNO_CUDA_GEMM".to_string(), "DENNO_CUDA_GDN_DEC_V2".to_string()]
+    );
     assert!(
         cuda_rs().contains("std::env::var(\"DENNO_CUDA_GEMM\").ok().as_deref() != Some(\"0\")"),
         "DENNO_CUDA_GEMM の解釈 (0 だけ off) が変わった"
@@ -17999,7 +18003,245 @@ fn task3025_exp_mt_kernels_are_wired() {
         .unwrap_or("");
     assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
     assert!(
-        targets.trim_end().ends_with("attn_kvq8)"),
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2)"),
         "targets_all の末尾が動いた"
+    );
+}
+// ---------------------------------------------------------------------------
+// task 3040: decode GDN の V2 (ba の F32 matvec を qkv GEMV dn8 の起動に融合)
+// ---------------------------------------------------------------------------
+
+/// `kernels_gdn_dec_v2.cu` の引数並びと、ホスト (`src/cuda/gdn.rs` の
+/// `gdn_dec_v2_launch`) が組む起動引数の本数・並びが一致すること。
+///
+/// カーネル引数を増減してホスト側を直し忘れると、cuLaunchKernel は
+/// **余分な引数を無視し、足りない引数を不定のまま読む** (エラーも NaN も出ない)。
+/// PTX の ABI 門番 (`ptx_entry_params`) は個数だけを見るので、並びはここで固定する。
+#[test]
+fn task3040_gdn_dec_v2_kernel_args_match_host_launch() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cu = std::fs::read_to_string(manifest.join("kernels/kernels_gdn_dec_v2.cu"))
+        .expect("kernels_gdn_dec_v2.cu が読めない");
+    let params = kernel_params(&cu, "dno_gdn_dec_v2");
+    assert_eq!(params.len(), 11, "引数が 11 本でない: {params:?}");
+    let names: Vec<String> = params
+        .iter()
+        .map(|p| {
+            p.split(|c: char| c == ' ' || c == '*')
+                .filter(|t| !t.is_empty())
+                .last()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "w", "x", "out", "n_in", "n_out", "row_bytes", "rows", "wba", "oba", "nba", "kba"
+        ],
+        "カーネルの引数並びが変わった: {params:?}"
+    );
+
+    // ホスト側の起動引数 (並び = カーネルの仮引数の並び)。
+    let host = cuda_rs();
+    let body = fn_body(host, "fn gdn_dec_v2_launch(");
+    let a = launch_arg_names(body);
+    assert_eq!(
+        a,
+        vec!["pw", "px", "po", "ni", "no", "rb", "rw", "pwb", "pob", "nb", "kb"],
+        "ホストの起動引数が .cu と対応しない: {a:?}"
+    );
+    // PTX の ABI 門番の期待値も同じ本数であること。
+    assert!(
+        host.contains("GDN_DEC_V2_NARGS: usize = 11"),
+        "GDN_DEC_V2_NARGS が 11 でない"
+    );
+
+    // build_ptx.sh に target と spec の両方があること。
+    let sh = std::fs::read_to_string(manifest.join("kernels/build_ptx.sh")).unwrap();
+    assert!(sh.contains("gdn_dec_v2"), "build_ptx.sh の targets_all に gdn_dec_v2 が無い");
+    assert!(
+        sh.contains("gdn_dec_v2)   echo \"kernels_gdn_dec_v2.cu|nofmad\""),
+        "build_ptx.sh の spec() に gdn_dec_v2 が無い"
+    );
+
+    // 融合カーネルは scan3 と同じ -fmad=false の演算列を写している (nofmad 必須)。
+    assert!(
+        !cu.contains("__fmaf_rn") && !cu.contains("fma("),
+        "融合カーネルに FMA が混ざっている (nofmad の前提が崩れる)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// task 3510: decode GDN の連鎖カーネル (conv + scan + gated norm を 1 起動、
+// 列 dv を nsplit ブロックへ割ってグリッドを nv*nsplit に増やす)
+// ---------------------------------------------------------------------------
+const GDN_CHAIN3_SRC: &str = include_str!("../kernels/kernels_gdn_chain3.cu");
+
+/// `.cu` の構造 (状態の持ち方・列の割り・bank conflict の除去・norm の跨ぎ方)
+/// と、ホストの起動引数の並び・ABI 門番・build_ptx.sh の登録を固定する。
+#[test]
+fn task3510_gdn_chain3_kernel_is_wired() {
+    // 状態はレジスタ (scan3 と同じ持ち方)、行は lane*32+i。
+    assert!(
+        GDN_CHAIN3_SRC.contains("#define DNO_C3_NS 32"),
+        "chain3 の 1 レーン行数が無い"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("float S[DNO_C3_NS];"),
+        "chain3 の状態がレジスタ配列でない"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("const int r = lane * DNO_C3_NS + i;"),
+        "chain3 の行の割り当てが lane * NS + i でない"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("__shfl_down_sync(0xffffffffu, v, 1, 4)")
+            && GDN_CHAIN3_SRC.contains("__shfl_down_sync(0xffffffffu, v, 2, 4)"),
+        "chain3 の 4 レーン縮約が無い"
+    );
+    // ブロックの増やし方: 列を nsplit へ割る (grid = nv*nsplit)。
+    assert!(
+        GDN_CHAIN3_SRC.contains("const int h = blockIdx.x / nsplit;")
+            && GDN_CHAIN3_SRC.contains("const int sub = blockIdx.x - h * nsplit;"),
+        "chain3 のブロック割り (h = bx/nsplit, sub = bx%nsplit) が変わった"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("const int cpb = dv / nsplit;"),
+        "chain3 の 1 ブロックの列数が dv/nsplit でない"
+    );
+    // bank conflict の除去: q/k をレーンごとに複製し stride を dk+1 にする。
+    assert!(
+        GDN_CHAIN3_SRC.contains("const int qstride = dk + 1;"),
+        "chain3 の q/k の stride (dk+1) が無い"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("q_sh[lane * qstride + cc]")
+            && GDN_CHAIN3_SRC.contains("k_sh + lane * qstride"),
+        "chain3 の q/k のレーン複製が無い"
+    );
+    // norm の跨ぎ: 部分和は (h, sub) のスロットへ書き (原子加算にしない =
+    // 足す順が固定)、最後に着いたブロックだけが全列を正規化する。
+    assert!(
+        GDN_CHAIN3_SRC.contains("part[h * nsplit + sub] = a;"),
+        "chain3 の部分和が (h, sub) のスロットに書かれていない"
+    );
+    assert!(
+        !GDN_CHAIN3_SRC.contains("atomicAdd(&part")
+            && !GDN_CHAIN3_SRC.contains("atomicAdd(part"),
+        "chain3 の部分和が原子加算になっている (足す順が実行ごとに変わる)"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("atomicAdd(&cnt[h], 1) == nsplit - 1"),
+        "chain3 の最後のブロックの判定が無い"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("cnt[h] = 0;"),
+        "chain3 がカウンタを 0 に戻さない (次のトークンで最後のブロックが来ない)"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("__ldcg(y_out + zo)"),
+        "chain3 が他ブロックの y を L2 から読んでいない"
+    );
+    assert!(
+        GDN_CHAIN3_SRC.contains("__threadfence();"),
+        "chain3 に fence が無い (他ブロックの書き込みが見えない)"
+    );
+    // 引数 26 本。`__launch_bounds__` が間に入るので括弧は自分で開く。
+    let at = GDN_CHAIN3_SRC
+        .find("dno_gdn_chain_v3(")
+        .expect("chain3 の定義が無い");
+    let params = split_top_args(call_inner(
+        GDN_CHAIN3_SRC,
+        at + "dno_gdn_chain_v3".len(),
+    ));
+    assert_eq!(params.len(), 26, "chain3 の引数が 26 本でない: {}", params.len());
+    let names: Vec<String> = params
+        .iter()
+        .map(|p| {
+            p.split(|c: char| c == ' ' || c == '*')
+                .filter(|t| !t.is_empty())
+                .last()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        &names[23..],
+        &["nsplit".to_string(), "part".to_string(), "cnt".to_string()],
+        "chain3 の末尾 3 引数が (nsplit, part, cnt) でない: {names:?}"
+    );
+    // ホスト側: ABI 門番の本数と、起動引数の末尾 3 本の並び。
+    let host = cuda_rs();
+    assert!(
+        host.contains("pub(crate) const GDN_CHAIN3_NARGS: usize = 26;"),
+        "GDN_CHAIN3_NARGS が 26 でない"
+    );
+    assert!(
+        host.contains("GDN_CHAIN3_KERNEL_NAME: &str = \"dno_gdn_chain_v3\"")
+            && host.contains("ptx_entry_params(&text, GDN_CHAIN3_KERNEL_NAME) != Some(GDN_CHAIN3_NARGS)"),
+        "chain3 の ABI 門番が無い"
+    );
+    let body = fn_body(host, "pub fn gdn_decode_submit(");
+    let i = body
+        .find("let mut args3 = [")
+        .expect("chain3 の起動引数が無い");
+    let j = body[i..].find(']').expect("args3 が閉じていない");
+    let seg = &body[i..i + j];
+    let (mut a, mut b, mut c) = (usize::MAX, usize::MAX, usize::MAX);
+    for (k, line) in seg.lines().enumerate() {
+        if line.contains("&mut pns as") {
+            a = k;
+        }
+        if line.contains("&mut ppart as") {
+            b = k;
+        }
+        if line.contains("&mut pcnt as") {
+            c = k;
+        }
+    }
+    assert!(
+        a < b && b < c && c != usize::MAX,
+        "chain3 の起動引数の末尾が (pns, ppart, pcnt) の順でない"
+    );
+    assert!(
+        body.contains("(cp.grid as u32, 1, 1)") && body.contains("(cp.block as u32, 1, 1)"),
+        "chain3 の起動形状が plan (cp) から来ていない"
+    );
+    // ゲート: lab t3510a の採否で既定 on (ssm 段 -1.0〜-1.8%)。明示 off で戻せる。
+    assert!(
+        host.contains("pub(crate) const GDN_CHAIN3_DEFAULT: bool = true;"),
+        "chain3 が既定 on でない (lab t3510a で採否 yes)"
+    );
+    assert!(
+        host.contains("GDN_CHAIN3_DEFAULT,"),
+        "chain3 の既定がゲート関数に渡っていない"
+    );
+    assert!(
+        body.contains("let chain3 = if gdn_chain3_on()"),
+        "chain3 のゲートが起動側に無い"
+    );
+    // 発火を数える計器 (分岐が本当に走ったかを lab で読む)。
+    assert!(
+        body.contains("GDN_CHAIN3_HITS.fetch_add(1"),
+        "chain3 の発火カウンタが無い"
+    );
+    // build_ptx.sh: target と spec の両方があること (nofmad)。
+    let sh = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels/build_ptx.sh"),
+    )
+    .unwrap();
+    assert!(
+        sh.contains(r#"gdn_chain3)   echo "kernels_gdn_chain3.cu|nofmad" ;;"#),
+        "build_ptx.sh の spec() に gdn_chain3 が無い"
+    );
+    let targets = sh
+        .lines()
+        .find(|l| l.starts_with("targets_all="))
+        .unwrap_or("");
+    // 末尾固定テストを壊さないよう先頭に足していること。
+    assert!(
+        targets.starts_with("targets_all=(gdn_chain3 "),
+        "gdn_chain3 が targets_all の先頭に無い: {targets}"
     );
 }

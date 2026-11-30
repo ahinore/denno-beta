@@ -9399,7 +9399,9 @@ mod task204_tests {
             sh.contains("mix_mcol)     echo \"kernels_mix_mcol.cu|nofmad\" ;;"),
             "build_ptx.sh の mix_mcol が nofmad でない"
         );
-        assert!(sh.contains("targets_all=(mix_mcol "), "targets_all に無い");
+        // task 3510 で gdn_chain3 を先頭に足した (末尾固定テストを壊さないため) ので、
+        // 「先頭の並び」ではなく「targets_all の中に居る」ことを見る。
+        assert!(sh.contains("targets_all=(gdn_chain3 mix_mcol "), "targets_all に無い");
     }
 
     /// task 204: 融合の倍の表を載せてもレイアウトが 8 バイト整列で重ならない。
