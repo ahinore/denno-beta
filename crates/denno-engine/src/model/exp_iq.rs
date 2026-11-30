@@ -405,16 +405,25 @@ pub fn sum_zc_reset() {
 // - VRAM 参照 (`keys` / `lookup_many` の戻り Vec) を呼び出し側の器へ書く
 // - ポインタ表 (`pg` / `pu` / `pd`) と segment 表を器へ書く
 // - 和の出力 / ミス出力 / 重み / 位置表 / `is_hit` を使い回す
+// - ミスが 0 本の層では CPU ミス用の `rayon` spawn (`in_place_scope` + channel)
+//   を作らない。**実測ではこれが本体だった**: t3570a の base は exp_iq の cpu が
+//   1.59 ms/tok、t3570b の本ゲートは 0.75 ms/tok で、層あたり 19 us が空の
+//   spawn の往復だった (器の使い回しの寄与は exp_lookup 0.09 -> 0.04 程度)。
 //
 // 値は 1 ビットも変わらない (同じカーネル・同じ引数・同じ並び。器の寿命だけ
-// が伸びる)。明示的な偽値 (`0` / `off` / `false` / `no`) だけ切る。
+// が伸びる)。同じゲートは「ミス 0 本の層では CPU ミス用の `rayon` spawn も
+// channel も作らない」も含む (ミスが無ければ `middle` は何もしないので値は同じ)。
+//
+// **既定 on** (lab t3570b で採否 yes: experts 段 3.95 -> 3.09 ms/tok (-22%)、
+// 短い decode 10.9 -> 10.4 ms/tok (-4.6%)、md5 SAME)。切り戻しはこの env に
+// 偽値 (`0` / `off` / `false` / `no`)。
 pub const HOSTFAST_ENV: &str = "DENNO_DEC_EXP_HOSTFAST";
 
-/// [`HOSTFAST_ENV`] の解釈 (純関数)。`"1"` / `"true"` / `"on"` だけが真。
+/// [`HOSTFAST_ENV`] の解釈 (純関数)。**既定 on**。明示的な偽値だけ切る。
 pub fn hostfast_from_value(v: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "on")
+        Some("0" | "off" | "false" | "no")
     )
 }
 
@@ -1213,15 +1222,15 @@ mod tests {
         }
     }
 
-    /// task 3570: `DENNO_DEC_EXP_HOSTFAST` は**既定 off**。明示的な真値だけ on。
+    /// task 3570: `DENNO_DEC_EXP_HOSTFAST` は**既定 on** (lab t3570b で採否 yes)。
     #[test]
-    fn hostfast_gate_defaults_off() {
-        assert!(!hostfast_from_value(None), "未設定は off");
-        for v in ["", "0", "off", "false", "no", "2", "abc"] {
+    fn hostfast_gate_defaults_on() {
+        assert!(hostfast_from_value(None), "未設定は on");
+        for v in ["0", "off", "FALSE", " no "] {
             assert!(!hostfast_from_value(Some(v)), "{v:?} は off");
         }
-        for v in ["1", "on", "TRUE", " true "] {
-            assert!(hostfast_from_value(Some(v)), "{v:?} は on");
+        for v in ["", "1", "on", "true", "yes", "2", "abc"] {
+            assert!(hostfast_from_value(Some(v)), "{v:?} は on (偽値だけ切る)");
         }
     }
 
