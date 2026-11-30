@@ -3895,6 +3895,73 @@ pub(crate) fn c64_scan_smem_bytes(chunk: usize) -> usize {
         + GDN_C64_DK * GDN_C64_DV * 4
 }
 
+/// パス 3 の動的共有メモリ (**パディング版**、task 3541)。
+///
+/// `dno_gdn_c64_scan_pad` の置き場の並びと一致させること。先頭次元だけを
+/// 広げる (bf16 は +8、f32 は +4 = wmma の ldm が 16 バイト倍数になる最小)。
+/// 3,826 tok の ncu (lab t3541b) は無パディング版の shared 余剰ウェーブ
+/// フロント 81% を出した。パディングで 32-way -> 4-way になる。
+pub(crate) fn c64_scan_smem_bytes_pad(chunk: usize) -> usize {
+    let _ = chunk;
+    const MAXC: usize = 64;
+    let ldk = GDN_C64_DK + 8;
+    let ldc = MAXC + 8;
+    let ldv = GDN_C64_DV + 4;
+    let ldvb = GDN_C64_DV + 8;
+    3 * MAXC * ldk * 2
+        + MAXC * ldc * 2
+        + MAXC * ldv * 4
+        + GDN_C64_DV * ldk * 2
+        + GDN_C64_DV * ldc * 2
+        + MAXC * ldvb * 2
+        + 2 * MAXC * 4
+        + GDN_C64_DK * ldv * 4
+}
+
+/// `DENNO_PF_GDN_C64_PAD`: パス 3 を**パディング版**で撃つ (task 3541、既定 off)。
+///
+/// 明示的な真値だけ on。PTX に `dno_gdn_c64_scan_pad` が無ければ無パディング版へ
+/// 静かに落ちる (値は同じ)。
+pub const PF_GDN_C64_PAD_ENV: &str = "DENNO_PF_GDN_C64_PAD";
+
+/// [`PF_GDN_C64_PAD_ENV`] の解釈 (純関数)。明示的な真値だけ on。
+pub(crate) fn gdn_pf_c64_pad_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes")
+    )
+}
+
+#[cfg(test)]
+static GDN_C64_PAD_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用: パディング版のゲートを env 無しで固定する (`None` で解除)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pf_c64_pad_for_test(v: Option<bool>) {
+    GDN_C64_PAD_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// パディング版を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pf_c64_pad_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_C64_PAD_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pf_c64_pad_from_value(std::env::var(PF_GDN_C64_PAD_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_GDN_C64` が未設定のときの既定 (**task 3536 から on**)。
 ///
 /// lab t3536a の実測 (3,826 cold、同じ run の中で同じ条件を 2 回続けて測った
@@ -4028,6 +4095,9 @@ struct GdnPfC64Kernels {
     f_c64_pre: CUfunction,
     f_c64_wy: CUfunction,
     f_c64_scan: CUfunction,
+    /// task 3541: 先頭次元をパディングしたパス 3 (`DENNO_PF_GDN_C64_PAD`)。
+    /// PTX に無ければ None (無パディング版へ落ちる)。
+    f_c64_scan_pad: Option<CUfunction>,
     norm: CUfunction,
 }
 
@@ -4091,6 +4161,18 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             return None;
         }
     }
+    // task 3541: パディング版は**任意** (古い PTX でも無パディング版で動く)。
+    let mut f_c64_scan_pad: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_c64_scan_pad,
+            module,
+            b"dno_gdn_c64_scan_pad\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            f_c64_scan_pad = std::ptr::null_mut();
+        }
+    }
     let (pre, wy, scan) = (f_c64_pre, f_c64_wy, f_c64_scan);
     // 動的共有メモリの opt-in。3 本それぞれの必要量を設定する。
     let need = [
@@ -4119,6 +4201,26 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             }
         }
         log_kernel_attr(lib, scan, "dno_gdn_c64_scan");
+        // task 3541: パディング版の動的 smem の opt-in (要る量が違う)。
+        if !f_c64_scan_pad.is_null() {
+            let bytes = c64_scan_smem_bytes_pad(chunk);
+            if bytes > limit {
+                eprintln!("{tag} scan_pad の動的 smem {bytes} B が上限 {limit} B を超える → 無パディング版へ");
+                f_c64_scan_pad = std::ptr::null_mut();
+            } else {
+                match lib.func_set_attribute {
+                    Some(fn_attr) => {
+                        if (fn_attr)(f_c64_scan_pad, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int)
+                            != 0
+                        {
+                            eprintln!("{tag} scan_pad の動的 smem {bytes} B の opt-in に失敗 → 無パディング版へ");
+                            f_c64_scan_pad = std::ptr::null_mut();
+                        }
+                    }
+                    None => f_c64_scan_pad = std::ptr::null_mut(),
+                }
+            }
+        }
     }
     // 出力の gated RMS norm は v2 の PTX (同じ演算列) をそのまま使う。
     let norm = gdn_pf2_kernels()?.norm;
@@ -4127,6 +4229,11 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
         f_c64_pre,
         f_c64_wy,
         f_c64_scan,
+        f_c64_scan_pad: if f_c64_scan_pad.is_null() {
+            None
+        } else {
+            Some(f_c64_scan_pad)
+        },
         norm,
     })
 }
@@ -4277,11 +4384,16 @@ fn gdn_pf_c64_launch(
             &mut nc as *mut _ as *mut c_void,
         ];
         unsafe {
+            // task 3541: パディング版 (`DENNO_PF_GDN_C64_PAD`) があればそちら。
+            let (scan_fn, scan_smem) = match fns.f_c64_scan_pad {
+                Some(f) if gdn_pf_c64_pad_on() => (f, c64_scan_smem_bytes_pad(chunk)),
+                _ => (fns.f_c64_scan, c64_scan_smem_bytes(chunk)),
+            };
             ctx.launch_async(
-                fns.f_c64_scan,
+                scan_fn,
                 (nv as u32, GDN_C64_VBLOCKS as u32, 1),
                 (GDN_C64_SCAN_THREADS as u32, 1, 1),
-                c64_scan_smem_bytes(chunk) as u32,
+                scan_smem as u32,
                 &mut args,
             )?;
         }
@@ -4384,6 +4496,34 @@ mod gdn_c64_tests {
         assert!(c64_pre_smem_bytes(64) <= 101_376);
         assert!(c64_wy_smem_bytes(64) <= 101_376);
         assert!(c64_scan_smem_bytes(64) <= 101_376);
+    }
+
+    /// task 3541: パディング版のパス 3 の置き場 (先頭次元だけ広げる)。
+    ///
+    /// 無パディング版より 9,216 B 広い (98,816 -> 108,032)。動的 smem の
+    /// 実機上限 (RTX 5090 は 227 KiB) には余裕があるが、旧アーキ (100 KiB) では
+    /// 撃てないので、ホストは上限を超えたら無パディング版へ落とす。
+    #[test]
+    fn c64_scan_smem_pad_matches_kernel_layout() {
+        assert_eq!(c64_scan_smem_bytes_pad(64), 108_032);
+        assert_eq!(c64_scan_smem_bytes_pad(32), c64_scan_smem_bytes_pad(64));
+        assert!(c64_scan_smem_bytes_pad(64) > c64_scan_smem_bytes(64));
+        assert!(c64_scan_smem_bytes_pad(64) <= 163_840);
+        // ゲートの真理値表: 明示的な真値だけ on。
+        assert!(!gdn_pf_c64_pad_from_value(None), "未設定は既定 off");
+        for v in ["", "0", "off", "false", "no", "dn7"] {
+            assert!(!gdn_pf_c64_pad_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(gdn_pf_c64_pad_from_value(Some(v)), "{v}");
+        }
+        let before = gdn_pf_c64_pad_on();
+        set_gdn_pf_c64_pad_for_test(Some(true));
+        assert!(gdn_pf_c64_pad_on());
+        set_gdn_pf_c64_pad_for_test(Some(false));
+        assert!(!gdn_pf_c64_pad_on());
+        set_gdn_pf_c64_pad_for_test(None);
+        assert_eq!(gdn_pf_c64_pad_on(), before);
     }
 }
 

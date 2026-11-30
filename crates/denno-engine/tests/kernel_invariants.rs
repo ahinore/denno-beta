@@ -15751,7 +15751,7 @@ fn t945_cuda_kv_q8_is_wired() {
         .map(|x| x.0)
         .expect("targets_all");
     assert!(
-        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2"),
+        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64"),
         "targets_all の末尾に attn_kvq8 が無い: {targets}"
     );
 
@@ -18004,7 +18004,7 @@ fn task3025_exp_mt_kernels_are_wired() {
         .unwrap_or("");
     assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
     assert!(
-        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2)"),
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾が動いた"
     );
 }
@@ -18244,7 +18244,9 @@ fn task3510_gdn_chain3_kernel_is_wired() {
     assert!(
         targets.starts_with("targets_all=(gdn_chain3 "),
         "gdn_chain3 が targets_all の先頭に無い: {targets}"
-        targets.trim_end().ends_with("attn_kvq8 gdn_pf_c64)"),
+    );
+    assert!(
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾が動いた"
     );
 }
