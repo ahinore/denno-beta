@@ -85,6 +85,8 @@ pub const SLOT_NAMES: [&str; NSLOT] = [
 ];
 
 static NS: [AtomicU64; NSLOT] = [const { AtomicU64::new(0) }; NSLOT];
+/// task 3612: ステージングが取れずに CPU 経路へ落ちた層の数 (リクエスト内)。
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// `experts` 区間の壁時計 (ガードが積む)。残差 `other` の分母。
 static STAGE_WALL: AtomicU64 = AtomicU64::new(0);
 /// ガードの入れ子の深さ (内側のガードは壁時計を積まない)。
@@ -169,6 +171,17 @@ pub fn stage() -> Stage {
     Stage(t)
 }
 
+/// task 3612: ステージングが取れずに CPU 経路へ落ちた層を 1 つ数える。
+#[inline]
+pub fn note_fallback() {
+    FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// task 3612: このリクエストで CPU 経路へ落ちた層の数。
+pub fn fallbacks() -> u64 {
+    FALLBACKS.load(Ordering::Relaxed)
+}
+
 /// 区間の積算 (ns) を読む (テストとレポート用)。
 pub fn ns(slot: usize) -> u64 {
     NS[slot.min(NSLOT - 1)].load(Ordering::Relaxed)
@@ -204,8 +217,11 @@ pub fn report(tag: &str, tok: usize) -> Vec<String> {
         }
     }
     let other = wall.saturating_sub(sum);
+    // task 3612: フォールバックの本数は常に出す (0 でも)。ここが 0 でない
+    // リクエストは experts 段が CPU で回っている = 速さの比較に使えない。
     let mut l1 = format!(
-        "[pf-host] {tag} tok={tok} experts_wall={:.1}ms",
+        "[pf-host] {tag} tok={tok} fallbacks={} experts_wall={:.1}ms",
+        fallbacks(),
         ms(wall)
     );
     l1.push_str(&format!(" | {}", parts.join(" ")));
@@ -227,6 +243,7 @@ pub fn reset() {
     for c in NS.iter() {
         c.store(0, Ordering::Relaxed);
     }
+    FALLBACKS.store(0, Ordering::Relaxed);
     STAGE_WALL.store(0, Ordering::Relaxed);
     DEPTH.store(0, Ordering::Relaxed);
 }
@@ -308,6 +325,31 @@ mod tests {
             wall >= 2_000_000 && wall <= outer,
             "入れ子の壁時計が 1 回でない: {wall} (外側 {outer})"
         );
+        set_for_test(false);
+        reset();
+    }
+
+    /// task 3612: CPU 経路へ落ちた層の数が `[pf-host]` 行に出て、reset で 0 に戻る。
+    #[test]
+    fn fallbacks_are_counted_in_the_report() {
+        let _g = lock();
+        set_for_test(true);
+        reset();
+        assert_eq!(fallbacks(), 0);
+        note_fallback();
+        note_fallback();
+        {
+            let _s = stage();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let lines = report("fb", 4);
+        assert_eq!(lines.len(), 1, "レポートは 1 行: {lines:?}");
+        assert!(
+            lines[0].contains("fallbacks=2"),
+            "フォールバックの本数が出ていない: {:?}",
+            lines[0]
+        );
+        assert_eq!(fallbacks(), 0, "report のあとに本数が残った");
         set_for_test(false);
         reset();
     }

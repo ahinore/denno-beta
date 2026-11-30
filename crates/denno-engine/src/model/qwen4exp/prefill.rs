@@ -7164,6 +7164,8 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                 }
             }
             if !ffn_dev {
+                // task 3612: CPU 経路へ落ちた層を数える (`[pf-host]` の fallbacks)。
+                crate::model::pf_host::note_fallback();
                 // task 257: フォールバックは**タイル単位**で回す。nt_all で一気に回すと
                 // 作業域 (14k で h 1.5 GB) がプールに収まらず、確保失敗 → ストリーム
                 // 停止 → 以後すべて CPU で 209 s になる (lab t257a の実測)。

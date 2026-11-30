@@ -3948,28 +3948,56 @@ fn moe_experts_iq_pf_layer_stream_io(
             // 全枚を同じ容量で確保し、その実サイズでグループを切る
             // (1 枚だけ小さいと交互に使えない)。
             let mut slot_cap = 0usize;
-            PF_STREAM.with(|cell| -> Result<()> {
-                let mut st = cell.borrow_mut();
-                for i in 0..PF_STAGE_SLOTS {
-                    if st.slot[i].cap >= want_slot && st.slot[i].buf.is_some() {
-                        continue;
+            let try_alloc = |want: usize, slot_cap: &mut usize| -> Result<()> {
+                PF_STREAM.with(|cell| -> Result<()> {
+                    let mut st = cell.borrow_mut();
+                    for i in 0..PF_STAGE_SLOTS {
+                        if st.slot[i].cap >= want && st.slot[i].buf.is_some() {
+                            continue;
+                        }
+                        if let Some(b) = pf_stage_alloc(want, i) {
+                            st.slot[i].cap = b.bytes();
+                            st.slot[i].buf = Some(b);
+                        } else {
+                            break;
+                        }
                     }
-                    if let Some(b) = pf_stage_alloc(want_slot, i) {
-                        st.slot[i].cap = b.bytes();
-                        st.slot[i].buf = Some(b);
-                    } else {
+                    // 全枚の最小がこの層で使える 1 グループの上限。1 枚でも欠けたら 0。
+                    *slot_cap = st
+                        .slot
+                        .iter()
+                        .map(|s| if s.buf.is_some() { s.cap } else { 0 })
+                        .min()
+                        .unwrap_or(0);
+                    Ok(())
+                })
+            };
+            try_alloc(want_slot, &mut slot_cap)?;
+            // task 3612: `DENNO_PF_STAGE_WAIT` — 1 枚も揃わないときは、取れた枚を
+            // 返して要求を半分にし、期限まで再試行する。小さいステージングでも
+            // グループを細くすれば同じカーネル・同じバイト列で回せるので、
+            // 層が丸ごと CPU 経路へ落ちる (t3512d/e/f の BROKEN 状態) のを避けられる。
+            if slot_cap == 0 && exp_pf::stage_wait_on() {
+                // task 3612: 要求を `PF_STAGE_MIN_MB` (16 MiB) まで下げながら期限まで
+                // 再試行する。`pf_stage_alloc` は 16 MiB 未満を確保しないので、
+                // 小さい `want_slot` のままでは何度試しても取れない。
+                let floor = crate::cuda::PF_STAGE_MIN_MB << 20;
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(exp_pf::stage_wait_ms() as u64);
+                let mut want = want_slot.max(floor);
+                loop {
+                    crate::cuda::pf_stage_reset();
+                    try_alloc(want, &mut slot_cap)?;
+                    if slot_cap > 0 || want <= floor {
                         break;
                     }
+                    want = (want / 2).max(floor);
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                // 全枚の最小がこの層で使える 1 グループの上限。1 枚でも欠けたら 0。
-                slot_cap = st
-                    .slot
-                    .iter()
-                    .map(|s| if s.buf.is_some() { s.cap } else { 0 })
-                    .min()
-                    .unwrap_or(0);
-                Ok(())
-            })?;
+            }
             if slot_cap == 0 {
                 return Ok(pf_stream_skip("stage"));
             }
