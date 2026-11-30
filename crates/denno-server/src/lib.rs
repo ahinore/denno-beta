@@ -443,6 +443,26 @@ fn redact_json_value(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// [`redact_json_value`] の再帰版 (配列 / オブジェクトの入れ子まで伏せる)。
+///
+/// task 3301: `thinking` の不正値は `{:?}` で `error.message` へ反射される。
+/// 値が配列やオブジェクトでも、その中の文字列に資格情報が紛れ込めば漏れるため、
+/// 反射前に全文字列へ [`redact_credential_tokens`] を適用する。
+fn redact_json_value_deep(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(redact_credential_tokens(s)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(redact_json_value_deep).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), redact_json_value_deep(val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// 文字列中の `"..."` (バックスラッシュエスケープ込み) の中身を伏せる。
 ///
 /// `serde_json` のメッセージで二重引用符が付くのはクライアント入力の値だけ
@@ -916,21 +936,24 @@ pub fn parse_thinking(v: &Option<serde_json::Value>) -> Result<Thinking, ApiErro
             "brief" => Ok(Thinking::Brief),
             "full" => Ok(Thinking::Full),
             other => Err(ApiError::invalid_request(format!(
+                // task 3301: 反射する値は資格情報を伏せる
                 "thinking: unsupported value {:?} (off/brief/full)",
-                other
+                redact_credential_tokens(other)
             ))),
         },
         Some(serde_json::Value::Object(m)) => match m.get("type").and_then(|t| t.as_str()) {
             Some("enabled") => Ok(Thinking::Off),
             Some("disabled") => Ok(Thinking::Off),
             other => Err(ApiError::invalid_request(format!(
+                // task 3301: 反射する値は資格情報を伏せる
                 "thinking.type: unsupported value {:?} (enabled/disabled)",
-                other
+                other.map(redact_credential_tokens)
             ))),
         },
         Some(other) => Err(ApiError::invalid_request(format!(
+            // task 3301: 配列 / オブジェクトの入れ子まで伏せる
             "thinking must be a string (off/brief/full) or an object with a string \"type\" (enabled/disabled), got {:?}",
-            other
+            redact_json_value_deep(other)
         ))),
     }
 }
