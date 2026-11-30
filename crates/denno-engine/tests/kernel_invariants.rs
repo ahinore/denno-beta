@@ -4150,8 +4150,9 @@ fn kernel_source_4byte_smem_casts_are_aligned_on_all_kernels() {
         "s_sm[r0 * PF_BK + kk] の 8 バイト錨 (32B) が 2 件記録されていない: {f2:?}"
     );
     // 実カーネルに「間接キャスト」は無い (増えたら判定を通すこと)。
+    // task 657: 3 パス版の f32 ビュー 4 本 (`float* sAd = (float*)(sQ + ...)` 等)。
     assert_eq!(
-        sc.indirect_seen, 0,
+        sc.indirect_seen, 4,
         "smem への間接キャスト (`int *p = (int*)&sA[..]`) を {} 件検出した: 判定は \
          classify_cast が行うので、期待値を更新して緑を確認すること",
         sc.indirect_seen
@@ -8901,7 +8902,7 @@ fn gdn_scan3_kernel_is_wired() {
         .find(|l| l.starts_with("targets_all="))
         .unwrap_or("");
     assert!(
-        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾に gdn_scan3 が無い: {targets}"
     );
 }
@@ -11293,7 +11294,7 @@ fn task397_gdn_pf_wy5_kernel_is_wired() {
     assert!(targets.contains("gdn_pf_wy5"), "targets_all に gdn_pf_wy5 が無い");
     // task 407: 末尾は wy6 / wy6p (自分の分を足すときは必ず末尾に足す)。
     assert!(
-        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾に無い (merge で衝突する)"
     );
     // 書き戻しの非同期化 (`DENNO_PF_GDN_WB_ASYNC`)。
@@ -12791,7 +12792,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
     );
     // 選択順: wy7q -> wy7 -> wy6p -> wy6 -> wy5 -> wy4。
     let picks = [
-        ("wy7q", "let pf_scan_wy7q = if gdn_pf_wy7q_on()"),
+        ("wy7q", "let pf_scan_wy7q = if pf_scan_c64.is_none()"),
         ("wy7", "let pf_scan_wy7 = if pf_scan_wy7q.is_none()"),
         ("wy6p", "let pf_scan_wy6p = if pf_scan_wy7q.is_none()"),
         ("wy6", "let pf_scan_wy6 = if pf_scan_wy6p.is_none()"),
@@ -12838,7 +12839,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
         "build_ptx.sh に wy6p の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
     // kprof: 未完了の段を捨てない (捨てると段の合計が小さく出る)。
@@ -12955,7 +12956,7 @@ fn task407_gdn_pf_wy7_kernel_is_wired() {
         "build_ptx.sh に wy7q の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
 }
@@ -13150,7 +13151,7 @@ fn task418_mix_dn5_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13244,7 +13245,7 @@ fn task422_mix_dn6_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13318,7 +13319,7 @@ fn task496_mix_dn8_lane_packed_gemv_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾に足していない"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13723,7 +13724,7 @@ fn task431_dn7_down_four_lanes_per_pair_is_wired() {
 fn task437_up4_four_lanes_per_pair_up_is_wired() {
     // 新しい .cu と target を足した (PTX は lab が生成して commit する)。
     assert!(
-        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "build_ptx.sh の targets_all に mix_up4 が無い"
     );
     assert!(
@@ -15461,7 +15462,7 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
         "build_ptx.sh に attn_dec5 の spec が無い"
     );
     assert!(
-        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all に attn_dec5 が無い"
     );
     let ptx = root.join("kernels_attn_dec5.ptx");
@@ -15750,7 +15751,7 @@ fn t945_cuda_kv_q8_is_wired() {
         .map(|x| x.0)
         .expect("targets_all");
     assert!(
-        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2"),
+        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64"),
         "targets_all の末尾に attn_kvq8 が無い: {targets}"
     );
 
@@ -17027,7 +17028,7 @@ fn qkv_post_kernel_wiring() {
         "build_ptx.sh の qkv_post が nofmad でない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾に qkv_post が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・ABI の本数。
@@ -17084,7 +17085,7 @@ fn kv_bf16_mirror_wiring() {
         "build_ptx.sh の attn_dec6 の spec が違う"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾に attn_dec6 が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・変換の呼び出し・
@@ -18035,7 +18036,7 @@ fn task3025_exp_mt_kernels_are_wired() {
         .unwrap_or("");
     assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
     assert!(
-        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2)"),
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
         "targets_all の末尾が動いた"
     );
 }
@@ -18336,5 +18337,110 @@ fn dec_argmax_kernel_is_wired() {
     assert!(
         targets.contains("dec_argmax"),
         "build_ptx.sh の targets_all に dec_argmax が無い: {targets}"
+    );
+}
+
+
+/// task 657: 3 パス版 GDN スキャン (`kernels_gdn_pf_c64.cu`) の配線。
+///
+/// 値 (丸めが wy5 と違うこと・誤差の桁) は `src/cuda/gdn.rs` の数値ミラー
+/// (`gdn_c64_mirror_tests`) と lab の段の時間 / md5 の担当。ここでは
+/// **ホストと .cu の契約** (カーネル名 / 引数の個数 / 定数 / smem / build_ptx.sh)
+/// だけを固定する。
+#[test]
+fn task657_gdn_pf_c64_kernel_is_wired() {
+    let cuda = cuda_rs();
+    let src = include_str!("../kernels/kernels_gdn_pf_c64.cu");
+    for name in ["dno_gdn_c64_pre", "dno_gdn_c64_wy", "dno_gdn_c64_scan"] {
+        assert!(src.contains(name), "{name} が無い");
+        assert!(
+            cuda.contains(&format!("b\"{name}\\0\"")),
+            "cuda/ が {name} を読んでいない"
+        );
+    }
+    // 引数の個数 (ホストの launch と一致)。
+    assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_pre"), 23, "pre の引数");
+    assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_wy"), 14, "wy の引数");
+    assert_eq!(cu_kernel_nargs(src, "dno_gdn_c64_scan"), 15, "scan の引数");
+    for line in [
+        "#define C64_DK 128",
+        "#define C64_DV 32",
+        "#define C64_VBLOCKS 4",
+        "#define C64_DCONV 4",
+        "#define C64_CS 3",
+        "#define C64_PRE_THREADS 128",
+        "#define C64_WY_THREADS 256",
+        "#define C64_SCAN_THREADS 256",
+        "#define C64_WY_SMEM_C64 99072",
+        "#define C64_SCAN_SMEM_C64 98816",
+    ] {
+        assert!(src.contains(line), "{line} が無い");
+    }
+    // ホスト側の定数と見積り (kernel_invariants が .cu の #define と突き合わせる)。
+    assert!(
+        cuda.contains("pub(crate) const GDN_C64_DK: usize = 128;"),
+        "GDN_C64_DK が 128 でない"
+    );
+    assert!(
+        cuda.contains("pub(crate) const GDN_C64_DV: usize = 32;"),
+        "GDN_C64_DV が 32 でない"
+    );
+    assert!(
+        cuda.contains("pub(crate) const GDN_C64_VBLOCKS: usize = 4;"),
+        "GDN_C64_VBLOCKS が 4 でない"
+    );
+    // ゲートは task 3536 から既定 on。両方の env 名が実装にあること。
+    assert!(cuda.contains("\"DENNO_PF_GDN_C64\""), "C64 の env が無い");
+    assert!(cuda.contains("\"DENNO_PF_GDN_C32\""), "C32 の env が無い");
+    assert!(
+        cuda.contains("pub const DEFAULT_GDN_C64: bool = true;"),
+        "C64 が既定 on でない (task 3536 の採否)"
+    );
+    assert!(
+        cuda.contains("pub const DEFAULT_GDN_C64: bool = true;")
+            && cuda.contains("Some(s) if s.is_empty() => DEFAULT_GDN_C64"),
+        "空文字が既定 (on) に落ちない"
+    );
+    // 既定 on の台帳 (gate_audit) に載っている (PTX 欠けを起動時に WARN する)。
+    let audit_src = include_str!("../src/gate_audit.rs");
+    assert!(
+        audit_src.contains("env: \"DENNO_PF_GDN_C64\""),
+        "DENNO_PF_GDN_C64 が既定 on の台帳に無い"
+    );
+    assert!(
+        audit_src.contains("ptx: \"kernels_gdn_pf_c64.ptx\""),
+        "台帳が c64 の PTX を見ていない"
+    );
+    assert!(
+        cuda.contains("let pf_scan_c64 = if gdn_pf_c64_any_on()"),
+        "選択が gdn_pf_c64_any_on() でゲートされていない"
+    );
+    // 起動は pre -> wy -> scan の 3 本 (grid は (nk+nv, nchunks) / (nv, nchunks) /
+    // (nv, VBLOCKS))。
+    for s in [
+        "((nk + nv) as u32, nchunks as u32, 1)",
+        "(nv as u32, nchunks as u32, 1)",
+        "(nv as u32, GDN_C64_VBLOCKS as u32, 1)",
+        "let nchunks = nt.div_ceil(pf_c64_chunk);",
+    ] {
+        assert!(cuda.contains(s), "cuda/ に {s} が無い");
+    }
+    // 作業域は 10 本 (qn/kn/vn/lam/rlm/b/eg/w/u/g)。
+    assert!(
+        cuda.contains("fn c64_ptrs(&self) -> [CUdeviceptr; 10]"),
+        "c64_ptrs が 10 本でない"
+    );
+    // build_ptx.sh の target (bf16 mma なので compute_90)。
+    assert!(
+        BUILD_PTX_SH.contains("gdn_pf_c64)   echo \"kernels_gdn_pf_c64.cu|fmad|compute_90\""),
+        "build_ptx.sh の gdn_pf_c64 が fmad/compute_90 でない"
+    );
+    let targets = BUILD_PTX_SH
+        .lines()
+        .find(|l| l.starts_with("targets_all="))
+        .unwrap_or("");
+    assert!(
+        targets.contains("gdn_pf_c64"),
+        "targets_all に gdn_pf_c64 が無い"
     );
 }
