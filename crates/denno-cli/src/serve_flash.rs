@@ -1270,6 +1270,36 @@ impl Flash {
         Qwen4Exp::with_attn(&f, Box::new(attn)).context("モデルを組めない")
     }
 
+    /// task 3105: 起動時のモデル構築。
+    ///
+    /// 既定は「組んで捨てる」(読めないならここで落とす)。`DENNO_CUDA_FAST_INIT`
+    /// が有効なときは decoder を組んで `self.dec` に残し、最初のリクエストで
+    /// `build_model` を呼ばずに使い回す。これで「起動時と最初のリクエストで
+    /// モデルを 2 回組む」無駄を除く (dense 重みの GPU upload は最初の forward
+    /// まで遅延するので、ここで増減するのはホスト側の構築だけ)。
+    ///
+    /// 保持する decoder は空 (トークン列 0・系列状態は新規構築と同じ) なので、
+    /// 組み直した場合と最初のトークンの logits はビット一致する。
+    fn startup_build(&mut self) -> Result<()> {
+        use denno_engine::model::start_warm::{fast_init_from, ENV_CUDA_FAST_INIT};
+        let t = Instant::now();
+        let model = self.build_model()?;
+        let build_s = t.elapsed().as_secs_f64();
+        let on = fast_init_from(std::env::var(ENV_CUDA_FAST_INIT).ok().as_deref());
+        if on {
+            self.dec = Some(Qwen4ExpDecoder::new(model, DecoderConfig::new(self.max_ctx)));
+        }
+        // off のときはここで `model` を drop する (従来どおり)。
+        // 構築時間を出すのは監査用 (二重構築の単価)。数値経路には触れない。
+        eprintln!(
+            "[flash] cuda fast-init: {} build={:.2}s ({})",
+            if on { "on" } else { "off" },
+            build_s,
+            ENV_CUDA_FAST_INIT
+        );
+        Ok(())
+    }
+
     /// P53: 層活性の送出が有効か。テレメトリ本体が有効で、かつ
     /// `DENNO_TELEMETRY_ACT` が立っているときだけ (既定 off)。
     fn act_on(&self) -> bool {
@@ -4768,8 +4798,9 @@ pub fn run(cfg: FlashConfig) -> Result<()> {
         telem: telemetry,
     };
     // 起動時に 1 回組んで、読めないならここで落とす
-    let m = flash.build_model().context("起動時のロード")?;
-    drop(m);
+    // task 3105: `DENNO_CUDA_FAST_INIT=1` のときは組んだ decoder を保持し、
+    // 最初のリクエストで組み直さない (起動時の二重構築を除く)。既定は従来どおり。
+    flash.startup_build().context("起動時のロード")?;
     eprintln!(
         "[flash] load ok {:.1}s eos={:?} batch={} chunk={}",
         t.elapsed().as_secs_f64(),

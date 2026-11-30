@@ -64,6 +64,19 @@ pub fn enabled_from(v: Option<&str>) -> bool {
     }
 }
 
+/// task 3105: 起動時の二重構築を除くゲートの env 名。
+pub const ENV_CUDA_FAST_INIT: &str = "DENNO_CUDA_FAST_INIT";
+
+/// task 3105: `DENNO_CUDA_FAST_INIT` の解釈 (純関数、既定 off)。
+///
+/// 未設定・空・typo は off。`1` / `true` / `on` / `yes` のときだけ on。
+/// on のとき serve-flash は起動時に組んだ decoder を保持し、最初のリクエストで
+/// 組み直さない (起動時と最初のリクエストでモデルを 2 回組む無駄を除く)。
+/// 数値経路は変えない (空の decoder を保持するだけ)。
+pub fn fast_init_from(v: Option<&str>) -> bool {
+    matches!(v, Some("1") | Some("true") | Some("on") | Some("yes"))
+}
+
 /// 打ち切り時間の解釈 (純関数)。未設定・空・非数・0 以下は [`DEFAULT_SECS`]。
 pub fn secs_from(v: Option<&str>) -> f64 {
     match v.map(str::trim).and_then(|s| s.parse::<f64>().ok()) {

@@ -220,6 +220,31 @@ fn flag_env_truth_table_is_deterministic() {
     }
 }
 
+/// task 3105: `DENNO_CUDA_FAST_INIT` は既定 off。`1` / `true` / `on` / `yes` だけ
+/// 有効で、空・空白・大文字・数値風の typo は既定 (off) に落ちる。
+#[test]
+fn fast_init_env_truth_table_is_deterministic() {
+    use denno_engine::model::start_warm::fast_init_from;
+    let cases: &[(Option<&str>, bool)] = &[
+        (None, false),
+        (Some(""), false),
+        (Some(" "), false),
+        (Some("0"), false),
+        (Some("false"), false),
+        (Some("no"), false),
+        (Some("1"), true),
+        (Some("true"), true),
+        (Some("on"), true),
+        (Some("yes"), true),
+        (Some("ON"), false),  // 大文字は typo 扱い (既定 off)
+        (Some(" 1 "), false), // 前後の空白は見ない
+        (Some("2"), false),
+    ];
+    for &(input, want) in cases {
+        assert_eq!(fast_init_from(input), want, "FAST_INIT input={input:?}");
+    }
+}
+
 /// 数値 env の境界: 空 / 空白 / 負 / 0 / 桁あふれ / 末尾ゴミは既定へ、
 /// 前後の空白と先頭の `+` は数として読む。
 #[test]
