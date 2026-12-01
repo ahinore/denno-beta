@@ -332,6 +332,8 @@ fn disk_space(path: &Path) -> (Option<u64>, Option<u64>) {
         // パスに NUL が入るのは異常。検査不能として扱う。
         Err(_) => return (None, None),
     };
+    // SAFETY: `libc::statvfs` は整数のみで構成される C 構造体なので、
+    // 全ビット 0 は有効な初期値。
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` は NUL 終端の有効な CString、`st` は書き込み可能なローカル。
     let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
@@ -368,6 +370,8 @@ fn detect_disk(path: &Path) -> DiskReport {
 /// `getrlimit(RLIMIT_NOFILE)` を読む。失敗したら既定値 (全部 None/無制限なし)。
 #[cfg(unix)]
 fn fd_limits() -> FdLimitReport {
+    // SAFETY: `libc::rlimit` は整数 2 つの C 構造体なので、全ビット 0 は
+    // 有効な初期値。
     let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
     // SAFETY: RLIMIT_NOFILE は読み取りのみで、`rl` は書き込み可能なローカル。
     let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };

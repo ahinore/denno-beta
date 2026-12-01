@@ -288,6 +288,7 @@ fn assert_fails_with(out: &Output, what: &str, code: i32, needle: &str) {
 
 /// root で走るとパーミッションを無視して読めてしまうので、その確認だけ飛ばす。
 fn skip_if_root() -> bool {
+    // SAFETY: `geteuid` は引数も副作用も無い単純な libc 呼び出し。
     unsafe { libc::geteuid() == 0 }
 }
 

@@ -167,6 +167,9 @@ struct FsizeGuard {
 
 impl FsizeGuard {
     fn limit_to(cur: u64) -> Self {
+        // SAFETY: すべて自プロセスのリソース上限とシグナル設定を読む/書くだけ。
+        // `orig` は書き込み可能なローカルで、getrlimit/setrlimit はその型の
+        // 有効なポインタを受け取る。
         unsafe {
             let mut orig = Rlimit {
                 rlim_cur: 0,
@@ -190,6 +193,8 @@ impl FsizeGuard {
 
 impl Drop for FsizeGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.orig` は limit_to で実際に取得した元の上限値で、
+        // 自プロセスの RLIMIT_FSIZE に戻すだけ。シグナルハンドラも元に戻す。
         unsafe {
             let _ = setrlimit(RLIMIT_FSIZE, &self.orig);
             signal(SIGXFSZ, self.orig_handler);

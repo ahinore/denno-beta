@@ -148,6 +148,7 @@ fn assert_unreadable(o: &Output, what: &str, path_fragment: &str) {
 }
 
 fn skip_if_root() -> bool {
+    // SAFETY: `geteuid` は引数も副作用も無い単純な libc 呼び出し。
     unsafe { libc::geteuid() == 0 }
 }
 
