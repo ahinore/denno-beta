@@ -1772,7 +1772,7 @@ pub(crate) mod dec_full_dev {
                 // PTX か形が欠けたら 1 段へ落ちる。
                 let chunk_splits = fa_long_chunk_splits(len, dec_kv_bf16_chunk());
                 // task 3630: 長文脈の門が開いたことを 1 回だけ残す。
-                if bf16 && dec_kv_bf16_only_on() && len >= FA_LONG_MIN_CTX {
+                if bf16 && dec_kv_bf16_only_on() && len >= FA_LONG_MIN_CTX && dec_fa_long_on() {
                     fa_long_log(len, waves, chunk_splits);
                 }
                 let chunk_k = if cbg_k.is_some()
@@ -5080,16 +5080,17 @@ pub(crate) const FA_LONG_CHUNK_SPLITS_16: usize = 16;
 pub(crate) const FA_LONG_CHUNK_SPLITS_32: usize = 32;
 
 
-/// `DENNO_DEC_FA_LONG` の解釈 (純関数)。0 = off (既定)、1/2/3 = 有効。
+/// `DENNO_DEC_FA_LONG` の解釈 (純関数)。**既定 on (mode 1)**、明示的な偽値だけ off。
 pub(crate) fn parse_dec_fa_long(v: Option<&str>) -> u8 {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
         Some(s) => match s.as_str() {
             "1" | "on" | "true" | "yes" => 1,
             "2" => 2,
             "3" => 3,
+            "" => 1,
             _ => 0,
         },
-        None => 0,
+        None => 1,
     }
 }
 
@@ -5111,6 +5112,12 @@ pub(crate) fn dec_fa_long_mode() -> u8 {
     }
     static M: OnceLock<u8> = OnceLock::new();
     *M.get_or_init(|| parse_dec_fa_long(std::env::var(FA_LONG_ENV).ok().as_deref()))
+}
+
+
+/// fa_long が既定で有効か (監査台帳の `on` 用)。
+pub(crate) fn dec_fa_long_on() -> bool {
+    dec_fa_long_mode() >= 1
 }
 
 
@@ -10872,12 +10879,14 @@ mod q4_attn_tests {
         assert_eq!(parse_dec_kv_bf16_chunk(Some("x")), DEC_BF16_CHUNK_DEFAULT);
     }
 
-    /// task 3630: `DENNO_DEC_FA_LONG` の解釈 (既定 off、1/2/3 だけ有効)。
+    /// task 3630: `DENNO_DEC_FA_LONG` の解釈 (既定 on、明示的な偽値だけ off)。
     #[test]
     fn dec_fa_long_parses() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("x"), Some("4")] {
+        for v in [Some("0"), Some("off"), Some("no"), Some("x"), Some("4")] {
             assert_eq!(parse_dec_fa_long(v), 0, "{v:?} が有効になった");
         }
+        assert_eq!(parse_dec_fa_long(None), 1, "未設定が既定 on でない");
+        assert_eq!(parse_dec_fa_long(Some("")), 1, "空文字は既定 (on) でない");
         assert_eq!(parse_dec_fa_long(Some("1")), 1);
         assert_eq!(parse_dec_fa_long(Some(" on ")), 1);
         assert_eq!(parse_dec_fa_long(Some("2")), 2);

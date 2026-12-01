@@ -14134,7 +14134,10 @@ fn task460_flashdec_combine_gate_kernel_and_wiring() {
         "pub(crate) fn attn_fdec_chunk_is_auto(v: Option<&str>) -> bool {",
         "fn attn_flashdec_chunk_for(t_total: usize) -> usize {",
         // task 3502: bf16-only は文脈長 + SM 数から分割を選ぶ。
-        "dec_bf16_only_chunk(len, n_kv, gemv_sm_count(), dec_kv_bf16_waves())",
+        // task 3630: 波数は長文脈の門 (`DENNO_DEC_FA_LONG`) を通す。
+        "fa_long_waves(len, dec_kv_bf16_waves())",
+        "dec_bf16_only_chunk(len, n_kv, gemv_sm_count(), waves)",
+        "fa_long_chunk_splits(len, dec_kv_bf16_chunk())",
         "q4_fdec_split_min(len, chunk_keys, split_min)",
         "q4_fdec_split(a.len, attn_flashdec_chunk_for(a.len))",
     ] {
