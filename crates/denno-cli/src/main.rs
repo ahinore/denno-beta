@@ -62,6 +62,10 @@ enum Commands {
     },
     /// Qwen3.8-Flash-Next (arch qwen4exp) の最小サーバー。
     /// 27B 用の `serve` とは別経路 (Engine 実装を持たない別アーキのため)。
+    ///
+    /// task 3769: `--max-ctx -1` のような負値を「未知のフラグ」ではなく
+    /// 「そのフラグの不正な値」として報告する (フラグ名がエラーに出る)。
+    #[command(allow_negative_numbers = true)]
     ServeFlash {
         /// 分割 GGUF のあるディレクトリ (未指定なら `DENNO_FLASH_DIR` /
         /// 設定ファイルの `dir`)
@@ -75,7 +79,8 @@ enum Commands {
         /// `DENNO_FLASH_PORT`、設定ファイルの `port`)
         #[arg(long)]
         port: Option<u16>,
-        /// コンテキスト長 (KV / GDN 状態の容量、既定 4096)
+        /// コンテキスト長 (KV / GDN 状態の容量、既定 4096)。未指定なら
+        /// 環境変数 `DENNO_FLASH_MAX_CTX`、設定ファイルの `max_ctx`
         #[arg(long)]
         max_ctx: Option<usize>,
         /// クライアントに広告するモデルID (既定 qwen3.8-flash-next。未指定なら
@@ -264,6 +269,10 @@ enum Commands {
         compare_json: Option<PathBuf>,
     },
     /// HTTP サーバー起動 (Anthropic Messages API)
+    ///
+    /// task 3769: `--port -1` などを「未知のフラグ」ではなくフラグ自身の
+    /// 不正な値として報告する。
+    #[command(allow_negative_numbers = true)]
     Serve {
         repo: String,
         /// 待ち受けアドレス (既定 127.0.0.1)
@@ -962,6 +971,23 @@ fn resolve_flash_config(
     let resolved = config::resolve(&cli_vals, &env, file.as_ref())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    // task 3769: 文字列キーの空値と `--vram-budget` の綴りを、`--print-config`
+    // を含む全経路で先に弾く。以前は `--vram-budget bogus` / `0` が黙って
+    // `auto` と同じ扱いになり、`--name ""` は空のモデルIDで起動していた。
+    if let Some(v) = config::runtime_vram_budget(&resolved) {
+        if denno_engine::auto_config::VramBudget::parse(&v).is_none() {
+            return Err(anyhow::anyhow!(
+                "`--vram-budget` / 設定ファイルの `vram_budget` の値 `{v}` は不正: \
+                 `auto` か 1 以上の MiB を指定する (DENNO_AUTO_CONFIG は真偽値で読む)"
+            ));
+        }
+    }
+    if resolved.string("name").is_some_and(|n| n.trim().is_empty()) {
+        return Err(anyhow::anyhow!(
+            "`--name` が空。空でないモデルIDを指定する"
+        ));
+    }
+
     if print_config {
         print!("{}", resolved.render());
         return Ok(None);
@@ -1461,11 +1487,30 @@ fn main() -> Result<()> {
             println!("{}", out);
         }
         Commands::Serve { repo, host, port, name, api_key, api_keys, max_tokens: _max_tokens, seed, prefix_cache_tokens, quant, max_queue_depth, request_timeout_secs, repetition_penalty, temperature_cap, log_format: _log_format, cors_origin, max_body_mb } => {
+            // task 3769: フラグの検証はモデルの有無より先に行う。以前は
+            // 未キャッシュの repo だと `--quant bogus` でも「not cached」だけが
+            // 出て、どのフラグが悪いのか分からなかった。
+            let quant_mode = denno_engine::QuantMode::parse(&quant)?;
+            if let Some(n) = &name {
+                if n.trim().is_empty() {
+                    bail!("`--name` が空。空でないモデルIDを指定する");
+                }
+            }
+            // denno-server と同じ検査を、モデルを読む前に済ませる (理由は同上)。
+            if let Some(p) = repetition_penalty {
+                if !p.is_finite() || p <= 0.0 {
+                    bail!("--repetition-penalty must be a finite positive number (got {p})");
+                }
+            }
+            if let Some(c) = temperature_cap {
+                if !c.is_finite() || c < 0.0 {
+                    bail!("--temperature-cap must be a finite non-negative number (got {c})");
+                }
+            }
             let dir = model_dir(&repo);
             if !dir.exists() {
                 bail!("not cached: {} (run `denno pull {}` first)", dir.display(), repo);
             }
-            let quant_mode = denno_engine::QuantMode::parse(&quant)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(denno_server::run(denno_server::ServeConfig {
                 model_dir: dir,
