@@ -144,10 +144,22 @@ static FORCE_ON: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(
 /// (`DENNO_PF_POOL_MIN_TOK`)、`cap` は上限バイト (`DENNO_PF_POOL_MB`)。
 /// どれかで落ちたら `None` = 従来の `alloc_tagged` に落ちる (fail open)。
 pub fn borrow_plan(n: &Need, on: bool, min_tok: usize, cap: usize) -> Option<Layout> {
+    borrow_plan_slim(n, on, min_tok, cap, false)
+}
+
+/// task 3637: [`borrow_plan`] の `slim` 指定版。`slim` のときは
+/// [`layout_lm_slim`] で組む (層優先のデバイス経路専用)。
+pub fn borrow_plan_slim(
+    n: &Need,
+    on: bool,
+    min_tok: usize,
+    cap: usize,
+    slim: bool,
+) -> Option<Layout> {
     if !on || n.nt_all < min_tok {
         return None;
     }
-    let l = layout(n)?;
+    let l = if slim { layout_lm_slim(n)? } else { layout(n)? };
     if l.total > cap {
         return None;
     }
@@ -367,6 +379,25 @@ impl Layout {
         self.total = end;
         Some(())
     }
+
+    /// task 3637: 既にある区画 `host` の**中**へ `r` を置く (総量は増やさない)。
+    ///
+    /// `host` の先頭から `used` バイトを使った後ろに `bytes` を置く。収まらなければ
+    /// `None` (呼び出し側は通常の [`Layout::set`] へ落ちる)。
+    fn alias(&mut self, r: R, host: R, used: usize, bytes: usize, slots: usize) -> Option<usize> {
+        let h = self.regions[host as usize];
+        let off = h.off.checked_add(align_up(used)?)?;
+        let bytes_all = bytes.checked_mul(slots.max(1))?;
+        if off.checked_add(bytes_all)? > h.off.checked_add(h.bytes)? {
+            return None;
+        }
+        self.regions[r as usize] = Region {
+            off,
+            bytes: bytes_all,
+        };
+        self.units[r as usize] = bytes;
+        Some(align_up(used)?.checked_add(bytes_all)?)
+    }
 }
 
 /// `n` を [`POOL_ALIGN`] の倍数へ切り上げる。
@@ -389,6 +420,26 @@ fn elems4(a: usize, b: usize) -> Option<usize> {
 ///   (`DENNO_PF_LM_TILE`)。
 /// - `PfDev` は 1 チャンクぶん (`pf_begin`)、`park` はチャンク数ぶん。
 pub fn layout(n: &Need) -> Option<Layout> {
+    layout_with(n, false)
+}
+
+/// task 3637: 層優先 (LM) のデバイス経路だけで使う**縮小**レイアウト。
+///
+/// 次の 2 点だけが [`layout`] と違う (総量が減る。区画の値・カーネル・丸め順は不変):
+///
+/// 1. `X` / `Oacc` / `ShSh` を 0 にする。層優先の MoE は入力も出力もデバイス
+///    (`h` / 置き場) なので `moe_pf` はこれらを確保しない。共有 expert も
+///    `SharedOut::Dev` なので `ShSh` を確保しない (`pf_shared_impl`)。
+/// 2. `ShX` / `ShGa` / `ShGu` を `Act` の区画**の中**へ置く。共有 expert は
+///    routed expert より**前**に同じストリームで走り、`Act` は routed expert の
+///    ときだけ使うので、生きた範囲が重ならない。共有 expert の 3 面は
+///    `nt*e + 2*nt*sff` で、`Act` (`tile*k*ff`) に収まる (本番の形で 3,840 ≤ 6,400)。
+///    収まらない形では通常の [`layout`] へ落ちる。
+pub fn layout_lm_slim(n: &Need) -> Option<Layout> {
+    layout_with(n, true)
+}
+
+fn layout_with(n: &Need, slim: bool) -> Option<Layout> {
     if n.nt_all == 0 || n.tile == 0 || n.k == 0 || n.e == 0 || n.ff == 0 {
         return None;
     }
@@ -415,8 +466,15 @@ pub fn layout(n: &Need) -> Option<Layout> {
         l.set(R::U, elems4(tile_rows, n.ff)?, 1)?;
     }
     l.set(R::Act, elems4(tile_rows, n.ff)?, 1)?;
-    l.set(R::X, elems4(n.tile, n.e)?, 1)?;
-    l.set(R::Oacc, elems4(n.tile, n.e)?, 1)?;
+    // task 3637: 層優先のデバイス経路は X / Oacc を確保しない (moe_pf の
+    // `host_x` / `host_out` が None)。縮小版では区画ごと落とす。
+    if slim {
+        l.set(R::X, 0, 1)?;
+        l.set(R::Oacc, 0, 1)?;
+    } else {
+        l.set(R::X, elems4(n.tile, n.e)?, 1)?;
+        l.set(R::Oacc, elems4(n.tile, n.e)?, 1)?;
+    }
     l.set(R::Pg, n.ne.checked_mul(8)?, 1)?;
     l.set(R::Pu, n.ne.checked_mul(8)?, 1)?;
     l.set(R::Pd, n.ne.checked_mul(8)?, 1)?;
@@ -439,10 +497,29 @@ pub fn layout(n: &Need) -> Option<Layout> {
     l.set(R::DevGamma, elems4(1, hc_e)?, 1)?;
     l.set(R::DevPark, elems4(n.chunk, hc_e)?, l.dev_park_slots)?;
     // --- shared expert (`pf_shared_impl` の作業域) ---
-    l.set(R::ShX, elems4(n.tile, n.e)?, 1)?;
-    l.set(R::ShGa, elems4(n.tile, n.sff.max(1))?, 1)?;
-    l.set(R::ShGu, elems4(n.tile, n.sff.max(1))?, 1)?;
-    l.set(R::ShSh, elems4(n.tile, n.e)?, 1)?;
+    if slim {
+        // task 3637: 共有 expert は routed expert より前に走るので、`Act` の
+        // 区画の中へ順に置く (生きた範囲が重ならない)。収まらなければ通常配置。
+        let x = elems4(n.tile, n.e)?;
+        let ga = elems4(n.tile, n.sff.max(1))?;
+        let placed = l
+            .alias(R::ShX, R::Act, 0, x, 1)
+            .and_then(|u| l.alias(R::ShGa, R::Act, u, ga, 1))
+            .and_then(|u| l.alias(R::ShGu, R::Act, u, ga, 1))
+            .is_some();
+        if !placed {
+            l.set(R::ShX, x, 1)?;
+            l.set(R::ShGa, ga, 1)?;
+            l.set(R::ShGu, ga, 1)?;
+        }
+        // デバイス出力 (`SharedOut::Dev`) では `ShSh` を確保しない。
+        l.set(R::ShSh, 0, 1)?;
+    } else {
+        l.set(R::ShX, elems4(n.tile, n.e)?, 1)?;
+        l.set(R::ShGa, elems4(n.tile, n.sff.max(1))?, 1)?;
+        l.set(R::ShGu, elems4(n.tile, n.sff.max(1))?, 1)?;
+        l.set(R::ShSh, elems4(n.tile, n.e)?, 1)?;
+    }
     Some(l)
 }
 
@@ -600,6 +677,128 @@ pub const PF_POOL_BIG_MB_ENV: &str = "DENNO_PF_POOL_BIG_MB";
 /// 「prefill 中のプール外の確保 (attention のミラー) が空き不足で 255 MiB の
 /// チャンクを追い出す」ぶんの余裕を足す。
 pub const DEFAULT_POOL_BIG_MB: usize = 4864;
+
+/// `DENNO_PF_WORK_SLIM_UD`: 層優先 prefill の作業域を**借り直さずに**痩せさせる
+/// (task 3637、既定 off。`1` / `on` / `true` で有効)。
+///
+/// # 何をするか
+///
+/// 1. プールを借りているとき、活性のための `emergency_free_keys` (14k で
+///    2,851 MiB の expert 追い出し) を**しない**。層優先の作業域は既にプールの
+///    中にあるので、その追い出しは二重取りだった (追い出した expert は
+///    ストリーミングで必ず上げ直される)。
+/// 2. プールのレイアウトを [`layout_lm_slim`] にする (X / Oacc / ShSh を落とし、
+///    ShX / ShGa / ShGu を Act の区画へ重ねる。14k で 4,094 → 3,478 MiB)。
+///
+/// どちらも**パス数・カーネル・丸め順を変えない**。減った MiB は expert の
+/// 常駐に戻るので `up_MB` が下がる。
+pub const PF_WORK_SLIM_ENV: &str = "DENNO_PF_WORK_SLIM_UD";
+
+/// [`PF_WORK_SLIM_ENV`] の既定 (**on**。task 3637 の lab で採用)。
+///
+/// # 実測 (task 3637、lab t3637b / t3637c、`DENNO_START_DROP_CACHE=1`)
+///
+/// UD-Q4_K_XL 14k cold: プール 4,094 → 3,478 MiB、追い出し 4,906 → 1,250 MiB、
+/// 常駐 17,709 → 21,473 MiB、`up_MB` 53,778 → 50,033 (**-6.96%**、決定的)、
+/// `up_wait` 5,895 → 5,435 ms (-7.8%)。壁は 10.92 → 10.48 s だが、同じ base の
+/// 繰り返しが 10.22 s で run 内のディスクばらつき (±7%) の内側。
+/// 3,826 cold は 8.87 → 8.79 s (-0.9%、ノイズ帯)。
+///
+/// 既定モデル (UD-IQ3_XXS) 14k cold: **6.96 → 6.46 s (-7.2%)** が 2 サンプル一致
+/// (t3637c の slim / slim2 が同じ 6.46)。c2000 cold は 8.99 → 8.96 s、
+/// decode は 9.8 → 9.7-9.9 ms/tok、14k decode 12.9 → 12.6 ms/tok。
+/// md5 は base と SAME (slim / slim2 が base と同一)、errors 0、text sane。
+pub const DEFAULT_PF_WORK_SLIM: bool = true;
+
+/// [`PF_WORK_SLIM_ENV`] の解釈 (純関数)。未設定・空は既定 ([`DEFAULT_PF_WORK_SLIM`])、
+/// **明示的な偽値だけ off**、それ以外は on。
+pub fn pf_work_slim_from_value(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        None | Some("") => DEFAULT_PF_WORK_SLIM,
+        Some(s) => !matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+/// 作業域の縮小ゲート (プロセスで 1 回だけ env を読む)。
+pub fn pf_work_slim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pf_work_slim_from_value(std::env::var(PF_WORK_SLIM_ENV).ok().as_deref()))
+}
+
+/// `DENNO_PF_WORK_LEDGER=1`: 層優先 prefill の作業域の台帳を 1 行で出す
+/// (task 3637、既定 off)。区画ごとの MiB と合計、`lm_work_need` を並べる。
+pub const PF_WORK_LEDGER_ENV: &str = "DENNO_PF_WORK_LEDGER";
+
+/// [`PF_WORK_LEDGER_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+pub fn pf_work_ledger_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// 台帳を出すか (プロセスで 1 回だけ env を読む)。
+pub fn pf_work_ledger_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_work_ledger_from_value(std::env::var(PF_WORK_LEDGER_ENV).ok().as_deref())
+    })
+}
+
+/// 台帳の 1 行 (0 でない区画だけ、MiB)。純関数 (テスト用)。
+pub fn work_ledger_line(l: &Layout, need_bytes: usize) -> String {
+    let mut out = String::from("[pf-work]");
+    for r in R::ALL {
+        let b = l.region(r).bytes;
+        if b == 0 {
+            continue;
+        }
+        out.push_str(&format!(" {}={}", region_name(r), b >> 20));
+    }
+    out.push_str(&format!(
+        " total={} need={}",
+        l.total >> 20,
+        need_bytes >> 20
+    ));
+    out
+}
+
+/// 区画の短い名前 (台帳用)。
+pub fn region_name(r: R) -> &'static str {
+    match r {
+        R::LmMixed => "lm_mixed",
+        R::LmFfn => "lm_ffn",
+        R::LmInj => "lm_inj",
+        R::H => "h",
+        R::G => "g",
+        R::U => "u",
+        R::Act => "act",
+        R::X => "x",
+        R::Oacc => "oacc",
+        R::Pg => "pg",
+        R::Pu => "pu",
+        R::Pd => "pd",
+        R::Seg => "seg",
+        R::RowsGu => "rows_gu",
+        R::RowsId => "rows_id",
+        R::Prow => "prow",
+        R::Wrow => "wrow",
+        R::Stage => "stage",
+        R::DevRes => "dev_res",
+        R::DevXn => "dev_xn",
+        R::DevGate => "dev_gate",
+        R::DevLo => "dev_lo",
+        R::DevMixed => "dev_mixed",
+        R::DevInj => "dev_inj",
+        R::DevBo => "dev_bo",
+        R::DevGamma => "dev_gamma",
+        R::DevPark => "dev_park",
+        R::ShX => "sh_x",
+        R::ShGa => "sh_ga",
+        R::ShGu => "sh_gu",
+        R::ShSh => "sh_sh",
+    }
+}
 
 /// `DENNO_PF_POOL_BIG_CHUNK`: 大きい計画で使うチャンクの上限 (トークン、既定 2,047)。
 ///
@@ -932,9 +1131,24 @@ pub fn big_candidates(
 ///
 /// 候補の順に試して**最初に収まった組**を返す (fail open = `None`)。
 pub fn choose_big(n: &Need, cap: usize, max_chunk: usize) -> Option<(usize, usize, Layout)> {
+    choose_big_slim(n, cap, max_chunk, false)
+}
+
+/// task 3637: [`choose_big`] の `slim` 指定版 (`layout_lm_slim` で組む)。
+pub fn choose_big_slim(
+    n: &Need,
+    cap: usize,
+    max_chunk: usize,
+    slim: bool,
+) -> Option<(usize, usize, Layout)> {
     for (chunk, tile) in big_candidates(n.nt_all, n.chunk, n.tile, max_chunk) {
         let cand = Need { chunk, tile, ..*n };
-        let Some(l) = layout(&cand) else {
+        let l = if slim {
+            layout_lm_slim(&cand)
+        } else {
+            layout(&cand)
+        };
+        let Some(l) = l else {
             continue;
         };
         if l.total <= cap {
@@ -1614,5 +1828,133 @@ mod tests {
             .expect("1 パスが収まる");
         assert_eq!(t_new, base.nt_all, "新計画は 1 パス");
         assert!(l_new.total < (4779usize << 20), "作業域も旧の 4,779 MiB より小さい");
+    }
+
+    // ----------------------------------------------------------------------
+    // task 3637: 層優先の作業域を痩せさせる (縮小レイアウト + 二重取りの停止)
+    // ----------------------------------------------------------------------
+
+    /// 本番の形 (UD-Q4_K_XL 14k、e=2560 / ff=sff=640 / k=10 / hc=4 / lr=320)。
+    fn need_real(tile: usize) -> Need {
+        Need {
+            nt_all: 14018,
+            tile,
+            k: 10,
+            e: 2560,
+            ff: 640,
+            sff: 640,
+            hc: 4,
+            lr: 320,
+            chunk: 2047,
+            ne: 512,
+            tc: true,
+            stage_bytes: 512 << 20,
+            stage_slots: 3,
+        }
+    }
+
+    /// ゲートは既定 on、**明示的な偽値だけ off** (他の既定 on ゲートと同じ規約)。
+    #[test]
+    fn work_slim_gate_is_on_unless_explicitly_off() {
+        for v in [
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("no"),
+            Some(" NO "),
+        ] {
+            assert!(!pf_work_slim_from_value(v), "{v:?} が on");
+        }
+        for v in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some("yes"),
+        ] {
+            assert!(pf_work_slim_from_value(v), "{v:?} が off");
+        }
+        assert!(DEFAULT_PF_WORK_SLIM, "既定は on (lab t3637b/c で採用)");
+    }
+
+    /// 台帳のゲートも同じ規約。
+    #[test]
+    fn work_ledger_gate_reads_only_explicit_true() {
+        assert!(!pf_work_ledger_from_value(None));
+        assert!(!pf_work_ledger_from_value(Some("0")));
+        assert!(pf_work_ledger_from_value(Some("1")));
+    }
+
+    /// 縮小版は X / Oacc / ShSh を落とし、ShX / ShGa / ShGu を Act の中へ重ねる。
+    #[test]
+    fn slim_layout_drops_unused_regions_and_aliases_shared_into_act() {
+        let n = need_real(14018);
+        let full = layout(&n).expect("通常レイアウト");
+        let slim = layout_lm_slim(&n).expect("縮小レイアウト");
+        // 本番の 14k: 4,094 MiB -> 3,478 MiB (616 MiB 減)。
+        assert_eq!(full.total >> 20, 4094, "通常は lab t3617e と同じ 4,094 MiB");
+        assert_eq!(slim.total >> 20, 3478, "縮小は 3,478 MiB");
+        assert!(slim.total < full.total);
+        // 使わない区画は 0。
+        for r in [R::X, R::Oacc, R::ShSh] {
+            assert_eq!(slim.region(r).bytes, 0, "{r:?} は落とす");
+        }
+        // 共有 expert の 3 面は Act の中にあり、互いに重ならない。
+        let act = slim.region(R::Act);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for r in [R::ShX, R::ShGa, R::ShGu] {
+            let g = slim.region(r);
+            assert!(g.bytes > 0, "{r:?} は置く");
+            assert!(g.off >= act.off, "{r:?} が Act の手前");
+            assert!(g.off + g.bytes <= act.off + act.bytes, "{r:?} が Act の外");
+            spans.push((g.off, g.off + g.bytes));
+        }
+        spans.sort();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "共有の面が重なる: {spans:?}");
+        // そのほかの区画の値は通常と同じ (数値経路は変えない)。
+        for r in R::ALL {
+            if matches!(r, R::X | R::Oacc | R::ShSh | R::ShX | R::ShGa | R::ShGu) {
+                continue;
+            }
+            assert_eq!(slim.unit(r), full.unit(r), "{r:?} の 1 枚が違う");
+        }
+        // 層優先の必要量 (lm_work_need) は縮小版に収まる (= プールで足りる)。
+        let need_b = lm_work_need(&n, 1);
+        assert!(need_b <= slim.total, "need {need_b} > slim {}", slim.total);
+    }
+
+    /// 共有 expert が Act に収まらない形では通常配置へ落ちる (総量は減らない)。
+    #[test]
+    fn slim_layout_falls_back_when_shared_does_not_fit() {
+        // k=1 / ff=640 / e=2560 / sff=2560: Act = tile*640*4、共有 = tile*7680*4。
+        let n = Need {
+            k: 1,
+            sff: 2560,
+            ..need_real(4096)
+        };
+        let slim = layout_lm_slim(&n).expect("縮小");
+        let full = layout(&n).expect("通常");
+        let act = slim.region(R::Act);
+        let shx = slim.region(R::ShX);
+        assert!(
+            shx.off + shx.bytes > act.off + act.bytes || shx.off < act.off,
+            "収まらないのに Act へ重ねた"
+        );
+        // 落とす区画 (X / Oacc / ShSh) の分だけは減る。
+        assert_eq!(slim.region(R::X).bytes, 0);
+        assert_eq!(slim.region(R::Oacc).bytes, 0);
+        assert_eq!(slim.region(R::ShSh).bytes, 0);
+        assert!(slim.total < full.total);
+    }
+
+    /// 縮小版のレイアウトでも `borrow_plan_slim` が組める (上限に収まる)。
+    #[test]
+    fn slim_borrow_plan_is_smaller_and_fits_the_same_cap() {
+        let n = need_real(14018);
+        let cap = DEFAULT_POOL_BIG_MB << 20;
+        let full = borrow_plan(&n, true, 2048, cap).expect("通常");
+        let slim = borrow_plan_slim(&n, true, 2048, cap, true).expect("縮小");
+        assert!(slim.total < full.total);
     }
 }

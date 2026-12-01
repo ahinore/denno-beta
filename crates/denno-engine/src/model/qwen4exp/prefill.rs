@@ -6354,7 +6354,9 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             big_cap >> 20,
             if free_only { " / free-only" } else { "" }
         );
-        match crate::model::pf_pool::choose_big(&base, budget, max_chunk) {
+        // task 3637: 縮小レイアウトは層優先のデバイス経路だけで使う。
+        let slim = crate::model::pf_pool::pf_work_slim_on();
+        match crate::model::pf_pool::choose_big_slim(&base, budget, max_chunk, slim) {
             Some((c, t, l)) if c != base.chunk || t != base.tile => {
                 let passes = nt_all.div_ceil(t.max(1));
                 let base_passes = nt_all.div_ceil(base.tile.max(1));
@@ -6460,8 +6462,25 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         // プールを実際に借りられたときだけ**使う (借りられないと作業域が組めず、
         // t270a のように streaming が黙って落ちる)。落ちたら従来の形へ。
         let (need, pool_cap, big, reserve) = self.pf_pool_pick(nt_all, chunk, hc, lr);
-        let _pool = crate::cuda::pf_pool_acquire_capped(&need, pool_cap, reserve);
+        // task 3637: `DENNO_PF_WORK_SLIM_UD` のときは縮小レイアウトで借りる。
+        let _pool = crate::cuda::pf_pool_acquire_capped_slim(&need, pool_cap, reserve);
         let big = big && _pool.is_held();
+        // task 3637: 作業域の台帳 (Do #1)。区画ごとの MiB と合計、必要量を 1 行。
+        if crate::model::pf_pool::pf_work_ledger_on() {
+            let l = if crate::model::pf_pool::pf_work_slim_on() {
+                crate::model::pf_pool::layout_lm_slim(&need)
+            } else {
+                crate::model::pf_pool::layout(&need)
+            };
+            if let Some(l) = l {
+                let need_b = crate::model::pf_pool::lm_work_need(&need, 1);
+                eprintln!(
+                    "{} held={}",
+                    crate::model::pf_pool::work_ledger_line(&l, need_b),
+                    _pool.is_held()
+                );
+            }
+        }
         let (chunk, tile) = if _pool.is_held() {
             (need.chunk.max(1), need.tile)
         } else {
@@ -6569,7 +6588,11 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                     reserve_guard = Some(r);
                 }
             }
-            if reserve_guard.is_none() {
+            // task 3637: プールを借りていれば作業域はその中にあるので、活性の
+            // ための追加の追い出しはしない (二重取り)。14k で 2,851 MiB の
+            // expert を無駄に追い出して、ストリーミングで上げ直していた。
+            let work_in_pool = crate::model::pf_pool::pf_work_slim_on() && _pool.is_held();
+            if reserve_guard.is_none() && !work_in_pool {
                 let reserve = 1024usize << 20;
                 let short = match crate::cuda::dev_mem_mb_cached() {
                     Some((free_mb, _)) => {

@@ -8209,6 +8209,44 @@ fn pf230_v3_softmax_stays_within_bf16_rounding() {
     );
 }
 
+/// task 3637: 層優先 prefill の作業域の縮小 (`DENNO_PF_WORK_SLIM_UD`) が既定 on で、
+/// 本番の 14k の形でプールが痩せ、かつ `lm_work_need` を覆うこと。
+///
+/// lab t3637b: UD-Q4_K_XL 14k cold の `up_MB` 53,778 -> 50,033 (-6.96%)、
+/// `up_wait` 5,895 -> 5,435 ms。t3637c: 既定モデル 14k cold 6.96 -> 6.46 s。
+#[test]
+fn task3637_work_slim_is_default_on_and_shrinks_the_lm_pool() {
+    use denno_engine::model::pf_pool::{self, Need};
+    assert!(
+        pf_pool::DEFAULT_PF_WORK_SLIM,
+        "DENNO_PF_WORK_SLIM_UD が既定 on でない (lab t3637b/c で採否 yes)"
+    );
+    // 本番の形 (UD-Q4_K_XL 14k、e=2560 / ff=sff=640 / k=10 / hc=4 / lr=320)。
+    let n = Need {
+        nt_all: 14018,
+        tile: 14018,
+        k: 10,
+        e: 2560,
+        ff: 640,
+        sff: 640,
+        hc: 4,
+        lr: 320,
+        chunk: 2047,
+        ne: 512,
+        tc: true,
+        stage_bytes: 512 << 20,
+        stage_slots: 3,
+    };
+    let full = pf_pool::layout(&n).expect("通常レイアウト");
+    let slim = pf_pool::layout_lm_slim(&n).expect("縮小レイアウト");
+    assert_eq!(full.total >> 20, 4094, "lab t3617e の 4,094 MiB と一致");
+    assert_eq!(slim.total >> 20, 3478, "縮小は 3,478 MiB");
+    assert!(
+        pf_pool::lm_work_need(&n, 1) <= slim.total,
+        "縮小版が lm_work_need を覆っていない"
+    );
+}
+
 /// v3 が既定 on (task 244)、MIXKEEP も既定 on (task 317) で、`pf_full_out` と mix の D2H に
 /// 配線されていること。
 #[test]
