@@ -1004,6 +1004,8 @@
         /// Q8_0 + `fast_q8` の融合カーネルを通る形で比べる。
         #[test]
         fn hc_mix_fast_matches_ref_bitexact() {
+            // BF16 のカーネル選択はプロセス全体の上書きなので、触るテストと直列化する。
+            let _g = crate::model::moe_expert::moe_test_lock();
             let (hp, norm, down, up, inject, res) = mix_q8_case(2, 32, 32);
             let before = MIX_FAST_CALLS.load(std::sync::atomic::Ordering::Relaxed);
             let (m_fast, i_fast) =
@@ -1026,6 +1028,8 @@
         /// 旧経路とビット一致する。
         #[test]
         fn hc_mix_fast_matches_ref_at_par_threshold() {
+            // BF16 のカーネル選択はプロセス全体の上書きなので、触るテストと直列化する。
+            let _g = crate::model::moe_expert::moe_test_lock();
             let (hp, norm, down, up, inject, res) = mix_q8_case(4, 1024, 32);
             assert_eq!(hp.n_embd, crate::model::hyper::MIXED_PAR_MIN_E);
             let (m_fast, _) =
@@ -1040,6 +1044,8 @@
         /// 既定の門番は 512 行なので、旧経路では 1 スレッドだった分岐。
         #[test]
         fn mix_fast_down_gemv_takes_row_parallel() {
+            // ROW_PAR_REGIONS はプロセス全体の計数なので、reset するテストと直列化する。
+            let _g = crate::model::moe_expert::moe_test_lock();
             use crate::model::moe_expert::ROW_PAR_REGIONS;
             let (hp, norm, down, up, inject, res) = mix_q8_case(2, 160, 320);
             assert_eq!(down.n(), 320, "テストの前提 (down は 320 行)");
@@ -1876,12 +1882,13 @@
         #[cfg(feature = "cuda")]
         #[test]
         fn mix_gpu_gate_wiring_reaches_cuda_entry() {
+            // ロック順は moe -> mix_gpu に統一する (逆順のテストと並ぶと
+            // デッドロックしうる)。hc_mix_quant は mix_kprof::rowpar のラベルを
+            // 立てる (= 計上を積む) ので、rowpar::stats を before/after 差分で
+            // 数えるテスト群と同じロックで直列化する。
+            let _m = moe_test_guard();
             let _l = mix_gpu_test_lock();
             let _g = MixGpuGuard::new();
-            // hc_mix_quant は mix_kprof::rowpar のラベルを立てる (= 計上を積む) ので、
-            // rowpar::stats を before/after 差分で数えるテスト群と同じロックで
-            // 直列化する (実 decode 形の GEMV を呼ぶテストの共通の規約)。
-            let _m = moe_test_guard();
             let (hp, norm, down, up, inject, res) = mix_bf16_case(2, 32, 8);
             let attempts = || crate::cuda::mix_gpu_attempts();
             set_mix_gpu_for_test(Some(false));
@@ -1997,6 +2004,8 @@
         /// `hc_mix_fast_matches_ref_bitexact` が小さい形、このテストが実形を通る。
         #[test]
         fn hc_mix_2row_fast_matches_ref_bitexact_realish() {
+            // BF16 のカーネル選択はプロセス全体の上書きなので、触るテストと直列化する。
+            let _g = crate::model::moe_expert::moe_test_lock();
             let (hp, norm, down, up, inject, res) = mix_q8_case(4, 2560, 320);
             assert_eq!(down.k(), 4 * 2560, "down の入力長 (hc_dim)");
             assert_eq!(down.n(), 320, "down の行数 (hc_lr)");
@@ -2595,6 +2604,11 @@
         #[cfg(feature = "cuda")]
         #[test]
         fn mix_dec_dev_gate_attempts_then_falls_back_without_gpu() {
+            // BF16 の実型はプロセス全体の上書き (BF16_FAST / BF16_EXACT) で
+            // カーネルが変わる。fast と ref のビット一致を見るので、それらを
+            // 触るテストと同じミューテックスで直列化する (取らないと
+            // --test-threads>1 で 1 ulp ずれる)。ロック順は moe -> mix_gpu。
+            let _g = crate::model::moe_expert::moe_test_lock();
             let _lk = mix_gpu_test_lock();
             let (hp, norm, down, up, inject, res) = mix_bf16_case(4, 320, 64);
             crate::cuda::mix_dev_attempts_reset();
@@ -2851,6 +2865,9 @@
         #[cfg(feature = "cuda")]
         #[test]
         fn hc_mix_quant_reaches_cpu_2row_even_when_gpu_intercepts() {
+            // rowpar の計数はプロセス全体で 1 個。mix_kprof を強制 on にして
+            // reset するので、同じカウンタを読むテストと直列化する。
+            let _g = crate::model::moe_expert::moe_test_lock();
             use crate::cuda::GemvInterceptGuard;
             use mix_kprof::rowpar;
 
