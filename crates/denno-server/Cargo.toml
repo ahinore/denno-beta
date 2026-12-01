@@ -18,7 +18,14 @@ tracing.workspace = true
 # s44: serve 経路の非同期ロギング (logging.rs)。env-filter は CLI と同一機能セット
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[features]
+# task 3739: 統合テスト (tests/) が経路ごとの engine 向けサンプリング設定
+# (GenParams) を記録・比較するためのテスト専用フック。既定ビルドには入らない。
+test-hooks = []
+
 [dev-dependencies]
 denno-engine = { path = "../denno-engine", features = ["test-utils"] }
+# 統合テストから `param_capture` フックを使うための自己参照。
+denno-server = { path = ".", features = ["test-hooks"] }
 tower = { version = "0.4", features = ["util"] }
 http-body-util = "0.1"

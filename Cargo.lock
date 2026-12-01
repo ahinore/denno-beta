@@ -504,6 +504,7 @@ dependencies = [
  "anyhow",
  "axum",
  "denno-engine",
+ "denno-server",
  "denno-telemetry",
  "http-body-util",
  "rand 0.8.8",
