@@ -2471,6 +2471,69 @@ impl CudaCtx {
                 }
             }
         }
+        // task 3666: 小さい nt で 16 行タイルの grid が SM を埋めない Q8_0 射影
+        // (ssm の out_proj など) を k 分割 SIMT カーネルで回す
+        // (`DENNO_PF_SMALL_SPLITK2`、既定 off)。
+        if matches!(ty, T::Q8_0) && crate::cuda::pf_small_splitk2_on() {
+            let plan = crate::cuda::pf_splitk2_plan(nt, n_in, n_out);
+            if crate::cuda::pf_sk2_dbg() {
+                crate::cuda::pf_sk2_note("moe_gemm_dev", nt, n_in, n_out, plan);
+            }
+            if let Some(nsplit) = plan {
+                let Some(rb) = gguf_row_bytes(ty, n_in) else {
+                    return Ok(false);
+                };
+                if x.len() != nt * n_in || out.len() != nt * n_out {
+                    bail!(
+                        "moe_gemm_dev(sk2): 形状が不正 (nt={nt}, n_in={n_in}, n_out={n_out}, \
+                         x={}, out={})",
+                        x.len(),
+                        out.len()
+                    );
+                }
+                if dev_w.bytes() != n_out * rb {
+                    bail!(
+                        "moe_gemm_dev(sk2): 重みのデバイスバイト数 {} が n_out * row_bytes = {} と違う",
+                        dev_w.bytes(),
+                        n_out * rb
+                    );
+                }
+                self.make_current()?;
+                let mut done = false;
+                MOE_SCRATCH.with(|cell| -> Result<()> {
+                    let mut s = cell.borrow_mut();
+                    MoeScratch::ensure_tagged(&mut s.x, nt * n_in * 4, crate::mem_audit::TAG_GEMV)?;
+                    MoeScratch::ensure_tagged(&mut s.o, nt * n_out * 4, crate::mem_audit::TAG_GEMV)?;
+                    let xb = s.x.as_ref().expect("x は ensure 済み");
+                    let ob = s.o.as_ref().expect("o は ensure 済み");
+                    xb.copy_from(x)?;
+                    dbg_htod(nt * n_in * 4);
+                    let t_sync = crate::model::devprof::sync_start();
+                    if crate::cuda::pf_small_splitk2_launch(
+                        self,
+                        dev_w.ptr,
+                        xb.ptr(),
+                        ob.ptr(),
+                        nt,
+                        n_in,
+                        n_out,
+                        nsplit,
+                    )? {
+                        self.sync()?;
+                        let got: Vec<f32> = ob.to_vec(nt * n_out)?;
+                        if let Some(t) = t_sync {
+                            crate::model::devprof::note_sync(t.elapsed().as_nanos() as u64);
+                        }
+                        out[..nt * n_out].copy_from_slice(&got);
+                        done = true;
+                    }
+                    Ok(())
+                })?;
+                if done {
+                    return Ok(true);
+                }
+            }
+        }
         // task 169: Q8_0 は BF16 テンソルコア GEMM (ゲート on・形が合うとき)。
         // 従来カーネルは 1 起動 128 トークンまでだが、こちらは 2048 トークンまでを
         // 1 起動で畳む (起動・同期・H2D/D2H の回数が 1/16 になる)。

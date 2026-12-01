@@ -2184,6 +2184,10 @@ pub const PF_SMALL_SPLITK2_ENV: &str = "DENNO_PF_SMALL_SPLITK2";
 /// 分割の対象にする grid の上限 (これ以上は 16 行タイルでも SM を埋めている)。
 pub(crate) const PF_SPLITK2_MAX_BLOCKS: usize = 170;
 
+/// 分割の対象にする nt の上限。カーネルの `SK_NTG_MAX` = 8 から nt <= 128。
+/// これより大きいチャンク (長いプロンプトの 512 / 2048) は従来経路のまま。
+pub(crate) const PF_SPLITK2_MAX_TOK: usize = 128;
+
 /// 分割で目指す総ブロック数 (SM 170 x 2 ウェーブ)。
 pub(crate) const PF_SPLITK2_TARGET_BLOCKS: usize = 340;
 
@@ -2210,7 +2214,7 @@ pub(crate) fn pf_small_splitk2_on() -> bool {
 /// 1 分割あたり 2 量子ブロック以上残る。分割数は総ブロックが
 /// [`PF_SPLITK2_TARGET_BLOCKS`] に届く最小の値 (上限 [`PF_SPLITK_NSPLIT`])。
 pub(crate) fn pf_splitk2_plan(nt: usize, k: usize, n: usize) -> Option<usize> {
-    if nt == 0 || nt >= PF_SPLITK_MAX_TOK || k < 64 || k % 32 != 0 || n == 0 {
+    if nt == 0 || nt > PF_SPLITK2_MAX_TOK || k < 64 || k % 32 != 0 || n == 0 {
         return None;
     }
     let nb = k / 32;
@@ -2245,31 +2249,39 @@ pub(crate) fn pf_small_splitk2_gemm(
     n_in: usize,
     n_out: usize,
 ) -> Result<bool> {
+    let dbg = pf_sk2_dbg();
+    if dbg {
+        pf_sk2_note("call", nt, n_in, n_out, pf_splitk2_plan(nt, n_in, n_out));
+    }
     if !pf_small_splitk2_on() {
         return Ok(false);
     }
     let Some(nsplit) = pf_splitk2_plan(nt, n_in, n_out) else {
         return Ok(false);
     };
-    // 診断 (lab 用。`DENNO_PF_SK2_DBG` があるときだけ 1 形 1 行)。
-    let dbg = std::env::var_os("DENNO_PF_SK2_DBG").is_some();
+    pf_small_splitk2_launch(ctx, w, x, y, nt, n_in, n_out, nsplit)
+}
+
+/// 計画済みの分割数で撃つ (呼び出し側が plan を持っているとき用)。
+pub(crate) fn pf_small_splitk2_launch(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    y: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    nsplit: usize,
+) -> Result<bool> {
     let fns = mix_sk_kernels();
     let part = super::pf_chain::pf_sk2_part_ptr(nt, n_out, nsplit);
-    if dbg {
-        PF_SK2_NOTE.with(|c| {
-            let mut v = c.borrow_mut();
-            let key = (nt, n_in, n_out, nsplit);
-            if !v.contains(&key) {
-                v.push(key);
-                eprintln!(
-                    "[pf-sk2] nt={nt} k={n_in} n={n_out} nsplit={nsplit} fns={} part={}",
-                    fns.is_some(),
-                    part.is_some()
-                );
-            }
-        });
+    if pf_sk2_dbg() {
+        pf_sk2_note("launch", nt, n_in, n_out, Some(nsplit));
     }
     let (Some(fns), Some(part)) = (fns, part) else {
+        if pf_sk2_dbg() {
+            eprintln!("[pf-sk2]   -> fns か part が取れない (従来経路)");
+        }
         return Ok(false);
     };
     let (mut pw, mut px, mut pp) = (w, x, part);
@@ -2324,12 +2336,29 @@ pub(crate) fn pf_small_splitk2_gemm(
     Ok(true)
 }
 
+/// 診断 (`DENNO_PF_SK2_DBG`) が on か。
+pub(crate) fn pf_sk2_dbg() -> bool {
+    std::env::var_os("DENNO_PF_SK2_DBG").is_some()
+}
+
+/// 診断: 1 形 (と段階) につき 1 行だけ出す。
+pub(crate) fn pf_sk2_note(stage: &str, nt: usize, k: usize, n: usize, plan: Option<usize>) {
+    PF_SK2_NOTE.with(|c| {
+        let mut v = c.borrow_mut();
+        let key = (stage.to_string(), nt, k, n, plan);
+        if !v.contains(&key) {
+            eprintln!("[pf-sk2] {stage} nt={nt} k={k} n={n} plan={plan:?} gate={}", pf_small_splitk2_on());
+            v.push(key);
+        }
+    });
+}
+
 /// task 3666: k 分割の一般 GEMM を撃った回数 (発火の証拠)。
 pub(crate) static PF_SK2_CALLS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// 診断 (`DENNO_PF_SK2_DBG`) で 1 形 1 行だけ出すための記録。
-    static PF_SK2_NOTE: std::cell::RefCell<Vec<(usize, usize, usize, usize)>> =
+    static PF_SK2_NOTE: std::cell::RefCell<Vec<(String, usize, usize, usize, Option<usize>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -8841,8 +8870,11 @@ mod mix_sk2_tests {
         assert_eq!(pf_splitk2_plan(19, 2560, 10240), None);
         // ssm z: n=6144 → 384 ブロック。対象外。
         assert_eq!(pf_splitk2_plan(19, 2560, 6144), None);
-        // nt の上限は mix down と同じ 64 (sn3 の担当域には入らない)。
-        assert_eq!(pf_splitk2_plan(64, 2560, 640), None);
+        // nt の上限は 128 (カーネルの SK_NTG_MAX = 8)。512 以上のチャンクは従来。
+        assert_eq!(pf_splitk2_plan(64, 2560, 640), Some(8));
+        assert_eq!(pf_splitk2_plan(128, 2560, 640), Some(8));
+        assert_eq!(pf_splitk2_plan(129, 2560, 640), None);
+        assert_eq!(pf_splitk2_plan(512, 2560, 640), None);
         // 形の前提外。
         assert_eq!(pf_splitk2_plan(0, 2560, 640), None);
         assert_eq!(pf_splitk2_plan(19, 2560, 0), None);
