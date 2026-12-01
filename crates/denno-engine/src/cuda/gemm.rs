@@ -5342,7 +5342,12 @@ pub fn maybe_gpu_router_gemv_finish(out: &mut [f32]) -> bool {
     let r = (|| -> Result<()> {
         // task 155: 待つのは null ストリームのぶんだけ (重ね打ち中の shared
         // expert のサイドストリームは待たない)。イベントが無ければ従来どおり。
+        // task 3762: 台帳 (`DENNO_DEC_UD_SYNC_LEDGER`) のときだけ待ち時間を積む。
+        let t = crate::model::dec_ud_sync::note_on().then(std::time::Instant::now);
         sync_default_or_ctx(ctx, router_fused_enabled())?;
+        if let Some(t) = t {
+            crate::model::dec_ud_sync::note_router_wait(t.elapsed().as_nanos() as u64);
+        }
         ROUTER_SC.with(|cell| -> Result<()> {
             let s = cell.borrow();
             let ho = s

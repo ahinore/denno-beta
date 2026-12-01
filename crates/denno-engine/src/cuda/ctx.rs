@@ -1492,11 +1492,16 @@ impl CudaCtx {
         let lib = lib()?;
         // task 138: 台帳へ待ち時間を積む (off は stamp が None で計測しない)。
         let t = crate::model::q4ledger::stamp();
+        // task 3762: `DENNO_DEC_UD_SYNC_LEDGER` のときだけ「その他」の同期に積む。
+        let t_ud = crate::model::dec_ud_sync::note_on().then(std::time::Instant::now);
         // task 177: 層の内訳 (`DENNO_GDN_DEC_KPROF`)。off は分岐 1 回。
         let kp = dec_kprof::op_begin(|| "sync".to_string(), (0, 0, 0), (0, 0, 0), 0, 0);
         let r = unsafe { check((lib.ctx_sync)(), "cuCtxSynchronize") };
         dec_kprof::op_end(kp);
         crate::model::q4ledger::note_sync(t);
+        if let Some(t) = t_ud {
+            crate::model::dec_ud_sync::note_other_sync(t.elapsed().as_nanos() as u64);
+        }
         r
     }
 
@@ -1509,10 +1514,15 @@ impl CudaCtx {
     /// 待たない。イベントが張れない環境だけ [`Self::sync`] へ落ちる。
     pub fn sync_stream(&self) -> Result<()> {
         let t = crate::model::q4ledger::stamp();
+        // task 3762: 台帳 (`DENNO_DEC_UD_SYNC_LEDGER`) の「その他」に積む。
+        let t_ud = crate::model::dec_ud_sync::note_on().then(std::time::Instant::now);
         if seg_ev::record_raw(DEC_SYNC_SLOT) {
             let r = seg_ev::wait(DEC_SYNC_SLOT);
             crate::model::q4ledger::note_sync(t);
             DEC_SYNC_EVENTS.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = t_ud {
+                crate::model::dec_ud_sync::note_other_sync(t.elapsed().as_nanos() as u64);
+            }
             r
         } else {
             DEC_SYNC_FALLBACKS.fetch_add(1, Ordering::Relaxed);

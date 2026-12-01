@@ -11829,3 +11829,71 @@ fn task3040_gdn_dec_v2_kernel_args_match_host_launch() {
     );
 }
 
+
+/// task 3762: UD の seg 層で「和カーネル + 和の D2H」を 1 本のイベントで待つ
+/// (`DENNO_DEC_UD_SYNC`) の配線。
+///
+/// 見るのは字面だけ (実際に統合できたかは lab の `[dec-ud-sync]` の
+/// `merged=` と `[seg-prof] d2h` で読む)。cuda feature 無しでも走る。
+#[test]
+fn task3762_dec_ud_sync_merges_sum_wait_and_copy() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pf = std::fs::read_to_string(manifest.join("src/cuda/moe_pf.rs"))
+        .expect("moe_pf.rs が読めない");
+    let gate = pf.find("dec_ud_sync::enabled()").expect("ゲートが無い");
+    let issue = pf.find("seg_async_d2h_issue(outb.ptr").expect("コピーの発行が無い");
+    let rec = pf
+        .find("seg_async_d2h_record_merged()")
+        .expect("統合イベントが無い");
+    let miss = pf.find("let miss_r = cpu_miss();").expect("ミス計算が無い");
+    let wait = pf
+        .find("seg_async_d2h_wait_merged()")
+        .expect("統合の待ちが無い");
+    let collect = pf
+        .find("seg_async_d2h_collect_nowait(dst)")
+        .expect("待たない写しが無い");
+    assert!(gate < issue, "ゲートがコピーより後ろにある");
+    assert!(
+        issue < rec,
+        "イベントがコピーより前にある (待ちがコピーを覆わない)"
+    );
+    assert!(rec < miss, "イベントがミス計算より後ろにある");
+    assert!(miss < wait, "待ちがミス計算より前にある (重ね打ちにならない)");
+    assert!(wait < collect, "写しが待ちより前にある");
+    // 統合できない層は従来の 2 段待ちへ落ちる (逃げ道)。
+    let i = pf.find("let sync_r = if merged").expect("分岐が無い");
+    assert!(
+        pf[i..i + 500].contains("seg_ev::wait(5)"),
+        "統合できなかった層の逃げ道が無い"
+    );
+    // カーネル本体 (cuda/mod.rs) に統合の口が揃っている。
+    let md = std::fs::read_to_string(manifest.join("src/cuda/mod.rs"))
+        .expect("cuda/mod.rs が読めない");
+    assert!(
+        md.contains("const UD_SYNC_EV: usize = 9;"),
+        "専用スロットが無い"
+    );
+    for f in [
+        "pub(crate) fn seg_async_d2h_record_merged()",
+        "pub(crate) fn seg_async_d2h_wait_merged()",
+        "pub(crate) fn seg_async_d2h_collect_nowait(",
+        "pub(crate) fn seg_async_d2h_ready()",
+    ] {
+        assert!(md.contains(f), "{f} が無い");
+    }
+    // 台帳はリクエスト終端で 1 行 (ゲートと台帳の両方が on のときだけ)。
+    let cli = std::fs::read_to_string(
+        manifest.parent().unwrap().join("denno-cli/src/serve_flash.rs"),
+    )
+    .expect("serve_flash.rs が読めない");
+    assert!(
+        cli.contains("denno_engine::model::dec_ud_sync::stats_line()"),
+        "台帳の行がリクエスト終端に無い"
+    );
+    // 既定は off (ゲート off では AtomicBool 1 回で従来と同一)。
+    let du = std::fs::read_to_string(manifest.join("src/model/dec_ud_sync.rs"))
+        .expect("dec_ud_sync.rs が読めない");
+    assert!(du.contains("pub const ENV: &str = \"DENNO_DEC_UD_SYNC\";"));
+    // 既定 on (明示的な偽値だけ切る)。
+    assert!(du.contains("Some(\"0\") | Some(\"off\") | Some(\"false\") | Some(\"no\")"));
+}
