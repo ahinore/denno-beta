@@ -15,7 +15,7 @@ per-crate env helpers, and `const NAME = "DENNO_.."` values that are
 referenced. Names passed to a helper only through a runtime variable are
 out of scope.
 
-Total: 721 names.
+Total: 723 names.
 
 ## PF (229)
 
@@ -325,7 +325,7 @@ Total: 721 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` |
 
-## DEC (49)
+## DEC (50)
 
 | Variable | Read in |
 | --- | --- |
@@ -334,6 +334,7 @@ Total: 721 names.
 | `DENNO_DEC_EXPGU` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_EXP_D2H_STREAM` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_DEC_EXP_HOSTFAST` | `crates/denno-engine/src/model/exp_iq.rs` |
+| `DENNO_DEC_EXP_IQ_LD2` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/gate_audit.rs` |
 | `DENNO_DEC_EXP_SUM_ZC` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_DEC_FA_LONG` | `crates/denno-engine/src/cuda/attn.rs` |
@@ -488,10 +489,11 @@ Total: 721 names.
 | `DENNO_CUDA_PDL` | `crates/denno-engine/src/cuda/pdl.rs` |
 | `DENNO_CUDA_PF_CHUNK_AUTO` | `crates/denno-engine/src/gate_audit.rs` |
 
-## EXP (18)
+## EXP (19)
 
 | Variable | Read in |
 | --- | --- |
+| `DENNO_EXP_IQ_LD2_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_EXP_IQ_LUT_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_EXP_IQ_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_EXP_IQ_V2` | `crates/denno-engine/src/model/exp_iq.rs` |

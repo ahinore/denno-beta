@@ -541,6 +541,22 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_K_PF_PTX",
         on: crate::model::exp_pf::stage_wait_on,
     },
+    // 3645: IQ 系 expert GEMV の x 1 ブロック先読み。無いと v2/v3 へ。
+    GatePtx {
+        env: "DENNO_DEC_EXP_IQ_LD2",
+        ptx: "kernels_exp_iq_ld2.ptx",
+        entries: &[
+            "dno_exp_gemv_iq2s",
+            "dno_exp_gemv_iq3xxs",
+            "dno_exp_gemv_iq3s",
+            "dno_exp_gemv_iq4xs",
+            "dno_exp_gemv_iq4nl",
+            "dno_exp_gemv_q2_0",
+            "dno_exp_silu_mul",
+        ],
+        path_env: "DENNO_EXP_IQ_LD2_PTX",
+        on: crate::cuda::iq_ld2_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------

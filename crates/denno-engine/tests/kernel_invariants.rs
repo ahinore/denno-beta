@@ -15670,6 +15670,146 @@ fn exp_iq_lut_gate_is_wired() {
 }
 
 // ===========================================================================
+// task 3645: decode IQ expert GEMV の協調読み版 (`kernels_exp_iq_ld2.cu`)
+//
+// ゲート `DENNO_DEC_EXP_IQ_LD2` (既定 off)。変えるのは**読み方だけ**
+// (ブロック 1 個を 1 warp で協調読み + x を 1 ブロック先読み) で、引数 8 本・
+// 起動形 (4 行 / ブロック)・積の順・アキュムレータ 4 本は v2 と同一
+// = 出力はビット一致。
+// ===========================================================================
+
+const EXP_IQ_LD2_SRC: &str = include_str!("../kernels/kernels_exp_iq_ld2.cu");
+
+/// 6 スロット + silu が v2 と同じ名前・同じ 8 引数で入っていること。
+#[test]
+fn exp_iq_ld2_kernels_are_wired() {
+    for name in [
+        "dno_exp_gemv_iq2s",
+        "dno_exp_gemv_iq3xxs",
+        "dno_exp_gemv_iq3s",
+        "dno_exp_gemv_iq4xs",
+        "dno_exp_gemv_iq4nl",
+        "dno_exp_gemv_q2_0",
+    ] {
+        assert_eq!(
+            kernel_params(EXP_IQ_LD2_SRC, name),
+            vec![
+                "wptrs", "xbase", "obase", "seg", "nseg", "n_in", "n_out", "row_bytes"
+            ],
+            "{name} の引数が v2 と違う"
+        );
+    }
+    assert!(
+        EXP_IQ_LD2_SRC.contains("#define E5_ROWS 4"),
+        "行数 (4 行 / ブロック) が v2 と違う"
+    );
+    // 重みの読み方は v2 / v3 のまま (バイトロード)。t3645a で協調読みは負けた。
+    for s in [
+        "const unsigned int aux = e5_u32(blk + 66 + ib32 * 4);",
+        "r.g1 = grid[blk[2 + ib32 * 8 + 2 * l4]];",
+        "const unsigned int idx = (unsigned int)blk[2 + lane]",
+    ] {
+        assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
+    }
+    // 土台は既定経路と同じ表 (IQ2_S / IQ3_S は v3 の詰め表 = 2 KB)。
+    for s in [
+        "__shared__ unsigned short sh[1024];",
+        "sh[i] = dno_iq2s_grid2[i];",
+        "__shared__ unsigned int sh[512];",
+        "sh[i] = dno_iq3s_grid32[i];",
+    ] {
+        assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
+    }
+    assert!(
+        !EXP_IQ_LD2_SRC.contains("dno_iq2s_grid["),
+        "LD2 版が IQ2_S の u64 8 KB 表を読んでいる (既定経路は v3)"
+    );
+    assert!(
+        !EXP_IQ_LD2_SRC.contains("dno_iq3s_grid["),
+        "LD2 版が IQ3_S の u64 4 KB 表を読んでいる (既定経路は v3)"
+    );
+    assert!(
+        !EXP_IQ_LD2_SRC.contains("e5_load_word"),
+        "LD2 版に協調読み (負けた版) が残っている"
+    );
+    // x の 1 ブロック先読み: 次のブロックの x を先にレジスタへ出す。
+    for s in [
+        "e5_load8(s.x + (size_t)(b + 1) * 256u + (size_t)lane * 8u, xb);",
+        "e5_load8(s.x + (size_t)lane * 8u, xa);",
+        "for (int j = 0; j < 8; ++j) xa[j] = xb[j];",
+    ] {
+        assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
+    }
+    // 触らない 3 本は v2 のまま (1 レーン = 1 ブロック / 136 B)。
+    for s in [
+        "for (int i = 0; i < 16; ++i) r.q[i] = blk[2 + i];",
+        "for (int i = 0; i < 4; ++i) r.q[i] = qb[i];",
+        "const unsigned char* qs = blk + 8 + g * 16 + jbase;",
+    ] {
+        assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
+    }
+    // 積の順・アキュムレータ 4 本・畳み方は v2 と同じ。
+    for s in [
+        "const float p = (db * gv) * e5_sgn(sg, j);",
+        "float acc = e5_reduce(e5_fold4(a0, a1, a2, a3));",
+        "if (lane == 0) s.out[row] = acc;",
+    ] {
+        assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
+    }
+    assert!(
+        BUILD_PTX_SH.contains("exp_iq_ld2)   echo \"kernels_exp_iq_ld2.cu|fmad\""),
+        "build_ptx.sh の exp_iq_ld2 が fmad でない"
+    );
+    let targets = BUILD_PTX_SH
+        .lines()
+        .find(|l| l.starts_with("targets_all="))
+        .unwrap_or("");
+    assert!(
+        targets.contains("exp_k_tc exp_iq_ld2 mix_inj3"),
+        "targets_all の exp_iq_ld2 の位置が想定と違う: {targets}"
+    );
+}
+
+/// ゲートと差し替え先がホスト側に配線されていること。
+#[test]
+fn exp_iq_ld2_gate_is_wired() {
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/model/exp_iq.rs"),
+    )
+    .expect("exp_iq.rs");
+    for s in [
+        "pub const EXPERT_IQ_LD2_ENV: &str = \"DENNO_DEC_EXP_IQ_LD2\";",
+        "pub fn iq_ld2_from_value(v: Option<&str>) -> bool {",
+        "Some(\"0\" | \"off\" | \"false\" | \"no\")",
+    ] {
+        assert!(src.contains(s), "exp_iq.rs に {s} が無い");
+    }
+    // 6 スロット + silu の完全なモジュールとして差し替える。
+    for s in [
+        "fn exp_iq_ld2_ptx_path() -> std::path::PathBuf {",
+        "\"DENNO_EXP_IQ_LD2_PTX\"",
+        "if iq_ld2_on() {",
+        "if let Some(ld2) = exp_iq_kernels_ld2() {",
+        "silu: ld2.silu,",
+    ] {
+        assert!(cuda_rs().contains(s), "cuda.rs に {s} が無い");
+    }
+    // 既定 on なので起動時監査の台帳 (DEFAULT_ON_GATES) に載せる。
+    let ga = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gate_audit.rs"),
+    )
+    .expect("gate_audit.rs");
+    let on = ga
+        .split("pub const OPT_IN_PTX_GATES")
+        .next()
+        .expect("DEFAULT_ON_GATES の範囲");
+    assert!(
+        on.contains("env: \"DENNO_DEC_EXP_IQ_LD2\","),
+        "gate_audit の DEFAULT_ON_GATES に無い"
+    );
+}
+
+// ===========================================================================
 // task 945 / 2470: Q8_0 の KV ミラー (decode full attention・opt-in)
 // ===========================================================================
 
