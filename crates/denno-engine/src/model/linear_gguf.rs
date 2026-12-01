@@ -1298,6 +1298,55 @@ impl FusedLinear {
         })
     }
 
+    /// task 3786: [`Self::gemv_batch_split`] の「入力がデバイスに残っている」版。
+    ///
+    /// 戻り値 `true` = すべての出力を**デバイス上の `xs`** から計算した
+    /// (ホストの `xs` のバイト列は読んでいない)。`false` = どこかでホスト経路に
+    /// 落ちた (このとき `outs` の中身は保証しない) ので、呼び出し側はホストの
+    /// `xs` を埋め直して [`Self::gemv_batch_split`] でやり直すこと。
+    ///
+    /// 値は [`Self::gemv_batch_split`] と同じ (同じ重み・同じカーネルで、入力の
+    /// バイト列が同じ)。
+    pub fn gemv_batch_split_devx(
+        &self,
+        xs: &[f32],
+        nt: usize,
+        outs: &mut [&mut [f32]],
+    ) -> Result<bool> {
+        self.check_outs(outs, nt)?;
+        if nt == 0 {
+            return Ok(true);
+        }
+        let Some(inner) = &self.inner else {
+            let mut all = true;
+            for (p, o) in self.parts.iter().zip(outs.iter_mut()) {
+                if !crate::model::qwen4exp::gemv_batch_devx(p, xs, nt, o)? {
+                    all = false;
+                }
+            }
+            return Ok(all);
+        };
+        let n = self.n();
+        FUSED_BATCH_BUF.with(|cell| -> Result<bool> {
+            let mut b = cell.borrow_mut();
+            if b.len() < nt * n {
+                b.resize(nt * n, 0.0);
+            }
+            let buf = &mut b[..nt * n];
+            if !crate::model::qwen4exp::gemv_batch_devx(inner, xs, nt, buf)? {
+                return Ok(false);
+            }
+            for (o, r) in outs.iter_mut().zip(self.ranges.iter()) {
+                let w = r.len();
+                for t in 0..nt {
+                    o[t * w..(t + 1) * w]
+                        .copy_from_slice(&buf[t * n + r.start..t * n + r.end]);
+                }
+            }
+            Ok(true)
+        })
+    }
+
     /// `outs` の本数と長さが、この層の切り分けと一致するか。
     fn check_outs(&self, outs: &[&mut [f32]], nt: usize) -> Result<()> {
         // `gemv_split` は連結バッファに書いてから写すので、長さの検算だけ行う。

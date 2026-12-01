@@ -836,6 +836,44 @@ pub(crate) fn gpu_gemm_into(_w: &GgufLinear, _xs: &[f32], _nt: usize, _outs: &mu
     false
 }
 
+/// task 3786: 入力がデバイスに残っている (`xs` のバイト列は古い) ときに、その
+/// デバイスポインタを GEMM の入力に使って計算する。
+///
+/// 戻り値 `true` = GPU GEMM で計算し終えた (**ホストの `xs` は読んでいない**。
+/// `outs` は正しい)。`false` = デバイス入力が使えない形なので**何も書いていない**
+/// (呼び出し側はホストを埋め直して従来版でやり直す)。
+#[cfg(feature = "cuda")]
+pub(crate) fn gemv_batch_devx(
+    w: &GgufLinear,
+    xs: &[f32],
+    nt: usize,
+    outs: &mut [f32],
+) -> Result<bool> {
+    if nt == 0 || xs.len() != nt * w.k() || outs.len() != nt * w.n() {
+        return Ok(false);
+    }
+    if !crate::quant_matrix::dense_gpu_supported(w.ty()) {
+        return Ok(false);
+    }
+    // デバイス入力の記録が無ければ、GPU GEMM はホストから H2D してしまうので
+    // 何もせずに false (呼び出し側が従来版でやり直す)。
+    if crate::cuda::pf_mixed_dev_in_ptr(xs.as_ptr(), nt, w.k()).is_none() {
+        return Ok(false);
+    }
+    Ok(gpu_gemm_into(w, xs, nt, outs))
+}
+
+/// task 3786: cuda feature 無しではデバイス入力が無いので常に `false`。
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn gemv_batch_devx(
+    _w: &GgufLinear,
+    _xs: &[f32],
+    _nt: usize,
+    _outs: &mut [f32],
+) -> Result<bool> {
+    Ok(false)
+}
+
 /// [`GgufLinear`] のバッチ GEMV (`nt` トークン × 1 行列)。
 ///
 /// 量子型は [`gemv_rows_batch`] (逐次版と同じカーネル)、
@@ -5531,18 +5569,29 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             // D2H を飛ばしてはいけない (ホストが古いバイト列になる)。
             crate::cuda::pf_dev_in_on()
                 && flat_attn
-                && nt >= 64
                 && match kind {
                     // task 230: full 層は直後の qkv (`pf_full_qkv` / v3) が
                     // デバイスの `mixed` を直接読める。
-                    Some(LayerKind::FullAttn) => crate::cuda::pf_mix_keep_on(),
+                    Some(LayerKind::FullAttn) => {
+                        (nt >= 64 && crate::cuda::pf_mix_keep_on())
+                            // task 3786: 短いチャンクでも full のデバイス連鎖
+                            // (`DENNO_PF_SMALL_DEV`) が受けるなら D2H を飛ばす。
+                            // 連鎖に乗らない分岐は attn 側が復元してから読む。
+                            || (nt >= PF_SMALL_DEV_MIN_TOK
+                                && crate::cuda::pf_mix_d2h_on()
+                                && pf_small_dev_on())
+                    }
                     // task 317: ssm 層は直後の GDN 連鎖 (`gdn_pf_chain`) が
                     // デバイスの `mixed` を読む (`DENNO_PF_MIXKEEP_SSM`)。
                     // 連鎖自体が off の環境では D2H を飛ばさない (飛ばすと
                     // 復元の D2H が 1 本増えるだけ)。連鎖に乗らない層は
                     // `forward_batch_flat` が復元してからホスト経路で計算する。
                     Some(LayerKind::Ssm) => {
-                        crate::cuda::pf_mix_keep_ssm_on() && pf_gdn_chain_on()
+                        (nt >= 64 && crate::cuda::pf_mix_keep_ssm_on() && pf_gdn_chain_on())
+                            // task 3786: 連鎖に乗らない小さい nt でも、直後の
+                            // 射影 (qkv / beta) がデバイスの `mixed` を読めるなら
+                            // D2H を飛ばす。
+                            || (nt >= PF_SMALL_DEV_MIN_TOK && crate::cuda::pf_mix_d2h_on())
                     }
                     None => false,
                 }

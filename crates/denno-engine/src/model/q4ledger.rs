@@ -709,8 +709,15 @@ pub const SUB_PF_ITPLE: usize = 45;
 /// task 553: `iter_top` のうち残差の退避域からの復帰 (`pf_res_park_load` の起動と
 /// H2D の待ち。層 0 の `pf_upload_res` も含む)。
 pub const SUB_PF_ITRES: usize = 46;
+/// task 3786: mix の D2H のうち**GPU の完了待ち** (カーネルの終わりを待つ時間)。
+///
+/// `mixd2h` (task 254) は「待ち + 写し」をまとめて積んでいたので、96 本の
+/// 194 KB コピーが 292 us/本かかる理由が読めなかった。待ちと写しを割る。
+pub const SUB_MIXWAIT: usize = 47;
+/// task 3786: mix の D2H のうち**写しそのもの** (転送 + ホスト側の受け渡し)。
+pub const SUB_MIXCOPY: usize = 48;
 /// 副区間の数。
-pub const SUB_N: usize = 47;
+pub const SUB_N: usize = 49;
 /// 副区間の名前 ([`SUB_NORM`] の順)。
 pub const SUB_NAMES: [&str; SUB_N] = [
     "norm",
@@ -760,6 +767,8 @@ pub const SUB_NAMES: [&str; SUB_N] = [
     "kv_push",
     "iter_ple",
     "iter_res",
+    "mixwait",
+    "mixcopy",
 ];
 
 /// 親 × 副区間の壁時計 (ns)。

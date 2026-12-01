@@ -2002,31 +2002,153 @@ pub fn pf_lm_take_mixed(out: &mut [f32]) -> bool {
 }
 
 
+/// task 3786: `DENNO_PF_MIX_D2H` の値の解釈 (純関数)。**明示的な真値だけ on**。
+///
+/// 既定 off で入れて lab で測り、Target を満たしたら既定 on にする。
+pub(crate) fn pf_mix_d2h_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+#[cfg(test)]
+static PF_MIX_D2H_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+/// テスト用: ゲートを強制する (0 = env に戻す)。
+#[cfg(test)]
+pub(crate) fn pf_mix_d2h_set_for_test(v: u8) {
+    PF_MIX_D2H_FORCE.store(v, Ordering::Relaxed);
+}
+
+
+/// task 3786: turn2 prefill の mix の D2H を減らすか (`DENNO_PF_MIX_D2H`)。
+///
+/// 何をするか:
+/// 1. ssm 層の attn mix を D2H しない。直後の qkv / beta の射影がデバイスの
+///    `mixed` をそのまま GEMM の入力に読む (`pf_mixed_dev_in_ptr`)。194 KB の
+///    D2H と、同じ 194 KB の H2D が 1 層あたり 1 本ずつ消える。
+/// 2. 残る mix の D2H (ffn のぶん。ホストの MoE が要る) は pinned バウンスへ
+///    非同期で落としてから 1 回だけ待つ。
+///
+/// 値は変えない (同じバイト列を読むだけ)。射影が GPU 経路に乗らない層では
+/// `SsmLayer::forward_batch_flat` がホストへ降ろし直してから従来経路で計算する。
+pub(crate) fn pf_mix_d2h_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_MIX_D2H_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_mix_d2h_from_value(std::env::var("DENNO_PF_MIX_D2H").ok().as_deref())
+    })
+}
+
+
+thread_local! {
+    /// task 3786: mix の D2H 専用の pinned バウンス (grow-only、スレッドごと 1 本)。
+    /// 共有バウンス (`DENNO_PF_PIN_STAGE`) のロックを取らずに 1 回の待ちで済ませる。
+    static PF_MIX_D2H_PIN: std::cell::RefCell<Option<PinMem>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+
+/// task 3786: `mixed` を pinned バウンスへ非同期で落とし、1 回だけ待って写す。
+///
+/// `cuMemcpyDtoHAsync` を既定ストリームに積んでから `sync_default_stream()` で
+/// 1 回待つ (従来の同期 `cuMemcpyDtoH` も同じ 1 回の待ちだが、こちらは
+/// 転送先が pinned なのでドライバの中継が無い)。失敗したら false を返し、
+/// 呼び出し側が従来経路へ落ちる (値は同じ)。
+fn pf_mix_d2h_pinned(b: &DevBuffer, out: &mut [f32]) -> bool {
+    let bytes = out.len() * std::mem::size_of::<f32>();
+    if bytes == 0 {
+        return true;
+    }
+    PF_MIX_D2H_PIN.with(|cell| -> bool {
+        let mut c = cell.borrow_mut();
+        let need = !matches!(c.as_ref(), Some(p) if p.bytes >= bytes);
+        if need {
+            match PinMem::alloc(bytes.next_power_of_two()) {
+                Ok(p) => *c = Some(p),
+                Err(_) => return false,
+            }
+        }
+        let p = c.as_ref().expect("直前に確保した");
+        let Ok(l) = lib() else {
+            return false;
+        };
+        let rc = unsafe { (l.memcpy_dtoh_async)(p.ptr, b.ptr(), bytes, std::ptr::null_mut()) };
+        if rc != CUDA_SUCCESS {
+            return false;
+        }
+        if !crate::cuda::sync_default_stream() {
+            return false;
+        }
+        let src = p.as_slice::<f32>();
+        if src.len() < out.len() {
+            return false;
+        }
+        out.copy_from_slice(&src[..out.len()]);
+        true
+    })
+}
+
+
+/// task 3786: `mixed` をホストへ落とす本体 (`out` の長さぶん)。
+///
+/// `pinned` が true なら [`pf_mix_d2h_pinned`] を先に試し、だめなら従来経路。
+fn pf_mix_d2h_into(b: &DevBuffer, out: &mut [f32], pinned: bool) -> bool {
+    if pinned && pf_mix_d2h_pinned(b, out) {
+        return true;
+    }
+    // task 318: `DENNO_PF_PIN_STAGE` では pinned 経由 (速い)。失敗したら従来へ。
+    match b.to_slice_pinned(out) {
+        Ok(true) => return true,
+        _ => {}
+    }
+    if pf_d2h_direct_on() {
+        // task 181: 中間 Vec を作らず直接 D2H (値は同じ)。
+        return b.to_slice(out).is_ok();
+    }
+    match b.to_vec::<f32>(out.len()) {
+        Ok(v) => {
+            out.copy_from_slice(&v);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+
 /// task 154: デバイスの `mixed` (`[nt][n_embd]`) をホストへ戻す。
 pub fn pf_take_mixed(out: &mut [f32]) -> bool {
     // task 254: `other` の中身 (`[q4ledger-pf] sub other`) に積む。
     let _sub = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_MIXD2H);
     // task 189: mix 1 呼び出しの D2H (mixed の 5.1 MB) も段として積む。
     let t_d2h = pf_mix_kprof::on().then(std::time::Instant::now);
+    // task 3786: 台帳が on のときは「GPU の待ち」と「写し」を割る
+    // (どちらも 1 回の同期コピーの中で起きるので、間に 1 回だけ同期を挟んで測る)。
+    let split = crate::model::q4ledger::enabled();
+    let pinned = pf_mix_d2h_on();
     let r = PF_DEV.with(|cell| -> bool {
         let d = cell.borrow();
         match d.mixed.as_ref() {
             Some(b) if b.bytes() >= out.len() * 4 => {
-                // task 318: `DENNO_PF_PIN_STAGE` では pinned 経由 (速い)。失敗したら従来へ。
-                match b.to_slice_pinned(out) {
-                    Ok(true) => return true,
-                    _ => {}
-                }
-                if pf_d2h_direct_on() {
-                    // task 181: 中間 Vec を作らず直接 D2H (値は同じ)。
-                    return b.to_slice(out).is_ok();
-                }
-                match b.to_vec::<f32>(out.len()) {
-                    Ok(v) => {
-                        out.copy_from_slice(&v);
-                        true
+                if split {
+                    {
+                        let _w = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_MIXWAIT);
+                        crate::cuda::sync_default_stream();
                     }
-                    Err(_) => false,
+                    let _c = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_MIXCOPY);
+                    pf_mix_d2h_into(b, out, pinned)
+                } else {
+                    pf_mix_d2h_into(b, out, pinned)
                 }
             }
             _ => false,

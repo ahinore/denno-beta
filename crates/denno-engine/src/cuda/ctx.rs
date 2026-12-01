@@ -2421,6 +2421,28 @@ impl CudaCtx {
         n_out: usize,
         out: &mut [f32],
     ) -> Result<bool> {
+        self.moe_gemm_dev_x(ty, dev_w, x, None, nt, n_in, n_out, out)
+    }
+
+    /// task 3786: [`Self::moe_gemm_dev`] の入力だけをデバイス上の別バッファにする版。
+    ///
+    /// `x_dev` が `Some` のとき、`x` のホストバイト列は H2D せず、そのポインタを
+    /// そのままカーネルの入力にする (直前に mix が書いた `mixed` を読む経路)。
+    /// バイト列は同じなので値は変わらない。`x` は長さの検査にだけ使う。
+    ///
+    /// ホストの `x` を読む副経路 (mcol / sk2) は `x_dev` があるときは選ばない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gemm_dev_x(
+        &self,
+        ty: crate::kquant::GgmlType,
+        dev_w: &DevBuffer,
+        x: &[f32],
+        x_dev: Option<CUdeviceptr>,
+        nt: usize,
+        n_in: usize,
+        n_out: usize,
+        out: &mut [f32],
+    ) -> Result<bool> {
         use crate::kquant::GgmlType as T;
         const ROWS: usize = 16; // kernels_gemm.cu の GEMM_ROWS
         const NTG_MAX: usize = 8; // kernels_gemm.cu の GEMM_NTG_MAX
@@ -2428,7 +2450,9 @@ impl CudaCtx {
         // 射影を**重み 1 回読み**の多列 Q8_0 GEMV で回す
         // (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。1 列ぶんの値は dn8 とビット一致。
         // ゲート off / PTX 無し / 形が合わないときは下の従来 GEMM へ静かに落ちる。
-        if let Some(rb) = gguf_row_bytes(ty, n_in) {
+        // task 3786: `x_dev` があるときは、ホストの `x` を H2D する副経路
+        // (mcol / sk2) を選ばない (どちらも `xb.copy_from(x)` でホストを読む)。
+        if let Some(rb) = gguf_row_bytes(ty, n_in).filter(|_| x_dev.is_none()) {
             if let Some((plan, _m)) = dec_mt_mcol_pick(ty, nt, n_in, n_out, rb) {
                 if crate::cuda::dec_mt_mcol_loaded() {
                     if x.len() != nt * n_in || out.len() != nt * n_out {
@@ -2474,7 +2498,7 @@ impl CudaCtx {
         // task 3666: 小さい nt で 16 行タイルの grid が SM を埋めない Q8_0 射影
         // (ssm の out_proj など) を k 分割 SIMT カーネルで回す
         // (`DENNO_PF_SMALL_SPLITK2`、既定 off)。
-        if matches!(ty, T::Q8_0) && crate::cuda::pf_small_splitk2_on() {
+        if x_dev.is_none() && matches!(ty, T::Q8_0) && crate::cuda::pf_small_splitk2_on() {
             if let Some(nsplit) = crate::cuda::pf_splitk2_plan(nt, n_in, n_out) {
                 let Some(rb) = gguf_row_bytes(ty, n_in) else {
                     return Ok(false);
@@ -2589,21 +2613,28 @@ impl CudaCtx {
                 MoeScratch::ensure_tagged(&mut s.o, nt * n_out * 4, crate::mem_audit::TAG_GEMV)?;
                 let xb = s.x.as_ref().expect("x は ensure 済み");
                 let ob = s.o.as_ref().expect("o は ensure 済み");
-                xb.copy_from(x)?;
-                dbg_htod(nt * n_in * 4);
+                // task 3786: デバイス入力があれば H2D をしない (同じバイト列)。
+                let px = match x_dev {
+                    Some(p) => p,
+                    None => {
+                        xb.copy_from(x)?;
+                        dbg_htod(nt * n_in * 4);
+                        xb.ptr
+                    }
+                };
                 let t_sync = crate::model::devprof::sync_start();
                 match sel {
                     TcSel::V2(f) => tc2_gemm_launch(
-                        self, f, ty, dev_w.ptr, xb.ptr, ob.ptr, nt, n_in, n_out, rb,
+                        self, f, ty, dev_w.ptr, px, ob.ptr, nt, n_in, n_out, rb,
                     )?,
                     TcSel::V3(f) => tc3_gemm_launch(
-                        self, f, dev_w.ptr, xb.ptr, ob.ptr, nt, n_in, n_out, rb,
+                        self, f, dev_w.ptr, px, ob.ptr, nt, n_in, n_out, rb,
                     )?,
                     TcSel::Sn(f) => sn_gemm_launch(
-                        self, f, ty, dev_w.ptr, xb.ptr, ob.ptr, nt, n_in, n_out, rb,
+                        self, f, ty, dev_w.ptr, px, ob.ptr, nt, n_in, n_out, rb,
                     )?,
                     TcSel::V1(f) => {
-                        tc_gemm_launch(self, f, dev_w.ptr, xb.ptr, ob.ptr, nt, n_in, n_out, rb)?
+                        tc_gemm_launch(self, f, dev_w.ptr, px, ob.ptr, nt, n_in, n_out, rb)?
                     }
                 }
                 self.sync()?;
@@ -2664,8 +2695,15 @@ impl CudaCtx {
             MoeScratch::ensure_tagged(&mut s.o, nt * n_out * 4, crate::mem_audit::TAG_GEMV)?;
             let xb = s.x.as_ref().expect("x は ensure 済み");
             let ob = s.o.as_ref().expect("o は ensure 済み");
-            xb.copy_from(x)?;
-            dbg_htod(nt * n_in * 4);
+            // task 3786: デバイス入力があれば H2D をしない (同じバイト列)。
+            let px = match x_dev {
+                Some(p) => p,
+                None => {
+                    xb.copy_from(x)?;
+                    dbg_htod(nt * n_in * 4);
+                    xb.ptr
+                }
+            };
             // devprof: 起動後の待ち (sync) + 結果読み出し (同期コピー) の実測。
             let t_sync = crate::model::devprof::sync_start();
             // カーネルは 1 起動 128 トークンまで (`ntg` の上限)。TC 経路が使えず
@@ -2676,16 +2714,16 @@ impl CudaCtx {
             while t0 < nt {
                 let m = (nt - t0).min(step);
                 unsafe {
-                    let (mut pw, mut px, mut po) = (
+                    let (mut pw, mut pxi, mut po) = (
                         dev_w.ptr,
-                        xb.ptr + (t0 * n_in * 4) as CUdeviceptr,
+                        px + (t0 * n_in * 4) as CUdeviceptr,
                         ob.ptr + (t0 * n_out * 4) as CUdeviceptr,
                     );
                     let (mut nt_c, mut ni_c, mut no_c, mut rb_c) =
                         (m as c_int, n_in as c_int, n_out as c_int, rb as c_int);
                     let mut args = [
                         &mut pw as *mut _ as *mut c_void,
-                        &mut px as *mut _ as *mut c_void,
+                        &mut pxi as *mut _ as *mut c_void,
                         &mut po as *mut _ as *mut c_void,
                         &mut nt_c as *mut _ as *mut c_void,
                         &mut ni_c as *mut _ as *mut c_void,
