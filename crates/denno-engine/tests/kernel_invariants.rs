@@ -15665,17 +15665,18 @@ fn exp_iq_ld2_kernels_are_wired() {
         EXP_IQ_LD2_SRC.contains("#define E5_ROWS 4"),
         "行数 (4 行 / ブロック) が v2 と違う"
     );
-    // 協調読み: ブロック先頭を 4 B に切り下げて 1 語 / レーンで読み、
-    // バイトは shuffle + funnel shift で取り出す。
+    // 重みの読み方は v2 のまま (バイトロード)。t3645a で協調読みは負けた。
     for s in [
-        "reinterpret_cast<unsigned long long>(blk) & ~3ull",
-        "__funnelshift_r(lo, hi, (unsigned int)((off & 3) * 8))",
-        "const unsigned int my = e5_load_word(rowp, e5_nw(98, o0), lane);",
-        "const unsigned int my = e5_load_word(rowp, e5_nw(82, o0), lane);",
-        "const unsigned int my = e5_load_word(rowp, e5_nw(110, o0), lane);",
+        "const unsigned int aux = e5_u32(blk + 66 + ib32 * 4);",
+        "r.g1 = grid[blk[2 + ib32 * 8 + 2 * l4]];",
+        "const unsigned int idx = (unsigned int)blk[2 + lane]",
     ] {
         assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
     }
+    assert!(
+        !EXP_IQ_LD2_SRC.contains("e5_load_word"),
+        "LD2 版に協調読み (負けた版) が残っている"
+    );
     // x の 1 ブロック先読み: 次のブロックの x を先にレジスタへ出す。
     for s in [
         "e5_load8(s.x + (size_t)(b + 1) * 256u + (size_t)lane * 8u, xb);",

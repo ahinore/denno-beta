@@ -12,34 +12,28 @@
 // `dno_exp_gemv_iq3xxs` は 0.63 wave / achieved occupancy 61% / DRAM 19.6% /
 // compute 30.6% で、**stall の 66.3% が L1TEX の scoreboard 待ち**だった。
 // 同時に「global load のセクタ効率が悪い (32 B 中 14.3 B)」「過剰セクタが
-// 全体の 49%」と出ていた。原因は v2 の読み方:
+// 全体の 49%」と出ていた。
 //
-//   - 1 ブロック = 98 B を、レーンごとに **8 本のバイトロード**で読む
-//     (d 2 + aux 4 + qs 2)。98 B を使うのに 1 warp あたり 40-50 セクタを
-//     要求していた (理想は 4)。しかも 1 回 1 本ずつしか出ない。
-//   - x (活性化) の 2 本の float4 ロードがループの中で **使う直前に** 出る
-//     (v2 が先読みするのは次のブロックの「ヘッダ」だけ)。ここが毎反復の
-//     依存鎖になり、L1 のレイテンシ (約 30 cycle) がそのまま出る。
+// ただし lab t3645a で「ブロック 1 個を warp 全体で 1 語 / レーンずつ協調読み
+// する」版 (過剰セクタを 1/10 にする) を測ったところ、**experts 段 +20% /
+// 短い decode +6.1% で負けた** (IQ2_S の gate+up が +38%)。セクタ数ではなく
+// **1 warp が持つ未完了ロードの数**が壁だという読みに切り替えた。
 //
-// この版は 2 つだけ変える:
+// この版が変えるのは 1 点だけ:
 //
-//   1. **ブロックを 1 warp で協調読みする。** ブロック先頭を 4 B に切り下げ、
-//      レーン t が 4*t バイト目の u32 を 1 本読む (nw = ceil((bytes+off0)/4) 語、
-//      nw 以上のレーンは 0)。1 warp あたり **1 要求 / 4-5 セクタ**になり、
-//      バイトの取り出しは `__shfl_sync` + `__funnelshift_r` で行う。
-//      ブロック先頭は 4 B 境界に揃っていない (98 B ブロックが続くので
-//      off0 は 0/2 を交互に取る) が、off0 は warp で一様なので問題ない。
-//   2. **x を 1 ブロック先まで読んでレジスタに置く。** ヘッダの先読みと
-//      同じ位置で次の x を出し、計算は今のブロックの x で行う。これで
-//      ループ内に「出してすぐ使う」ロードが無くなる。
+//   **x (活性化) を 1 ブロック先まで読んでレジスタに置く。** v2 が先読みする
+//   のは次のブロックの「ヘッダ」だけで、x の 2 本の float4 ロードはループの
+//   中で**使う直前に**出ていた (PTX でも ld.global.nc.v4 の 12 命令後に最初の
+//   FMA が来る)。ここが毎反復の依存鎖になり、L1 のレイテンシがそのまま出る。
+//   ヘッダの先読みと同じ位置で次の x を出し、計算は今のブロックの x で行う。
 //
 // 格子 (shared の表) / 起動形 / セグメント表 / 積の順 / アキュムレータ 4 本 /
-// warp の木は v2 と同一。値も同じ (同じバイトを同じ順に積む) なので
-// **出力は v2 とビット一致**する (性能だけのゲート)。
+// warp の木は v2 と同一で、重みの読み方も v2 のまま (バイトロード)。値は同じ
+// なので**出力は v2 とビット一致**する (性能だけのゲート)。
 //
-// 1 レーン = 1 ブロックの型 (IQ4_NL / Q2_0) は warp 内で 16/8 個の別ブロックを
-// 見るので協調読みが効かない。IQ4_XS は 1 ブロック 136 B で 32 レーン 1 巡に
-// 収まらない。この 3 本は v2 のまま写してある (名前だけ揃える)。
+// ブロックの読み方を変えないので、1 レーン = 1 ブロックの型 (IQ4_NL / Q2_0) と
+// IQ4_XS も v2 のまま写してある (名前だけ揃える)。x の先読みだけは IQ2_S /
+// IQ3_XXS / IQ3_S の 3 本に入れた。
 //
 // ブロックレイアウトは ggml 仕様 (llama.cpp, MIT) に従う。ライセンス台帳は
 // `docs/history/80_licenses.md`。
@@ -48,21 +42,6 @@
 #include <cuda_fp16.h>
 
 #define E5_ROWS 4
-
-// f16 -> f32 (kernels_exp_iq_v2.cu と同一の式。モジュールが別なので写しを持つ)
-__device__ __forceinline__ float e5_f16_u(unsigned int h)
-{
-    if ((h & 0x7c00u) == 0x7c00u) {
-        const unsigned int sign = (h & 0x8000u) << 16;
-        return __int_as_float(sign | 0x7f800000u | ((h & 0x3ffu) << 13));
-    }
-    return __half2float(__ushort_as_half((unsigned short)h));
-}
-
-__device__ __forceinline__ float e5_f16(const unsigned char* b)
-{
-    return e5_f16_u((unsigned int)b[0] | ((unsigned int)b[1] << 8));
-}
 
 // 8 本の f32 を float4 x 2 本で読む (x の先頭は 32 B 境界。呼び出し側が保証)。
 __device__ __forceinline__ void e5_load8(const float* __restrict__ p, float* v)
@@ -131,49 +110,21 @@ __device__ __forceinline__ bool e5_prologue(const unsigned char* const* wptrs,
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// task 3645: ブロック 1 個を warp 全体で 1 語 / レーンずつ読む。
-//
-//   `blk` の先頭を 4 B に切り下げた所から、レーン t が 4*t バイト目の u32 を
-//   読む。必要な語数 nw = ceil((bytes + off0) / 4) (off0 = blk & 3)。
-//   nw 以上のレーンは 0 を返す — 取り出しで「1 語先」が nw になったとき、
-//   その語を 0 として扱えるようにするため (ブロックの外を読まない)。
-// ---------------------------------------------------------------------------
-__device__ __forceinline__ unsigned int e5_load_word(const unsigned char* blk,
-                                                     int nw, int lane)
+// f16 -> f32 (v2 と同一の式)
+__device__ __forceinline__ float e5_f16(const unsigned char* b)
 {
-    if (lane >= nw) return 0u;
-    const unsigned int* p = reinterpret_cast<const unsigned int*>(
-        reinterpret_cast<unsigned long long>(blk) & ~3ull);
-    return __ldg(p + lane);
+    const unsigned int h = (unsigned int)b[0] | ((unsigned int)b[1] << 8);
+    if ((h & 0x7c00u) == 0x7c00u) {
+        const unsigned int sign = (h & 0x8000u) << 16;
+        return __int_as_float(sign | 0x7f800000u | ((h & 0x3ffu) << 13));
+    }
+    return __half2float(__ushort_as_half((unsigned short)h));
 }
 
-// アライン済み先頭から `off` バイト目の u32 (off は 4 B を跨いでよい)。
-// `off` は warp で一様でなくてよい (shfl の src レーンはレーンごとに決まる)。
-__device__ __forceinline__ unsigned int e5_at32(unsigned int my, int off)
+__device__ __forceinline__ unsigned int e5_u32(const unsigned char* p)
 {
-    const int w = off >> 2;
-    const unsigned int lo = __shfl_sync(0xffffffffu, my, w);
-    const unsigned int hi = __shfl_sync(0xffffffffu, my, (w + 1) & 31);
-    return __funnelshift_r(lo, hi, (unsigned int)((off & 3) * 8));
-}
-
-// アライン済み先頭から `off` バイト目の 1 バイト (4 B は跨がない)。
-__device__ __forceinline__ unsigned int e5_at8(unsigned int my, int off)
-{
-    const unsigned int lo = __shfl_sync(0xffffffffu, my, off >> 2);
-    return (lo >> (8 * (off & 3))) & 0xffu;
-}
-
-// ブロック先頭の 4 B アラインメントと語数 (warp で一様)。
-__device__ __forceinline__ int e5_off0(const unsigned char* blk)
-{
-    return (int)(reinterpret_cast<unsigned long long>(blk) & 3ull);
-}
-
-__device__ __forceinline__ int e5_nw(int bytes, int off0)
-{
-    return (bytes + off0 + 3) >> 2;
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16)
+           | ((unsigned int)p[3] << 24);
 }
 
 // ---------------------------------------------------------------------------
@@ -186,20 +137,20 @@ struct E5Iq2s {
     unsigned int sg;
 };
 
-__device__ __forceinline__ E5Iq2s e5_prep_iq2s(unsigned int my, int off0,
+__device__ __forceinline__ E5Iq2s e5_prep_iq2s(const unsigned char* blk,
                                                const unsigned long long* tbl,
                                                int lane, int ib32, int l4)
 {
     E5Iq2s r;
-    const float d = e5_f16_u(e5_at32(my, off0) & 0xffffu);
-    const unsigned int qh = e5_at8(my, off0 + 66 + ib32);
-    const unsigned int idx = e5_at8(my, off0 + 2 + lane)
+    const float d = e5_f16(blk);
+    const unsigned int qh = (unsigned int)blk[66 + ib32];
+    const unsigned int idx = (unsigned int)blk[2 + lane]
                              | ((qh << (8 - 2 * l4)) & 0x300u);
-    const unsigned int sc = e5_at8(my, off0 + 74 + ib32);
+    const unsigned int sc = (unsigned int)blk[74 + ib32];
     const unsigned int nib = (l4 & 2) ? (sc >> 4) : (sc & 0x0fu);
     r.db = d * (0.5f + (float)nib) * 0.25f;
     r.grid = tbl[idx];
-    r.sg = e5_at8(my, off0 + 34 + lane);
+    r.sg = (unsigned int)blk[34 + lane];
     return r;
 }
 
@@ -228,19 +179,14 @@ extern "C" __global__ void dno_exp_gemv_iq2s(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if (nb > 0) {
         {
-            const int o0 = e5_off0(rowp);
-            const unsigned int my = e5_load_word(rowp, e5_nw(82, o0), lane);
-            E5Iq2s cur = e5_prep_iq2s(my, o0, sh, lane, ib32, l4);
+            E5Iq2s cur = e5_prep_iq2s(rowp, sh, lane, ib32, l4);
             float xa[8];
             e5_load8(s.x + (size_t)lane * 8u, xa);
             for (int b = 0; b < nb; ++b) {
                 E5Iq2s nxt;
                 float xb[8];
                 if (b + 1 < nb) {
-                    const unsigned char* bn = rowp + (size_t)(b + 1) * 82u;
-                    const int o1 = e5_off0(bn);
-                    const unsigned int myn = e5_load_word(bn, e5_nw(82, o1), lane);
-                    nxt = e5_prep_iq2s(myn, o1, sh, lane, ib32, l4);
+                    nxt = e5_prep_iq2s(rowp + (size_t)(b + 1) * 82u, sh, lane, ib32, l4);
                     e5_load8(s.x + (size_t)(b + 1) * 256u + (size_t)lane * 8u, xb);
                 }
                 const float db = cur.db;
@@ -276,19 +222,18 @@ struct E5Iq3xxs {
     unsigned int signs;
 };
 
-__device__ __forceinline__ E5Iq3xxs e5_prep_iq3xxs(unsigned int my, int off0,
+__device__ __forceinline__ E5Iq3xxs e5_prep_iq3xxs(const unsigned char* blk,
                                                    const unsigned int* grid,
                                                    const unsigned char* ksigns,
                                                    int ib32, int l4)
 {
     E5Iq3xxs r;
-    const float d = e5_f16_u(e5_at32(my, off0) & 0xffffu);
-    const unsigned int aux = e5_at32(my, off0 + 66 + ib32 * 4);
+    const float d = e5_f16(blk);
+    const unsigned int aux = e5_u32(blk + 66 + ib32 * 4);
     r.db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
     r.signs = (unsigned int)ksigns[(aux >> (7 * l4)) & 127u];
-    const unsigned int q = e5_at32(my, off0 + 2 + ib32 * 8 + 2 * l4);
-    r.g1 = grid[q & 0xffu];
-    r.g2 = grid[(q >> 8) & 0xffu];
+    r.g1 = grid[blk[2 + ib32 * 8 + 2 * l4]];
+    r.g2 = grid[blk[2 + ib32 * 8 + 2 * l4 + 1]];
     return r;
 }
 
@@ -320,19 +265,14 @@ extern "C" __global__ void dno_exp_gemv_iq3xxs(
     const int nb = n_in >> 8;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if (nb > 0) {
-        const int o0 = e5_off0(rowp);
-        const unsigned int my = e5_load_word(rowp, e5_nw(98, o0), lane);
-        E5Iq3xxs cur = e5_prep_iq3xxs(my, o0, sh_grid, sh_sign, ib32, l4);
+        E5Iq3xxs cur = e5_prep_iq3xxs(rowp, sh_grid, sh_sign, ib32, l4);
         float xa[8];
         e5_load8(s.x + (size_t)lane * 8u, xa);
         for (int b = 0; b < nb; ++b) {
             E5Iq3xxs nxt;
             float xb[8];
             if (b + 1 < nb) {
-                const unsigned char* bn = rowp + (size_t)(b + 1) * 98u;
-                const int o1 = e5_off0(bn);
-                const unsigned int myn = e5_load_word(bn, e5_nw(98, o1), lane);
-                nxt = e5_prep_iq3xxs(myn, o1, sh_grid, sh_sign, ib32, l4);
+                nxt = e5_prep_iq3xxs(rowp + (size_t)(b + 1) * 98u, sh_grid, sh_sign, ib32, l4);
                 e5_load8(s.x + (size_t)(b + 1) * 256u + (size_t)lane * 8u, xb);
             }
             const float db = cur.db;
@@ -373,20 +313,21 @@ struct E5Iq3s {
     unsigned int signs;
 };
 
-__device__ __forceinline__ E5Iq3s e5_prep_iq3s(unsigned int my, int off0,
+__device__ __forceinline__ E5Iq3s e5_prep_iq3s(const unsigned char* blk,
                                                const unsigned long long* tbl,
                                                int g, int l4)
 {
     E5Iq3s r;
-    const float d = e5_f16_u(e5_at32(my, off0) & 0xffffu);
-    const unsigned int sc = e5_at8(my, off0 + 106 + (g >> 1));
+    const float d = e5_f16(blk);
+    const unsigned int sc = (unsigned int)blk[106 + (g >> 1)];
     const unsigned int nib = (g & 1) ? (sc >> 4) : (sc & 0x0fu);
     r.db = d * (1.0f + 2.0f * (float)nib);
-    const unsigned int qh = e5_at8(my, off0 + 66 + g);
-    const unsigned int q = e5_at32(my, off0 + 2 + g * 8 + 2 * l4);
-    const unsigned int idx1 = (q & 0xffu) | ((qh << (8 - 2 * l4)) & 256u);
-    const unsigned int idx2 = ((q >> 8) & 0xffu) | ((qh << (7 - 2 * l4)) & 256u);
-    r.signs = e5_at8(my, off0 + 74 + g * 4 + l4);
+    const unsigned int qh = (unsigned int)blk[66 + g];
+    const unsigned int idx1 = (unsigned int)blk[2 + g * 8 + 2 * l4]
+                              | ((qh << (8 - 2 * l4)) & 256u);
+    const unsigned int idx2 = (unsigned int)blk[2 + g * 8 + 2 * l4 + 1]
+                              | ((qh << (7 - 2 * l4)) & 256u);
+    r.signs = (unsigned int)blk[74 + g * 4 + l4];
     r.g1 = tbl[idx1];
     r.g2 = tbl[idx2];
     return r;
@@ -416,19 +357,14 @@ extern "C" __global__ void dno_exp_gemv_iq3s(
     const int nb = n_in >> 8;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if (nb > 0) {
-        const int o0 = e5_off0(rowp);
-        const unsigned int my = e5_load_word(rowp, e5_nw(110, o0), lane);
-        E5Iq3s cur = e5_prep_iq3s(my, o0, sh, g, l4);
+        E5Iq3s cur = e5_prep_iq3s(rowp, sh, g, l4);
         float xa[8];
         e5_load8(s.x + (size_t)lane * 8u, xa);
         for (int b = 0; b < nb; ++b) {
             E5Iq3s nxt;
             float xb[8];
             if (b + 1 < nb) {
-                const unsigned char* bn = rowp + (size_t)(b + 1) * 110u;
-                const int o1 = e5_off0(bn);
-                const unsigned int myn = e5_load_word(bn, e5_nw(110, o1), lane);
-                nxt = e5_prep_iq3s(myn, o1, sh, g, l4);
+                nxt = e5_prep_iq3s(rowp + (size_t)(b + 1) * 110u, sh, g, l4);
                 e5_load8(s.x + (size_t)(b + 1) * 256u + (size_t)lane * 8u, xb);
             }
             const float db = cur.db;

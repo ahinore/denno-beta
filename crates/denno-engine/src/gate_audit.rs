@@ -684,6 +684,11 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_IQ3_LUT_OPT",
         parse: crate::model::exp_iq::iq_lut_from_value,
     },
+    // task 3645: decode expert GEMV の x 先読み版 (既定 off)。
+    OffGate {
+        env: "DENNO_DEC_EXP_IQ_LD2",
+        parse: crate::model::exp_iq::iq_ld2_from_value,
+    },
     OffGate {
         env: "DENNO_CUDA_GDN_POOL",
         parse: crate::cuda::parse_gdn_pool,
