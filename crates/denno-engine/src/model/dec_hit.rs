@@ -29,6 +29,26 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// `DENNO_DEC_HIT`: `[dec-hit]` の計測。**既定 on**。
+///
+/// 常時 on が既定だが、A/B (計測そのもののコストを測る) のために明示的な
+/// 偽値 (`0` / `off` / `false` / `no`) だけで切れるようにしてある。
+pub const DEC_HIT_ENV: &str = "DENNO_DEC_HIT";
+
+/// [`DEC_HIT_ENV`] の解釈 (純関数)。未設定・空は on、明示的な偽値だけ off。
+pub fn from_value(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("0") | Some("off") | Some("false") | Some("no")
+    )
+}
+
+/// 計測するか (プロセスで 1 回だけ env を読む)。
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| from_value(std::env::var(DEC_HIT_ENV).ok().as_deref()))
+}
+
 /// 層数の上限 (これを超える層は末尾へまとめる)。
 pub const MAX_LAYERS: usize = 256;
 
@@ -47,11 +67,17 @@ static LAYER_HIT: [AtomicU64; MAX_LAYERS] = [const { AtomicU64::new(0) }; MAX_LA
 
 /// decode の 1 トークンを数える (層ループの手前で 1 回)。
 pub fn note_token() {
+    if !enabled() {
+        return;
+    }
     TOKENS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// 1 層ぶんの参照を積む (`lookups` = 選択 expert 数、`hits` = 載っていた数)。
 pub fn note_layer(layer: usize, lookups: u32, hits: u32) {
+    if !enabled() {
+        return;
+    }
     let i = layer.min(MAX_LAYERS - 1);
     LAYER_LOOK[i].fetch_add(lookups as u64, Ordering::Relaxed);
     LAYER_HIT[i].fetch_add(hits as u64, Ordering::Relaxed);
@@ -61,21 +87,33 @@ pub fn note_layer(layer: usize, lookups: u32, hits: u32) {
 
 /// 載っておらず CPU で計算した本数を積む。
 pub fn note_miss_cpu(n: u32) {
+    if !enabled() {
+        return;
+    }
     MISS_CPU.fetch_add(n as u64, Ordering::Relaxed);
 }
 
 /// 載っておらず他の経路 (GPU のミス経路) で計算した本数を積む。
 pub fn note_miss_other(n: u32) {
+    if !enabled() {
+        return;
+    }
     MISS_OTHER.fetch_add(n as u64, Ordering::Relaxed);
 }
 
 /// ミスを CPU で計算した時間 (ns)。PROFILE のときだけ呼ばれる。
 pub fn note_miss_cpu_ns(ns: u64) {
+    if !enabled() {
+        return;
+    }
     MISS_CPU_NS.fetch_add(ns, Ordering::Relaxed);
 }
 
 /// GPU が CPU のミス結果を待って空転した時間 (ns)。PROFILE のときだけ呼ばれる。
 pub fn note_wait(ns: u64) {
+    if !enabled() {
+        return;
+    }
     MISS_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
 }
 
@@ -107,6 +145,9 @@ fn layer_spread() -> Option<(f64, f64, f64)> {
 
 /// 1 リクエストぶんの 1 行。decode のトークンが 0 なら `None`。
 pub fn line() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
     let tokens = TOKENS.load(Ordering::Relaxed);
     let routed = ROUTED.load(Ordering::Relaxed);
     // decode のトークンが無い / VRAM の expert 経路を通っていないなら出さない。
@@ -166,6 +207,18 @@ mod tests {
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         crate::model::moe_expert::moe_test_lock()
+    }
+
+    #[test]
+    fn gate_defaults_on_and_only_explicit_false_turns_it_off() {
+        assert!(from_value(None), "既定 on");
+        assert!(from_value(Some("")), "空は on");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!from_value(Some(v)), "{v:?} は off");
+        }
+        for v in ["1", "on", "true", "yes", "2"] {
+            assert!(from_value(Some(v)), "{v:?} は on");
+        }
     }
 
     #[test]
