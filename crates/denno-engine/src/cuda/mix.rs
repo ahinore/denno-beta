@@ -2191,12 +2191,16 @@ pub(crate) const PF_SPLITK2_MAX_TOK: usize = 128;
 /// 分割で目指す総ブロック数 (SM 170 x 2 ウェーブ)。
 pub(crate) const PF_SPLITK2_TARGET_BLOCKS: usize = 340;
 
-/// `DENNO_PF_SMALL_SPLITK2` の解釈 (純関数)。**明示的な真値だけ on**。
+/// `DENNO_PF_SMALL_SPLITK2` の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// lab t3666e (eca57f8e4) で採択: 短い prefill 0.34 -> 0.30 s (-11.8%)、
+/// c2000_turn2 0.27 -> 0.24 s (-11%)、c2000_cold 1.75 -> 1.71 s (-2.3%)、
+/// text sane、errors 0。既定 on の発火は t3666f の def/def2 で確認。
 pub(crate) fn pf_small_splitk2_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
+    }
 }
 
 /// ゲートが on か (プロセスで 1 回だけ読む)。
@@ -2249,10 +2253,6 @@ pub(crate) fn pf_small_splitk2_gemm(
     n_in: usize,
     n_out: usize,
 ) -> Result<bool> {
-    let dbg = pf_sk2_dbg();
-    if dbg {
-        pf_sk2_note("call", nt, n_in, n_out, pf_splitk2_plan(nt, n_in, n_out));
-    }
     if !pf_small_splitk2_on() {
         return Ok(false);
     }
@@ -2273,15 +2273,10 @@ pub(crate) fn pf_small_splitk2_launch(
     n_out: usize,
     nsplit: usize,
 ) -> Result<bool> {
-    let fns = mix_sk_kernels();
-    let part = super::pf_chain::pf_sk2_part_ptr(nt, n_out, nsplit);
-    if pf_sk2_dbg() {
-        pf_sk2_note("launch", nt, n_in, n_out, Some(nsplit));
-    }
-    let (Some(fns), Some(part)) = (fns, part) else {
-        if pf_sk2_dbg() {
-            eprintln!("[pf-sk2]   -> fns か part が取れない (従来経路)");
-        }
+    let (Some(fns), Some(part)) = (
+        mix_sk_kernels(),
+        super::pf_chain::pf_sk2_part_ptr(nt, n_out, nsplit),
+    ) else {
         return Ok(false);
     };
     let (mut pw, mut px, mut pp) = (w, x, part);
@@ -2336,31 +2331,9 @@ pub(crate) fn pf_small_splitk2_launch(
     Ok(true)
 }
 
-/// 診断 (`DENNO_PF_SK2_DBG`) が on か。
-pub(crate) fn pf_sk2_dbg() -> bool {
-    std::env::var_os("DENNO_PF_SK2_DBG").is_some()
-}
-
-/// 診断: 1 形 (と段階) につき 1 行だけ出す。
-pub(crate) fn pf_sk2_note(stage: &str, nt: usize, k: usize, n: usize, plan: Option<usize>) {
-    PF_SK2_NOTE.with(|c| {
-        let mut v = c.borrow_mut();
-        let key = (stage.to_string(), nt, k, n, plan);
-        if !v.contains(&key) {
-            eprintln!("[pf-sk2] {stage} nt={nt} k={k} n={n} plan={plan:?} gate={}", pf_small_splitk2_on());
-            v.push(key);
-        }
-    });
-}
-
 /// task 3666: k 分割の一般 GEMM を撃った回数 (発火の証拠)。
 pub(crate) static PF_SK2_CALLS: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    /// 診断 (`DENNO_PF_SK2_DBG`) で 1 形 1 行だけ出すための記録。
-    static PF_SK2_NOTE: std::cell::RefCell<Vec<(String, usize, usize, usize, Option<usize>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
 
 /// `kernels_mix_sk.cu` の関数一式。
 pub(crate) struct MixSkKernels {
@@ -8841,11 +8814,11 @@ mod mix_sk_tests {
 mod mix_sk2_tests {
     use super::*;
 
-    /// 既定は off (明示的な真値だけ on)。lab の採否で決める。
+    /// 既定は on (lab t3666e で採択)。明示的な偽値だけ off。
     #[test]
-    fn mix_sk2_gate_is_off_by_default() {
-        assert!(!pf_small_splitk2_from_value(None), "未設定で on になった");
-        for v in ["0", "off", "false", "no", "", " 1x "] {
+    fn mix_sk2_gate_is_on_by_default() {
+        assert!(pf_small_splitk2_from_value(None), "未設定が既定 on でない");
+        for v in ["0", "off", "false", "no", "", " OFF "] {
             assert!(!pf_small_splitk2_from_value(Some(v)), "{v:?} が on になった");
         }
         for v in ["1", "on", "true", "yes", " ON "] {

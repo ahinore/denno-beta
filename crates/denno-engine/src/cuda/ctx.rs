@@ -2475,11 +2475,7 @@ impl CudaCtx {
         // (ssm の out_proj など) を k 分割 SIMT カーネルで回す
         // (`DENNO_PF_SMALL_SPLITK2`、既定 off)。
         if matches!(ty, T::Q8_0) && crate::cuda::pf_small_splitk2_on() {
-            let plan = crate::cuda::pf_splitk2_plan(nt, n_in, n_out);
-            if crate::cuda::pf_sk2_dbg() {
-                crate::cuda::pf_sk2_note("moe_gemm_dev", nt, n_in, n_out, plan);
-            }
-            if let Some(nsplit) = plan {
+            if let Some(nsplit) = crate::cuda::pf_splitk2_plan(nt, n_in, n_out) {
                 let Some(rb) = gguf_row_bytes(ty, n_in) else {
                     return Ok(false);
                 };

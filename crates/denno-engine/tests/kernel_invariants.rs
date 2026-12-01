@@ -18647,10 +18647,19 @@ fn task3666_small_splitk2_is_wired() {
         cuda.contains("&& super::pf_small_splitk2_gemm(ctx, w, x, y, nt, n_in, n_out)?"),
         "pf2_gemm_shared に配線が無い"
     );
-    // 既定は off (明示的な真値だけ on)。
+    // ホスト側 GEMM (moe_gemm_dev) にも同じ配線がある。
     assert!(
-        cuda.contains(r#"Some("1" | "on" | "true" | "yes")"#),
-        "既定 off の解釈が変わった"
+        cuda.contains("crate::cuda::pf_small_splitk2_launch("),
+        "moe_gemm_dev に配線が無い"
+    );
+    // 既定は on (明示的な偽値だけ off)。
+    assert!(
+        cuda.contains(r#"Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | "")"#),
+        "既定 on の解釈が変わった"
+    );
+    assert!(
+        cuda.contains("pub(crate) const PF_SPLITK2_MAX_TOK: usize = 128;"),
+        "nt の上限が 128 でない"
     );
     let audit = std::fs::read_to_string(manifest.join("src/gate_audit.rs"))
         .expect("gate_audit.rs が読めない");
