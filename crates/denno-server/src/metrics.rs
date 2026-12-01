@@ -37,10 +37,7 @@ pub const ENV_ON: &str = "DENNO_SERVER_METRICS";
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
-            std::env::var(ENV_ON).ok().as_deref(),
-            Some("0") | Some("false") | Some("no")
-        )
+        denno_telemetry::env_parse::bool_or(std::env::var(ENV_ON).ok().as_deref(), true)
     })
 }
 

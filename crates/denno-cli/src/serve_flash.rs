@@ -159,7 +159,7 @@ struct GenReq {
 
 /// 環境変数が 1/true のときだけ有効。
 fn env_flag(k: &str) -> bool {
-    matches!(std::env::var(k).as_deref(), Ok("1") | Ok("true") | Ok("yes"))
+    denno_telemetry::env_parse::bool_or(std::env::var(k).ok().as_deref(), false)
 }
 
 // P118: `DENNO_FLASH_MODEL_REUSE` の読み方 (真偽表は `serve_flash_env.rs`。
@@ -4843,7 +4843,7 @@ fn run_inner(cfg: FlashConfig) -> Result<()> {
             Err(e) => bail!("--steer-recipe {}: {e}", path.display()),
         }
     }
-    let batch = std::env::var("DENNO_PREFILL_BATCH").ok().as_deref() != Some("0");
+    let batch = denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PREFILL_BATCH").ok().as_deref(), true);
     let chunk = std::env::var("DENNO_PREFILL_BATCH_CHUNK").unwrap_or_else(|_| "8".into());
 
     // task 146/263: (層, expert) の使用回数と、起動プラン (VRAM → RAM)。
@@ -4901,7 +4901,7 @@ fn run_inner(cfg: FlashConfig) -> Result<()> {
     let kv_slots = cfg
         .kv_slots
         .unwrap_or_else(|| kv_slots_from(std::env::var("DENNO_KV_SLOTS").ok().as_deref()));
-    let telem_on = std::env::var("DENNO_TELEMETRY").ok().as_deref() != Some("0");
+    let telem_on = denno_telemetry::env_parse::bool_or(std::env::var("DENNO_TELEMETRY").ok().as_deref(), true);
     // エンジン側の emit() も同じ判定にする (未設定なら有効、ここでは off のみ無効)。
     denno_telemetry::set_enabled(telem_on);
     let (telemetry, telem_rx) = Telemetry::new(

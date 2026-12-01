@@ -1374,7 +1374,7 @@ pub fn validate(f: &GgufFile) -> Result<Qwen4ExpParams> {
     if errs.is_empty() {
         // task 261: `DENNO_TENSOR_TYPES=1` のときだけ、量子型の分布を役割ごとに
         // 1 行ずつ出す (診断用。既定 off なので数値・ログは従来と同一)。
-        if std::env::var_os(TENSOR_TYPES_ENV).is_some() {
+        if denno_telemetry::env_parse::bool_or(std::env::var(TENSOR_TYPES_ENV).ok().as_deref(), false) {
             for line in tensor_type_table(f, &p) {
                 eprintln!("{line}");
             }

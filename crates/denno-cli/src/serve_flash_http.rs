@@ -55,12 +55,13 @@ pub const ENV_MAX_HEADERS: &str = "DENNO_FLASH_MAX_HEADERS";
 pub const ENV_MAX_BODY: &str = "DENNO_FLASH_MAX_BODY";
 
 /// env の正の整数 (未設定・不正・0 は既定)。
-fn env_usize(k: &str, dflt: usize) -> usize {
-    std::env::var(k)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(dflt)
+fn env_usize(k: &'static str, dflt: usize) -> usize {
+    let n = denno_telemetry::env_parse::parse_usize(k, std::env::var(k).ok().as_deref(), dflt);
+    if n > 0 {
+        n
+    } else {
+        dflt
+    }
 }
 
 impl ReqLimits {

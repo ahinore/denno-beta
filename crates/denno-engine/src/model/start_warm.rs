@@ -56,13 +56,7 @@ pub const PIECE: u64 = 4 << 20;
 pub const DEFAULT_EXTRA_BUDGET: u64 = 4 << 30;
 
 /// gate の文字列解釈 (純関数)。未設定は [`DEFAULT_ON`]。
-pub fn enabled_from(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        Some("1") | Some("true") | Some("on") | Some("ON") => true,
-        Some("0") | Some("false") | Some("off") | Some("OFF") => false,
-        _ => DEFAULT_ON,
-    }
-}
+pub fn enabled_from(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_ON) }
 
 /// task 3105: 起動時の二重構築を除くゲートの env 名。
 pub const ENV_CUDA_FAST_INIT: &str = "DENNO_CUDA_FAST_INIT";
@@ -73,32 +67,18 @@ pub const ENV_CUDA_FAST_INIT: &str = "DENNO_CUDA_FAST_INIT";
 /// on のとき serve-flash は起動時に組んだ decoder を保持し、最初のリクエストで
 /// 組み直さない (起動時と最初のリクエストでモデルを 2 回組む無駄を除く)。
 /// 数値経路は変えない (空の decoder を保持するだけ)。
-pub fn fast_init_from(v: Option<&str>) -> bool {
-    // task 3515: 既定 on。起動時の二重構築 (1.07 s) を消すだけで数値経路は不変
-    // (lab t3515b/t3515f で decode 中央値と md5 は base と同じ)。
-    // 切り戻しは `DENNO_CUDA_FAST_INIT=0`。未設定は on、typo は off。
-    match v {
-        Some("1") | Some("true") | Some("on") | Some("ON") | Some("yes") => true,
-        Some("0") | Some("false") | Some("off") | Some("OFF") | Some("no") | Some("") => false,
-        None => true,
-        _ => false,
-    }
-}
+pub fn fast_init_from(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// 打ち切り時間の解釈 (純関数)。未設定・空・非数・0 以下は [`DEFAULT_SECS`]。
 pub fn secs_from(v: Option<&str>) -> f64 {
-    match v.map(str::trim).and_then(|s| s.parse::<f64>().ok()) {
-        Some(x) if x.is_finite() && x > 0.0 => x.min(3600.0),
-        _ => DEFAULT_SECS,
-    }
+    let x = denno_telemetry::env_parse::parse_f64(ENV_SECS, v, DEFAULT_SECS);
+    if x > 0.0 { x.min(3600.0) } else { DEFAULT_SECS }
 }
 
 /// スレッド数の解釈 (純関数)。未設定・空・非数・0 は [`DEFAULT_THREADS`]。
 pub fn threads_from(v: Option<&str>) -> usize {
-    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
-        Some(x) if x > 0 => x.min(32),
-        _ => DEFAULT_THREADS,
-    }
+    let x = denno_telemetry::env_parse::parse_usize(ENV_THREADS, v, DEFAULT_THREADS);
+    if x > 0 { x.min(32) } else { DEFAULT_THREADS }
 }
 
 /// ゲートが有効か (プロセスで 1 回だけ env を読む)。
@@ -123,15 +103,12 @@ pub fn read_threads() -> usize {
 pub fn extra_budget() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        match std::env::var(ENV_EXTRA_MB)
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            Some(mb) => mb.saturating_mul(1 << 20),
-            None => DEFAULT_EXTRA_BUDGET,
-        }
+        let mb = denno_telemetry::env_parse::parse_u64(
+            ENV_EXTRA_MB,
+            std::env::var(ENV_EXTRA_MB).ok().as_deref(),
+            DEFAULT_EXTRA_BUDGET / (1 << 20),
+        );
+        mb.saturating_mul(1 << 20)
     })
 }
 
@@ -143,10 +120,7 @@ pub fn drop_enabled() -> bool {
 
 /// 指定した env が真か (未設定は偽)。
 fn enabled_from_env(k: &str) -> bool {
-    matches!(
-        std::env::var(k).ok().as_deref().map(str::trim),
-        Some("1") | Some("true") | Some("on") | Some("ON")
-    )
+    denno_telemetry::env_parse::bool_or(std::env::var(k).ok().as_deref(), false)
 }
 
 /// モデルの全パートの page cache を落とす (診断用)。1 行のログを返す。

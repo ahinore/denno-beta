@@ -735,7 +735,7 @@ pub fn enabled() -> bool {
     if let Some(v) = tests::force_enabled() {
         return v;
     }
-    *ON.get_or_init(|| std::env::var("DENNO_PROFILE").map(|v| v != "0").unwrap_or(false))
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PROFILE").ok().as_deref(), false))
 }
 
 // ---------------------------------------------------------------------------

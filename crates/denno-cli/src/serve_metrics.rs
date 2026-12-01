@@ -35,9 +35,7 @@ pub const BUILD_SHA: &str = match option_env!("DENNO_BUILD_SHA") {
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// `DENNO_METRICS` の値から on/off を決める (純関数。既定 on)。
-pub fn enabled_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("false") | Some("no"))
-}
+pub fn enabled_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// 起動時に 1 回呼ぶ。以後 [`enabled`] は atomic load 1 回。
 pub fn init_from_env() {

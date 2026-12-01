@@ -282,12 +282,7 @@ pub const DEFAULT_CHUNK_BALANCE: bool = false;
 pub const CHUNK_BALANCE_CAP: usize = 2047;
 
 /// [`CHUNK_BALANCE_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
-pub fn chunk_balance_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-        None => DEFAULT_CHUNK_BALANCE,
-    }
-}
+pub fn chunk_balance_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_CHUNK_BALANCE) }
 
 /// 均等割りのチャンクを選ぶ (純関数)。
 ///
@@ -375,12 +370,7 @@ pub const CHUNK_BALANCE_LONG_ENV: &str = "DENNO_PF_CHUNK_BALANCE_LONG";
 pub const DEFAULT_CHUNK_BALANCE_LONG: bool = false;
 
 /// [`CHUNK_BALANCE_LONG_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
-pub fn chunk_balance_long_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-        None => DEFAULT_CHUNK_BALANCE_LONG,
-    }
-}
+pub fn chunk_balance_long_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_CHUNK_BALANCE_LONG) }
 
 /// 長いプロンプトまで均等割りするか (プロセスで 1 回だけ env を読む)。
 pub fn chunk_balance_long() -> bool {
@@ -420,12 +410,7 @@ pub const CHUNK_AUTO_ENV: &str = "DENNO_CUDA_PF_CHUNK_AUTO";
 pub const DEFAULT_CHUNK_AUTO: bool = false;
 
 /// [`CHUNK_AUTO_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
-pub fn chunk_auto_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-        None => DEFAULT_CHUNK_AUTO,
-    }
-}
+pub fn chunk_auto_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_CHUNK_AUTO) }
 
 /// 自動選択を使うか (プロセスで 1 回だけ env を読む)。
 pub fn chunk_auto() -> bool {
@@ -480,12 +465,7 @@ pub const DEFAULT_DEC_RESEED_TOK: usize = 256;
 pub const DEC_RESEED_TOK_MAX: usize = 4096;
 
 /// [`DEC_RESEED_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
-pub fn dec_reseed_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-        None => DEFAULT_DEC_RESEED,
-    }
-}
+pub fn dec_reseed_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_DEC_RESEED) }
 
 /// 寄せ直しを使うか (プロセスで 1 回だけ env を読む)。
 pub fn dec_reseed_on() -> bool {
@@ -903,9 +883,7 @@ pub fn up_workers() -> usize {
 pub const UP_DECOUPLE_ENV: &str = "DENNO_PF_UP_DECOUPLE";
 
 /// [`UP_DECOUPLE_ENV`] の解釈 (明示的な真値だけ on)。
-pub fn up_decouple_from_value(v: Option<&str>) -> bool {
-    matches!(v.map(str::trim), Some("1" | "on" | "true" | "yes"))
-}
+pub fn up_decouple_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// ホスト待ちを DMA の完了だけにするか (プロセスで 1 回だけ env を読む)。
 pub fn up_decouple_on() -> bool {
@@ -941,12 +919,7 @@ pub const DEFAULT_UP_GPUWAIT: bool = true;
 
 /// [`UP_GPUWAIT_ENV`] の解釈。未設定は [`DEFAULT_UP_GPUWAIT`]、
 /// `0` / `off` などは偽。
-pub fn up_gpuwait_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_UP_GPUWAIT,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-    }
-}
+pub fn up_gpuwait_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_UP_GPUWAIT) }
 
 /// グループの H2D 完了を計算ストリームの待ちにするか (プロセスで 1 回だけ env を読む)。
 pub fn up_gpuwait_on() -> bool {
@@ -973,12 +946,7 @@ pub const STREAM_NOSYNC_ENV: &str = "DENNO_PF_STREAM_NOSYNC";
 pub const DEFAULT_STREAM_NOSYNC: bool = true;
 
 /// [`STREAM_NOSYNC_ENV`] の解釈。未設定は [`DEFAULT_STREAM_NOSYNC`]。
-pub fn stream_nosync_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_STREAM_NOSYNC,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-    }
-}
+pub fn stream_nosync_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_STREAM_NOSYNC) }
 
 /// 層の終端で同期しないか (プロセスで 1 回だけ env を読む)。
 pub fn stream_nosync_on() -> bool {
@@ -1020,12 +988,7 @@ pub const STAGE_NOSYNC_ENV: &str = "DENNO_PF_STAGE_NOSYNC";
 pub const DEFAULT_STAGE_NOSYNC: bool = true;
 
 /// [`STAGE_NOSYNC_ENV`] の解釈。未設定 / 空は [`DEFAULT_STAGE_NOSYNC`]。
-pub fn stage_nosync_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_STAGE_NOSYNC,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-    }
-}
+pub fn stage_nosync_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_STAGE_NOSYNC) }
 
 /// mix / combine の終端で待たないか (プロセスで 1 回だけ env を読む)。
 pub fn stage_nosync_on() -> bool {
@@ -1059,12 +1022,7 @@ pub const ATTN_NOSYNC_ENV: &str = "DENNO_PF_ATTN_NOSYNC";
 pub const DEFAULT_ATTN_NOSYNC: bool = true;
 
 /// [`ATTN_NOSYNC_ENV`] の解釈。未設定 / 空は [`DEFAULT_ATTN_NOSYNC`]。
-pub fn attn_nosync_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_ATTN_NOSYNC,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-    }
-}
+pub fn attn_nosync_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_ATTN_NOSYNC) }
 
 /// attention 連鎖の段の終端で待たないか (プロセスで 1 回だけ env を読む)。
 pub fn attn_nosync_on() -> bool {
@@ -1085,12 +1043,7 @@ pub const MIX_GAMMA_CACHE_ENV: &str = "DENNO_PF_MIX_GAMMA_CACHE";
 pub const DEFAULT_MIX_GAMMA_CACHE: bool = true;
 
 /// [`MIX_GAMMA_CACHE_ENV`] の解釈。未設定 / 空は [`DEFAULT_MIX_GAMMA_CACHE`]。
-pub fn mix_gamma_cache_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_MIX_GAMMA_CACHE,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-    }
-}
+pub fn mix_gamma_cache_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_MIX_GAMMA_CACHE) }
 
 /// mix の norm を常駐させるか (プロセスで 1 回だけ env を読む)。
 pub fn mix_gamma_cache_on() -> bool {
@@ -1119,9 +1072,7 @@ pub const GDN_WB_DIRECT_ENV: &str = "DENNO_PF_GDN_WB_DIRECT";
 pub const DEFAULT_GDN_WB_DIRECT: bool = false;
 
 /// [`GDN_WB_DIRECT_ENV`] の解釈 (明示的な真値だけ on)。
-pub fn gdn_wb_direct_from_value(v: Option<&str>) -> bool {
-    matches!(v.map(str::trim), Some("1" | "on" | "true" | "yes"))
-}
+pub fn gdn_wb_direct_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// 状態の書き戻しを直接 D2H にするか (プロセスで 1 回だけ env を読む)。
 pub fn gdn_wb_direct_on() -> bool {
@@ -1175,12 +1126,7 @@ pub const DEFAULT_GDN_WB_LAST: bool = true;
 
 /// [`GDN_WB_LAST_ENV`] の解釈。未設定 / 空は [`DEFAULT_GDN_WB_LAST`]、
 /// `0` / `off` などの明示的な偽値で切り戻せる。
-pub fn gdn_wb_last_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_GDN_WB_LAST,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-    }
-}
+pub fn gdn_wb_last_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_GDN_WB_LAST) }
 
 /// 最終チャンクだけ書き戻すか (プロセスで 1 回だけ env を読む)。
 pub fn gdn_wb_last_on() -> bool {
@@ -1208,12 +1154,7 @@ pub const GDN_WB_ASYNC_ENV: &str = "DENNO_PF_GDN_WB_ASYNC";
 pub const DEFAULT_GDN_WB_ASYNC: bool = false;
 
 /// [`GDN_WB_ASYNC_ENV`] の解釈 (明示的な真値だけ on)。
-pub fn gdn_wb_async_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
-        None => DEFAULT_GDN_WB_ASYNC,
-    }
-}
+pub fn gdn_wb_async_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_GDN_WB_ASYNC) }
 
 /// 状態の書き戻しを非同期 D2H で行うか (プロセスで 1 回だけ env を読む)。
 pub fn gdn_wb_async_on() -> bool {
@@ -1653,12 +1594,7 @@ pub const STREAM_RETRY_ENV: &str = "DENNO_PF_STREAM_RETRY";
 pub const DEFAULT_STREAM_RETRY: bool = true;
 
 /// [`STREAM_RETRY_ENV`] の解釈 (純関数)。`0` / `off` / `false` / `no` だけが偽。
-pub fn stream_retry_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_STREAM_RETRY,
-        Some(s) => !matches!(s, "0" | "off" | "false" | "no"),
-    }
-}
+pub fn stream_retry_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_STREAM_RETRY) }
 
 /// 落ちた門の理由が、写しを計算スレッドへ落とす再試行で直りうるか (純関数)。
 ///
@@ -1877,13 +1813,7 @@ pub const DEFAULT_TC_EXP_K_ON: bool = true;
 
 /// [`TC_EXP_K_ENV`] の解釈 (純関数)。明示的な偽値 (`0` / `off` / `false` /
 /// `no`) だけが偽で、未設定は [`DEFAULT_TC_EXP_K_ON`]。
-pub fn tc_exp_k_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        None | Some("") => DEFAULT_TC_EXP_K_ON,
-        Some(s) => crate::model::expert_vram::flag_on(Some(s))
-            || !matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
-    }
-}
+pub fn tc_exp_k_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_TC_EXP_K_ON) }
 
 /// K 系のグループ GEMM ゲート (プロセスで 1 回だけ env を読む)。
 pub fn tc_exp_k_on() -> bool {
@@ -2103,9 +2033,7 @@ pub fn onepass_on() -> bool {
 pub const LM_RESERVE_ENV: &str = "DENNO_PF_LM_RESERVE";
 
 /// [`LM_RESERVE_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
-pub fn lm_reserve_from_value(v: Option<&str>) -> bool {
-    matches!(v.map(str::trim), Some("1" | "on" | "true" | "yes"))
-}
+pub fn lm_reserve_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// 作業域を外部予約するか (プロセスで 1 回だけ env を読む)。
 pub fn lm_reserve_on() -> bool {
@@ -4091,9 +4019,7 @@ pub fn ra_head_stats_reset() {
 
 
 /// `DENNO_PF_DMA_PROBE` の解釈 (純関数)。**明示的な真値だけ on**。
-pub fn dma_probe_from_value(v: Option<&str>) -> bool {
-    matches!(v.map(str::trim), Some("1" | "on" | "true" | "yes"))
-}
+pub fn dma_probe_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// 素の H2D を測るか (プロセスで 1 回だけ env を読む)。
 pub fn dma_probe_on() -> bool {

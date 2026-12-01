@@ -95,7 +95,7 @@ pub fn on() -> bool {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DENNO_EXP_KPROF").is_some())
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_EXP_KPROF").ok().as_deref(), false))
 }
 
 thread_local! {

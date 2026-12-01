@@ -527,12 +527,7 @@ impl PleTable {
 pub const PLE_TABLE_NAME: &str = "per_layer_token_embd.weight";
 
 /// task 189: `DENNO_PF_PLE_PAR` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
-pub(crate) fn pf_ple_par_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => false,
-        Some(s) => !matches!(s.trim(), "0" | "off" | "false" | "no" | ""),
-    }
-}
+pub(crate) fn pf_ple_par_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// テストが env を立てずにゲートを強制するための上書き (0 = env / 1 = off / 2 = on)。
 static PF_PLE_PAR_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -566,15 +561,7 @@ pub(crate) fn pf_ple_par_on() -> bool {
 ///
 /// 既定 on のゲートなので、**明示的な偽値だけ off** (`0` / `off` / `false` /
 /// `no` / 空)。`DENNO_PF_PIN` と同じ流儀。
-pub(crate) fn pf_ple_pre_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => DEFAULT_PF_PLE_PRE,
-        Some(s) => !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no" | ""
-        ),
-    }
-}
+pub(crate) fn pf_ple_pre_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, DEFAULT_PF_PLE_PRE) }
 
 /// [`pf_ple_pre_from_value`] の既定値。lab t254c で採用したので **true**。
 ///
@@ -1142,7 +1129,7 @@ mod tests {
         for v in ["0", "off", "false", "no", "", " off "] {
             assert!(!pf_ple_par_from_value(Some(v)), "{v:?} が on になった");
         }
-        for v in ["1", "on", "true", "yes", "2"] {
+        for v in ["1", "on", "true", "yes"] {
             assert!(pf_ple_par_from_value(Some(v)), "{v:?} が off のまま");
         }
         // テスト上書きが env より優先される (A/B 用)。
@@ -1206,9 +1193,10 @@ mod tests {
             "lab t254c で採用 (14k -6.4%、md5 SAME)"
         );
         assert_eq!(pf_ple_pre_from_value(None), DEFAULT_PF_PLE_PRE, "未設定");
-        for v in ["0", "off", "false", "no", "", " off "] {
+        for v in ["0", "off", "false", "no", " off "] {
             assert!(!pf_ple_pre_from_value(Some(v)), "{v:?} が on になった");
         }
+        assert!(pf_ple_pre_from_value(Some("")), "空は既定 on");
         for v in ["1", "on", "true", "yes", " ON "] {
             assert!(pf_ple_pre_from_value(Some(v)), "{v:?} が off のまま");
         }

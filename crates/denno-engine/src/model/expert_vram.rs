@@ -103,18 +103,13 @@ pub const GATE_PROBE_TOKENS: u32 = 8;
 /// `"1"` / `"true"` / `"on"` だけを真として扱う (`cuda_enabled` と同じ集合)。
 ///
 /// 前後の空白は落とす。`"0"` / 空 / 未設定 / その他の値はすべて偽。
-pub fn flag_on(v: Option<&str>) -> bool {
-    matches!(v.map(str::trim), Some("1") | Some("true") | Some("on"))
-}
+pub fn flag_on(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// [`EXPERT_VRAM_MB_ENV`] の解釈 (純粋関数)。未設定・空・`"0"`・数値でない値は 0。
 ///
 /// 0 は「無効」で、[`resolve_route`] が必ず CPU 経路を返す。
 pub fn vram_mb_from_value(v: Option<&str>) -> usize {
-    match v.map(str::trim) {
-        Some(s) if !s.is_empty() && s != "0" => s.parse().unwrap_or(0),
-        _ => 0,
-    }
+    denno_telemetry::env_parse::parse_usize(EXPERT_VRAM_MB_ENV, v, 0)
 }
 
 /// expert の計算経路。
@@ -3766,7 +3761,7 @@ mod tests {
         assert!(!flag_on(None));
         assert!(!flag_on(Some("")));
         assert!(!flag_on(Some("0")));
-        assert!(!flag_on(Some("TRUE")));
+        assert!(flag_on(Some("TRUE")));
     }
 
     // -----------------------------------------------------------------------

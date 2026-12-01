@@ -53,9 +53,7 @@ fn row_bytes_any(ty: GgmlType, k: usize) -> Result<usize> {
 /// 出力 md5 は全ラン一致 (`3b77a3b996fd`)。行は互いに独立なので数値は変わらない。
 /// env を読む部分から切り離してあるのは、テストが環境変数を触らずに両方の分岐を
 /// 確かめられるようにするため (`moe_par_from_value` と同じ流儀)。
-fn cpu_gemv_par_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("off") | Some("false"))
-}
+fn cpu_gemv_par_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
 ///

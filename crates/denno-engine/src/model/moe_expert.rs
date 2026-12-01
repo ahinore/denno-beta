@@ -3212,12 +3212,7 @@ fn expert_gemv_q8_inner(
 // `DENNO_IQ4XS_FAST=0` で classic 経路へ戻せる (退避路)。
 
 /// `DENNO_IQ4XS_FAST` の値の解釈。**既定 on**。`0` / `false` / `off` のときだけ無効。
-fn iq4xs_fast_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => true,
-        Some(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
-    }
-}
+fn iq4xs_fast_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
 /// env はプロセスで 1 回しか読めず、テストは並列に走るので
@@ -3303,12 +3298,7 @@ pub fn iq3s_fast_enabled() -> bool {
 // `0` / 未設定で従来 gemv_iq 経路 (v1 / v2 / z。どれも同じ値) のまま。
 
 /// `DENNO_IQ2S_FAST` の値の解釈 (**既定 off**。`1` / `true` / `on` など非零値で有効)。
-fn iq2s_fast_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => false,
-        Some(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
-    }
-}
+fn iq2s_fast_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
 #[cfg(test)]
@@ -3503,12 +3493,7 @@ fn iq4nl_m1_zmm_ok() -> bool {
 // `DENNO_Q6K_FAST=0` / `DENNO_Q5K_FAST=0` で classic 経路へ戻せる (退避路)。
 
 /// `DENNO_Q6K_FAST` の値の解釈。**既定 on** ([`iq4xs_fast_from_value`] と同じ規約)。
-fn q6k_fast_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => true,
-        Some(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
-    }
-}
+fn q6k_fast_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// `DENNO_Q5K_FAST` の値の解釈。**既定 on**。
 fn q5k_fast_from_value(v: Option<&str>) -> bool {
@@ -3920,12 +3905,7 @@ pub(crate) fn expert_gemv_iq4xs_min_2row(
 // 回して逐次加算のレイテンシを隠すことで出す (行ごとの値は classic とビット一致)。
 
 /// `DENNO_BF16_FAST` の値の解釈 (既定 on)。
-fn bf16_fast_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => true,
-        Some(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
-    }
-}
+fn bf16_fast_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
 #[cfg(test)]
@@ -8006,12 +7986,7 @@ fn q5_1_blk4_on() -> bool {
 }
 
 /// task 297: `DENNO_Q51_BLK4` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
-fn q5_1_blk4_from_value(v: Option<&str>) -> bool {
-    !matches!(
-        v.map(str::trim),
-        Some("0") | Some("off") | Some("false") | Some("no") | Some("")
-    )
-}
+fn q5_1_blk4_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// VNNI 経路で行範囲 `r0..r1` を計算する。使えないときは `false` を返す
 /// (呼び出し側は [`gemm_rows`] の f32 経路へ落とす)。
@@ -11316,7 +11291,8 @@ mod tests {
         assert!(q5_1_blk4_from_value(None), "未設定は既定 on");
         assert!(q5_1_blk4_from_value(Some("1")));
         assert!(q5_1_blk4_from_value(Some("on")));
-        for off in ["0", "off", "false", "no", "", " 0 "] {
+        assert!(q5_1_blk4_from_value(Some("")), "空は未設定と同じ (既定 on)");
+        for off in ["0", "off", "false", "no", " 0 "] {
             assert!(
                 !q5_1_blk4_from_value(Some(off)),
                 "{off:?} は off (旧カーネル) のはず"

@@ -49,12 +49,7 @@ fn env_on(name: &str) -> bool {
 }
 
 /// 真値の解釈のうち、**既定 on** のゲート用 (`0` / `off` / `false` / `no` だけ off)。
-pub fn off_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("0") | Some("off") | Some("false") | Some("no")
-    )
-}
+pub fn off_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::parse_bool(v) == Some(false) }
 
 /// 小さい m の専用カーネルを使うか (既定 on)。
 #[inline]

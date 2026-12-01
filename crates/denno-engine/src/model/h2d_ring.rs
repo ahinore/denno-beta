@@ -42,12 +42,7 @@ pub const MAX_SLOTS: usize = 16;
 /// [`H2D_ASYNC_ENV`] の解釈 (純関数)。**既定 off** (ラボで 3% 以上を確認してから on)。
 ///
 /// 未設定・空・`"0"` / `"false"` / `"no"` / `"off"` は off。
-pub fn enabled_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1") | Some("true") | Some("on")
-    )
-}
+pub fn enabled_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// [`H2D_ASYNC_ENV`] が有効か (プロセスで 1 回だけ env を読む)。
 pub fn enabled() -> bool {
@@ -57,10 +52,8 @@ pub fn enabled() -> bool {
 
 /// [`H2D_RING_ENV`] の解釈 (純関数)。数値でない値と範囲外は丸める。
 pub fn slots_from_value(v: Option<&str>) -> usize {
-    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
-        Some(n) => n.clamp(MIN_SLOTS, MAX_SLOTS),
-        None => DEFAULT_SLOTS,
-    }
+    denno_telemetry::env_parse::parse_usize(H2D_RING_ENV, v, DEFAULT_SLOTS)
+        .clamp(MIN_SLOTS, MAX_SLOTS)
 }
 
 /// リングの枠数 (プロセスで 1 回だけ env を読む)。

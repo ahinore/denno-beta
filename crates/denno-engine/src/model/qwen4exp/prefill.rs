@@ -65,9 +65,7 @@ pub(crate) const PREFILL_MIX_SEQ_MAX: usize = 64;
 /// `DENNO_PREFILL_MIX_SEQ` の解釈。**既定 on** (t126b の実測で採択)、
 /// `0` / `off` / `false` で従来のバッチ経路に戻る (`shared_overlap_from_value`
 /// と同じ規約)。CPU ではバッチ経路とビット一致する。
-pub(crate) fn prefill_mix_seq_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("off") | Some("false"))
-}
+pub(crate) fn prefill_mix_seq_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// `DENNO_PREFILL_MIX_SEQ_MAX` の解釈。未設定・数値でないときは
 /// [`PREFILL_MIX_SEQ_MAX`]。`0` は「常にバッチ経路」(ゲート off と同じ)。
@@ -141,12 +139,7 @@ pub(crate) fn prefill_mix_seq_for(nt: usize) -> bool {
 pub const PF_MIX_SMALL_BATCH_ENV: &str = "DENNO_PF_MIX_SMALL_BATCH";
 
 /// [`PF_MIX_SMALL_BATCH_ENV`] の解釈 (純関数)。明示的な真値だけ on。
-pub(crate) fn pf_mix_small_batch_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v,
-        Some("1") | Some("on") | Some("true") | Some("yes") | Some("ON") | Some("TRUE") | Some("YES")
-    )
-}
+pub(crate) fn pf_mix_small_batch_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
 #[cfg(test)]
@@ -189,12 +182,7 @@ pub(crate) fn set_pf_mix_small_batch_for_test(v: Option<bool>) {
 pub const PF_ROUTER_PRE_ENV: &str = "DENNO_PF_ROUTER_PRE";
 
 /// [`PF_ROUTER_PRE_ENV`] の解釈 (純関数)。明示的な真値だけ on。
-pub(crate) fn pf_router_pre_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v,
-        Some("1") | Some("on") | Some("true") | Some("yes") | Some("ON") | Some("TRUE") | Some("YES")
-    )
-}
+pub(crate) fn pf_router_pre_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// [`PF_ROUTER_PRE_ENV`] をプロセスで 1 回だけ読む。
 pub(crate) fn pf_router_pre_on() -> bool {
@@ -447,9 +435,7 @@ pub const PF_F32BLK_SMALL_ENV: &str = "DENNO_PF_F32BLK_SMALL";
 
 /// [`PF_F32BLK_SMALL_ENV`] の解釈 (純関数)。**既定 on**、明示的な偽値だけ off
 /// ([`prefill_mix_seq_from_value`] と同じ規約)。
-pub(crate) fn pf_f32blk_small_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("off") | Some("false") | Some("OFF") | Some("FALSE"))
-}
+pub(crate) fn pf_f32blk_small_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
 #[cfg(test)]
@@ -1139,9 +1125,7 @@ pub(crate) static PLE_BATCH_CALLS: std::sync::atomic::AtomicUsize =
 /// `DENNO_PREFILL_BATCH` の値の解釈 (純粋関数)。既定 (未設定) は無効。
 ///
 /// `"1"` のときだけ有効。`"0"`・空文字・その他は無効 (既定 off を崩さない)。
-pub(crate) fn prefill_batch_from_value(v: Option<&str>) -> bool {
-    matches!(v, Some("1"))
-}
+pub(crate) fn prefill_batch_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// 層優先バッチ prefill が有効か (`DENNO_PREFILL_BATCH`, 既定 off)。プロセスで 1 回だけ読む。
 pub(crate) fn prefill_batch_enabled() -> bool {
@@ -1234,17 +1218,7 @@ pub(crate) fn prefill_chunk_for(n: usize) -> usize {
 // `DENNO_PF_RESIDENT=0` で従来経路に戻る)。
 
 /// 副ゲートの解釈 (純関数)。明示的な真値だけ on (未設定は master を見る)。
-pub(crate) fn pf_on_from_value(v: Option<&str>) -> bool {
-    match v {
-        Some(s) => matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
-        // task 181: lab t181b で 3 本 + 小さい N + ミラー + D2H の組が目標
-        // (-8% / -8%) を満たしたので **既定 on**。明示的な偽値で切る。
-        None => true,
-    }
-}
+pub(crate) fn pf_on_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 154: master ゲート (`DENNO_PF_RESIDENT`) の解釈 (純関数)。**既定 on**。
 ///
@@ -1502,12 +1476,7 @@ pub(crate) fn pf_full_dev_on() -> bool {
 }
 
 /// task 183: `DENNO_PF_FULL_FUSED` の解釈 (純関数)。明示的な偽値だけ off。
-pub(crate) fn pf_full_fused_from_value(v: Option<&str>) -> bool {
-    match v.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-        None => true,
-    }
-}
+pub(crate) fn pf_full_fused_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 183: full 層の 1 チャンクをデバイス連鎖で閉じ、**融合済み qkv は 1 回の
 /// GEMM** で撃つか (`DENNO_PF_FULL_FUSED`、既定 off)。
@@ -1572,15 +1541,7 @@ pub(crate) fn set_pf_full_fused_for_test(v: Option<bool>) {
 
 /// task 200: `DENNO_PF_ATTN_FLAT` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが
 /// off。**未設定は on** (lab t200b の flatdev が目標内なので既定にした)。
-pub(crate) fn pf_attn_flat_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => true,
-        Some(s) => !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no" | ""
-        ),
-    }
-}
+pub(crate) fn pf_attn_flat_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 200: 層優先 prefill で attn へ平坦な活性をそのまま渡すか
 /// (`DENNO_PF_ATTN_FLAT`、**既定 on**)。
@@ -1627,15 +1588,7 @@ pub(crate) fn set_pf_attn_flat_for_test(v: Option<bool>) {
 
 /// task 200: `DENNO_PF_ATTN_DEVRES` の解釈 (純関数)。未設定は on
 /// (lab t200b の flatdev が目標内なので既定にした)。明示的な偽値だけ off。
-pub(crate) fn pf_attn_devres_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => true,
-        Some(s) => !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no" | ""
-        ),
-    }
-}
+pub(crate) fn pf_attn_devres_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 200: ssm 連鎖の出力をデバイスに残し、直後の combine にそのまま読ませるか
 /// (`DENNO_PF_ATTN_DEVRES`、**既定 on**)。
@@ -1682,12 +1635,7 @@ pub(crate) fn set_pf_attn_devres_for_test(v: Option<bool>) {
 // lab t308a/t308b で目標内だったので**既定 on** (切り戻しは `=0`)。
 
 /// task 308: `DENNO_PF_FULL_DEVRES` の解釈 (純関数)。明示的な偽値だけ off。
-pub(crate) fn pf_full_devres_from_value(v: Option<&str>) -> bool {
-    match v.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
-        None => true,
-    }
-}
+pub(crate) fn pf_full_devres_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 308: full 層の出力をデバイスに残すか (`DENNO_PF_FULL_DEVRES`、**既定 on**)。
 ///
@@ -1751,15 +1699,7 @@ pub(crate) fn pf_ple_gpu_on() -> bool {
 /// task 182 の lab t182b (combo vs off) が cold prefill 3,826 tok -8.5%、
 /// 14,018 tok -9.3%、decode と 19 トークン next turn は ±2% 以内 (10 ms の差)、
 /// errors 0・text sane だったので **既定 on**。明示的な偽値だけ off。
-pub(crate) fn pf182_from_value(v: Option<&str>) -> bool {
-    match v {
-        Some(s) => !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no" | ""
-        ),
-        None => true,
-    }
-}
+pub(crate) fn pf182_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 182: 実際に GPU で回ったことを lab のログに 1 回だけ出す
 /// (分岐が発火した証拠。off のときは何も出ない)。
@@ -1824,12 +1764,7 @@ pub(crate) fn pf_ple_f32_gpu_on() -> bool {
 }
 
 /// task 189: `DENNO_PF_ROUTER_SM` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
-pub(crate) fn pf_router_sm_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => false,
-        Some(s) => !matches!(s.trim(), "0" | "off" | "false" | "no" | ""),
-    }
-}
+pub(crate) fn pf_router_sm_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// task 189: router の softmax と top-k を「1 行 1 rayon タスク」ではなく
 /// 「トークンをワーカー数で割ったブロック」で回す (`DENNO_PF_ROUTER_SM`、既定 off)。
@@ -1845,12 +1780,7 @@ pub(crate) fn pf_router_sm_on() -> bool {
 /// task 195: `DENNO_PF_ROUTER_FAST` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
 ///
 /// **既定 on** (lab t195a: -1.1%/-0.5%、選択規則は従来と同一 = md5 SAME)。
-pub(crate) fn pf_router_fast_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => true,
-        Some(s) => !matches!(s.trim(), "0" | "off" | "false" | "no" | ""),
-    }
-}
+pub(crate) fn pf_router_fast_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 195: prefill router の top-k を挿入法で回す (`DENNO_PF_ROUTER_FAST`)。
 ///
@@ -1869,12 +1799,7 @@ pub(crate) fn pf_router_fast_on() -> bool {
 /// 作ってから `[nt][n_expert]` を**ホストへ降ろし**、softmax と top-k を
 /// rayon で回していた。デバイスのカーネル (`dno_router_softmax_topk`、task 225)
 /// は既にあるので、タイル全トークンを 1 回で回して選んだ k 個だけを降ろす。
-pub(crate) fn pf_lm_router_dev_from_value(v: Option<&str>) -> bool {
-    match v.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
-        None => true,
-    }
-}
+pub(crate) fn pf_lm_router_dev_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 308: 層優先 prefill の router + top-k をデバイスでまとめて回すか
 /// (`DENNO_PF_LM_ROUTER_DEV`、**既定 on**。lab t308b で採用)。
@@ -1917,16 +1842,7 @@ pub const PF_SMALL_DEV_ENV: &str = "DENNO_PF_SMALL_DEV";
 pub(crate) const PF_SMALL_DEV_MIN_TOK: usize = 8;
 
 /// task 3571: `DENNO_PF_SMALL_DEV` の解釈 (純関数)。明示的な真値だけ on。
-pub(crate) fn pf_small_dev_from_value(v: Option<&str>) -> bool {
-    // **既定 on** (lab t3571b/t3571c/t3571e で採用)。明示的な偽値だけ off。
-    match v {
-        None => true,
-        Some(s) => !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no" | ""
-        ),
-    }
-}
+pub(crate) fn pf_small_dev_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 3571: テスト用の強制上書き (0 = env / 1 = 強制 off / 2 = 強制 on)。
 #[cfg(test)]
@@ -2463,7 +2379,7 @@ pub(crate) fn moe_experts_iq_pf_batch(
     }
     let gpu_ns = t_gpu.elapsed().as_nanos() as u64;
     crate::model::exp_pf::note_layer(plan.total_rows as u32, hits, gpu_ns);
-    if std::env::var_os("DENNO_EXP_PF_DBG").is_some() {
+    if denno_telemetry::env_parse::bool_or(std::env::var("DENNO_EXP_PF_DBG").ok().as_deref(), false) {
         // 層ごとの内訳 (lab で「1 チャンク 1 層あたり何 ms か」を直接読むため)。
         let miss_rows = by_expert
             .iter()
@@ -3334,10 +3250,10 @@ mod router_sm_tests {
     #[test]
     fn router_sm_gate_truth_table() {
         assert!(!pf_router_sm_from_value(None), "未設定は既定 off");
-        for v in ["0", "off", "false", "no", "", " off "] {
+        for v in ["0", "off", "false", "no", "", " off ", "2"] {
             assert!(!pf_router_sm_from_value(Some(v)), "{v:?} が on になった");
         }
-        for v in ["1", "on", "true", "yes", "2"] {
+        for v in ["1", "on", "true", "yes", " 1 ", "TRUE"] {
             assert!(pf_router_sm_from_value(Some(v)), "{v:?} が off のまま");
         }
     }
@@ -3725,7 +3641,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
             MoeSchedule::Legacy => false,
             MoeSchedule::Auto => m_max > MOE_FLAT_MIN_M,
         };
-        if std::env::var_os("DENNO_MOE_M_DEBUG").is_some() {
+        if denno_telemetry::env_parse::bool_or(std::env::var("DENNO_MOE_M_DEBUG").ok().as_deref(), false) {
             let nonempty = by_expert.iter().filter(|p| !p.is_empty()).count();
             let sum_m: usize = by_expert.iter().map(|p| p.len()).sum();
             eprintln!(
@@ -4525,7 +4441,7 @@ pub(crate) fn moe_ffn_quant_batch_lm_dev_at(
     let k = p.n_expert_used;
     let ff = p.n_ff_exp;
     // 診断 (`DENNO_PF_LM_DBG=1`): どの段が時間を使ったかを層ごとに 1 行。
-    let dbg = std::env::var_os("DENNO_PF_LM_DBG").is_some();
+    let dbg = denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_LM_DBG").ok().as_deref(), false);
     let t_dbg = std::time::Instant::now();
     let mut ph = [0f64; 6];
     let mut mark = |i: usize| {
@@ -5038,7 +4954,7 @@ mod lm_dev_tests {
         assert!(!pf_small_dev_from_value(Some("0")));
         assert!(!pf_small_dev_from_value(Some("off")));
         assert!(!pf_small_dev_from_value(Some("false")));
-        assert!(!pf_small_dev_from_value(Some("")));
+        assert!(pf_small_dev_from_value(Some("")), "空は未設定と同じ (既定 on)");
 
         // ゲート off: 常駐連鎖 / router の下限は従来の 64。
         set_pf_small_dev_for_test(Some(false));
@@ -7308,7 +7224,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         if !crate::cuda::pf_download_res(&mut res_flat) {
             Self::pf_bail("最終チャンクの res の D2H に失敗")?;
         }
-        if std::env::var_os("DENNO_PF_LM_DBG").is_some() {
+        if denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_LM_DBG").ok().as_deref(), false) {
             eprintln!("[pf-lm-dbg] layers={n_layer} fallback={lm_fallback}");
         }
         // task 233: 置き場と MoE の作業域 (14k で合計 約 3.5 GB) を decode に返す。

@@ -290,10 +290,10 @@ fn evict_keeps_the_slot_sharing_the_longest_prefix() {
 #[test]
 fn radix_flag_is_opt_in_only() {
     assert!(!kv_radix_enabled(None), "既定は off");
-    for v in ["", "0", "false", "no", "off", "x", "2", " on", "on "] {
+    for v in ["", "0", "false", "no", "off", "x", "2"] {
         assert!(!kv_radix_enabled(Some(v)), "{v:?} は off");
     }
-    for v in ["1", "true", "yes", "on"] {
+    for v in ["1", "true", "yes", "on", " on", "on ", " ON "] {
         assert!(kv_radix_enabled(Some(v)), "{v:?} は on");
     }
 }

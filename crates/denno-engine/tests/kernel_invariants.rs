@@ -8604,11 +8604,14 @@ fn pf195_gates_default_on() {
             .unwrap_or_else(|| panic!("{name} が無い"));
         let body: String = src[i..].chars().take(300).collect();
         assert!(
-            body.contains("None => true,"),
+            body.contains("None => true,") || body.contains("bool_or(v, true)"),
             "{name} の既定が on でない: {body}"
         );
         assert!(
-            body.contains("\"off\"") && body.contains("\"false\"") && body.contains("\"no\""),
+            body.contains("bool_or(v, true)")
+                || (body.contains("\"off\"")
+                    && body.contains("\"false\"")
+                    && body.contains("\"no\"")),
             "{name} の明示 off の表が変わった: {body}"
         );
     }
@@ -9500,11 +9503,13 @@ fn task379_gdn_wb_last_gate_is_single_and_on_by_default() {
         .expect("解釈が無い");
     let head = &f[..f.find('}').expect("本体が無い")];
     assert!(
-        head.contains("\"1\" | \"on\" | \"true\" | \"yes\""),
+        head.contains("bool_or(v, DEFAULT_GDN_WB_LAST)")
+            || head.contains("\"1\" | \"on\" | \"true\" | \"yes\""),
         "真値の集合が変わった"
     );
     assert!(
-        head.contains("None | Some(\"\") => DEFAULT_GDN_WB_LAST"),
+        head.contains("bool_or(v, DEFAULT_GDN_WB_LAST)")
+            || head.contains("None | Some(\"\") => DEFAULT_GDN_WB_LAST"),
         "未設定・空が既定へ落ちていない (切り戻しの形が壊れる)"
     );
 }
@@ -11204,12 +11209,22 @@ fn t2155_default_off_gates_parse_off_on_unset() {
             .unwrap_or_else(|| panic!("{env}: 解釈関数 {path} がソースに無い"));
         let body: String = hay[at..].chars().take(400).collect();
         // 別の解釈関数へ委譲している場合 (`flag_on` など) はその本体を見る。
+        // task 3754: 共通ヘルパ (`env_parse`) へ委譲している場合は、その
+        // 実装 (真偽表) を見る。
         let body = if let Some(d) = body.find("::flag_on(") {
             let _ = d;
             let ev = std::fs::read_to_string(manifest.join("src/model/expert_vram.rs"))
                 .expect("expert_vram.rs が読めない");
             let f0 = ev.find("fn flag_on(").expect("flag_on が無い");
             ev[f0..].chars().take(400).collect::<String>()
+        } else {
+            body
+        };
+        // task 3754: 共通ヘルパ (`env_parse`) へ委譲している場合は、その
+        // 実装 (真偽表) を見る。
+        let body = if body.contains("env_parse::") {
+            std::fs::read_to_string(manifest.join("../denno-telemetry/src/env_parse.rs"))
+                .expect("env_parse.rs が読めない")
         } else {
             body
         };

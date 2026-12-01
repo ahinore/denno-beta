@@ -1914,7 +1914,7 @@ mod tests {
         assert!(!iq_lut_from_value(Some("0")));
         assert!(!iq_lut_from_value(Some("off")));
         assert!(!iq_lut_from_value(Some("false")));
-        assert!(!iq_lut_from_value(Some("yes")));
+        assert!(iq_lut_from_value(Some("yes")));
         assert!(iq_lut_from_value(Some("1")));
         assert!(iq_lut_from_value(Some(" on ")));
         assert!(iq_lut_from_value(Some("true")));

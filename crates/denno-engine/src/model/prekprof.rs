@@ -116,7 +116,7 @@ pub fn on() -> bool {
     // task 254: ホスト台帳 (`DENNO_PF_HOSTPROF`) が on なら層の外の区間も積む
     // (tokenize / embed / PLE は prefill の壁時計の外側・内側の分母になる)。
     *ON.get_or_init(|| {
-        std::env::var_os("DENNO_PRE_KPROF").is_some() || crate::model::pf_host::on()
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PRE_KPROF").ok().as_deref(), false) || crate::model::pf_host::on()
     })
 }
 

@@ -430,11 +430,14 @@
             assert!(pf_full_dev_from_value(None), "未設定は on (lab t181b)");
             assert!(pf_shared_dev_from_value(None), "未設定は on (lab t181b)");
             assert!(pf_ple_gpu_from_value(None), "未設定は on (lab t181b)");
-            for v in ["0", "off", "false", "no", "", " 0 ", "OFF"] {
+            for v in ["0", "off", "false", "no", " 0 ", "OFF"] {
                 assert!(!pf_full_dev_from_value(Some(v)), "full: {v:?} が on になった");
                 assert!(!pf_shared_dev_from_value(Some(v)), "shared: {v:?} が on になった");
                 assert!(!pf_ple_gpu_from_value(Some(v)), "ple: {v:?} が on になった");
             }
+            assert!(pf_full_dev_from_value(Some("")), "full: 空は既定 on");
+            assert!(pf_shared_dev_from_value(Some("")), "shared: 空は既定 on");
+            assert!(pf_ple_gpu_from_value(Some("")), "ple: 空は既定 on");
             for v in ["1", "on", "true", "yes", " ON "] {
                 assert!(pf_full_dev_from_value(Some(v)), "full: {v:?} が off になった");
                 assert!(pf_shared_dev_from_value(Some(v)), "shared: {v:?} が off になった");
@@ -448,10 +451,12 @@
         fn pf_attn_flat_gate_values() {
             assert!(pf_attn_flat_from_value(None), "未設定は on (lab t200b)");
             assert!(pf_attn_devres_from_value(None), "未設定は on (lab t200b)");
-            for v in ["0", "off", "false", "no", "", " 0 ", "OFF"] {
+            for v in ["0", "off", "false", "no", " 0 ", "OFF"] {
                 assert!(!pf_attn_flat_from_value(Some(v)), "{v:?} が on になった");
                 assert!(!pf_attn_devres_from_value(Some(v)), "{v:?} が on になった");
             }
+            assert!(pf_attn_flat_from_value(Some("")), "空は既定 on");
+            assert!(pf_attn_devres_from_value(Some("")), "空は既定 on");
             for v in ["1", "on", "true", "yes", " ON "] {
                 assert!(pf_attn_flat_from_value(Some(v)), "{v:?} が off のまま");
                 assert!(pf_attn_devres_from_value(Some(v)), "{v:?} が off のまま");
@@ -463,9 +468,10 @@
         #[test]
         fn pf_full_devres_gate_values() {
             assert!(pf_full_devres_from_value(None), "未設定は on");
-            for v in ["0", "off", "false", "no", "", " 0 ", "OFF"] {
+            for v in ["0", "off", "false", "no", " 0 ", "OFF"] {
                 assert!(!pf_full_devres_from_value(Some(v)), "{v:?} が on になった");
             }
+            assert!(pf_full_devres_from_value(Some("")), "空は既定 on");
             for v in ["1", "on", "true", "yes", " ON "] {
                 assert!(pf_full_devres_from_value(Some(v)), "{v:?} が off のまま");
             }
@@ -479,9 +485,10 @@
         #[test]
         fn pf_lm_router_dev_gate_values() {
             assert!(pf_lm_router_dev_from_value(None), "未設定は on");
-            for v in ["0", "off", "false", "no", "", " 0 ", "OFF"] {
+            for v in ["0", "off", "false", "no", " 0 ", "OFF"] {
                 assert!(!pf_lm_router_dev_from_value(Some(v)), "{v:?} が on になった");
             }
+            assert!(pf_lm_router_dev_from_value(Some("")), "空は既定 on");
             for v in ["1", "on", "true", "yes", " ON "] {
                 assert!(pf_lm_router_dev_from_value(Some(v)), "{v:?} が off のまま");
             }
@@ -495,9 +502,10 @@
         #[test]
         fn pf_full_fused_gate_default_on() {
             assert!(pf_full_fused_from_value(None), "未設定は on (lab t183a で採用)");
-            for v in ["0", "off", "false", "no", "", " 0 ", "OFF"] {
+            for v in ["0", "off", "false", "no", " 0 ", "OFF"] {
                 assert!(!pf_full_fused_from_value(Some(v)), "{v:?} が on になった");
             }
+            assert!(pf_full_fused_from_value(Some("")), "空は既定 on");
             for v in ["1", "on", "true", "yes", " ON "] {
                 assert!(pf_full_fused_from_value(Some(v)), "{v:?} が off になった");
             }
@@ -618,10 +626,9 @@
             assert!(prefill_batch_from_value(Some("1")));
             assert!(!prefill_batch_from_value(Some("0")));
             assert!(!prefill_batch_from_value(Some("")));
-            assert!(
-                !prefill_batch_from_value(Some("true")),
-                "\"1\" 以外は無効 (既定 off を崩さない)"
-            );
+            assert!(prefill_batch_from_value(Some("true")));
+            assert!(prefill_batch_from_value(Some("on")));
+            assert!(prefill_batch_from_value(Some("yes")));
         }
 
         /// hc_mix のバッチ版が逐次版とビット一致する (要素ごとの演算は同じ関数)。
@@ -1737,7 +1744,7 @@
         fn pf195_gate_truth_tables() {
             assert!(pf_ple_fast_from_value(None), "未設定は既定 on");
             assert!(pf_router_fast_from_value(None), "未設定は既定 on");
-            for v in ["0", "off", "false", "no", "", " off "] {
+            for v in ["0", "off", "false", "no", " off "] {
                 assert!(!pf_ple_fast_from_value(Some(v)), "{v:?} が on");
                 assert!(!pf_router_fast_from_value(Some(v)), "{v:?} が on");
             }

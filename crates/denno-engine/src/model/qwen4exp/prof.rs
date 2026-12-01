@@ -37,7 +37,7 @@ pub mod pf_ple_kprof {
     /// 計測するか (`DENNO_PF_PLE_KPROF` があるとき)。
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DENNO_PF_PLE_KPROF").is_some())
+        *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_PLE_KPROF").ok().as_deref(), false))
     }
 
     /// 段の入口 (off なら `None` を返すだけ)。
@@ -175,13 +175,13 @@ pub mod q4prof {
 
     fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DENNO_Q4_PROFILE").is_some())
+        *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_Q4_PROFILE").ok().as_deref(), false))
     }
 
     /// `DENNO_PF_ATT_DBG=1` で attention の層別内訳を取る (既定 off)。
     pub fn att_dbg() -> bool {
         static D: OnceLock<bool> = OnceLock::new();
-        if *D.get_or_init(|| std::env::var_os("DENNO_PF_ATT_DBG").is_some()) {
+        if *D.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_ATT_DBG").ok().as_deref(), false)) {
             return true;
         }
         #[cfg(test)]
@@ -619,7 +619,7 @@ pub mod mix_kprof {
             return true;
         }
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DENNO_MIX_KPROF").is_some())
+        *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_MIX_KPROF").ok().as_deref(), false))
     }
 
     /// 計測が要るときだけ `Instant` を取る (既定 off では `None` = 呼び出し側は no-op)。
@@ -1127,7 +1127,7 @@ pub mod attn_kprof {
             return true;
         }
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DENNO_ATTN_KPROF").is_some())
+        *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_ATTN_KPROF").ok().as_deref(), false))
     }
 
     /// テストが env を立てずに区間計測を通すための強制フラグ
@@ -1325,7 +1325,7 @@ pub mod headprof {
             return true;
         }
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DENNO_HEAD_PROF").is_some())
+        *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_HEAD_PROF").ok().as_deref(), false))
     }
 
     /// 計測が要るときだけ `Instant` を取る (既定 off では `None` = 呼び出し側は no-op)。

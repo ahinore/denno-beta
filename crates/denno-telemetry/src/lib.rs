@@ -26,6 +26,9 @@ use std::time::Duration;
 /// キャプチャ (ファイル) シンク (P2821)。DNTL / NDJSON を原子的に書き出す。
 pub mod capture;
 
+/// task 3754: `DENNO_*` の値を読む共通規則 (真偽値・数値)。
+pub mod env_parse;
+
 /// フレーム種別 (kind バイト)
 pub mod kind {
     pub const SERVER_INFO: u8 = 1;
@@ -1864,7 +1867,7 @@ pub fn enabled() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let v = std::env::var("DENNO_TELEMETRY").map(|v| v != "0").unwrap_or(false);
+            let v = crate::env_parse::bool_or(std::env::var("DENNO_TELEMETRY").ok().as_deref(), false);
             ON.store(if v { 1 } else { 0 }, Ordering::Relaxed);
             v
         }
@@ -1953,9 +1956,7 @@ pub fn clients() -> usize {
 ///
 /// **既定 on** = 購読者 (WS) が居ないときは top-8 / 層活性 / arch フレームを
 /// 組み立てない。`0` / `off` / `false` で従来どおり常に組み立てる (A/B 用)。
-pub fn lazy_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("off") | Some("false"))
-}
+pub fn lazy_from_value(v: Option<&str>) -> bool { crate::env_parse::bool_or(v, true) }
 
 /// task 155: 購読者が居ないときに重い観測を省くか (`DENNO_TELEM_LAZY`)。
 pub fn lazy_enabled() -> bool {
@@ -2111,9 +2112,7 @@ pub fn layer_flush() {
 ///
 /// 未設定・空・`0` 以外で有効。**off のときは呼び出し側が役割 RMS を取らない**
 /// (層ループにフックを付けない) ので、数値経路にも計測コストにも触れない。
-pub fn arch_from_value(v: Option<&str>) -> bool {
-    matches!(v, Some(s) if !s.is_empty() && s != "0")
-}
+pub fn arch_from_value(v: Option<&str>) -> bool { crate::env_parse::bool_or(v, false) }
 
 static ARCH_ON: AtomicI8 = AtomicI8::new(-1);
 
@@ -2137,9 +2136,7 @@ pub fn set_arch_for_tests(v: bool) {
 }
 
 /// `DENNO_TELEMETRY_ARCH_DBG` の解釈 (既定 off、`1` / `true` / `yes` で有効)。
-pub fn arch_dbg_from_value(v: Option<&str>) -> bool {
-    matches!(v, Some("1") | Some("true") | Some("yes"))
-}
+pub fn arch_dbg_from_value(v: Option<&str>) -> bool { crate::env_parse::bool_or(v, false) }
 
 /// P54: 1 トークンあたりの所要 ns と送出バイト数を stderr に出すか。
 pub fn arch_dbg() -> bool {
@@ -2220,9 +2217,7 @@ pub fn expert_residency_frame(layer: u16, in_vram: &[u16]) -> Frame {
 ///
 /// 未設定・空・`0` 以外で有効。層の出力は**読むだけ**なので数値経路は変わらない。
 /// 無効時は呼び出し側がフックを付けない (`serve-flash` は `*_tapped` を呼ばない)。
-pub fn act_from_value(v: Option<&str>) -> bool {
-    matches!(v, Some(s) if !s.is_empty() && s != "0")
-}
+pub fn act_from_value(v: Option<&str>) -> bool { crate::env_parse::bool_or(v, false) }
 
 static ACT_ON: AtomicI8 = AtomicI8::new(-1);
 
@@ -2250,7 +2245,7 @@ pub const ACT_TOPK_DEFAULT: usize = 64;
 
 /// `DENNO_TELEMETRY_ACT_TOPK` の解釈。読めない値は既定 64。
 pub fn act_topk_from_value(v: Option<&str>) -> usize {
-    v.and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(ACT_TOPK_DEFAULT)
+    crate::env_parse::parse_usize("DENNO_TELEMETRY_ACT_TOPK", v, ACT_TOPK_DEFAULT)
 }
 
 /// P53: 上位 K (プロセスで 1 回だけ env を読む)。
@@ -2262,9 +2257,7 @@ pub fn act_topk() -> usize {
 }
 
 /// `DENNO_TELEMETRY_ACT_DBG` の解釈 (既定 off、`1` / `true` / `yes` で有効)。
-pub fn act_dbg_from_value(v: Option<&str>) -> bool {
-    matches!(v, Some("1") | Some("true") | Some("yes"))
-}
+pub fn act_dbg_from_value(v: Option<&str>) -> bool { crate::env_parse::bool_or(v, false) }
 
 /// P53: 1 フレームあたりの所要 ns と送出バイト数を stderr に 1 行出すか。
 pub fn act_dbg() -> bool {
@@ -2534,15 +2527,7 @@ pub fn try_recv_nowait() -> Option<Frame> {
 ///
 /// `1` / `true` / `yes` / `on` (大文字小文字を問わない) だけが有効。
 /// 未設定・空・その他の値は無効 (zero overhead)。
-pub fn topk_telemetry_from_value(v: Option<&str>) -> bool {
-    match v {
-        Some(s) => {
-            let s = s.trim().to_ascii_lowercase();
-            matches!(s.as_str(), "1" | "true" | "yes" | "on")
-        }
-        None => false,
-    }
-}
+pub fn topk_telemetry_from_value(v: Option<&str>) -> bool { crate::env_parse::bool_or(v, false) }
 
 static TOPK_ON: AtomicI8 = AtomicI8::new(-1);
 

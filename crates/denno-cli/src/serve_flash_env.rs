@@ -15,28 +15,23 @@
 
 /// `DENNO_FLASH_AUX_CTX` — 脇の文脈 (aux) 経路を使うか。
 ///
-/// 既定は `true`。`0` / `false` / `no` のときだけ `false`。未設定・空・
-/// 空白のみ・その他の値は既定に従う (typo で黙って経路が変わるより、
-/// 既定の速い経路に落とす)。大文字小文字は区別する (`FALSE` は既定)。
-pub(crate) fn aux_ctx_enabled(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("false") | Some("no"))
-}
+/// 既定は `true`。`0` / `false` / `no` / `off` のときだけ `false`。未設定・
+/// 空・空白のみ・その他の値は既定に従う (typo で黙って経路が変わるより、
+/// 既定の速い経路に落とす)。前後の空白は無視し、大文字小文字は区別しない
+/// (task 3754: `env_parse::bool_or` に集約)。
+pub(crate) fn aux_ctx_enabled(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// `DENNO_FLASH_MODEL_REUSE` — no-reuse 経路でモデルを使い回すか。
 ///
 /// 規約は [`aux_ctx_enabled`] と同じ (既定 `true`、`0` / `false` / `no` だけ
 /// `false`)。
-pub(crate) fn model_reuse_enabled(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("false") | Some("no"))
-}
+pub(crate) fn model_reuse_enabled(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// `DENNO_FLASH_PREFIX_SPLICE` — 前置きが 1 トークンずれたとき splice するか。
 ///
 /// 規約は [`aux_ctx_enabled`] と同じ (既定 `true`、`0` / `false` / `no` だけ
 /// `false`)。
-pub(crate) fn prefix_splice_enabled(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("false") | Some("no"))
-}
+pub(crate) fn prefix_splice_enabled(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// `DENNO_FLASH_AUX_TOK` — 脇の文脈が持てるトークン数の上限 (既定 2048)。
 ///
@@ -44,9 +39,7 @@ pub(crate) fn prefix_splice_enabled(v: Option<&str>) -> bool {
 /// (`usize::MAX` 超え) は既定 2048。前後の空白と先頭の `+` は許す
 /// (`"+64"` → 64)。
 pub(crate) fn aux_ctx_max_tok(v: Option<&str>) -> usize {
-    v.and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.max(8))
-        .unwrap_or(2048)
+    denno_telemetry::env_parse::parse_usize("DENNO_FLASH_AUX_TOK", v, 2048).max(8)
 }
 
 /// `DENNO_FLASH_AUX_RATIO` — 主の 1/N 以下の長さなら脇の文脈へ (既定 4)。
@@ -54,7 +47,7 @@ pub(crate) fn aux_ctx_max_tok(v: Option<&str>) -> usize {
 /// `0` は「長さでは脇へ回さない」なのでそのまま 0 を返す。負 / 非数 /
 /// 桁あふれ / 空は既定 4。
 pub(crate) fn aux_ctx_ratio(v: Option<&str>) -> usize {
-    v.and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(4)
+    denno_telemetry::env_parse::parse_usize("DENNO_FLASH_AUX_RATIO", v, 4)
 }
 
 /// P812: 文脈スロットの上限 (これ以上は端数を切る)。
@@ -66,8 +59,8 @@ pub(crate) const KV_SLOTS_MAX: usize = 8;
 /// N スロット LRU。0・負・非数・桁あふれ・上限超えは既定 2 に落とす
 /// (黙ってメモリを食わないため)。
 pub(crate) fn kv_slots_from(v: Option<&str>) -> usize {
-    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
-        Some(n) if (1..=KV_SLOTS_MAX).contains(&n) => n,
+    match denno_telemetry::env_parse::parse_usize("DENNO_KV_SLOTS", v, 2) {
+        n if (1..=KV_SLOTS_MAX).contains(&n) => n,
         _ => 2,
     }
 }
@@ -77,8 +70,8 @@ pub(crate) fn kv_slots_from(v: Option<&str>) -> usize {
 ///
 /// 読めた値は `max_ctx` で頭打ちにする (モデルの文脈より長い窓は作らない)。
 pub(crate) fn kv_slot_max_tok(v: Option<&str>, max_ctx: usize) -> usize {
-    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
-        Some(n) if n >= 8 => n.min(max_ctx),
+    match denno_telemetry::env_parse::parse_usize("DENNO_KV_SLOT_TOK", v, 0) {
+        n if n >= 8 => n.min(max_ctx),
         _ => max_ctx,
     }
 }
