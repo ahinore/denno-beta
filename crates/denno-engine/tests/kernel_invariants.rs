@@ -15665,7 +15665,7 @@ fn exp_iq_ld2_kernels_are_wired() {
         EXP_IQ_LD2_SRC.contains("#define E5_ROWS 4"),
         "行数 (4 行 / ブロック) が v2 と違う"
     );
-    // 重みの読み方は v2 のまま (バイトロード)。t3645a で協調読みは負けた。
+    // 重みの読み方は v2 / v3 のまま (バイトロード)。t3645a で協調読みは負けた。
     for s in [
         "const unsigned int aux = e5_u32(blk + 66 + ib32 * 4);",
         "r.g1 = grid[blk[2 + ib32 * 8 + 2 * l4]];",
@@ -15673,6 +15673,23 @@ fn exp_iq_ld2_kernels_are_wired() {
     ] {
         assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
     }
+    // 土台は既定経路と同じ表 (IQ2_S / IQ3_S は v3 の詰め表 = 2 KB)。
+    for s in [
+        "__shared__ unsigned short sh[1024];",
+        "sh[i] = dno_iq2s_grid2[i];",
+        "__shared__ unsigned int sh[512];",
+        "sh[i] = dno_iq3s_grid32[i];",
+    ] {
+        assert!(EXP_IQ_LD2_SRC.contains(s), "LD2 版に {s} が無い");
+    }
+    assert!(
+        !EXP_IQ_LD2_SRC.contains("dno_iq2s_grid["),
+        "LD2 版が IQ2_S の u64 8 KB 表を読んでいる (既定経路は v3)"
+    );
+    assert!(
+        !EXP_IQ_LD2_SRC.contains("dno_iq3s_grid["),
+        "LD2 版が IQ3_S の u64 4 KB 表を読んでいる (既定経路は v3)"
+    );
     assert!(
         !EXP_IQ_LD2_SRC.contains("e5_load_word"),
         "LD2 版に協調読み (負けた版) が残っている"

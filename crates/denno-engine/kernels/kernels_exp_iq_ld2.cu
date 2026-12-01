@@ -31,9 +31,12 @@
 // warp の木は v2 と同一で、重みの読み方も v2 のまま (バイトロード)。値は同じ
 // なので**出力は v2 とビット一致**する (性能だけのゲート)。
 //
-// ブロックの読み方を変えないので、1 レーン = 1 ブロックの型 (IQ4_NL / Q2_0) と
-// IQ4_XS も v2 のまま写してある (名前だけ揃える)。x の先読みだけは IQ2_S /
-// IQ3_XXS / IQ3_S の 3 本に入れた。
+// 土台は**既定経路と同じ**にしてある (t3645b の失敗の反省):
+//   IQ2_S / IQ3_S は v3 の詰め表 (2 KB。v2 の u64 8 KB / 4 KB ではない)、
+//   IQ3_XXS は v2、IQ4_XS / IQ4_NL / Q2_0 は v2 のまま。
+//   t3645b は v2 の IQ2_S を上書きしてしまい、既定経路 (v3) が持っていた
+//   8 KB -> 2 KB の shared 削減を捨てていた (これが gate+up +41% の正体)。
+// x の先読みを入れたのは IQ2_S / IQ3_XXS / IQ3_S の 3 本。
 //
 // ブロックレイアウトは ggml 仕様 (llama.cpp, MIT) に従う。ライセンス台帳は
 // `docs/history/80_licenses.md`。
@@ -129,16 +132,18 @@ __device__ __forceinline__ unsigned int e5_u32(const unsigned char* p)
 
 // ---------------------------------------------------------------------------
 // IQ2_S: d(2B) + qs[32] + signs[32] + qh[8] + scales[8] = 82 B / 256 要素
-//   レーン l = 8 要素。表は 1024 本 (10 bit) を shared に写す。
+//   レーン l = 8 要素。表は v3 と同じ 2 bit x 8 に詰めた 1024 本 (2 KB) を
+//   shared へ (v2 の u64 8 KB は既定経路では v3 が既に置き換えている)。
+//   code 0/1/2 = 8/25/43。積は db * {8,25,43} を 1 度だけ作って選ぶ。
 // ---------------------------------------------------------------------------
 struct E5Iq2s {
-    float db;
-    unsigned long long grid;
+    float p0, p1, p2;
+    unsigned short pack;
     unsigned int sg;
 };
 
 __device__ __forceinline__ E5Iq2s e5_prep_iq2s(const unsigned char* blk,
-                                               const unsigned long long* tbl,
+                                               const unsigned short* tbl,
                                                int lane, int ib32, int l4)
 {
     E5Iq2s r;
@@ -148,8 +153,11 @@ __device__ __forceinline__ E5Iq2s e5_prep_iq2s(const unsigned char* blk,
                              | ((qh << (8 - 2 * l4)) & 0x300u);
     const unsigned int sc = (unsigned int)blk[74 + ib32];
     const unsigned int nib = (l4 & 2) ? (sc >> 4) : (sc & 0x0fu);
-    r.db = d * (0.5f + (float)nib) * 0.25f;
-    r.grid = tbl[idx];
+    const float db = d * (0.5f + (float)nib) * 0.25f;
+    r.p0 = db * 8.0f;
+    r.p1 = db * 25.0f;
+    r.p2 = db * 43.0f;
+    r.pack = tbl[idx];
     r.sg = (unsigned int)blk[34 + lane];
     return r;
 }
@@ -161,9 +169,9 @@ extern "C" __global__ void dno_exp_gemv_iq2s(
     const unsigned int* __restrict__ seg,
     int nseg, int n_in, int n_out, int row_bytes)
 {
-    __shared__ unsigned long long sh[1024];
+    __shared__ unsigned short sh[1024];
     for (int i = (int)threadIdx.x; i < 1024; i += (int)blockDim.x) {
-        sh[i] = dno_iq2s_grid[i];
+        sh[i] = dno_iq2s_grid2[i];
     }
     __syncthreads();
 
@@ -178,33 +186,32 @@ extern "C" __global__ void dno_exp_gemv_iq2s(
     const int nb = n_in >> 8;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if (nb > 0) {
-        {
-            E5Iq2s cur = e5_prep_iq2s(rowp, sh, lane, ib32, l4);
-            float xa[8];
-            e5_load8(s.x + (size_t)lane * 8u, xa);
-            for (int b = 0; b < nb; ++b) {
-                E5Iq2s nxt;
-                float xb[8];
-                if (b + 1 < nb) {
-                    nxt = e5_prep_iq2s(rowp + (size_t)(b + 1) * 82u, sh, lane, ib32, l4);
-                    e5_load8(s.x + (size_t)(b + 1) * 256u + (size_t)lane * 8u, xb);
-                }
-                const float db = cur.db;
-                const unsigned long long gr = cur.grid;
-                const unsigned int sg = cur.sg;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float gv = (float)((gr >> (8 * j)) & 0xffull);
-                    const float p = (db * gv) * e5_sgn(sg, j);
-                    if ((j & 3) == 0) a0 += p * xa[j];
-                    else if ((j & 3) == 1) a1 += p * xa[j];
-                    else if ((j & 3) == 2) a2 += p * xa[j];
-                    else a3 += p * xa[j];
-                }
-                cur = nxt;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) xa[j] = xb[j];
+        E5Iq2s cur = e5_prep_iq2s(rowp, sh, lane, ib32, l4);
+        float xa[8];
+        e5_load8(s.x + (size_t)lane * 8u, xa);
+        for (int b = 0; b < nb; ++b) {
+            E5Iq2s nxt;
+            float xb[8];
+            if (b + 1 < nb) {
+                nxt = e5_prep_iq2s(rowp + (size_t)(b + 1) * 82u, sh, lane, ib32, l4);
+                e5_load8(s.x + (size_t)(b + 1) * 256u + (size_t)lane * 8u, xb);
             }
+            const unsigned short pk = cur.pack;
+            const unsigned int sg = cur.sg;
+            const float p0 = cur.p0, p1 = cur.p1, p2 = cur.p2;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned int k = (unsigned int)(pk >> (2 * j)) & 3u;
+                const float p = (k == 0u) ? p0 : ((k == 1u) ? p1 : p2);
+                const float q = p * e5_sgn(sg, j);
+                if ((j & 3) == 0) a0 += q * xa[j];
+                else if ((j & 3) == 1) a1 += q * xa[j];
+                else if ((j & 3) == 2) a2 += q * xa[j];
+                else a3 += q * xa[j];
+            }
+            cur = nxt;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xa[j] = xb[j];
         }
     }
     float acc = e5_reduce(e5_fold4(a0, a1, a2, a3));
@@ -304,17 +311,18 @@ extern "C" __global__ void dno_exp_gemv_iq3xxs(
 
 // ---------------------------------------------------------------------------
 // IQ3_S: d(2B) + qs[64] + qh[8] + signs[32] + scales[4] = 110 B / 256 要素
-//   レーン l = 8 要素 (32 要素グループ g = l/4 の 1/4)。グリッド 512 本を shared へ。
+//   レーン l = 8 要素。表は v3 と同じ下位 32 bit だけの 512 本 (2 KB) を
+//   shared へ (v2 の u64 4 KB は既定経路では v3 が既に置き換えている)。
 // ---------------------------------------------------------------------------
 struct E5Iq3s {
     float db;
-    unsigned long long g1;
-    unsigned long long g2;
+    unsigned int g1;
+    unsigned int g2;
     unsigned int signs;
 };
 
 __device__ __forceinline__ E5Iq3s e5_prep_iq3s(const unsigned char* blk,
-                                               const unsigned long long* tbl,
+                                               const unsigned int* tbl,
                                                int g, int l4)
 {
     E5Iq3s r;
@@ -340,9 +348,9 @@ extern "C" __global__ void dno_exp_gemv_iq3s(
     const unsigned int* __restrict__ seg,
     int nseg, int n_in, int n_out, int row_bytes)
 {
-    __shared__ unsigned long long sh[512];
+    __shared__ unsigned int sh[512];
     for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) {
-        sh[i] = dno_iq3s_grid[i];
+        sh[i] = dno_iq3s_grid32[i];
     }
     __syncthreads();
 
@@ -369,18 +377,18 @@ extern "C" __global__ void dno_exp_gemv_iq3s(
             }
             const float db = cur.db;
             const unsigned int sg = cur.signs;
-            const unsigned long long g1 = cur.g1;
-            const unsigned long long g2 = cur.g2;
+            const unsigned int g1 = cur.g1;
+            const unsigned int g2 = cur.g2;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float gv = (float)((g1 >> (8 * j)) & 0xffull);
+                const float gv = (float)((g1 >> (8 * j)) & 0xffu);
                 const float p = (db * gv) * e5_sgn(sg, j);
                 if ((j & 1) == 0) a0 += p * xa[j];
                 else a1 += p * xa[j];
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float gv = (float)((g2 >> (8 * j)) & 0xffull);
+                const float gv = (float)((g2 >> (8 * j)) & 0xffu);
                 const float p = (db * gv) * e5_sgn(sg, j + 4);
                 if ((j & 1) == 0) a2 += p * xa[4 + j];
                 else a3 += p * xa[4 + j];

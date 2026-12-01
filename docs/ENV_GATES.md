@@ -486,8 +486,8 @@ Total: 716 names.
 
 | Variable | Read in |
 | --- | --- |
-| `DENNO_EXP_IQ_LUT_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_EXP_IQ_LD2_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
+| `DENNO_EXP_IQ_LUT_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_EXP_IQ_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_EXP_IQ_V2` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_EXP_IQ_V2_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
