@@ -130,14 +130,15 @@ pub struct FlashConfig {
 
 fn shards(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| format!("{} を読めない", dir.display()))?
+        // task 3769: どの入力を直すのか分かるようにフラグ名も出す。
+        .with_context(|| format!("--dir {} を読めない", dir.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().map(|x| x == "gguf").unwrap_or(false))
         .collect();
     v.sort();
     if v.is_empty() {
-        bail!("{} に .gguf が無い", dir.display());
+        bail!("--dir {} に .gguf が無い", dir.display());
     }
     Ok(v)
 }

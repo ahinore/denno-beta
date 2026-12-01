@@ -135,7 +135,8 @@ impl FileConfig {
 #[allow(dead_code)] // bin と config を読むテストだけが使う (mod 取り込み型テストでは未使用)
 pub fn load(path: &Path) -> Result<FileConfig, String> {
     let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("config {}: 読めない: {e}", path.display()))?;
+        // task 3769: どのフラグの値か分かるように `--config` を名乗る。
+        .map_err(|e| format!("`--config` {}: 読めない: {e}", path.display()))?;
     parse_str(&text, &path.display().to_string())
 }
 
@@ -464,15 +465,23 @@ impl Resolved {
             return Err(format!("`{key}` は整数ではない"));
         };
         let raw = slot.value.trim();
+        // task 3769: CLI 由来の範囲 / 型エラーは設定キーだけでなくフラグ名も出す
+        // (`--max-ctx` を直せばよいと分かるようにする)。env / 設定ファイルは
+        // 出所 (変数名 / パス) が既にメッセージに入っている。
+        let cli_flag = if matches!(slot.source, Source::Cli) {
+            format!("、フラグ --{}", key.replace('_', "-"))
+        } else {
+            String::new()
+        };
         let n = raw.parse::<u64>().map_err(|_| {
             format!(
-                "`{key}`: 整数 {min}..={max} を期待したが `{raw}` (出所: {})",
+                "`{key}`: 整数 {min}..={max} を期待したが `{raw}` (出所: {}{cli_flag})",
                 slot.origin_label()
             )
         })?;
         if n < min || n > max {
             return Err(format!(
-                "`{key}`: 範囲は {min}..={max} (指定値 {n}、出所: {})",
+                "`{key}`: 範囲は {min}..={max} (指定値 {n}、出所: {}{cli_flag})",
                 slot.origin_label()
             ));
         }

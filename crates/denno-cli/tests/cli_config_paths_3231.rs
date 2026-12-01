@@ -140,10 +140,10 @@ fn assert_unreadable(o: &Output, what: &str, path_fragment: &str) {
         e.contains("読めない"),
         "{what}: stderr must say 読めない\n{e}"
     );
-    // 設定ファイル経路の失敗は「config <path>: 読めない: <os error>」の 1 行。
+    // 設定ファイル経路の失敗は「`--config` <path>: 読めない: <os error>」の 1 行。
     assert!(
-        e.contains("config "),
-        "{what}: missing `config` prefix\n{e}"
+        e.contains("--config"),
+        "{what}: missing `--config` prefix\n{e}"
     );
 }
 
