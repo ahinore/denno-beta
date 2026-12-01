@@ -125,6 +125,12 @@ impl Streamed {
 /// POST /chat を投げ、応答ヘッダと本文を「届いた順」に観測する。
 /// `stop_after_first_event` が false なら EOF まで読み切る。
 fn stream_chat(addr: &str, body: &str) -> Streamed {
+    stream_chat_with_read_size(addr, body, 4096)
+}
+
+/// `read_size` バイトずつ読む版。TCP の分割境界をテストから固定するために使う。
+fn stream_chat_with_read_size(addr: &str, body: &str, read_size: usize) -> Streamed {
+    assert!(read_size > 0);
     let t0 = Instant::now();
     let mut s = TcpStream::connect(addr).expect("connect to denno-view");
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -137,7 +143,7 @@ fn stream_chat(addr: &str, body: &str) -> Streamed {
     s.flush().unwrap();
 
     let mut raw = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let mut tmp = vec![0u8; read_size];
 
     // 1. ヘッダ終端まで読む。
     let (split, t_head) = loop {
@@ -206,10 +212,19 @@ fn stream_chat(addr: &str, body: &str) -> Streamed {
 
 /// chunked の増分デコーダ。`push` はバッファから消費したバイト数を返し、
 /// 完成したチャンク本体を `out` へ足す。終端 `0\r\n\r\n` を見たら `clean` を立てる。
+///
+/// TCP は任意の境界で切れる。旧実装は `remaining == Some(0)` を「通常チャンクの
+/// 末尾 CRLF 待ち」と「終端チャンクの CRLF 待ち」で兼用していたため、終端の
+/// `0\r\n` と直後の `\r\n` が別の read で届くと、CRLF を通常チャンクの末尾と
+/// みなして次のサイズ行を探し続け、`clean` が立たなかった。静かなホストでは
+/// 1 回の read に収まるので出ず、負荷時にだけ落ちた。
+/// `at_end` で「いま trailer の終端 CRLF を待っている」を明示して分ける。
 struct ChunkDecoder {
     chunked: bool,
-    /// 現在のチャンクの残り本体バイト数 (None = サイズ行待ち)。
+    /// 現在のチャンクの残り本体バイト数 (Some(0) = 直後の CRLF 待ち)。
     remaining: Option<usize>,
+    /// `0` サイズ行を読んだ。次に消費する CRLF がストリームの終端。
+    at_end: bool,
     /// 終端チャンクまで読み終えた。
     done: bool,
 }
@@ -219,6 +234,7 @@ impl ChunkDecoder {
         ChunkDecoder {
             chunked,
             remaining: None,
+            at_end: false,
             done: false,
         }
     }
@@ -236,12 +252,18 @@ impl ChunkDecoder {
             }
             if let Some(rem) = self.remaining {
                 if rem == 0 {
-                    // チャンク本体は読み終えた。末尾 CRLF を待つ。
+                    // チャンク本体は読み終えた。直後の CRLF を待つ。終端チャンクなら
+                    // これが trailer の終端で、ここでストリーム完了になる。
                     if buf.len() - i < 2 {
                         break;
                     }
                     i += 2;
                     self.remaining = None;
+                    if self.at_end {
+                        self.done = true;
+                        *clean = true;
+                        return i;
+                    }
                     continue;
                 }
                 let avail = buf.len() - i;
@@ -264,16 +286,11 @@ impl ChunkDecoder {
                 .unwrap_or_else(|_| panic!("不正な chunk size: {line:?}"));
             i += pos + 2;
             if size == 0 {
-                // 終端チャンク。続く trailer 終端 CRLF を待ってから done にする。
-                if buf.len() - i < 2 {
-                    // 次の push で trailer CRLF を消費する。
-                    self.remaining = Some(0);
-                    break;
-                }
-                i += 2;
-                self.done = true;
-                *clean = true;
-                return i;
+                // 終端チャンク。trailer は無いので直後の CRLF だけ消費する。
+                // CRLF がまだ届いていなければ `remaining == Some(0)` で待つ。
+                self.at_end = true;
+                self.remaining = Some(0);
+                continue;
             }
             self.remaining = Some(size);
         }
@@ -838,4 +855,90 @@ fn midstream_upstream_reset_closes_cleanly_with_error_frame() {
         "リセット後の正常 SSE が欠けた: {:?}",
         ok.text()
     );
+}
+
+// ───────────────── 3b. 同じリセットを 1 バイト読みで固定する ─────────────────
+
+/// 負荷時に TCP が細切れで届いても、リセット時の下流終端が崩れないこと。
+///
+/// 旧デコーダは終端 `0\r\n\r\n` が read 境界で分割されると clean 終端を
+/// 見失っていた。`read_size = 1` なら終端は必ず分割されるので、負荷を
+/// かけずにその経路を決定的に踏める (負荷時にだけ落ちていた再現)。
+#[test]
+fn midstream_reset_is_clean_when_downstream_is_read_byte_by_byte() {
+    let mock = Mock::start();
+    let v = start_view(&mock);
+
+    let s = stream_chat_with_read_size(
+        &v.addr(),
+        r#"{"model":"denno","stream":true,"mode":"sse_reset_midstream"}"#,
+        1,
+    );
+
+    assert_eq!(s.status, 200, "リセット時もヘッダは 200");
+    assert!(
+        s.header("content-type")
+            .is_some_and(|c| c.starts_with("text/event-stream")),
+        "リセット時の Content-Type: {:?}",
+        s.header("content-type")
+    );
+    let text = s.text();
+    assert!(
+        text.contains("event: message_start"),
+        "リセット前の部分データが消えた: {text:?}"
+    );
+    assert!(
+        text.contains("upstream read error"),
+        "error フレームの文言が固定でない: {text:?}"
+    );
+    assert!(
+        s.clean_end,
+        "1 バイト読みで chunked 終端 0\\r\\n\\r\\n を見失った: {text:?}"
+    );
+}
+
+// ───────────────── 4. chunked デコーダ単体の分割耐性 ─────────────────
+
+/// `chunks` を順に食わせたときの (復号本文, clean 終端)。
+/// 実際の読み手と同じく、消費しきれなかった末尾は次の push へ持ち越す。
+fn decode_chunks(chunks: &[&[u8]]) -> (Vec<u8>, bool) {
+    let mut dec = ChunkDecoder::new(true);
+    let mut body = Vec::new();
+    let mut clean = false;
+    let mut pending: Vec<u8> = Vec::new();
+    for chunk in chunks {
+        pending.extend_from_slice(chunk);
+        let consumed = dec.push(&pending, &mut body, &mut clean);
+        pending.drain(..consumed);
+    }
+    (body, clean)
+}
+
+/// 終端チャンクが read 境界で分割されても clean 終端を認識する。
+/// 旧実装は `0\r\n` と `\r\n` が別 push になると `clean` を立てなかった。
+#[test]
+fn chunked_decoder_recognizes_terminal_chunk_split_across_reads() {
+    let payload: &[u8] = b"5\r\nhello\r\n0\r\n\r\n";
+
+    // 一括 (静かなホストで通っていた経路)。
+    let (body, clean) = decode_chunks(&[payload]);
+    assert_eq!(body, b"hello");
+    assert!(clean, "一括で終端を認識しない");
+
+    // 終端の CRLF をまたぐ分割。
+    let (body, clean) = decode_chunks(&[b"5\r\nhello\r\n0\r\n", b"\r\n"]);
+    assert_eq!(body, b"hello");
+    assert!(clean, "終端 CRLF が分割されると clean 終端を認識しない");
+
+    // 1 バイトずつ (負荷時の最悪の分割)。
+    let bytes: Vec<[u8; 1]> = payload.iter().map(|b| [*b]).collect();
+    let refs: Vec<&[u8]> = bytes.iter().map(|b| b.as_slice()).collect();
+    let (body, clean) = decode_chunks(&refs);
+    assert_eq!(body, b"hello");
+    assert!(clean, "1 バイトずつ届くと clean 終端を認識しない");
+
+    // 通常チャンクの末尾 CRLF が分割されても本文は欠けない。
+    let (body, clean) = decode_chunks(&[b"5\r\nhello\r", b"\n0\r\n\r\n"]);
+    assert_eq!(body, b"hello");
+    assert!(clean, "通常チャンクの末尾 CRLF 分割で終端を落とした");
 }

@@ -87,6 +87,50 @@ impl Lifecycle {
     pub fn serves_requests(&self) -> bool {
         self.is_ready() && self.worker_alive() && !self.is_draining()
     }
+
+    /// `/ready` 用の一貫した読み。3 つの atomic をそれぞれ **1 回だけ** 読む。
+    ///
+    /// `/ready` の本文と HTTP コードはこの 1 つのスナップショットから導出する。
+    /// 旧実装は `serves_requests()` と `is_draining()` を別々に読んでいたため、
+    /// drain 遷移の最中にスレッドが読みの間で止まると
+    /// `status="ready"` かつ `draining=true` という矛盾した本文を作り得た
+    /// (静かなホストでは窓が狭すぎて出ず、負荷時にだけ出る)。
+    pub fn ready_state(&self) -> ReadyState {
+        ReadyState {
+            model_loaded: self.ready.load(Ordering::SeqCst),
+            worker_alive: self.worker_alive.load(Ordering::SeqCst),
+            draining: self.draining.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// `/ready` が返す状態の不変スナップショット。
+///
+/// `status` / `ready` / `draining` / `model_loaded` / `worker_alive` を
+/// すべてこの値から導出するので、本文の中で互いに矛盾しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyState {
+    pub model_loaded: bool,
+    pub worker_alive: bool,
+    pub draining: bool,
+}
+
+impl ReadyState {
+    /// 新規リクエストを受け付けてよいか (= 200 の条件)。
+    pub fn serves_requests(&self) -> bool {
+        self.model_loaded && self.worker_alive && !self.draining
+    }
+
+    /// `/ready` の `status`。`serves_requests()` と必ず整合する。
+    pub fn status(&self) -> &'static str {
+        if self.serves_requests() {
+            "ready"
+        } else if self.draining {
+            "draining"
+        } else {
+            "loading"
+        }
+    }
 }
 
 /// 停止時に進行中の生成を待つ上限。優先順は
@@ -200,6 +244,85 @@ mod tests {
         l.mark_worker_dead();
         assert!(!l.serves_requests());
         assert!(!l.worker_alive());
+    }
+
+    // --- task 3709: /ready のスナップショットが自己矛盾しないこと ---
+
+    /// 8 通りのフラグ組み合わせすべてで、`status` と `serves_requests()` /
+    /// `draining` が整合する。`/ready` の本文はここから導出される。
+    #[test]
+    fn ready_state_status_matches_flags_for_all_combinations() {
+        for &(ready, alive, draining) in &[
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let l = Lifecycle::new(ready);
+            if !alive {
+                l.mark_worker_dead();
+            }
+            if draining {
+                l.begin_drain();
+            }
+            let s = l.ready_state();
+            assert_eq!(s.model_loaded, ready, "{s:?}");
+            assert_eq!(s.worker_alive, alive, "{s:?}");
+            assert_eq!(s.draining, draining, "{s:?}");
+            assert_eq!(
+                s.serves_requests(),
+                ready && alive && !draining,
+                "serves_requests が条件と違う: {s:?}"
+            );
+            assert_eq!(s.status() == "ready", s.serves_requests(), "{s:?}");
+            assert_eq!(
+                s.status() == "draining",
+                draining && !s.serves_requests(),
+                "draining と status が食い違う: {s:?}"
+            );
+        }
+    }
+
+    /// drain 遷移の最中に読んでも、`ready` と `draining` が同時に真にならない。
+    ///
+    /// 旧実装は `/ready` で `serves_requests()` と `is_draining()` を別々に
+    /// 読んでいたため、その間に drain が始まると
+    /// `status="ready"` + `draining=true` の本文が作れた。静かなホストでは
+    /// 窓が狭すぎて出ないが、負荷でスレッドが読みの間で止まると出る。
+    /// ここでは遷移を跨ぐ読みを大量に回して、その不変条件を固定する。
+    #[test]
+    fn ready_state_never_reports_ready_while_draining_under_churn() {
+        for _ in 0..200 {
+            let l = Lifecycle::new(true);
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let mut readers = Vec::new();
+            for _ in 0..3 {
+                let l = l.clone();
+                let stop = stop.clone();
+                readers.push(std::thread::spawn(move || {
+                    let mut seen = 0usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        let s = l.ready_state();
+                        assert!(
+                            !(s.serves_requests() && s.draining),
+                            "ready と draining が同時に真: {s:?}"
+                        );
+                        assert_eq!(s.status() == "ready", s.serves_requests(), "{s:?}");
+                        seen += 1;
+                    }
+                    seen
+                }));
+            }
+            l.begin_drain();
+            stop.store(true, Ordering::Relaxed);
+            for r in readers {
+                r.join().expect("reader が panic");
+            }
+        }
     }
 
     #[test]
