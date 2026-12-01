@@ -722,9 +722,10 @@ async fn zero_token_stream_keeps_ping_and_final_stop() {
 }
 
 #[tokio::test]
-async fn whitespace_only_stream_emits_no_delta_but_still_stops_block() {
-    // 空白トークンだけを出して EOS: text_delta は 1 個も出さず、
-    // block 0 は start → stop で閉じ、最終 stop の位置は不変。
+async fn whitespace_only_stream_emits_delta_and_still_stops_block() {
+    // 空白トークンだけを出して EOS: 非ストリーミング (tools 非公開) は trim せず
+    // 本文 "\n" を返すため、ストリームも同じ 1 個の text_delta を出す。
+    // block 0 は start → delta → stop で閉じ、最終 stop の位置は不変。
     let frames = stream_all(&script_app(ids(&["Ċ", "eos"])), base_body()).await;
     let (body_frames, _message, delta) = assert_frame_contract(&frames);
     let ty = types(&body_frames);
@@ -733,16 +734,14 @@ async fn whitespace_only_stream_emits_no_delta_but_still_stops_block() {
         vec![
             "message_start",
             "content_block_start",
+            "content_block_delta",
             "content_block_stop",
             "message_delta",
             "message_stop",
         ],
         "空白のみの列: {ty:?}"
     );
-    assert!(
-        !ty.contains(&"content_block_delta"),
-        "空でない delta が出た: {ty:?}"
-    );
+    assert_eq!(stream_text(&body_frames), "\n", "空白が欠落した");
     assert_eq!(
         assert_block_contract(&body_frames),
         vec![(0u64, "text".to_string())]

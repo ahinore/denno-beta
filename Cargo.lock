@@ -481,10 +481,12 @@ name = "denno-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "denno-engine",
  "denno-server",
  "denno-telemetry",
  "half",
+ "http-body-util",
  "matrixmultiply",
  "memmap2",
  "minijinja",
@@ -495,6 +497,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenizers",
+ "tokio",
+ "tower 0.4.13",
  "tracing",
 ]
 

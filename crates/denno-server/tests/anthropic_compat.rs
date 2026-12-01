@@ -329,7 +329,9 @@ async fn stop_sequences_truncate_streaming() {
 
     let deltas = sse_text(&events);
     assert!(!deltas.contains("t8"), "stop 語が delta に残っている: {deltas:?}");
-    assert_eq!(deltas, "t5 t6 t7");
+    // task 3764: tools 非公開のストリームは trim しないため、停止語直前の
+    // 空白も本文の一部として流れる (非ストリーミングと完全一致)。
+    assert_eq!(deltas, "t5 t6 t7 ");
 
     let delta = events
         .iter()

@@ -189,7 +189,8 @@ fn text_of(v: &Value) -> String {
 /// 非ストリーミングと SSE の 4 点 (本文 / stop_reason / stop_sequence /
 /// output_tokens) が一致することを検証する。
 ///
-/// SSE の text block は末尾空白を trim する規約なので、比較は `trim_end`。
+/// task 3764: tools 非公開のストリームは trim しない (非ストリーミングと
+/// 同じく先頭/末尾の空白も本文の一部) ため、本文は完全一致で比較する。
 fn assert_parity(ns: &Value, frames: &[(String, Value)]) {
     let ty = types(frames);
     assert_eq!(
@@ -219,7 +220,7 @@ fn assert_parity(ns: &Value, frames: &[(String, Value)]) {
 
     let ns_text = text_of(ns);
     let st = stream_text(frames);
-    assert_eq!(st, ns_text.trim_end(), "本文が違う: ns = {ns}");
+    assert_eq!(st, ns_text, "本文が違う: ns = {ns}");
     assert!(
         !st.contains(REPLACEMENT),
         "本文に U+FFFD が混入した: {st:?}"
@@ -322,7 +323,7 @@ async fn duplicate_entries_do_not_add_stop_events_or_tokens() {
         .count();
     assert_eq!(stops, 1, "停止語の重複で block stop が増えた");
     assert_parity(&ns, &frames);
-    assert_eq!(stream_text(&frames), "t5 t6");
+    assert_eq!(stream_text(&frames), "t5 t6 ");
 }
 
 #[tokio::test]
@@ -472,7 +473,7 @@ async fn earliest_match_beats_a_longer_later_match() {
 
         let frames = stream(&dummy_app(), body).await;
         assert_parity(&ns, &frames);
-        assert_eq!(stream_text(&frames), "t5 t6");
+        assert_eq!(stream_text(&frames), "t5 t6 ");
     }
 }
 

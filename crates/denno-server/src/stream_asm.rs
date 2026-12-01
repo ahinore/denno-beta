@@ -81,8 +81,13 @@ impl StreamAssembler {
     pub fn push_delta(&mut self, delta: &str) {
         if !self.tool_blocks {
             // ツール非公開: `<tool_call>` もただの本文として流す。
-            self.keep.push_str(delta);
-            self.flush_text();
+            // task 3764: 非ストリーミングの `tools_active = false` は
+            // `extract_tool_calls` (trim) を通さないため、先頭/末尾の空白も
+            // 本文の一部としてそのまま流す (trim すると stop 直後の本文が
+            // streaming と non-streaming で食い違う)。
+            if !delta.is_empty() {
+                self.emit_text_delta(delta);
+            }
             return;
         }
         self.scan.push_str(delta);
@@ -129,6 +134,14 @@ impl StreamAssembler {
 
     /// 生成完了。残り scan をテキスト化し、open 中の block を閉じる。
     pub fn finish(&mut self) {
+        if !self.tool_blocks {
+            // task 3764: trim しない経路 (tools 非公開) では keep/scan を使わない。
+            // open 中の text block を閉じるだけ (本文は push_delta で送出済み)。
+            if let Some(i) = self.open_text.take() {
+                self.events.push(json!({"type": "content_block_stop", "index": i}));
+            }
+            return;
+        }
         let scan = std::mem::take(&mut self.scan);
         self.keep.push_str(&scan);
         self.flush_text_final();
@@ -320,6 +333,8 @@ mod tests {
 
     /// task 1741: `tool_blocks = false` (ツール非公開) では完全な block でも
     /// tool_use 化せず、非ストリーミングと同じ生テキストとして流す。
+    /// task 3764: 非ストリーミングの `tools_active = false` は trim しないので、
+    /// 先頭/末尾の空白も本文の一部として流す (`full` 全体と一致)。
     #[test]
     fn text_only_mode_keeps_tool_block_as_text() {
         let full = format!(
@@ -354,7 +369,7 @@ mod tests {
                     text.push_str(ev["delta"]["text"].as_str().unwrap());
                 }
             }
-            assert_eq!(text, full.trim(), "chunk = {chunk}");
+            assert_eq!(text, full, "chunk = {chunk}");
         }
     }
 

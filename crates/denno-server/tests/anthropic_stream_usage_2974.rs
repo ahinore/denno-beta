@@ -353,7 +353,8 @@ async fn stop_sequence_hit_reports_same_reason_and_text_in_both_modes() {
     // 一致した停止語は本文に残らない (stream / 非 stream 両方)。
     let ns_text = text_of(&ns);
     let st_text = stream_text(&frames);
-    assert_eq!(st_text, ns_text.trim_end(), "本文が違う: ns = {ns}");
+    // task 3764: tools 非公開のストリームは trim しない (停止語直前の空白も本文)。
+    assert_eq!(st_text, ns_text, "本文が違う: ns = {ns}");
     for text in [&ns_text, &st_text] {
         assert!(!text.contains("t7"), "停止語が本文に漏れた: {text:?}");
     }

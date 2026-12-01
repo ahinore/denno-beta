@@ -685,7 +685,7 @@ async fn sse_event_order_stop_sequence() {
     let (ev, _) = stream_events(&body).await;
 
     let text = assert_sse_shape(&ev, "stop_sequence");
-    assert_eq!(text, "t5 t6");
+    assert_eq!(text, "t5 t6 ");
     assert!(!text.contains("t7"), "停止語が漏れている: {text}");
     let delta = ev.iter().find(|e| e["type"] == "message_delta").unwrap();
     assert_eq!(delta["delta"]["stop_sequence"], "t7");
@@ -713,12 +713,12 @@ async fn sse_phrase_stop_holds_back_the_partial_prefix() {
 
     let text = assert_sse_shape(&ev, "stop_sequence");
     // 非ストリーミングと同じ位置までで、停止語の prefix ("t9") は一切漏れない。
-    // SSE は停止語を構成するトークンの直前の空白も holdback するため、
-    // 非ストリーミングより末尾 1 文字 (空白) が短い。
-    assert_eq!(text, "t5 t6 t7 t8");
+    // task 3764: tools 非公開のストリームは trim しないため、停止語直前の
+    // 空白も本文の一部として流れる (非ストリーミングと完全一致)。
+    assert_eq!(text, "t5 t6 t7 t8 ");
     assert!(!text.contains("t9"), "停止語の prefix が漏れている: {text}");
     let ns = nonstream(body).await;
-    assert_eq!(text_of(&ns), format!("{text} "));
+    assert_eq!(text_of(&ns), text);
 }
 
 #[tokio::test]
@@ -729,8 +729,8 @@ async fn sse_stop_at_final_token_matches_nonstream() {
 
     let text = assert_sse_shape(&ev, "stop_sequence");
     let ns = nonstream(body).await;
-    // 停止語の直前の空白は SSE では holdback される (非ストリーミングは保持)。
-    assert_eq!(text_of(&ns), format!("{text} "));
-    assert_eq!(text, "t5 t6 t7 t8 t9 t10");
+    // task 3764: 停止語直前の空白も含めて streaming と非ストリーミングが一致する。
+    assert_eq!(text_of(&ns), text);
+    assert_eq!(text, "t5 t6 t7 t8 t9 t10 ");
     assert!(!text.contains("t11"));
 }
