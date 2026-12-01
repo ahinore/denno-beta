@@ -207,6 +207,23 @@ pub fn line() -> Option<String> {
     ))
 }
 
+/// 1 リクエストぶんの台帳を返して積算を 0 に戻す (台帳 off なら空)。
+///
+/// `[pf-host]` (ホスト台帳) と同じ窓で呼ぶ。`m1_tasks` が 0 なら
+/// m=1 専用カーネルが 1 度も発火していない (= ゲートが届いていないか形が違う)。
+#[must_use]
+pub fn report(tag: &str, tok: usize) -> Vec<String> {
+    let l = line();
+    reset();
+    match l {
+        Some(l) => vec![format!(
+            "[pf-m1] {tag} tok={tok} {}",
+            l.trim_start_matches("[pf-m1] ").trim()
+        )],
+        None => Vec::new(),
+    }
+}
+
 /// 積算を 0 に戻す (リクエスト終端)。
 pub fn reset() {
     for c in [
