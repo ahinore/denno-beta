@@ -165,7 +165,7 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
         "build_ptx.sh に attn_dec5 の spec が無い"
     );
     assert!(
-        build_ptx_targets_all_text().contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
+        build_ptx_targets_all_text().contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk mix_fuse"),
         "targets_all に attn_dec5 が無い"
     );
     let ptx = root.join("kernels_attn_dec5.ptx");

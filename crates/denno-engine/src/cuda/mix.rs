@@ -2530,6 +2530,305 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
     .as_ref()
 }
 
+// ---------------------------------------------------------------------------
+// task 3811: 小さい nt の hc mix を 1 起動に畳む (`DENNO_PF_MIX_FUSE`)
+// ---------------------------------------------------------------------------
+//
+// 台帳 (t3786b) の mix 段は 96 呼び出し × 8 発行 = 768 起動で、発行は 2.65 ms
+// なのに**依存カーネルの完了待ちが 26.8 ms**。nt=19 では down の grid が 20
+// ブロック、inject が 1 ブロックで、どの段も SM を埋めない (レイテンシ律速)。
+//
+// 鎖のどの段もトークンごとに独立なので、1 ブロック = 1 トークンで全段を回せば
+// 段間の同期なしに 1 起動で閉じる。カーネルは
+// `kernels/kernels_mix_fuse.cu` の `dno_mix_fuse_small`。
+//
+// 形の条件 (満たさないときは従来の鎖へ静かに落ちる):
+//   - down / up が Q8_0 (ブロック長 32)
+//   - inject が f32 重み (n = hc <= 8)
+//   - e と lr が 32 の倍数、動的 smem が 48 KiB 以下
+//   - nt <= `DENNO_PF_MIX_FUSE_MAX` (既定 64)
+//
+// 値は丸め順が変わる (決定論的)。norm は既定 on の `dno_pf_rmsgroup_p` と
+// 同一の木なので **xn はビット一致**。GEMM の和の順と sigmoid の exp が違う。
+
+/// `DENNO_PF_MIX_FUSE` の解釈 (純関数)。**明示的な真値だけ on**。
+pub(crate) fn pf_mix_fuse_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+/// 融合経路に回す nt の上限の既定値。
+///
+/// nt=19 の鎖は 1 呼び出し 357 us で、内訳の大半が 8 発の完了待ち。融合版は
+/// 1 ブロック = 1 トークンなので nt が増えても呼び出し時間はほぼ変わらない
+/// (重みの読みが nt 回になるため L2 の量だけ増える)。鎖が SM を埋め始める
+/// あたり (down の grid が 170 ブロックを超える nt >= 2,720、および
+/// 重み 7 MB × nt が鎖の 1 回の読みを上回るあたり) より十分手前で切る。
+pub(crate) const PF_MIX_FUSE_MAX_TOK: usize = 64;
+
+/// `DENNO_PF_MIX_FUSE_MAX` の解釈 (純関数)。0 / 不正は既定に戻す。
+pub(crate) fn pf_mix_fuse_max_from_value(v: Option<&str>) -> usize {
+    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => PF_MIX_FUSE_MAX_TOK,
+    }
+}
+
+/// 融合カーネルのスレッド数 (kernels_mix_fuse.cu の FUSE_THREADS と一致)。
+pub(crate) const PF_MIX_FUSE_THREADS: usize = 512;
+
+/// 融合カーネルが要求してよい動的 smem の上限 (opt-in しない既定の 48 KiB)。
+pub(crate) const PF_MIX_FUSE_SMEM_MAX: usize = 48 * 1024;
+
+#[cfg(test)]
+static PF_MIX_FUSE_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用: ゲートを強制する (0 = env に戻す)。
+#[cfg(test)]
+pub(crate) fn pf_mix_fuse_set_for_test(v: u8) {
+    PF_MIX_FUSE_FORCE.store(v, Ordering::Relaxed);
+}
+
+/// 小さい nt の hc mix を 1 起動に畳むか (`DENNO_PF_MIX_FUSE`)。
+pub(crate) fn pf_mix_fuse_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_MIX_FUSE_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_mix_fuse_from_value(std::env::var("DENNO_PF_MIX_FUSE").ok().as_deref())
+    })
+}
+
+/// 融合経路に回す nt の上限 (`DENNO_PF_MIX_FUSE_MAX`、既定 64)。
+pub(crate) fn pf_mix_fuse_max_tok() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        pf_mix_fuse_max_from_value(std::env::var("DENNO_PF_MIX_FUSE_MAX").ok().as_deref())
+    })
+}
+
+/// 融合カーネルを撃った回数 (発火の証拠)。
+pub(crate) static PF_MIX_FUSE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// `kernels_mix_fuse.cu` の関数一式。
+pub(crate) struct MixFuseKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    fuse: CUfunction,
+}
+
+unsafe impl Send for MixFuseKernels {}
+unsafe impl Sync for MixFuseKernels {}
+
+/// PTX の置き場所 (クレートの `kernels/kernels_mix_fuse.ptx`)。
+fn mix_fuse_ptx_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("kernels")
+        .join("kernels_mix_fuse.ptx")
+}
+
+/// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
+/// **current context を張った後に呼ぶこと**。
+fn mix_fuse_kernels() -> Option<&'static MixFuseKernels> {
+    static K: OnceLock<Option<MixFuseKernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        let path = mix_fuse_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::info!(
+                    "[mix-fuse] PTX が読めない ({}) : {e} → 従来の鎖へ",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                tracing::info!("[mix-fuse] cuModuleLoadData 失敗 → 従来の鎖へ");
+                return None;
+            }
+            let mut fuse: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut fuse,
+                module,
+                b"dno_mix_fuse_small\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[mix-fuse] PTX に dno_mix_fuse_small が無い → 従来の鎖へ");
+                return None;
+            }
+            log_kernel_attr(lib, fuse, "dno_mix_fuse_small");
+            Some(MixFuseKernels { module, fuse })
+        }
+    })
+    .as_ref()
+}
+
+/// task 3811: 小さい nt の mix 1 段を 1 起動で回す。`true` なら完了している
+/// (mixed / inj / xn / lo / gate はデバイスに載っている)。
+///
+/// `false` は「形が合わない / PTX が無い / 作業域が無い」で、呼び出し側は
+/// 従来の鎖へ落ちる (値は同じ)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pf_mix_fuse(
+    norm: &[f32],
+    down: PfLin<'_>,
+    up: PfLin<'_>,
+    inject: PfLin<'_>,
+    nt: usize,
+    hc: usize,
+    e: usize,
+    lr: usize,
+    eps: f32,
+) -> bool {
+    use crate::kquant::GgmlType as T;
+    if nt == 0 || hc == 0 || hc > 8 || e == 0 || lr == 0 || e % 32 != 0 || lr % 32 != 0 {
+        return false;
+    }
+    let kx = hc * e;
+    if norm.len() != kx {
+        return false;
+    }
+    if down.ty != T::Q8_0 || up.ty != T::Q8_0 {
+        return false;
+    }
+    if down.k != kx || down.n != lr || up.k != lr || up.n != kx {
+        return false;
+    }
+    if inject.k != kx || inject.n != hc {
+        return false;
+    }
+    if (kx + lr) * 4 > PF_MIX_FUSE_SMEM_MAX {
+        return false;
+    }
+    let Some(ctx) = shared_ctx() else {
+        return false;
+    };
+    if ctx.make_current().is_err() {
+        return false;
+    }
+    let Some(fns) = mix_fuse_kernels() else {
+        return false;
+    };
+    let Some((pd, pd_k)) = pf_weight(down, true) else {
+        return false;
+    };
+    let Some((pu, pu_k)) = pf_weight(up, true) else {
+        return false;
+    };
+    // inject は f32 のまま撃つ (n = hc <= 8 の 40 KB 級。BF16 版に切り替えると
+    // 鎖とレジストリが二重になるので、融合側は常に f32)。
+    let Some((pi, pi_k)) = pf_weight(inject, false) else {
+        return false;
+    };
+    let (PfWKind::Quant(T::Q8_0, _, rbd, 32), PfWKind::Quant(T::Q8_0, _, rbu, 32)) = (pd_k, pu_k)
+    else {
+        return false;
+    };
+    if pi_k != PfWKind::F32 {
+        return false;
+    }
+    let r = PF_DEV.with(|cell| -> Result<(), String> {
+        let d = cell.borrow();
+        if nt > d.nt || hc != d.hc || e != d.e || lr != d.lr {
+            return Err(format!(
+                "作業域の形が違う (要求 nt={nt} hc={hc} e={e} lr={lr} / 確保 nt={} hc={} e={} lr={})",
+                d.nt, d.hc, d.e, d.lr
+            ));
+        }
+        let (Some(res), Some(xn), Some(lo), Some(gate), Some(mixed), Some(inj), Some(gamma)) = (
+            d.res.as_ref(),
+            d.xn.as_ref(),
+            d.lo.as_ref(),
+            d.gate.as_ref(),
+            d.mixed.as_ref(),
+            d.inj.as_ref(),
+            d.gamma.as_ref(),
+        ) else {
+            return Err("作業域が無い".into());
+        };
+        // norm の重みは鎖と同じ規則 (デバイス常駐表 → 無ければ同期 H2D)。
+        let pnorm = match pf_norm_dev(norm) {
+            Some(p) => p,
+            None => {
+                gamma.copy_from(norm).map_err(|e| format!("norm H2D: {e:#}"))?;
+                gamma.ptr()
+            }
+        };
+        let (mut pres, mut pxn, mut plo, mut pgate, mut pmixed, mut pinj, mut pg) = (
+            res.ptr(),
+            xn.ptr(),
+            lo.ptr(),
+            gate.ptr(),
+            mixed.ptr(),
+            inj.ptr(),
+            pnorm,
+        );
+        let (mut pwd, mut pwu, mut pwi) = (pd, pu, pi);
+        let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
+            (nt as c_int, hc as c_int, e as c_int, lr as c_int);
+        let (mut rbd_c, mut rbu_c) = (rbd as c_int, rbu as c_int);
+        let mut eps_c = eps;
+        let mut args = [
+            &mut pres as *mut _ as *mut c_void,
+            &mut pg as *mut _ as *mut c_void,
+            &mut pwd as *mut _ as *mut c_void,
+            &mut pwu as *mut _ as *mut c_void,
+            &mut pwi as *mut _ as *mut c_void,
+            &mut pxn as *mut _ as *mut c_void,
+            &mut plo as *mut _ as *mut c_void,
+            &mut pgate as *mut _ as *mut c_void,
+            &mut pmixed as *mut _ as *mut c_void,
+            &mut pinj as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut hc_c as *mut _ as *mut c_void,
+            &mut e_c as *mut _ as *mut c_void,
+            &mut lr_c as *mut _ as *mut c_void,
+            &mut rbd_c as *mut _ as *mut c_void,
+            &mut rbu_c as *mut _ as *mut c_void,
+            &mut eps_c as *mut _ as *mut c_void,
+        ];
+        let grid = (nt as u32, 1, 1);
+        let shmem = ((kx + lr) * 4) as u32;
+        unsafe {
+            ctx.launch_async(
+                fns.fuse,
+                grid,
+                (PF_MIX_FUSE_THREADS as u32, 1, 1),
+                shmem,
+                &mut args,
+            )
+            .map_err(|e| format!("mix_fuse launch: {e:#}"))?;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => {}
+        Err(e) => return pf_fail(&e),
+    }
+    PF_MIX_FUSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    // 鎖と同じ段の終端 (既定は自ストリームの同期)。
+    let t_other = match pf_stage_sync_maybe(ctx) {
+        Ok(t) => t,
+        Err(e) => return pf_fail(&format!("sync: {e:#}")),
+    };
+    pf_mix_kprof::add_host(pf_mix_kprof::SYNC_OTHER, t_other);
+    pf_mix_kprof::collect();
+    true
+}
+
 /// task 154: hc mix の 1 段 (norm → down → lo → up → mixed → inject) をデバイスで回し、
 /// `mixed` (と inject 列) をデバイスに残す。
 ///
@@ -2560,6 +2859,13 @@ pub fn pf_mix(
         || inject.n != hc
     {
         return pf_fail("mix の形が違う");
+    }
+    // task 3811: 小さい nt は 8 発の鎖を 1 起動に畳める (`DENNO_PF_MIX_FUSE`)。
+    // 形が合わない / PTX が無いときは静かに従来の鎖へ落ちる。
+    if pf_mix_fuse_on() && nt <= pf_mix_fuse_max_tok() {
+        if pf_mix_fuse(norm, down, up, inject, nt, hc, e, lr, eps) {
+            return true;
+        }
     }
     let Some(k) = pf_kernels() else {
         return false;
@@ -8988,5 +9294,206 @@ mod mix_sk2_tests {
         assert_eq!(19 * 2560 * 3 * 4, 583_680);
         // どちらも 1 MiB 未満 (層ごとには確保しない)。
         assert!(28 * 640 * 8 * 4 < (1 << 20));
+    }
+}
+
+
+/// task 3811: テスト専用 — デバイスの `inj` (`[nt][hc]`) をホストへ戻す。
+#[cfg(test)]
+pub(crate) fn pf_take_inj_for_test(out: &mut [f32]) -> bool {
+    PF_DEV.with(|cell| {
+        let d = cell.borrow();
+        match d.inj.as_ref() {
+            Some(b) if b.bytes() >= out.len() * 4 => b.to_slice(out).is_ok(),
+            _ => false,
+        }
+    })
+}
+
+
+/// task 3811: `DENNO_PF_MIX_FUSE` の純関数と、融合カーネルと鎖の突き合わせ。
+#[cfg(test)]
+mod mix_fuse_tests {
+    use super::*;
+
+    /// ゲートの解釈: 未設定は既定 off、明示的な真値だけ on。
+    #[test]
+    fn pf_mix_fuse_gate_truth_table() {
+        assert!(!pf_mix_fuse_from_value(None), "未設定は既定 off");
+        for v in ["0", "off", "false", "no", "", " 1x "] {
+            assert!(!pf_mix_fuse_from_value(Some(v)), "{v:?} が on になった");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_mix_fuse_from_value(Some(v)), "{v:?} が off になった");
+        }
+    }
+
+    /// `DENNO_PF_MIX_FUSE_MAX` の解釈: 0 / 不正は既定に戻す。
+    #[test]
+    fn pf_mix_fuse_max_falls_back_to_default() {
+        assert_eq!(pf_mix_fuse_max_from_value(None), PF_MIX_FUSE_MAX_TOK);
+        assert_eq!(pf_mix_fuse_max_from_value(Some("0")), PF_MIX_FUSE_MAX_TOK);
+        assert_eq!(pf_mix_fuse_max_from_value(Some("x")), PF_MIX_FUSE_MAX_TOK);
+        assert_eq!(pf_mix_fuse_max_from_value(Some(" 19 ")), 19);
+        assert_eq!(pf_mix_fuse_max_from_value(Some("128")), 128);
+    }
+
+    /// 発火の計数が読める (撃った回数の証拠)。
+    #[test]
+    fn pf_mix_fuse_calls_counter_is_readable() {
+        let before = PF_MIX_FUSE_CALLS.load(Ordering::Relaxed);
+        PF_MIX_FUSE_CALLS.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(PF_MIX_FUSE_CALLS.load(Ordering::Relaxed), before + 1);
+        PF_MIX_FUSE_CALLS.store(before, Ordering::Relaxed);
+    }
+
+    /// 決定的な擬似乱数 (テスト用。外部 crate を使わない)。
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+
+    /// Q8_0 の重み (34 B / 32 要素) を作る。d は 0.001-0.03 の f16。
+    fn q8_0_weights(rows: usize, k: usize, seed: &mut u64) -> Vec<u8> {
+        let nb = k / 32;
+        let mut v = Vec::with_capacity(rows * nb * 34);
+        for _ in 0..rows * nb {
+            let d = (0x2000u16 + (lcg(seed) % 0x0400) as u16).to_le_bytes();
+            v.push(d[0]);
+            v.push(d[1]);
+            for _ in 0..32 {
+                let q = (lcg(seed) % 255) as i32 - 127;
+                v.push(q as i8 as u8);
+            }
+        }
+        v
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn max_abs(a: &[f32]) -> f32 {
+        a.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    }
+
+    /// GPU 実機 (`#[ignore]`): 同じ入力で鎖 (`pf_mix` の従来経路) と融合
+    /// (`dno_mix_fuse_small`) を回し、xn / lo / gate / mixed / inj を比べる。
+    ///
+    /// 契約: norm は縮約木が同じなので **xn はビット一致**。GEMM の和の順と
+    /// sigmoid の exp が違うので lo / gate / mixed / inj は相対 1e-4 で見る。
+    ///
+    /// 実行: `cargo test --release -p denno-engine --features cuda --lib -- --ignored
+    /// gpu_mix_fuse_matches_the_chain`
+    #[test]
+    #[ignore] // GPU が必要: cargo test --release --features cuda -p denno-engine -- --ignored
+    fn gpu_mix_fuse_matches_the_chain() {
+        let (nt, hc, e, lr) = (3usize, 4usize, 256usize, 64usize);
+        let kx = hc * e;
+        let eps = 1e-6f32;
+        let mut seed = 0x3811_1234_5678_9abcu64;
+        let res: Vec<f32> = (0..nt * kx)
+            .map(|_| ((lcg(&mut seed) % 2001) as f32 - 1000.0) * 1e-3)
+            .collect();
+        let norm: Vec<f32> = (0..kx)
+            .map(|_| 0.5 + (lcg(&mut seed) % 1000) as f32 * 1e-3)
+            .collect();
+        let wd = q8_0_weights(lr, kx, &mut seed);
+        let wu = q8_0_weights(kx, lr, &mut seed);
+        let wi: Vec<f32> = (0..hc * kx)
+            .map(|_| ((lcg(&mut seed) % 2001) as f32 - 1000.0) * 1e-3)
+            .collect();
+        // `PfLin::blocks` は生バイト列 (f32 は LE のまま渡す)。
+        let wi_bytes: Vec<u8> = wi.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let Some(_ctx) = shared_ctx() else {
+            eprintln!("CUDA デバイスが無いので省略");
+            return;
+        };
+        assert!(pf_begin(nt, hc, e, lr), "pf_begin が false (PTX か context が無い)");
+        assert!(pf_upload_res(&res), "pf_upload_res が false");
+        let (down, up, inject) = (
+            PfLin { uid: 3811_0001, ty: crate::kquant::GgmlType::Q8_0, blocks: &wd, k: kx, n: lr },
+            PfLin { uid: 3811_0002, ty: crate::kquant::GgmlType::Q8_0, blocks: &wu, k: lr, n: kx },
+            PfLin { uid: 3811_0003, ty: crate::kquant::GgmlType::F32, blocks: &wi_bytes, k: kx, n: hc },
+        );
+
+        // 1) 従来の鎖。
+        pf_mix_fuse_set_for_test(1);
+        let before = PF_MIX_FUSE_CALLS.load(Ordering::Relaxed);
+        assert!(
+            pf_mix(&norm, down, up, inject, nt, hc, e, lr, eps),
+            "鎖 (従来経路) が失敗した"
+        );
+        assert_eq!(
+            PF_MIX_FUSE_CALLS.load(Ordering::Relaxed),
+            before,
+            "ゲート off なのに融合経路が撃たれた"
+        );
+        let mut mixed_chain = vec![0.0f32; nt * e];
+        assert!(pf_take_mixed(&mut mixed_chain), "鎖の mixed D2H に失敗");
+        let mut inj_chain = vec![0.0f32; nt * hc];
+        assert!(pf_take_inj_for_test(&mut inj_chain), "鎖の inj D2H に失敗");
+        let mut xn_chain = vec![0.0f32; nt * kx];
+        let mut lo_chain = vec![0.0f32; nt * lr];
+        let mut gate_chain = vec![0.0f32; nt * kx];
+        PF_DEV.with(|cell| {
+            let d = cell.borrow();
+            d.xn.as_ref().unwrap().to_slice(&mut xn_chain).unwrap();
+            d.lo.as_ref().unwrap().to_slice(&mut lo_chain).unwrap();
+            d.gate.as_ref().unwrap().to_slice(&mut gate_chain).unwrap();
+        });
+
+        // 2) 融合 (1 起動)。
+        pf_mix_fuse_set_for_test(2);
+        let before = PF_MIX_FUSE_CALLS.load(Ordering::Relaxed);
+        assert!(
+            pf_mix(&norm, down, up, inject, nt, hc, e, lr, eps),
+            "融合経路が失敗した"
+        );
+        assert_eq!(
+            PF_MIX_FUSE_CALLS.load(Ordering::Relaxed),
+            before + 1,
+            "融合カーネルが撃たれていない (形か PTX が合わずに鎖へ落ちた)"
+        );
+        pf_mix_fuse_set_for_test(0);
+        let mut mixed_fuse = vec![0.0f32; nt * e];
+        assert!(pf_take_mixed(&mut mixed_fuse), "融合の mixed D2H に失敗");
+        let mut inj_fuse = vec![0.0f32; nt * hc];
+        assert!(pf_take_inj_for_test(&mut inj_fuse), "融合の inj D2H に失敗");
+        let mut xn_fuse = vec![0.0f32; nt * kx];
+        let mut lo_fuse = vec![0.0f32; nt * lr];
+        let mut gate_fuse = vec![0.0f32; nt * kx];
+        PF_DEV.with(|cell| {
+            let d = cell.borrow();
+            d.xn.as_ref().unwrap().to_slice(&mut xn_fuse).unwrap();
+            d.lo.as_ref().unwrap().to_slice(&mut lo_fuse).unwrap();
+            d.gate.as_ref().unwrap().to_slice(&mut gate_fuse).unwrap();
+        });
+
+        // 3) 比較。
+        assert_eq!(xn_chain, xn_fuse, "norm (xn) がビット一致しない");
+        let checks = [
+            ("lo", &lo_chain, &lo_fuse),
+            ("gate", &gate_chain, &gate_fuse),
+            ("mixed", &mixed_chain, &mixed_fuse),
+            ("inj", &inj_chain, &inj_fuse),
+        ];
+        for (name, a, b) in checks {
+            let d = max_abs_diff(a, b);
+            let scale = max_abs(a).max(1e-6);
+            eprintln!("[mix-fuse] {name}: max_abs_diff={d:.3e} scale={scale:.3e} rel={:.3e}", d / scale);
+            assert!(
+                d <= 1e-4 * scale + 1e-6,
+                "{name} の差が大きすぎる (max_abs_diff={d:.3e}, scale={scale:.3e})"
+            );
+            assert!(
+                b.iter().all(|v| v.is_finite()),
+                "{name} に非有限値がある"
+            );
+        }
     }
 }
