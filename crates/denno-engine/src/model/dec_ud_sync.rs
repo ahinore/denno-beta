@@ -38,6 +38,10 @@
 //! **既定 on** (`DENNO_DEC_UD_SYNC=0` / `off` / `false` / `no` で従来の 2 段待ちへ)。
 //! 純粋な仕事の削除 (同期 D2H → 非同期 pinned、待ち 2 回 → 1 回) で、数値は
 //! 同じバイト列。A/B と切り戻しのためにゲートは残す。
+//!
+//! 新しい PTX を必要としないので `gate_audit::DEFAULT_ON_GATES` には載せない
+//! (あの台帳は「既定 on のゲート → 必要な PTX とエントリ」の監査表で、PTX を
+//! 使わないゲートは載せない規約。同ファイルの doc 参照)。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
