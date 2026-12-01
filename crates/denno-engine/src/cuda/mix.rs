@@ -2549,7 +2549,7 @@ pub fn pf_mix(
             // task 3636: 小さい nt の Q8_0 down は grid が SM を埋めない
             // (ncu: 20 blocks / 0.02 wave / occupancy 16.67%)。k を分割して
             // grid を (n/16, 1, nsplit) にし、部分和を s 昇順で足す
-            // (`DENNO_PF_SMALL_SPLITK`、既定 off)。値は丸め順だけが変わる。
+            // (`DENNO_PF_SMALL_SPLITK`、既定 on)。値は丸め順だけが変わる。
             if pf_small_splitk_on() {
                 if let PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) = kind {
                     if let Some(nsplit) = pf_splitk_plan(nt, kk, nn, true) {
