@@ -858,6 +858,11 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         for line in denno_engine::model::pf_host::report("prefill", tok) {
             eprintln!("{line}");
         }
+        // task 3711: CPU に残したミス expert の m=1 経路の台帳
+        // (`DENNO_PF_MISS_LEDGER=1` のときだけ 1 行)。
+        for line in denno_engine::model::pf_m1::report("prefill", tok) {
+            eprintln!("{line}");
+        }
     }
     // task 382: silu + up + hc_mixed の融合版 (`DENNO_MIX_UPQ8`) の発火回数と、
     // `=check` の比較結果 (積んでいるときだけ)。

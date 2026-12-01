@@ -1957,10 +1957,13 @@ unsafe fn iq_vec8_4<const KIND: u8>(p: *const u8, g: usize) -> [std::arch::x86_6
         let db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5;
         let gp = crate::kquant::iq3xxs_grid().as_ptr();
         let ks = crate::kquant::ksigns_iq2xs().as_ptr();
+        // task 3711: 8 本の格子インデックスは連続 8 バイトなので 1 回で読む
+        // (ロード 8 本 -> 1 本。値は同じ = 同じ索引)。
+        let idx8 = std::ptr::read_unaligned(p.add(2 + g * 8) as *const u64);
         for l in 0..4 {
             let sg = *ks.add(((aux32 >> (7 * l)) & 127) as usize) as i32;
-            let g1 = *gp.add(*p.add(2 + g * 8 + 2 * l) as usize);
-            let g2 = *gp.add(*p.add(2 + g * 8 + 2 * l + 1) as usize);
+            let g1 = *gp.add(((idx8 >> (16 * l)) & 0xff) as usize);
+            let g2 = *gp.add(((idx8 >> (16 * l + 8)) & 0xff) as usize);
             // 8 要素 = g1 の 4 バイト + g2 の 4 バイト (下位 64 ビットに詰める)。
             // スタック経由の `to_le_bytes` をやめて movq 1 本にする。
             let vi = _mm_cvtsi64_si128(((g1 as u64) | ((g2 as u64) << 32)) as i64);
@@ -2557,6 +2560,138 @@ fn gemm_iq_z_pick(kind: u8, tg: usize, rows: usize) -> Option<unsafe fn(&[u8], u
         (3, 4, 2) => gemm_iq_z::<3, 1, 4, 2> as K,
         (3, 8, 1) => gemm_iq_z::<3, 1, 8, 1> as K,
         (3, 8, 2) => gemm_iq_z::<3, 1, 8, 2> as K,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// task 3711: 小さい `m` (1..=8) の IQ 系 GEMV (AVX-512、`R` 行 x `TM` トークン)。
+///
+/// [`gemm_iq_z`] は `tile[2][20]` (40 ZMM) と `acc[2][8]` (16 ZMM) を確保するため、
+/// `m` が小さいときはレジスタに収まらずスタックへ落ちる (タイルを読み直すたびに
+/// ストア→ロードの往復が入る)。ここではタイル配列を持たず、「16 要素を開く →
+/// その場で `R` 行 x `TM` トークンへ FMA」を回す。`R` 行を同時に回して x の
+/// ロードを共有し、独立な依存鎖を `R` 本にする。`TM` は `m` と同じ値で単一化する
+/// (累積器をレジスタに固定するため。`m > 8` は [`gemm_iq_z`] のまま)。
+///
+/// **値は [`gemm_iq_z`] と 1 ビットも違わない**: レーン `j` の累積は
+/// ブロック昇順 → グループ昇順 → (w0, w1) の同じ順序で、同じ `iq_vec8_4` の
+/// 出力に同じ FMA を掛け、最後の横加算も同じ 4 段
+/// (ZMM → 256 ビット 2 本の和 → movehl → shuffle 0x55)。
+///
+/// 行数 `r1 - r0` は `R` の倍数であること (呼び出し側の dispatcher が確かめる)。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512dq")]
+unsafe fn gemm_iq_zm<const KIND: u8, const R: usize, const TM: usize>(
+    blocks: &[u8],
+    n_in: usize,
+    r0: usize,
+    r1: usize,
+    xs: &[f32],
+    m: usize,
+    out: *mut f32,
+    stride: usize,
+) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(m, TM, "gemm_iq_zm は TM トークン専用");
+    debug_assert_eq!((r1 - r0) % R, 0, "行数が R の倍数でない");
+    let (blk, nvec) = iq_geom(KIND);
+    let ng = nvec / 4;
+    let nb = n_in / (nvec * 8);
+    let rb = nb * blk;
+    let bp = blocks.as_ptr();
+    let xp = xs.as_ptr();
+
+    let mut rc = r0;
+    while rc < r1 {
+        let mut acc = [[_mm512_setzero_ps(); TM]; R];
+        for a in acc.iter_mut() {
+            for v in a.iter_mut() {
+                *v = _mm512_setzero_ps();
+            }
+        }
+        for b in 0..nb {
+            let xbb = xp.add(b * nvec * 8);
+            for g in 0..ng {
+                // x は 16 要素 x TM トークン。行に依らないので R 行で共有する。
+                let mut xv0 = [_mm512_setzero_ps(); TM];
+                let mut xv1 = [_mm512_setzero_ps(); TM];
+                for t in 0..TM {
+                    let p = xbb.add(t * n_in + g * 32);
+                    xv0[t] = _mm512_loadu_ps(p);
+                    xv1[t] = _mm512_loadu_ps(p.add(16));
+                }
+                for ri in 0..R {
+                    let p = bp.add((rc + ri) * rb + b * blk);
+                    let vs = iq_vec8_4::<KIND>(p, g);
+                    let w0 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(vs[0]), vs[1]);
+                    let w1 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(vs[2]), vs[3]);
+                    for t in 0..TM {
+                        acc[ri][t] = _mm512_fmadd_ps(w0, xv0[t], acc[ri][t]);
+                        acc[ri][t] = _mm512_fmadd_ps(w1, xv1[t], acc[ri][t]);
+                    }
+                }
+            }
+        }
+        for ri in 0..R {
+            for t in 0..TM {
+                let s = acc[ri][t];
+                let s256 = _mm256_add_ps(
+                    _mm512_castps512_ps256(s),
+                    _mm512_extractf32x8_ps::<1>(s),
+                );
+                let hh = _mm_add_ps(
+                    _mm256_castps256_ps128(s256),
+                    _mm256_extractf128_ps(s256, 1),
+                );
+                let hh = _mm_add_ps(hh, _mm_movehl_ps(hh, hh));
+                let hh = _mm_add_ss(hh, _mm_shuffle_ps(hh, hh, 0x55));
+                *out.add(t * stride + (rc + ri - r0)) = _mm_cvtss_f32(hh);
+            }
+        }
+        rc += R;
+    }
+}
+
+/// task 3711: 小さい `m` 版の dispatcher (`(kind, R, m)` で単一化)。
+///
+/// 行数が `R` の倍数でない形と `m > 8` は `None` (呼び出し側は [`gemm_iq_z`] へ)。
+#[cfg(target_arch = "x86_64")]
+fn gemm_iq_zm_pick(
+    kind: u8,
+    rows: usize,
+    m: usize,
+    r0: usize,
+    r1: usize,
+) -> Option<unsafe fn(&[u8], usize, usize, usize, &[f32], usize, *mut f32, usize)> {
+    type K = unsafe fn(&[u8], usize, usize, usize, &[f32], usize, *mut f32, usize);
+    if m == 0 || m > 8 || rows == 0 || (r1 - r0) % rows != 0 {
+        return None;
+    }
+    macro_rules! pick {
+        ($k:expr, $rows:expr) => {
+            match m {
+                1 => gemm_iq_zm::<$k, $rows, 1> as K,
+                2 => gemm_iq_zm::<$k, $rows, 2> as K,
+                3 => gemm_iq_zm::<$k, $rows, 3> as K,
+                4 => gemm_iq_zm::<$k, $rows, 4> as K,
+                5 => gemm_iq_zm::<$k, $rows, 5> as K,
+                6 => gemm_iq_zm::<$k, $rows, 6> as K,
+                7 => gemm_iq_zm::<$k, $rows, 7> as K,
+                _ => gemm_iq_zm::<$k, $rows, 8> as K,
+            }
+        };
+    }
+    let f = match (kind, rows) {
+        (0, 2) => pick!(0, 2),
+        (0, 4) => pick!(0, 4),
+        (1, 2) => pick!(1, 2),
+        (1, 4) => pick!(1, 4),
+        (2, 2) => pick!(2, 2),
+        (2, 4) => pick!(2, 4),
+        (3, 2) => pick!(3, 2),
+        (3, 4) => pick!(3, 4),
         _ => return None,
     };
     Some(f)
@@ -5242,7 +5377,26 @@ pub(crate) fn gemm_rows(
     // 行列 (`mat`) は呼び出し側 (moe_experts_flat) が `exp_kprof::set_mat` で立てる。
     let prof = crate::model::exp_kprof::stamp();
     let mat = crate::model::exp_kprof::cur_mat();
-    gemm_rows_disp(ty, rb, blocks, n_in, r0, r1, xs, m, out, stride, fused);
+    // task 3711: 小さい m (<= 8) の専用カーネルに振るか
+    // (ゲート off なら 1 回の atomic load で false)。
+    let m1 = m <= 8
+        && crate::model::pf_m1::cpu2_on()
+        && fused
+        && iq_kind(ty).is_some()
+        && q4k_fused_supported()
+        && gemm_iq_z_supported();
+    if m1 || crate::model::pf_m1::ledger_on() {
+        let t = std::time::Instant::now();
+        gemm_rows_disp(ty, rb, blocks, n_in, r0, r1, xs, m, out, stride, fused);
+        crate::model::pf_m1::note_task(
+            m1,
+            r1 - r0,
+            (r1 - r0) * rb,
+            t.elapsed().as_nanos() as u64,
+        );
+    } else {
+        gemm_rows_disp(ty, rb, blocks, n_in, r0, r1, xs, m, out, stride, fused);
+    }
     if let Some(t) = prof {
         crate::model::exp_kprof::record_call_ph(
             crate::model::exp_kprof::PH_PREFILL,
@@ -5403,6 +5557,23 @@ fn gemm_rows_disp(
             // なら ZMM も一緒に沈む (v1 へ)。`DENNO_GEMM_IQ_Z=0` で v2 に戻る。
             // ZMM を振るのは `nb % NBLK == 0` の形だけ (実機の k=2560 / k=640 は OK)。
             let kind = iq_kind(ty).unwrap();
+            // task 3711: 小さい m (1..=8) は専用カーネル (タイル配列を持たない) へ。
+            // 値は `gemm_iq_z` とビット一致 (累積順と横加算の木が同じ)。
+            if m <= 8 && crate::model::pf_m1::cpu2_on() {
+                if let Some(k) = gemm_iq_zm_pick(
+                    kind,
+                    crate::model::pf_m1::cpu2_rows(),
+                    m,
+                    r0,
+                    r1,
+                ) {
+                    crate::model::pf_m1::maybe_probe(blocks);
+                    // SAFETY: 呼び出し規約は `gemm_iq_z` と同じ (`blocks` は全行、
+                    // `out` は行 r0 の位置、`out` は m*stride 要素以上)。
+                    unsafe { k(blocks, n_in, r0, r1, xs, m, out, stride) };
+                    return;
+                }
+            }
             let v2 = gemm_iq_v2_enabled();
             type GemmIQ = unsafe fn(&[u8], usize, usize, usize, &[f32], usize, *mut f32, usize);
             let mut z_used = false;
@@ -8872,6 +9043,36 @@ mod tests {
             GgmlType::IQ3S => {
                 b[0..2].copy_from_slice(&f16_bytes(0.01));
                 for i in 2..110 {
+                    b[i] = pat(i, seed);
+                }
+            }
+            // task 3711: IQ 系 4 型 (m=1 カーネルの比較用)。
+            // どれも全バイトが有効 (格子インデックスは表の全範囲、符号も 7 bit)。
+            GgmlType::IQ3Xxs => {
+                // d(2) + qs[64] (格子 0..255) + aux[32] (符号 7 bit + スケール 3 bit)。
+                b[0..2].copy_from_slice(&f16_bytes(0.01));
+                for i in 2..98 {
+                    b[i] = pat(i, seed);
+                }
+            }
+            GgmlType::IQ4Nl => {
+                // d(2) + qs[16] (4 bit の 16 エントリ表)。
+                b[0..2].copy_from_slice(&f16_bytes(0.01));
+                for i in 2..18 {
+                    b[i] = pat(i, seed);
+                }
+            }
+            GgmlType::IQ2S => {
+                // d(2) + qs[32] + qh[8] + signs[32] + scales[8]。
+                b[0..2].copy_from_slice(&f16_bytes(0.01));
+                for i in 2..82 {
+                    b[i] = pat(i, seed);
+                }
+            }
+            GgmlType::Q2_0 => {
+                // d(2) + qs[16] (2 bit x 4)。
+                b[0..2].copy_from_slice(&f16_bytes(0.01));
+                for i in 2..18 {
                     b[i] = pat(i, seed);
                 }
             }
@@ -13285,6 +13486,222 @@ mod tests {
             _ => iq_vec8_4::<3>(p, g),
         }
     }
+    // ------------------------------------------------------------------
+    // task 3711: m=1 専用カーネル (`gemm_iq_z_m1`)
+    // ------------------------------------------------------------------
+
+    /// 小さい m 専用カーネルは `gemm_iq_z` とビット一致する (m・行数・R に依らない)。
+    #[test]
+    fn task3711_m1_kernel_matches_gemm_iq_z_bitwise() {
+        let _g = moe_test_lock();
+        for (ty, n_in, n_out) in [
+            (GgmlType::IQ3Xxs, 2560usize, 7usize),
+            (GgmlType::IQ3Xxs, 2560, 64),
+            (GgmlType::IQ3Xxs, 2560, 130),
+            (GgmlType::IQ4Nl, 640, 9),
+            (GgmlType::IQ4Nl, 640, 128),
+            (GgmlType::IQ2S, 2560, 13),
+            (GgmlType::Q2_0, 640, 11),
+        ] {
+            let rb = row_bytes(ty, n_in).unwrap();
+            let blocks = make_expert(ty, n_in, n_out, 3);
+            for m in 1..=9usize {
+                let xs = make_xs(m, n_in);
+                let mut want = vec![0f32; m * n_out];
+                crate::model::pf_m1::set_cpu2_for_test(Some(false));
+                // 64 行チャンク (本番の MOE_FLAT_ROWS と同じ切り方)。
+                for r0 in (0..n_out).step_by(64) {
+                    let r1 = (r0 + 64).min(n_out);
+                    gemm_rows(
+                        ty,
+                        rb,
+                        &blocks,
+                        n_in,
+                        r0,
+                        r1,
+                        &xs,
+                        m,
+                        want.as_mut_ptr().wrapping_add(r0),
+                        n_out,
+                        true,
+                    );
+                }
+                for rows in [2usize, 4] {
+                    crate::model::pf_m1::set_cpu2_for_test(Some(true));
+                    crate::model::pf_m1::set_rows_for_test(Some(rows));
+                    let mut got = vec![f32::NAN; m * n_out];
+                    for r0 in (0..n_out).step_by(64) {
+                        let r1 = (r0 + 64).min(n_out);
+                        gemm_rows(
+                            ty,
+                            rb,
+                            &blocks,
+                            n_in,
+                            r0,
+                            r1,
+                            &xs,
+                            m,
+                            got.as_mut_ptr().wrapping_add(r0),
+                            n_out,
+                            true,
+                        );
+                    }
+                    crate::model::pf_m1::set_cpu2_for_test(None);
+                    crate::model::pf_m1::set_rows_for_test(None);
+                    for i in 0..m * n_out {
+                        assert_eq!(
+                            want[i].to_bits(),
+                            got[i].to_bits(),
+                            "{ty:?} n_in={n_in} n_out={n_out} m={m} R={rows} 要素 {i}: {} vs {}",
+                            want[i],
+                            got[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// m > 8 は専用カーネルの対象外 (ゲート on でも従来カーネルのまま = ビット一致)。
+    #[test]
+    fn task3711_m1_kernel_leaves_multi_token_alone() {
+        let _g = moe_test_lock();
+        let ty = GgmlType::IQ3Xxs;
+        let (n_in, n_out, m) = (2560usize, 32usize, 12usize);
+        let rb = row_bytes(ty, n_in).unwrap();
+        let blocks = make_expert(ty, n_in, n_out, 5);
+        let xs = make_xs(m, n_in);
+        let mut want = vec![0f32; m * n_out];
+        let mut got = vec![0f32; m * n_out];
+        crate::model::pf_m1::set_cpu2_for_test(Some(false));
+        gemm_rows(ty, rb, &blocks, n_in, 0, n_out, &xs, m, want.as_mut_ptr(), n_out, true);
+        crate::model::pf_m1::set_cpu2_for_test(Some(true));
+        gemm_rows(ty, rb, &blocks, n_in, 0, n_out, &xs, m, got.as_mut_ptr(), n_out, true);
+        crate::model::pf_m1::set_cpu2_for_test(None);
+        for i in 0..m * n_out {
+            assert_eq!(want[i].to_bits(), got[i].to_bits(), "m={m} 要素 {i}");
+        }
+    }
+
+    /// ゲート on のときだけ専用カーネルが発火する (緑 = 発火の証拠にしない)。
+    #[test]
+    fn task3711_m1_kernel_fires_only_when_on() {
+        let _g = moe_test_lock();
+        let ty = GgmlType::IQ3Xxs;
+        let (n_in, n_out) = (2560usize, 64usize);
+        let rb = row_bytes(ty, n_in).unwrap();
+        let blocks = make_expert(ty, n_in, n_out, 7);
+        let x = make_x(n_in);
+        let mut out = vec![0f32; n_out];
+        crate::model::pf_m1::set_cpu2_for_test(Some(false));
+        let before = crate::model::pf_m1::m1_fired();
+        gemm_rows(ty, rb, &blocks, n_in, 0, n_out, &x, 1, out.as_mut_ptr(), n_out, true);
+        assert_eq!(
+            crate::model::pf_m1::m1_fired(),
+            before,
+            "ゲート off なのに m=1 経路が発火した"
+        );
+        crate::model::pf_m1::set_cpu2_for_test(Some(true));
+        gemm_rows(ty, rb, &blocks, n_in, 0, n_out, &x, 1, out.as_mut_ptr(), n_out, true);
+        crate::model::pf_m1::set_cpu2_for_test(None);
+        assert_eq!(
+            crate::model::pf_m1::m1_fired(),
+            before + 1,
+            "ゲート on なのに m=1 経路が発火していない"
+        );
+    }
+
+    /// 実形 (gate/up IQ3_XXS 640x2560 + down IQ4_NL 2560x640) の 1 スレッド比較。
+    ///
+    /// このコンテナは CPU クォータ 2 で load が動くので**相対値**としてだけ読む。
+    #[test]
+    #[ignore]
+    fn bench_m1_miss_shape() {
+        use std::time::Instant;
+        let (n_in, ff, e) = (2560usize, 640usize, 2560usize);
+        let ne: usize = std::env::var("MISS_BENCH_NE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(18);
+        let gate: Vec<Vec<u8>> = (0..ne).map(|i| make_expert(GgmlType::IQ3Xxs, n_in, ff, i)).collect();
+        let down: Vec<Vec<u8>> = (0..ne)
+            .map(|i| make_expert(GgmlType::IQ4Nl, ff, e, i))
+            .collect();
+        let x = make_x(n_in);
+        let xd = make_x(ff);
+        let rb_g = row_bytes(GgmlType::IQ3Xxs, n_in).unwrap();
+        let rb_d = row_bytes(GgmlType::IQ4Nl, ff).unwrap();
+        let per_expert = (2 * gate[0].len() + down[0].len()) as f64;
+        eprintln!(
+            "[bench3711] expert bytes gate={} down={} total/expert={:.2} MB set={:.0} MB",
+            gate[0].len(),
+            down[0].len(),
+            per_expert / 1e6,
+            per_expert * ne as f64 / 1e6
+        );
+        let mut o1 = vec![0f32; ff];
+        let mut o2 = vec![0f32; e];
+        // 交互 A/B: 1 ラウンドで 3 変種を順に回し、変種ごとの最小を採る
+        // (このコンテナは load が動くので、時間方向に交互にしないと比べられない)。
+        let vars: [(&str, bool, usize); 3] = [("old(m1)", false, 4), ("m1 R=2", true, 2), ("m1 R=4", true, 4)];
+        let mut best = [f64::MAX; 3];
+        for _rep in 0..9 {
+            for (vi, &(_, cpu2, rows)) in vars.iter().enumerate() {
+                crate::model::pf_m1::set_cpu2_for_test(if cpu2 { Some(true) } else { Some(false) });
+                crate::model::pf_m1::set_rows_for_test(Some(rows));
+                let t = Instant::now();
+                let mut acc = 0.0f64;
+                for i in 0..ne {
+                    for r0 in (0..ff).step_by(64) {
+                        gemm_rows(
+                            GgmlType::IQ3Xxs,
+                            rb_g,
+                            &gate[i],
+                            n_in,
+                            r0,
+                            (r0 + 64).min(ff),
+                            &x,
+                            1,
+                            o1.as_mut_ptr().wrapping_add(r0),
+                            ff,
+                            true,
+                        );
+                    }
+                    for r0 in (0..e).step_by(64) {
+                        gemm_rows(
+                            GgmlType::IQ4Nl,
+                            rb_d,
+                            &down[i],
+                            ff,
+                            r0,
+                            (r0 + 64).min(e),
+                            &xd,
+                            1,
+                            o2.as_mut_ptr().wrapping_add(r0),
+                            e,
+                            true,
+                        );
+                    }
+                    acc += o1[3] as f64 + o2[5] as f64;
+                }
+                std::hint::black_box(acc);
+                let dt = t.elapsed().as_secs_f64() / ne as f64;
+                if dt < best[vi] {
+                    best[vi] = dt;
+                }
+            }
+        }
+        crate::model::pf_m1::set_cpu2_for_test(None);
+        crate::model::pf_m1::set_rows_for_test(None);
+        for (vi, &(name, _, _)) in vars.iter().enumerate() {
+            eprintln!(
+                "[bench3711] {name:>10}: {:7.3} ms/expert = {:5.2} GB/s  ({:.3}x vs old)",
+                best[vi] * 1e3,
+                per_expert / best[vi] / 1e9,
+                best[0] / best[vi]
+            );
+        }
+    }
 }
 
 /// `DENNO_EXP_KPROF` (P77) の検証と、Q5_1 の 5bit SIMD 展開のマイクロベンチ。
@@ -14163,6 +14580,9 @@ mod exp_kprof_tests {
 
             // (2) 退避 (FAST=0 相当): 同じ呼び出しが従来 gemv_iq 経路に落ち、
             //     出力は v1 とビット一致。
+            //     task 3711: m<=8 の専用カーネル (既定 on) はこの判定より前に
+            //     入るので、この節だけ切って退避路そのものを見る。
+            crate::model::pf_m1::set_cpu2_for_test(Some(false));
             set_fast(Some(false));
             kp::reset();
             let mut out2 = vec![0f32; m * n_out];
@@ -14195,6 +14615,7 @@ mod exp_kprof_tests {
                 "{ty:?}: 退避路の出力が従来 gemm_iq (v1) とビット不一致"
             );
 
+            crate::model::pf_m1::set_cpu2_for_test(None);
             set_fast(None);
         }
         kp::set_for_test(false);
