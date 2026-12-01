@@ -2786,16 +2786,20 @@ async fn health() -> Json<serde_json::Value> {
 /// 本文はオーケストレータ向けに理由と現在の負荷を返す (200 のときも同じ形)。
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
     let lc = state.scheduler.lifecycle();
-    let ok = lc.serves_requests();
-    let status = if ok { "ready" } else if lc.is_draining() { "draining" } else { "loading" };
+    // task 3709: 3 つの atomic を別々に読むと、drain 遷移の最中に
+    // 「status=ready なのに draining=true」という矛盾した本文が作れる。
+    // 1 回のスナップショットから全フィールドを導出する。
+    let snap = lc.ready_state();
+    let ok = snap.serves_requests();
+    let status = snap.status();
     // P873: 打ち切り / 完了の計数 (全 API 共通のスケジューラ計数)。
     let st = state.scheduler.stats();
     let body = json!({
         "status": status,
         "ready": ok,
-        "draining": lc.is_draining(),
-        "model_loaded": lc.is_ready(),
-        "worker_alive": lc.worker_alive(),
+        "draining": snap.draining,
+        "model_loaded": snap.model_loaded,
+        "worker_alive": snap.worker_alive,
         "model": state.model_name,
         "context_length": state.info.context,
         "pending": state.scheduler.pending(),

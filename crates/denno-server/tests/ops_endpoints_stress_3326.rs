@@ -44,6 +44,8 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const POLLERS: usize = 32;
 /// ポーラ 1 本あたりの固定回数ループ (生成中の監査)。
 const POLLS_PER_POLLER: usize = 20;
+/// drain 遷移を跨がせる同時生成の本数 (MAX_ACTIVE_SESSIONS と同数)。
+const GENS: usize = 4;
 /// ポーリング 1 回の上限。sub-second を固定する。
 const LATENCY_LIMIT: Duration = Duration::from_secs(1);
 
@@ -644,7 +646,7 @@ async fn contract_is_exact_across_loading_ready_and_draining() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn thirty_two_pollers_under_active_generation_keep_contract() {
     let _g = SERIAL.lock().await;
-    let (app, _state) = build_app(Duration::from_millis(4), true);
+    let (app, state) = build_app(Duration::from_millis(4), true);
 
     // 生成を先に流す (4ms x 24 tokens x 6 本 = 生成中の窓を作る)。
     let mut gens = Vec::new();
@@ -654,6 +656,20 @@ async fn thirty_two_pollers_under_active_generation_keep_contract() {
             let r = send(&a, "POST", "/v1/messages", Some(generation_body(24))).await;
             assert_eq!(r.status, StatusCode::OK, "生成が失敗: {}", r.body);
         }));
+    }
+
+    // task 3709: 生成が実際に in_flight になったことを観測してからポーラを
+    // 起動する。旧実装は「ポーラの最初の /ready が生成中の窓にたまたま当たる」
+    // ことに頼っていたため、負荷でポーラの起動が遅れると max_active が 0 の
+    // ままになることがあった。窓の長さ (MAX_ACTIVE_SESSIONS 本 x 24 token x
+    // 4ms) に依存しない、観測可能な状態を待つ。
+    let gen_start = Instant::now();
+    while state.scheduler.in_flight() == 0 && state.scheduler.pending() == 0 {
+        assert!(
+            gen_start.elapsed() < Duration::from_secs(5),
+            "生成がキューにも実行にも入らない"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     let mut pollers = Vec::new();
@@ -733,7 +749,7 @@ async fn thirty_two_pollers_observe_drain_transition() {
 
     // 受付済みの生成 (drain 開始後も完走する)。
     let mut gens = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..GENS {
         let a = app.clone();
         gens.push(tokio::spawn(async move {
             let r = send(&a, "POST", "/v1/messages", Some(generation_body(24))).await;
@@ -804,6 +820,22 @@ async fn thirty_two_pollers_observe_drain_transition() {
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+
+    // task 3709: spawn しただけでは「受付済み」ではない。tokio のワーカーが
+    // handler に届く前に drain を始めると reject_if_draining が 503 を返し、
+    // 「受付済みの生成」が打ち切られる (負荷時にだけ出た)。スケジューラの
+    // 計数が GENS 本すべてを観測できるまで待ってから drain する。
+    let admit_start = Instant::now();
+    while state.scheduler.pending() + state.scheduler.in_flight() < GENS {
+        assert!(
+            admit_start.elapsed() < Duration::from_secs(10),
+            "生成が受付されない (pending={}, in_flight={})",
+            state.scheduler.pending(),
+            state.scheduler.in_flight()
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
     // 遷移: drain 開始 → ポーラを止める。
     state.scheduler.lifecycle().begin_drain();
     stop.store(true, Ordering::SeqCst);
