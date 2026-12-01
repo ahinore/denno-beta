@@ -1629,9 +1629,18 @@ where
                 // 和の順は `dno_dec_exp_sum` と同じ t 昇順の 1 アキュムレータ。
                 let fk = fuse_k.expect("fuse_dc は kernels があるときだけ");
                 let psum = sc.psum.as_ref().expect("確保済み");
+                // task 356 の ZC 経路 (`DENNO_DEC_EXP_SUM_ZC`) と同じく、和の出力は
+                // pinned のホストへ直接書く (D2H を出さない)。ZC のとき呼び出し側は
+                // `psum_zc` を読むので、ここで device 側へ書くと値が届かない。
+                let zc_ptr = if zc {
+                    Some(sc.psum_zc.as_ref().expect("確保済み").ptr as u64)
+                } else {
+                    None
+                };
+                let out_ptr = zc_ptr.unwrap_or(psum.ptr);
                 let mut pw = pd_addr as *mut c_void;
                 let mut px = act.ptr;
-                let mut po = psum.ptr;
+                let mut po = out_ptr;
                 let mut ps = sgd_addr as *mut c_void;
                 let (mut ns, mut ni, mut no, mut rb) = (
                     nseg as c_int,
@@ -1700,8 +1709,12 @@ where
             //     (`out[j] = sum_t w[t] * h[t*e+j]`)。t 昇順の 1 アキュムレータ
             //     なので、ミスの無い層ではホストの足し込みとビット一致する。
             let src_ptr = if fuse_dc {
-                // task 3720: 和は down と同じ起動の中で psum へ書かれている。
-                sc.psum.as_ref().expect("確保済み").ptr
+                // task 3720: 和は down と同じ起動の中で書かれている (ZC なら pinned)。
+                if zc {
+                    sc.psum_zc.as_ref().expect("確保済み").ptr as u64
+                } else {
+                    sc.psum.as_ref().expect("確保済み").ptr
+                }
             } else if let Some(sk) = sumk {
                 // task 356 (`DENNO_DEC_EXP_SUM_ZC`): 和の出力を pinned のホストへ
                 // 直接書かせる (UVA なのでホストのアドレスがそのままデバイスの

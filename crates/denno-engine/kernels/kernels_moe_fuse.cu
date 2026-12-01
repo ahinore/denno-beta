@@ -786,7 +786,7 @@ extern "C" __global__ void dno_moe_fuse_dc_iq2s(
         const float acc = mf_dot_iq2s(rowp, x, lane, n_in >> 8, sh);
         if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
     }
-    __threadfence();
+    if (lane == 0) __threadfence();
     __syncthreads();
     if (t == 0) {
         const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
@@ -841,7 +841,7 @@ extern "C" __global__ void dno_moe_fuse_dc_iq3xxs(
         const float acc = mf_dot_iq3xxs(rowp, x, lane, n_in >> 8, sh_grid, sh_sign);
         if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
     }
-    __threadfence();
+    if (lane == 0) __threadfence();
     __syncthreads();
     if (t == 0) {
         const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
@@ -892,7 +892,7 @@ extern "C" __global__ void dno_moe_fuse_dc_iq3s(
         const float acc = mf_dot_iq3s(rowp, x, lane, n_in >> 8, sh);
         if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
     }
-    __threadfence();
+    if (lane == 0) __threadfence();
     __syncthreads();
     if (t == 0) {
         const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
@@ -943,7 +943,7 @@ extern "C" __global__ void dno_moe_fuse_dc_iq4xs(
         const float acc = mf_dot_iq4xs(rowp, x, lane, n_in >> 8, sh_kv);
         if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
     }
-    __threadfence();
+    if (lane == 0) __threadfence();
     __syncthreads();
     if (t == 0) {
         const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
@@ -994,7 +994,7 @@ extern "C" __global__ void dno_moe_fuse_dc_iq4nl(
         const float acc = mf_dot_iq4nl(rowp, x, lane, n_in >> 5, sh_kv);
         if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
     }
-    __threadfence();
+    if (lane == 0) __threadfence();
     __syncthreads();
     if (t == 0) {
         const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
@@ -1041,7 +1041,7 @@ extern "C" __global__ void dno_moe_fuse_dc_q2_0(
         const float acc = mf_dot_q20(rowp, x, lane, n_in >> 6);
         if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
     }
-    __threadfence();
+    if (lane == 0) __threadfence();
     __syncthreads();
     if (t == 0) {
         const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
