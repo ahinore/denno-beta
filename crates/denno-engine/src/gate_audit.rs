@@ -517,6 +517,22 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_K_PF_PTX",
         on: crate::model::exp_pf::stage_wait_on,
     },
+    // 3645: IQ 系 expert GEMV の x 1 ブロック先読み。無いと v2/v3 へ。
+    GatePtx {
+        env: "DENNO_DEC_EXP_IQ_LD2",
+        ptx: "kernels_exp_iq_ld2.ptx",
+        entries: &[
+            "dno_exp_gemv_iq2s",
+            "dno_exp_gemv_iq3xxs",
+            "dno_exp_gemv_iq3s",
+            "dno_exp_gemv_iq4xs",
+            "dno_exp_gemv_iq4nl",
+            "dno_exp_gemv_q2_0",
+            "dno_exp_silu_mul",
+        ],
+        path_env: "DENNO_EXP_IQ_LD2_PTX",
+        on: crate::cuda::iq_ld2_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -580,22 +596,6 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         entries: &["dno_exp_gemv_iq3xxs_lut", "dno_exp_gemv_iq3s_lut"],
         path_env: "DENNO_EXP_IQ_LUT_PTX",
         on: crate::model::exp_iq::iq_lut_enabled,
-    },
-    // 3645: IQ 系 expert GEMV を協調読み + x 先読みの版で回す。無いと v2/v3 へ。
-    GatePtx {
-        env: "DENNO_DEC_EXP_IQ_LD2",
-        ptx: "kernels_exp_iq_ld2.ptx",
-        entries: &[
-            "dno_exp_gemv_iq2s",
-            "dno_exp_gemv_iq3xxs",
-            "dno_exp_gemv_iq3s",
-            "dno_exp_gemv_iq4xs",
-            "dno_exp_gemv_iq4nl",
-            "dno_exp_gemv_q2_0",
-            "dno_exp_silu_mul",
-        ],
-        path_env: "DENNO_EXP_IQ_LD2_PTX",
-        on: crate::model::exp_iq::iq_ld2_enabled,
     },
     // 3015: 多トークン検証の Q8_0 多列 GEMV。無いと従来の GEMM へ。
     GatePtx {
@@ -683,11 +683,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_CUDA_IQ3_LUT_OPT",
         parse: crate::model::exp_iq::iq_lut_from_value,
-    },
-    // task 3645: decode expert GEMV の x 先読み版 (既定 off)。
-    OffGate {
-        env: "DENNO_DEC_EXP_IQ_LD2",
-        parse: crate::model::exp_iq::iq_ld2_from_value,
     },
     OffGate {
         env: "DENNO_CUDA_GDN_POOL",

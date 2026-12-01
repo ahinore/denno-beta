@@ -859,6 +859,20 @@ fn exp_iq_ld2_ptx_path() -> std::path::PathBuf {
 }
 
 
+/// task 3645: `DENNO_DEC_EXP_IQ_LD2` の実行時ゲート (既定 on)。
+///
+/// 既定 on の PTX ゲートは `src/cuda` 側で env を読む規約
+/// (`tests/kernel_invariants.rs` の `task213_gate_envs_are_real` が見る)。
+pub(crate) fn iq_ld2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::model::exp_iq::iq_ld2_from_value(
+            std::env::var("DENNO_DEC_EXP_IQ_LD2").ok().as_deref(),
+        )
+    })
+}
+
+
 /// task 3645: LD2 版カーネル一式 (`DENNO_DEC_EXP_IQ_LD2` が on のときだけ使う)。
 /// 6 スロット + silu が揃った完全なモジュールなので、揃わなければ `None`
 /// (= v2 / v3 のまま)。
@@ -911,7 +925,7 @@ pub(crate) fn exp_iq_kernels_decode() -> Option<&'static ExpIqKernels> {
             }
             // task 3645: LD2 版 (opt-in、既定 off)。6 スロット + silu の完全な
             // モジュールなので、読めたら全部差し替える (無ければ v2/v3 のまま)。
-            if crate::model::exp_iq::iq_ld2_enabled() {
+            if iq_ld2_on() {
                 if let Some(ld2) = exp_iq_kernels_ld2() {
                     k = ExpIqKernels {
                         module: ld2.module,

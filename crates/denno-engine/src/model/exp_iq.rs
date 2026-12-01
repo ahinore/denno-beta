@@ -214,7 +214,7 @@ pub const IQ_LUT_SLOTS: [usize; 2] = [1, 2];
 pub const IQ_LUT_SUFFIX: &str = "_lut";
 
 /// task 3645: `DENNO_DEC_EXP_IQ_LD2` — IQ 系 expert GEMV の decode 経路を
-/// LD2 版 (`kernels_exp_iq_ld2.ptx`) で回す。**既定 off**。
+/// LD2 版 (`kernels_exp_iq_ld2.ptx`) で回す。**既定 on**。
 ///
 /// 変えるのは**読み方だけ**: 次のブロックの活性化 (x) を 1 ブロック先まで
 /// 読んでレジスタに置く。v2 が先読みするのは次のブロックのヘッダだけで、x の
@@ -225,19 +225,17 @@ pub const IQ_LUT_SUFFIX: &str = "_lut";
 /// アキュムレータ 4 本・warp の木は同一なので**出力はビット一致**
 /// (性能だけのゲート)。
 ///
-/// PTX が無い / 6 スロット + silu が揃っていないときは v2 / v3 のまま
-/// (fail closed)。明示的な真値だけ on。
+/// PTX が無い / 7 エントリが揃っていないときは v2 / v3 のまま (fail closed)。
+/// **既定 on** (lab t3645c/t3645e で採否 yes。`=0` で切り戻す)。
 pub const EXPERT_IQ_LD2_ENV: &str = "DENNO_DEC_EXP_IQ_LD2";
 
-/// [`EXPERT_IQ_LD2_ENV`] の解釈 (純関数)。既定 off、`1` / `true` / `on` だけが真。
+/// [`EXPERT_IQ_LD2_ENV`] の解釈 (純関数)。**既定 on**。
+/// 明示的な偽値 `0` / `off` / `false` / `no` だけが切る。
 pub fn iq_ld2_from_value(v: Option<&str>) -> bool {
-    crate::model::expert_vram::flag_on(v)
-}
-
-/// LD2 版を使うか (プロセスで 1 回だけ env を読む)。
-pub fn iq_ld2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| iq_ld2_from_value(std::env::var(EXPERT_IQ_LD2_ENV).ok().as_deref()))
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 /// LD2 版の PTX のエントリ名の接尾辞 (無し = v2 と同じ名前)。
@@ -1928,18 +1926,19 @@ mod tests {
         assert_eq!(EXPERT_IQ_LUT_ENV, "DENNO_CUDA_IQ3_LUT_OPT");
     }
 
-    /// task 3645: ゲート `DENNO_DEC_EXP_IQ_LD2` は既定 off。明示的な真値だけ on。
+    /// task 3645: ゲート `DENNO_DEC_EXP_IQ_LD2` は**既定 on** (lab t3645c/t3645e)。
+    /// 明示的な偽値だけが切る。
     #[test]
-    fn ld2_gate_defaults_off() {
-        assert!(!iq_ld2_from_value(None));
-        assert!(!iq_ld2_from_value(Some("")));
+    fn ld2_gate_defaults_on() {
+        assert!(iq_ld2_from_value(None));
+        assert!(iq_ld2_from_value(Some("")));
+        assert!(iq_ld2_from_value(Some("1")));
+        assert!(iq_ld2_from_value(Some(" on ")));
+        assert!(iq_ld2_from_value(Some("true")));
         assert!(!iq_ld2_from_value(Some("0")));
         assert!(!iq_ld2_from_value(Some("off")));
         assert!(!iq_ld2_from_value(Some("false")));
         assert!(!iq_ld2_from_value(Some("no")));
-        assert!(iq_ld2_from_value(Some("1")));
-        assert!(iq_ld2_from_value(Some(" on ")));
-        assert!(iq_ld2_from_value(Some("true")));
         assert_eq!(EXPERT_IQ_LD2_ENV, "DENNO_DEC_EXP_IQ_LD2");
         // v2 と同じ名前で 6 スロット全部を差し替える (接尾辞なし)。
         assert_eq!(IQ_LD2_SUFFIX, "");
