@@ -3013,6 +3013,9 @@ pub(crate) fn moe_experts_iq_gpu_batched(
     }
     drop(s_lookup);
     if fast.pg.is_empty() {
+        // task 3772: 1 本も載っていない層 (全 expert を CPU で計算する)。
+        crate::model::dec_hit::note_layer(lw.il, sel.len() as u32, 0);
+        crate::model::dec_hit::note_miss_cpu(sel.len() as u32);
         return Ok(None);
     }
     let hits = fast.pg.len() as u32;
@@ -3021,6 +3024,8 @@ pub(crate) fn moe_experts_iq_gpu_batched(
     // **全 expert を CPU 並列**へ回す (呼び出し側は `None` を見て CPU を回す)。
     let min_hits = crate::model::exp_iq::min_hits_per_layer();
     if (hits as usize) < min_hits {
+        crate::model::dec_hit::note_layer(lw.il, sel.len() as u32, hits);
+        crate::model::dec_hit::note_miss_cpu(sel.len() as u32 - hits);
         iq_fast_put(fast);
         return Ok(Some(IqBatchOut::Contribs(vec![None; sel.len()], 0)));
     }
@@ -3100,11 +3105,10 @@ pub(crate) fn moe_experts_iq_gpu_batched(
                 let r = expert_miss_contribs_into(lw, miss_ids, x, e, ff, miss)
                     .map_err(anyhow::Error::from);
                 if let Some(t) = t {
-                    crate::model::exp_iq::note_layer_miss(
-                        hits,
-                        miss_ids.len() as u32,
-                        t.elapsed().as_nanos() as u64,
-                    );
+                    let ns = t.elapsed().as_nanos() as u64;
+                    crate::model::exp_iq::note_layer_miss(hits, miss_ids.len() as u32, ns);
+                    // task 3772: ミスの CPU 時間 ([dec-hit] の miss_cpu_ms_tok)。
+                    crate::model::dec_hit::note_miss_cpu_ns(ns);
                 }
                 r
             },
@@ -3123,6 +3127,13 @@ pub(crate) fn moe_experts_iq_gpu_batched(
             }
             if hostfast {
                 crate::model::exp_iq::note_hostfast_layer();
+            }
+            // task 3772: ヒット率の計上 (ミスは GPU の裏で CPU が計算済み)。
+            crate::model::dec_hit::note_layer(lw.il, sel.len() as u32, hits);
+            crate::model::dec_hit::note_miss_cpu(fast.miss_pos.len() as u32);
+            if crate::model::q4ledger::enabled() && !fast.miss_ids.is_empty() {
+                let ids: Vec<u16> = fast.miss_ids.iter().map(|&e| e as u16).collect();
+                crate::model::dec_hit::note_miss_experts(&ids);
             }
             iq_fast_put(fast);
             return Ok(Some(IqBatchOut::Filled(hits)));
@@ -3166,11 +3177,10 @@ pub(crate) fn moe_experts_iq_gpu_batched(
                 let r = expert_miss_contribs_into(lw, miss_ids, x, e, ff, miss)
                     .map_err(anyhow::Error::from);
                 if let Some(t) = t {
-                    crate::model::exp_iq::note_layer_miss(
-                        hits,
-                        miss_ids.len() as u32,
-                        t.elapsed().as_nanos() as u64,
-                    );
+                    let ns = t.elapsed().as_nanos() as u64;
+                    crate::model::exp_iq::note_layer_miss(hits, miss_ids.len() as u32, ns);
+                    // task 3772: ミスの CPU 時間 ([dec-hit] の miss_cpu_ms_tok)。
+                    crate::model::dec_hit::note_miss_cpu_ns(ns);
                 }
                 r
             },
@@ -3198,6 +3208,9 @@ pub(crate) fn moe_experts_iq_gpu_batched(
     }
     .map_err(|err| one(format!("層 {}: IQ 層一括 GEMV: {err:#}", lw.il)))?;
     if !ran {
+        // task 3772: カーネル不発 = 全 expert を CPU で計算する層。
+        crate::model::dec_hit::note_layer(lw.il, sel.len() as u32, hits);
+        crate::model::dec_hit::note_miss_cpu(sel.len() as u32 - hits);
         iq_fast_put(fast);
         return Ok(None);
     }
@@ -3235,6 +3248,13 @@ pub(crate) fn moe_experts_iq_gpu_batched(
     }
     if hostfast {
         crate::model::exp_iq::note_hostfast_layer();
+    }
+    // task 3772: ヒット率の計上 (ミスは呼び出し側が CPU で計算する)。
+    crate::model::dec_hit::note_layer(lw.il, sel.len() as u32, hits);
+    crate::model::dec_hit::note_miss_cpu(fast.miss_pos.len() as u32);
+    if crate::model::q4ledger::enabled() && !fast.miss_pos.is_empty() {
+        let ids: Vec<u16> = fast.miss_pos.iter().map(|&t| sel[t] as u16).collect();
+        crate::model::dec_hit::note_miss_experts(&ids);
     }
     iq_fast_put(fast);
     Ok(Some(IqBatchOut::Contribs(hs, hits)))
@@ -3374,6 +3394,13 @@ pub(crate) fn moe_experts_iq_gpu_miss_up(
         }
         let hs: Vec<Option<Vec<f32>>> = h.chunks_exact(e).map(|c| Some(c.to_vec())).collect();
         crate::model::exp_iq::note_gpu_layer(sel.len() as u32);
+        // task 3772: ミスは GPU のミス経路で計算した。
+        crate::model::dec_hit::note_layer(lw.il, sel.len() as u32, n_hit as u32);
+        crate::model::dec_hit::note_miss_other(n_miss as u32);
+        if crate::model::q4ledger::enabled() && !miss_pos.is_empty() {
+            let ids: Vec<u16> = miss_pos.iter().map(|&t| sel[t] as u16).collect();
+            crate::model::dec_hit::note_miss_experts(&ids);
+        }
         return Ok(Some((hs, n_hit as u32)));
     }
 
@@ -3432,6 +3459,13 @@ pub(crate) fn moe_experts_iq_gpu_miss_up(
         hs[t] = Some(h[base + j * e..base + (j + 1) * e].to_vec());
     }
     crate::model::exp_iq::note_gpu_layer((n_hit + n_miss) as u32);
+    // task 3772: ミスは GPU のミス経路 (scratch) で計算した。
+    crate::model::dec_hit::note_layer(lw.il, sel.len() as u32, n_hit as u32);
+    crate::model::dec_hit::note_miss_other(n_miss as u32);
+    if crate::model::q4ledger::enabled() && !miss_pos.is_empty() {
+        let ids: Vec<u16> = miss_pos.iter().map(|&t| sel[t] as u16).collect();
+        crate::model::dec_hit::note_miss_experts(&ids);
+    }
     Ok(Some((hs, n_hit as u32)))
 }
 

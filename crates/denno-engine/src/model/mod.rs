@@ -2,6 +2,7 @@
 
 pub mod cache_policy;
 pub mod dec_ud_sync;
+pub mod dec_hit;
 pub mod devprof;
 pub mod exp_iq;
 pub mod exp_pf;

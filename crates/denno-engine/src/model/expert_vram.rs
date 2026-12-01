@@ -1784,10 +1784,10 @@ pub fn resident_by_layer() -> Vec<(u16, Vec<u16>)> {
 
 #[cfg(feature = "cuda")]
 pub use gpu::{
-    acquire, acquire_deferred, acquire_host, acquire_soft, cache_usage, check_enabled,
+    acquire, acquire_deferred, acquire_host, acquire_soft, cache_usage, check_enabled, evictions,
     fallback_breakdown, fallbacks, init, keys, lookup, lookup_many, lookup_many_into, note_check,
-    peek_many, policy, policy_line, policy_stats, take_alloc_error, take_check, touch_many,
-    touch_many_count, Acquired, CheckAcc, ExpertDev, ExpertShape,
+    peek_many, policy, policy_line, policy_stats, resident_count, take_alloc_error, take_check,
+    touch_many, touch_many_count, Acquired, CheckAcc, ExpertDev, ExpertShape,
 };
 
 /// task 794: CUDA 無しのビルドには VRAM の expert キャッシュが無い (方針は `None`)。
@@ -1806,6 +1806,18 @@ pub fn policy_stats() -> Option<(CachePolicy, u64, u64)> {
 #[cfg(not(feature = "cuda"))]
 pub fn policy_line() -> Option<String> {
     None
+}
+
+/// task 3772: CUDA 無しのビルドには VRAM に載った expert が無い。
+#[cfg(not(feature = "cuda"))]
+pub fn resident_count() -> usize {
+    0
+}
+
+/// task 3772: CUDA 無しのビルドには追い出しも無い。
+#[cfg(not(feature = "cuda"))]
+pub fn evictions() -> u64 {
+    0
 }
 
 /// CUDA 無しのビルドには VRAM の expert キャッシュが無い (使用量は `None`)。
@@ -2434,6 +2446,28 @@ mod gpu {
             return Vec::new();
         };
         g.lru_keys()
+    }
+
+    /// task 3772: いま VRAM に載っている expert の本数 (確保しない)。未初期化なら 0。
+    pub fn resident_count() -> usize {
+        let Some(c) = CACHE.get() else {
+            return 0;
+        };
+        match c.lock() {
+            Ok(g) => g.len(),
+            Err(_) => 0,
+        }
+    }
+
+    /// task 3772: 追い出した expert の累計 (プロセス積算)。未初期化なら 0。
+    pub fn evictions() -> u64 {
+        let Some(c) = CACHE.get() else {
+            return 0;
+        };
+        match c.lock() {
+            Ok(g) => g.stats().evictions,
+            Err(_) => 0,
+        }
     }
 
     /// (LRU 使用中バイト, 外部予約バイト, 上限バイト)。未初期化なら `None`。

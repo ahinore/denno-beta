@@ -5703,6 +5703,11 @@ impl Qwen4Exp {
         if nt == 1 {
             self.decode_prefetch_token_start();
         }
+        // task 3772: decode のトークン数を数える ([dec-hit] の分母)。
+        // 逐次 prefill も `nt == 1` でここへ来るので `is_prefill` で除く。
+        if nt == 1 && !is_prefill {
+            crate::model::dec_hit::note_token();
+        }
         for il in 0..self.p.n_layer {
             // P54: 役割別 RMS は層ごとに 0 から取り直す (観測しないときは None)。
             // task 155: 層の入口の下ごしらえを台帳の `loop` 行に分ける。
