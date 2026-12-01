@@ -418,9 +418,9 @@ async fn duplicate_stop_entries_are_harmless() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn stop_sequence_stream_text_equals_nonstream_trimmed() {
-    // SSE の text block は tool 抽出と同じ trim 規約 (末尾空白を保持しない) を
-    // 通るため、停止語直前の本文は非ストリーミングの trim_end と一致する。
+async fn stop_sequence_stream_text_equals_nonstream() {
+    // task 3764: tools 非公開のストリームは trim しないため、停止語直前の
+    // 空白も含めて非ストリーミングの本文と完全一致する。
     // 停止語そのものはどちらの経路でも本文に残らない。
     for stops in [json!(["t7"]), json!(["t9 t10"]), json!(["t11"])] {
         let mut body = base_body();
@@ -433,8 +433,8 @@ async fn stop_sequence_stream_text_equals_nonstream_trimmed() {
         let ns_text = ns["content"][0]["text"].as_str().unwrap();
         assert_eq!(
             stream_text(&frames),
-            ns_text.trim_end(),
-            "stops = {stops}: stream と非 stream (trim_end) の本文が違う"
+            ns_text,
+            "stops = {stops}: stream と非 stream の本文が違う"
         );
         assert!(
             !stream_text(&frames).contains(ns["stop_sequence"].as_str().unwrap()),

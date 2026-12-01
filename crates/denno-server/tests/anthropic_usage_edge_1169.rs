@@ -375,10 +375,10 @@ async fn stop_sequence_counts_terminator_token_but_truncates_text() {
     assert_eq!(delta["delta"]["stop_reason"], "stop_sequence");
     assert_eq!(delta["delta"]["stop_sequence"], "t7");
     assert_eq!(delta["usage"]["output_tokens"], 3);
-    // SSE は stop sequence の prefix になり得る末尾 1 文字 (空白) を holdback
-    // したまま打ち切るため、非ストリーミングの "t5 t6 " より 1 文字短い。
+    // task 3764: tools 非公開のストリームは trim しないため、停止語直前の
+    // 空白も含めて非ストリーミングの本文と完全一致する。
     // usage は同一 (output_tokens = 3) で、テキストに stop sequence は入らない。
-    assert_eq!(stream_text(&ev), "t5 t6");
+    assert_eq!(stream_text(&ev), "t5 t6 ");
     assert!(!stream_text(&ev).contains("t7"));
     assert_usage_exact(&merged_stream_usage(&ev), BASE_INPUT_TOKENS, 3, 0, BASE_INPUT_TOKENS);
 

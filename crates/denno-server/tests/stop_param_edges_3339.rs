@@ -303,7 +303,8 @@ fn an_assert_parity(ns: &Value, frames: &[(String, Value)]) {
         delta["usage"]["output_tokens"], ns["usage"]["output_tokens"],
         "ns = {ns}"
     );
-    assert_eq!(an_stream_text(frames), an_text(ns).trim_end(), "ns = {ns}");
+    // task 3764: tools 非公開のストリームは trim しない (非ストリーミングと完全一致)。
+    assert_eq!(an_stream_text(frames), an_text(ns), "ns = {ns}");
     assert_no_replacement(&an_text(ns));
 }
 
@@ -453,8 +454,8 @@ async fn duplicate_stops_do_not_change_the_cut_on_all_protocols() {
     assert_eq!(dup_text, CUT_AT_T7, "Anthropic");
     assert_eq!(reason, "stop_sequence", "Anthropic");
     assert_eq!(seq, json!("t7"), "Anthropic");
-    // SSE の text block は末尾空白を trim する規約。
-    assert_eq!(st, dup_text.trim_end(), "Anthropic SSE");
+    // task 3764: tools 非公開のストリームは trim しない (非ストリーミングと完全一致)。
+    assert_eq!(st, dup_text, "Anthropic SSE");
 
     // Ollama: 重複しても本文と done_reason は変わらない。
     for uri in [OLLAMA_CHAT, OLLAMA_GEN] {
@@ -486,7 +487,7 @@ async fn more_than_four_stops_are_all_honored_on_all_protocols() {
     assert_eq!(text, CUT_AT_T7, "Anthropic 5 件目が効いていない");
     assert_eq!(reason, "stop_sequence", "Anthropic");
     assert_eq!(seq, json!("t7"), "Anthropic");
-    assert_eq!(st, text.trim_end(), "Anthropic SSE");
+    assert_eq!(st, text, "Anthropic SSE");
 
     for uri in [OLLAMA_CHAT, OLLAMA_GEN] {
         let (text, reason, st) = ol_run(&dummy_app(), uri, five.clone()).await;

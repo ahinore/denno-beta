@@ -42,6 +42,12 @@ denno-engine = { path = ".", features = ["test-utils"] }
 # chat template 描画と突き合わせる統合テスト用。dev-dependency 経由の循環は
 # Cargo が許可する (本体ビルドには入らない)。
 denno-server = { path = "../denno-server", features = ["test-hooks"] }
+# task 3764: API スタイル横断の stop 挙動 (HTTP 経由の streaming / non-streaming)
+# を engine 側の統合テストから検証するための HTTP クライアント群。
+tokio.workspace = true
+axum = { version = "0.7", features = ["json", "ws"] }
+tower = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"
 # 統合テストで `Model` を実装するため (本体と同じ版)。
 anyhow.workspace = true
 # 統合テストが rayon のプールを明示して「スレッド数を変えても値が動かない」ことを
