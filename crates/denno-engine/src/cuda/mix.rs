@@ -2105,6 +2105,144 @@ pub(crate) fn pf_mix_fastsig_ok(e: usize, hc: usize, nt: usize) -> bool {
 }
 
 
+/// task 3636: 小さい nt の hc mix down GEMM を k 分割するゲート
+/// (`DENNO_PF_SMALL_SPLITK`、**既定 on**。`=0` で従来経路)。
+///
+/// 19 トークン (turn2) の down は `dno_gemm_q8_0_w` で grid = (n_out/16, 1) =
+/// (20, 1)、1 ブロックが k/32 = 320 個の量子ブロックを順に回す。lab t3636a の
+/// ncu は 20 blocks / 0.02 wave / occupancy 16.67% / DRAM 0.18% / 1.43 ms
+/// (同じ呼び出しの up は 640 blocks / 101 us)。k を 8 分割して grid を
+/// (20, 1, 8) = 160 ブロックにし、部分和を s 昇順で足す (決定論)。
+pub const PF_SMALL_SPLITK_ENV: &str = "DENNO_PF_SMALL_SPLITK";
+
+/// 分割を使う上限の nt (sn3 の BM と同じ 64。これ以上は sn3 が回る)。
+pub(crate) const PF_SPLITK_MAX_TOK: usize = 64;
+
+/// 分割の上限数。
+pub(crate) const PF_SPLITK_NSPLIT: usize = 8;
+
+/// 分割を使う grid の上限 (これ以上のブロック数なら既に SM を埋めている)。
+pub(crate) const PF_SPLITK_MAX_BLOCKS: usize = 64;
+
+/// 1 ブロックの出力行数 (カーネルの SK_ROWS)。
+pub(crate) const PF_SPLITK_ROWS: usize = 16;
+
+/// `DENNO_PF_SMALL_SPLITK` の解釈 (純関数)。**明示的な偽値だけ off**。
+///
+/// lab t3636b (939d93417、PTX=mix_sk) で採択: c2000_turn2 0.38 -> 0.28/0.27 s
+/// (-26/-28%)、c8000_turn2 0.38 -> 0.32/0.31 s (-16/-18%)、短い prefill
+/// 0.43 -> 0.34 s (-21%)、cold/decode は悪化なし、text sane、errors 0。
+pub(crate) fn pf_small_splitk_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
+    }
+}
+
+/// ゲートが on か (プロセスで 1 回だけ読む)。
+pub(crate) fn pf_small_splitk_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_small_splitk_from_value(std::env::var(PF_SMALL_SPLITK_ENV).ok().as_deref())
+    })
+}
+
+/// その形を k 分割で回すか (純関数)。`Some(nsplit)` = 分割数。
+///
+/// 条件: Q8_0 / nt < [`PF_SPLITK_MAX_TOK`] / grid = n/16 が
+/// [`PF_SPLITK_MAX_BLOCKS`] 未満 / k が 32 の倍数 / 1 分割あたり 2 ブロック
+/// 以上残る。分割数は grid が 32 ブロック以下なら 8、64 未満なら 4。
+pub(crate) fn pf_splitk_plan(nt: usize, k: usize, n: usize, q8: bool) -> Option<usize> {
+    if !q8 || nt == 0 || nt >= PF_SPLITK_MAX_TOK || k < 64 || k % 32 != 0 || n == 0 {
+        return None;
+    }
+    let nb = k / 32;
+    let blocks = n.div_ceil(PF_SPLITK_ROWS);
+    if blocks == 0 || blocks >= PF_SPLITK_MAX_BLOCKS {
+        return None;
+    }
+    let want = if blocks <= 32 { PF_SPLITK_NSPLIT } else { 4 };
+    let s = want.min(nb / 2).min(PF_SPLITK_NSPLIT);
+    if s < 2 {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// `kernels_mix_sk.cu` の関数一式。
+pub(crate) struct MixSkKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    sk: CUfunction,
+    reduce: CUfunction,
+}
+
+unsafe impl Send for MixSkKernels {}
+unsafe impl Sync for MixSkKernels {}
+
+/// PTX の置き場所 (`DENNO_MIX_SK_PTX` があればそれ)。
+fn mix_sk_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_MIX_SK_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_mix_sk.ptx"),
+    }
+}
+
+/// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
+/// **current context を張った後に呼ぶこと**。
+fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
+    static K: OnceLock<Option<MixSkKernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        let path = mix_sk_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::info!(
+                    "[mix-sk] PTX が読めない ({}) : {e} → 従来の GEMM へ",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                tracing::info!("[mix-sk] cuModuleLoadData 失敗 → 従来の GEMM へ");
+                return None;
+            }
+            let mut sk: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut sk,
+                module,
+                b"dno_mix_sk_q8_0\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[mix-sk] PTX に dno_mix_sk_q8_0 が無い → 従来の GEMM へ");
+                return None;
+            }
+            let mut reduce: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut reduce,
+                module,
+                b"dno_mix_sk_reduce\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[mix-sk] PTX に dno_mix_sk_reduce が無い → 従来の GEMM へ");
+                return None;
+            }
+            log_kernel_attr(lib, sk, "dno_mix_sk_q8_0");
+            log_kernel_attr(lib, reduce, "dno_mix_sk_reduce");
+            Some(MixSkKernels { module, sk, reduce })
+        }
+    })
+    .as_ref()
+}
+
 /// task 154: hc mix の 1 段 (norm → down → lo → up → mixed → inject) をデバイスで回し、
 /// `mixed` (と inject 列) をデバイスに残す。
 ///
@@ -2250,6 +2388,13 @@ pub fn pf_mix(
             }
         }
         pf_mix_kprof::end(pf_mix_kprof::NORM);
+        // task 3636: k 分割 GEMM の部分和バッファ (ゲート on のときだけ `pf_begin`
+        // が確保している)。無ければ分割経路には入らない。
+        let sk_part_ptr: Option<CUdeviceptr> = if pf_small_splitk_on() {
+            d.sk.as_ref().map(|b| b.ptr())
+        } else {
+            None
+        };
         // 2. down GEMM (xn → lo)
         let gemm = |w: CUdeviceptr,
                     x: CUdeviceptr,
@@ -2400,6 +2545,77 @@ pub fn pf_mix(
                         .map_err(|e| format!("mix_pf gemm launch: {e:#}"))?;
                 }
                 return Ok(());
+            }
+            // task 3636: 小さい nt の Q8_0 down は grid が SM を埋めない
+            // (ncu: 20 blocks / 0.02 wave / occupancy 16.67%)。k を分割して
+            // grid を (n/16, 1, nsplit) にし、部分和を s 昇順で足す
+            // (`DENNO_PF_SMALL_SPLITK`、既定 on)。値は丸め順だけが変わる。
+            if pf_small_splitk_on() {
+                if let PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) = kind {
+                    if let Some(nsplit) = pf_splitk_plan(nt, kk, nn, true) {
+                        // 部分和バッファが無い / PTX が無いときは従来の GEMM へ
+                        // 落とす (fail open。エラーにはしない)。
+                        if let (Some(fns), Some(part)) = (mix_sk_kernels(), sk_part_ptr) {
+                            let (mut pw, mut px, mut pp) = (w, x, part);
+                            let (mut nt_c, mut k_c, mut n_c) =
+                                (nt as c_int, kk as c_int, nn as c_int);
+                            let mut rb_c = rb as c_int;
+                            let mut s_c = nsplit as c_int;
+                            let mut args = [
+                                &mut pw as *mut _ as *mut c_void,
+                                &mut px as *mut _ as *mut c_void,
+                                &mut pp as *mut _ as *mut c_void,
+                                &mut nt_c as *mut _ as *mut c_void,
+                                &mut k_c as *mut _ as *mut c_void,
+                                &mut n_c as *mut _ as *mut c_void,
+                                &mut rb_c as *mut _ as *mut c_void,
+                                &mut s_c as *mut _ as *mut c_void,
+                            ];
+                            let grid = (
+                                nn.div_ceil(PF_SPLITK_ROWS) as u32,
+                                1,
+                                nsplit as u32,
+                            );
+                            pf_log_grid(tag, grid, 256);
+                            unsafe {
+                                ctx.launch_async(
+                                    fns.sk,
+                                    grid,
+                                    (PF_SPLITK_ROWS as u32, 16, 1),
+                                    (PF_SPLITK_ROWS * 32 * 4) as u32,
+                                    &mut args,
+                                )
+                                .map_err(|e| format!("mix_sk gemm launch: {e:#}"))?;
+                            }
+                            let total = nt * nn;
+                            let mut py2 = y;
+                            let mut tot_c = total as c_int;
+                            let mut n2_c = nn as c_int;
+                            let mut s2_c = nsplit as c_int;
+                            let mut args2 = [
+                                &mut pp as *mut _ as *mut c_void,
+                                &mut py2 as *mut _ as *mut c_void,
+                                &mut tot_c as *mut _ as *mut c_void,
+                                &mut nt_c as *mut _ as *mut c_void,
+                                &mut n2_c as *mut _ as *mut c_void,
+                                &mut s2_c as *mut _ as *mut c_void,
+                            ];
+                            let rgrid = (total.div_ceil(256) as u32, 1, 1);
+                            pf_log_grid("reduce", rgrid, 256);
+                            unsafe {
+                                ctx.launch_async(
+                                    fns.reduce,
+                                    rgrid,
+                                    (256, 1, 1),
+                                    0,
+                                    &mut args2,
+                                )
+                                .map_err(|e| format!("mix_sk reduce launch: {e:#}"))?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
             }
             match kind {
                 PfWKind::Bf16 | PfWKind::F32 => {
@@ -8347,5 +8563,82 @@ mod mix_mcol_tests {
             let want = ref_row(&w, n_in / 64 * 68, n_in, row, &x);
             assert_eq!(got[row].to_bits(), want.to_bits(), "行 {row}");
         }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// task 3636: 小さい nt の hc mix down を k 分割するゲートの検査
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod mix_sk_tests {
+    use super::*;
+
+    /// 既定は on (lab t3636b で採択)。明示的な偽値だけ off。
+    #[test]
+    fn mix_sk_gate_truth_table() {
+        assert!(pf_small_splitk_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no", "", " off ", "no "] {
+            assert!(!pf_small_splitk_from_value(Some(v)), "{v:?} が on になった");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_small_splitk_from_value(Some(v)), "{v:?} が off のまま");
+        }
+    }
+
+    /// 実形 (hc=4 / e=2560 / lr=320) の down だけが分割の対象。
+    #[test]
+    fn mix_sk_plan_matches_real_shapes() {
+        // down: k = hc*e = 10240, n = lr = 320 → grid 20 ブロック → 8 分割。
+        assert_eq!(pf_splitk_plan(19, 10240, 320, true), Some(8));
+        assert_eq!(pf_splitk_plan(28, 10240, 320, true), Some(8));
+        // up: n = hc*e = 10240 → grid 640 ブロック。既に SM を埋めているので分割しない。
+        assert_eq!(pf_splitk_plan(19, 320, 10240, true), None);
+        // nt >= 64 は sn3 の担当 (従来経路のまま)。
+        assert_eq!(pf_splitk_plan(64, 10240, 320, true), None);
+        // Q8_0 以外・形の前提外。
+        assert_eq!(pf_splitk_plan(19, 10240, 320, false), None);
+        assert_eq!(pf_splitk_plan(0, 10240, 320, true), None);
+        assert_eq!(pf_splitk_plan(19, 10240, 0, true), None);
+        assert_eq!(pf_splitk_plan(19, 100, 320, true), None, "k が 32 の倍数でない");
+        // 分割しすぎない (1 分割あたり 2 ブロック以上)。
+        assert_eq!(pf_splitk_plan(19, 128, 320, true), Some(2));
+    }
+
+    /// 部分和バッファの確保量は nsplit x nt x low_rank。
+    #[test]
+    fn mix_sk_part_bytes_fit_pf_begin() {
+        let (nt, lr, s) = (19usize, 320usize, PF_SPLITK_NSPLIT);
+        let want = nt * lr * s * 4;
+        assert_eq!(want, 19 * 320 * 8 * 4);
+        // `pf_begin` の確保式と同じであること (定数がずれたら気づく)。
+        assert_eq!(want, nt.saturating_mul(lr).saturating_mul(PF_SPLITK_NSPLIT).saturating_mul(4));
+    }
+
+    /// カーネルのソースと Rust 側の定数・entry 名が一致している。
+    #[test]
+    fn mix_sk_cu_source_is_wired() {
+        let cu = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("kernels")
+                .join("kernels_mix_sk.cu"),
+        )
+        .expect("kernels_mix_sk.cu が読めない");
+        for name in ["dno_mix_sk_q8_0", "dno_mix_sk_reduce"] {
+            assert!(
+                cu.contains(&format!("__global__ void {name}(")),
+                "entry {name} が .cu に無い"
+            );
+        }
+        assert!(
+            cu.contains(&format!("#define SK_ROWS {PF_SPLITK_ROWS}")),
+            "SK_ROWS が PF_SPLITK_ROWS と違う"
+        );
+        // 縮約は s の昇順 (決定論)。ループの向きが変わったら気づく。
+        assert!(cu.contains("for (int s = 0; s < nsplit; ++s)"), "reduce の順が変わった");
+        assert!(
+            cu.contains("part[((size_t)blockIdx.z * nt + t) * n_out + row0 + tx]"),
+            "部分和の書き込み形が変わった"
+        );
     }
 }

@@ -1871,6 +1871,9 @@ pub(crate) struct PfDev {
     pub(crate) inj: Option<DevBuffer>,   // [nt][hc]
     bo: Option<DevBuffer>,    // [nt][e]
     pub(crate) gamma: Option<DevBuffer>, // [hc][e]
+    /// task 3636: mix down の k 分割 GEMM の部分和 [nsplit][nt][low_rank]
+    /// (`DENNO_PF_SMALL_SPLITK` のときだけ確保する)。
+    pub(crate) sk: Option<DevBuffer>,
     /// task 227: 層優先のとき、チャンクの残差を層のあいだ退避しておく置き場
     /// (D2D で出し入れする。ホスト経由より 1 桁速い)。
     park: Vec<DevBuffer>,
@@ -1892,6 +1895,7 @@ impl PfDev {
             inj: None,
             bo: None,
             gamma: None,
+            sk: None,
             park: Vec::new(),
             nt: 0,
             hc: 0,
@@ -1953,6 +1957,16 @@ pub fn pf_begin(nt: usize, hc: usize, e: usize, lr: usize) -> bool {
         ensure_region(&mut d.inj, crate::model::pf_pool::R::DevInj, 0, nt * hc * 4)?;
         ensure_region(&mut d.bo, crate::model::pf_pool::R::DevBo, 0, nt * e * 4)?;
         ensure_region(&mut d.gamma, crate::model::pf_pool::R::DevGamma, 0, hc_dim * 4)?;
+        // task 3636: k 分割 GEMM の部分和。分割は nt < 64 でしか発火しないので、
+        // そのときだけ確保する (最大 64*320*8*4 = 655 KiB。長いプロンプトの
+        // expert 予算を削らない)。プール (nt >= 2048) とも重ならない。
+        if super::pf_small_splitk_on() && nt < super::PF_SPLITK_MAX_TOK {
+            let want = nt
+                .saturating_mul(lr)
+                .saturating_mul(super::PF_SPLITK_NSPLIT)
+                .saturating_mul(4);
+            MoeScratch::ensure(&mut d.sk, want)?;
+        }
         Ok(())
     });
     match r {

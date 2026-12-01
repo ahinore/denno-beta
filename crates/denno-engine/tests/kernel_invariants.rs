@@ -8903,7 +8903,7 @@ fn gdn_scan3_kernel_is_wired() {
         .find(|l| l.starts_with("targets_all="))
         .unwrap_or("");
     assert!(
-        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾に gdn_scan3 が無い: {targets}"
     );
 }
@@ -11295,7 +11295,7 @@ fn task397_gdn_pf_wy5_kernel_is_wired() {
     assert!(targets.contains("gdn_pf_wy5"), "targets_all に gdn_pf_wy5 が無い");
     // task 407: 末尾は wy6 / wy6p (自分の分を足すときは必ず末尾に足す)。
     assert!(
-        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾に無い (merge で衝突する)"
     );
     // 書き戻しの非同期化 (`DENNO_PF_GDN_WB_ASYNC`)。
@@ -12840,7 +12840,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
         "build_ptx.sh に wy6p の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
     // kprof: 未完了の段を捨てない (捨てると段の合計が小さく出る)。
@@ -12957,7 +12957,7 @@ fn task407_gdn_pf_wy7_kernel_is_wired() {
         "build_ptx.sh に wy7q の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
 }
@@ -13152,7 +13152,7 @@ fn task418_mix_dn5_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13246,7 +13246,7 @@ fn task422_mix_dn6_kernel_is_wired() {
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13320,7 +13320,7 @@ fn task496_mix_dn8_lane_packed_gemv_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾に足していない"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13725,7 +13725,7 @@ fn task431_dn7_down_four_lanes_per_pair_is_wired() {
 fn task437_up4_four_lanes_per_pair_up_is_wired() {
     // 新しい .cu と target を足した (PTX は lab が生成して commit する)。
     assert!(
-        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "build_ptx.sh の targets_all に mix_up4 が無い"
     );
     assert!(
@@ -15463,7 +15463,7 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
         "build_ptx.sh に attn_dec5 の spec が無い"
     );
     assert!(
-        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all に attn_dec5 が無い"
     );
     let ptx = root.join("kernels_attn_dec5.ptx");
@@ -15752,7 +15752,7 @@ fn t945_cuda_kv_q8_is_wired() {
         .map(|x| x.0)
         .expect("targets_all");
     assert!(
-        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64"),
+        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に attn_kvq8 が無い: {targets}"
     );
 
@@ -17029,7 +17029,7 @@ fn qkv_post_kernel_wiring() {
         "build_ptx.sh の qkv_post が nofmad でない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾に qkv_post が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・ABI の本数。
@@ -17086,7 +17086,7 @@ fn kv_bf16_mirror_wiring() {
         "build_ptx.sh の attn_dec6 の spec が違う"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾に attn_dec6 が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・変換の呼び出し・
@@ -17544,6 +17544,9 @@ const PTX_LOCAL_BYTES: &[(&str, &str, usize)] = &[
     ("kernels_gemm.ptx", "dno_gemm_q5_1_w", 32),
     ("kernels_gemm.ptx", "dno_gemm_q4k_w", 32),
     ("kernels_gemm.ptx", "dno_gemm_q5k_w", 32),
+    // task 3636: k 分割 down GEMM (19 トークンで grid が SM を埋まらない形)。
+    // 32 B は `dno_gemm_q8_0_w` と同じ (acc[8] の退避)。
+    ("kernels_mix_sk.ptx", "dno_mix_sk_q8_0", 32),
     ("kernels_int8.ptx", "dno_gemv_q4_0mr", 32),
     ("kernels_pf_ple.ptx", "dno_pf_ple_conv", 160),
     ("kernels_router225.ptx", "dno_router_softmax_topk", 512),
@@ -18037,7 +18040,7 @@ fn task3025_exp_mt_kernels_are_wired() {
         .unwrap_or("");
     assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
     assert!(
-        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64)"),
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
         "targets_all の末尾が動いた"
     );
 }
@@ -18541,4 +18544,75 @@ fn task3611_gdn_pf_c64_scan_lite_is_wired() {
             "2 block/SM 版が {gone} を共有メモリに持っている"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// task 3636: 小さい nt の hc mix down を k 分割する GEMM (`kernels_mix_sk.cu`)
+// ---------------------------------------------------------------------------
+//
+// 19 トークン (turn2) の down は grid (20,1,1) で SM 170 枚を埋めず、
+// ncu で 0.02 wave / occupancy 16.67% / 1.43 ms だった。k を 8 分割して
+// (20,1,8) にし、部分和を s 昇順で足す。値は丸め順だけが変わる。
+#[test]
+fn task3636_mix_splitk_gemm_is_wired() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cu = std::fs::read_to_string(manifest.join("kernels/kernels_mix_sk.cu"))
+        .expect("kernels_mix_sk.cu が読めない");
+    // entry 名 (Rust 側の module_get_function と同じ)。
+    for name in ["dno_mix_sk_q8_0", "dno_mix_sk_reduce"] {
+        assert!(
+            cu.contains(&format!("__global__ void {name}(")),
+            "entry {name} が .cu に無い"
+        );
+    }
+    // 1 ブロック 16 行 x 16 トークン列 (Rust の PF_SPLITK_ROWS = 16)。
+    assert!(cu.contains("#define SK_ROWS 16"), "SK_ROWS が 16 でない");
+    // 分割は blockIdx.z、部分和は [s][t][row] に書く。
+    assert!(
+        cu.contains("const int b0 = blockIdx.z * per;"),
+        "分割の開始が blockIdx.z でない"
+    );
+    assert!(
+        cu.contains("part[((size_t)blockIdx.z * nt + t) * n_out + row0 + tx]"),
+        "部分和のレイアウトが変わった"
+    );
+    // 縮約は s の昇順 (決定論)。
+    assert!(
+        cu.contains("for (int s = 0; s < nsplit; ++s)"),
+        "reduce が s 昇順でない"
+    );
+    // build_ptx.sh: target があり、fmad (kernels_gemm と同じ) で作る。
+    assert!(
+        BUILD_PTX_SH.contains(r#"mix_sk)       echo "kernels_mix_sk.cu|fmad" ;;"#),
+        "build_ptx.sh の mix_sk が fmad でない"
+    );
+    // ホスト側: ゲート (既定 on)・PTX のパス env・分割の形。
+    let cuda = cuda_rs();
+    assert!(
+        cuda.contains(r#"pub const PF_SMALL_SPLITK_ENV: &str = "DENNO_PF_SMALL_SPLITK";"#),
+        "ゲート名が無い"
+    );
+    assert!(
+        cuda.contains(r#"Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),"#),
+        "PTX のパス差し替えが無い"
+    );
+    assert!(
+        cuda.contains(r#"std::env::var("DENNO_MIX_SK_PTX")"#),
+        "DENNO_MIX_SK_PTX が無い"
+    );
+    assert!(
+        cuda.contains("pub(crate) const PF_SPLITK_MAX_TOK: usize = 64;"),
+        "nt の上限が 64 でない (sn3 の BM と揃える)"
+    );
+    assert!(
+        cuda.contains("pub(crate) const PF_SPLITK_NSPLIT: usize = 8;"),
+        "分割数が 8 でない"
+    );
+    // 台帳 (既定 on のゲート) に載っている。
+    let audit = std::fs::read_to_string(manifest.join("src/gate_audit.rs"))
+        .expect("gate_audit.rs が読めない");
+    assert!(
+        audit.contains(r#"env: "DENNO_PF_SMALL_SPLITK""#),
+        "gate_audit の台帳に無い"
+    );
 }
