@@ -81,7 +81,7 @@ pub(crate) use flash_env::{
 #[path = "flash_batch.rs"]
 mod flash_batch;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use denno_engine::gguf::GgufFile;
 use denno_engine::model::prekprof;
 use denno_engine::model::q4ledger;
@@ -370,6 +370,16 @@ struct CachedReq {
     enable_thinking: bool,
     /// `continue: true` のプロンプトは描画結果と対応しないので splice しない。
     cont: bool,
+}
+
+/// prefix cache から [`Cached`] を取り出す。
+///
+/// splice / extend 経路は `src` が Some のときだけ選ばれるが、その不変条件が
+/// 破れたときにサーバを落とさないよう、panic ではなく 500 相当のエラーにする
+/// (task 3679)。`what` は経路名 (splice / extend)。
+fn take_src(src: &mut Option<Cached>, what: &str) -> Result<Cached> {
+    src.take()
+        .ok_or_else(|| anyhow!("内部エラー: {what} 経路の prefix cache が無い"))
 }
 
 /// task 217: `GET /v1/model/shape` が返す形 (ビューワ用)。
@@ -1825,7 +1835,7 @@ impl Flash {
                 toks,
                 logits: _,
                 ..
-            } = src.take().expect("splice は src があるときだけ返る");
+            } = take_src(&mut src, "splice")?;
             reused = toks.len();
             prompt = np;
             dec.put_seq_state(state)
@@ -1837,7 +1847,7 @@ impl Flash {
                 toks,
                 logits: cached_logits,
                 ..
-            } = src.take().expect("extend は src があるときだけ");
+            } = take_src(&mut src, "extend")?;
             reused = toks.len();
             dec.put_seq_state(state)
                 .map_err(|e| anyhow::anyhow!("系列状態を戻せない: {e}"))?;
@@ -5122,6 +5132,22 @@ mod flash_tests {
         let mut buf = Vec::new();
         let _ = s.read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// task 3679: splice/extend 経路の cache 取り出しは、不変条件が破れても
+    /// panic せず 500 相当のエラーを返す。
+    #[test]
+    fn take_src_returns_error_instead_of_panicking() {
+        let mut none: Option<Cached> = None;
+        let err = match take_src(&mut none, "splice") {
+            Ok(_) => panic!("None で Ok になった"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("splice"),
+            "経路名がエラーに無い: {err}"
+        );
+        assert!(none.is_none());
     }
 
     /// task 1681: drain のグローバル状態 (DRAINING) を触るテストの前に取る。

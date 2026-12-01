@@ -405,7 +405,11 @@ pub fn redact_credential_tokens(input: &str) -> String {
             i = end;
             continue;
         }
-        let ch = input[i..].chars().next().expect("i は UTF-8 境界");
+        // ループは常に char 境界 (`len_utf8` 分) だけ進めるので `i` は境界。
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("i は直前まで len_utf8 ずつ進めた char 境界なので必ず 1 文字ある");
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1485,8 +1489,9 @@ fn parse_tool_call_inner(inner: &str) -> Option<ExtractedToolCall> {
         .or_else(|| obj.get("input"));
     let input = match args {
         None => serde_json::Map::new(),
-        Some(a) if a.is_object() => a.as_object().unwrap().clone(),
-        Some(_) => return None,
+        // 非オブジェクト (文字列/配列/null/数値) は形式不一致として None。
+        // 以前は `is_object()` 確認後の `unwrap()` で、条件と panic が離れていた。
+        Some(a) => a.as_object()?.clone(),
     };
     Some(ExtractedToolCall {
         name: name.to_string(),
@@ -3366,7 +3371,11 @@ fn start_telemetry_relay() {
     if TEL_BCAST.set(tx).is_err() {
         return; // 既に起動済み
     }
-    let btx = TEL_BCAST.get().unwrap().clone();
+    // `set` が成功した直後だけここへ来る (既起動なら上で return) ので Some。
+    let btx = TEL_BCAST
+        .get()
+        .expect("TEL_BCAST は set 成功直後のため必ず Some")
+        .clone();
     std::thread::Builder::new()
         .name("denno-telemetry".into())
         .spawn(move || {
@@ -3957,6 +3966,15 @@ mod tool_tests {
         }
         let (_, calls) = extract_tool_calls("<tool_call>\n{\"name\": \"f\"}\n</tool_call>");
         assert_eq!(calls[0].input, json!({}));
+
+        // task 3679: arguments/parameters/input がオブジェクトでない場合は
+        // 形式不一致としてテキストに残す (以前は is_object() 確認後の unwrap)。
+        for bad in ["\"str\"", "[]", "null", "1"] {
+            let text = format!("<tool_call>\n{{\"name\": \"f\", \"arguments\": {bad}}}\n</tool_call>");
+            let (clean, calls) = extract_tool_calls(&text);
+            assert!(calls.is_empty(), "arguments={bad} が呼び出しになった");
+            assert_eq!(clean, text);
+        }
     }
 
     #[test]
