@@ -6405,6 +6405,18 @@ fn prefill_full_qk_d2h_lands_in_pinned_staging() {
 const ATTN_DEC_SRC: &str = include_str!("../kernels/kernels_attn_dec.cu");
 const BUILD_PTX_SH: &str = include_str!("../kernels/build_ptx.sh");
 
+/// task 3704: `targets_all=( ... )` を空白区切りの 1 本の文字列にする。
+/// スクリプトは 1 target 1 行に整形済みなので、行単位ではなく括弧の中身を
+/// まとめて読む (`.contains("<target>")` の意味は従来の 1 行版と同じ)。
+fn build_ptx_targets_all_text() -> String {
+    let start = BUILD_PTX_SH
+        .find("targets_all=(")
+        .expect("build_ptx.sh に targets_all が無い");
+    let rest = &BUILD_PTX_SH[start + "targets_all=(".len()..];
+    let end = rest.find(')').expect("targets_all の閉じ括弧が無い");
+    rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// task 160: `kernels_attn_dec.cu` とホスト (`src/cuda.rs`) の前提が一致すること。
 ///
 /// GPU 無しでも検査できる範囲に限る:
@@ -6515,11 +6527,8 @@ fn attn_flashdec_kernel_matches_host() {
     );
     // targets_all は int-auto 側でも増える (task 154 の pf) ので、行全体の
     // 文字列一致ではなく要素として見る。
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("targets_all=("))
-        .expect("build_ptx.sh に targets_all が無い");
-    let names: Vec<&str> = targets.trim_end_matches(')').split_whitespace().collect();
+    let targets = build_ptx_targets_all_text();
+    let names: Vec<&str> = targets.split_whitespace().collect();
     assert!(
         names.contains(&"attn_dec"),
         "build_ptx.sh の targets_all に attn_dec が無い: {targets}"
@@ -6686,10 +6695,7 @@ fn pf_tc_gemm_is_bf16_mma_q8_0() {
         BUILD_PTX_SH.contains("gemm_tc)      echo \"kernels_gemm_tc.cu|fmad|compute_90\""),
         "build_ptx.sh の gemm_tc が compute_90 でない (bf16 mma が生成できない)"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gemm_tc"),
         "build_ptx.sh の targets_all に gemm_tc が無い: {targets}"
@@ -6747,10 +6753,7 @@ fn gdn_pf_scan_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf)       echo \"kernels_gdn_pf.cu|nofmad|compute_90\""),
         "build_ptx.sh の gdn_pf が nofmad/compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gdn_pf"),
         "build_ptx.sh の targets_all に gdn_pf が無い: {targets}"
@@ -6972,10 +6975,7 @@ fn pf_tc2_gemm_is_bf16_mma_and_kquant() {
         BUILD_PTX_SH.contains("gemm_tc2)     echo \"kernels_gemm_tc2.cu|fmad|compute_90\""),
         "build_ptx.sh の gemm_tc2 が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gemm_tc2"),
         "build_ptx.sh の targets_all に gemm_tc2 が無い: {targets}"
@@ -7146,10 +7146,7 @@ fn pf_tc3_gemm_is_int8_mma_with_cp_async() {
         BUILD_PTX_SH.contains("gemm_tc3)     echo \"kernels_gemm_tc3.cu|fmad|compute_90\""),
         "build_ptx.sh の gemm_tc3 が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains(" gemm_tc3 "),
         "build_ptx.sh の targets_all に gemm_tc3 が無い"
@@ -7360,10 +7357,7 @@ fn pf_sn_gemm_is_bf16_mma_and_q4k() {
         BUILD_PTX_SH.contains("gemm_sn)      echo \"kernels_gemm_sn.cu|fmad|compute_90\""),
         "build_ptx.sh の gemm_sn が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gemm_sn"),
         "build_ptx.sh の targets_all に gemm_sn が無い: {targets}"
@@ -7523,10 +7517,7 @@ fn pf_sn2_gemm_is_bf16_mma_and_q4k() {
         BUILD_PTX_SH.contains("gemm_sn2)     echo \"kernels_gemm_sn2.cu|fmad|compute_90\""),
         "build_ptx.sh の gemm_sn2 が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gemm_sn2"),
         "build_ptx.sh の targets_all に gemm_sn2 が無い: {targets}"
@@ -7653,10 +7644,7 @@ fn pf_sn3_gemm_covers_q5k_and_bf16() {
         BUILD_PTX_SH.contains("gemm_sn3)     echo \"kernels_gemm_sn3.cu|fmad|compute_90\""),
         "build_ptx.sh の gemm_sn3 が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gemm_sn3"),
         "build_ptx.sh の targets_all に gemm_sn3 が無い: {targets}"
@@ -7801,10 +7789,7 @@ fn pf222_attn_pf2_tile_matches_host() {
         BUILD_PTX_SH.contains("attn_pf2)     echo \"kernels_attn_pf2.cu|nofmad|compute_90\""),
         "build_ptx.sh の attn_pf2 が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("attn_pf2"),
         "build_ptx.sh の targets_all に attn_pf2 が無い: {targets}"
@@ -7961,10 +7946,7 @@ fn pf230_attn_pf3_tile_matches_host() {
         BUILD_PTX_SH.contains("attn_pf3)     echo \"kernels_attn_pf3.cu|nofmad|compute_90\""),
         "build_ptx.sh の attn_pf3 が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("attn_pf3"),
         "build_ptx.sh の targets_all に attn_pf3 が無い: {targets}"
@@ -8069,10 +8051,7 @@ fn task465_pf_attn_v4_is_v3_with_bf16_kv() {
         BUILD_PTX_SH.contains("attn_pf4)     echo \"kernels_attn_pf4.cu|nofmad|compute_90\""),
         "build_ptx.sh の attn_pf4 が compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("attn_pf4"),
         "build_ptx.sh の targets_all に attn_pf4 が無い: {targets}"
@@ -8372,10 +8351,7 @@ fn pf3_kernels_gate_and_gather() {
         BUILD_PTX_SH.contains("pf3)          echo \"kernels_pf3.cu|nofmad\""),
         "build_ptx.sh の pf3 が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("pf3"),
         "build_ptx.sh の targets_all に pf3 が無い: {targets}"
@@ -8501,10 +8477,7 @@ fn mix_pf_gemm_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_pf)       echo \"kernels_mix_pf.cu|fmad\""),
         "build_ptx.sh の mix_pf の spec 行が変わった"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_pf"),
         "build_ptx.sh の targets_all に mix_pf が無い: {targets}"
@@ -8575,10 +8548,7 @@ fn mix_inj_gemv_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_inj)      echo \"kernels_mix_inj.cu|nofmad\""),
         "build_ptx.sh の mix_inj の spec 行が変わった"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_inj"),
         "build_ptx.sh の targets_all に mix_inj が無い: {targets}"
@@ -8682,10 +8652,7 @@ fn gdn_pf2_scan_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf2)      echo \"kernels_gdn_pf2.cu|nofmad|compute_90\""),
         "build_ptx.sh の gdn_pf2 が nofmad/compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(targets.contains("moe_v5"), "targets_all に moe_v5 が無い: {targets}");
 }
 
@@ -8768,10 +8735,7 @@ fn mix_dev_kernels_abi_and_gate() {
         BUILD_PTX_SH.contains(r#"mix_dev)      echo "kernels_mix_dev.cu|nofmad" ;;"#),
         "build_ptx.sh の mix_dev が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(targets.contains("mix_dev"), "targets_all に mix_dev が無い: {targets}");
 }
 
@@ -8834,10 +8798,7 @@ fn gdn_scan2_kernel_is_wired() {
         BUILD_PTX_SH.contains(r#"gdn_scan2)    echo "kernels_gdn_scan2.cu|nofmad" ;;"#),
         "build_ptx.sh の gdn_scan2 が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gdn_scan2"),
         "targets_all に gdn_scan2 が無い: {targets}"
@@ -8936,12 +8897,9 @@ fn gdn_scan3_kernel_is_wired() {
         BUILD_PTX_SH.contains(r#"gdn_scan3)    echo "kernels_gdn_scan3.cu|nofmad" ;;"#),
         "build_ptx.sh の gdn_scan3 が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
-        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        targets.trim_end().ends_with("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に gdn_scan3 が無い: {targets}"
     );
 }
@@ -9009,10 +8967,7 @@ fn dec_epi_kernel_is_registered_in_build_ptx() {
         BUILD_PTX_SH.contains(r#"dec_epi)      echo "kernels_dec_epi.cu|nofmad" ;;"#),
         "build_ptx.sh に dec_epi が nofmad で登録されていない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("dec_epi"),
         "targets_all に dec_epi が無い: {targets}"
@@ -9084,10 +9039,7 @@ fn exp_iq_v2_entries_match_v1_signatures() {
 
 #[test]
 fn gdn_pf2_kernel_is_wired() {
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gdn_pf2"),
         "build_ptx.sh の targets_all に gdn_pf2 が無い: {targets}"
@@ -9275,10 +9227,7 @@ fn gemv_v5_q5k_kernel_is_wired() {
         BUILD_PTX_SH.contains("moe_v5_q5k)   echo \"kernels_moe_v5_q5k.cu|nofmad\" ;;"),
         "build_ptx.sh の moe_v5_q5k が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("moe_v5_q5k"),
         "build_ptx.sh の targets_all に moe_v5_q5k が無い: {targets}"
@@ -9361,10 +9310,7 @@ fn mix_fold_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_dev2)     echo \"kernels_mix_dev2.cu|nofmad\" ;;"),
         "build_ptx.sh の mix_dev2 が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_dev2"),
         "build_ptx.sh の targets_all に mix_dev2 が無い: {targets}"
@@ -9515,10 +9461,7 @@ fn mix_up_warp_per_row_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_up)       echo \"kernels_mix_up.cu|nofmad\" ;;"),
         "build_ptx.sh の mix_up が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_up"),
         "build_ptx.sh の targets_all に mix_up が無い: {targets}"
@@ -9602,10 +9545,7 @@ fn mix_down_uint4_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_down)     echo \"kernels_mix_down.cu|nofmad\" ;;"),
         "build_ptx.sh の mix_down が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_down"),
         "build_ptx.sh の targets_all に mix_down が無い: {targets}"
@@ -9731,10 +9671,7 @@ fn mix_upmix_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_upmix)    echo \"kernels_mix_upmix.cu|nofmad\" ;;"),
         "build_ptx.sh の mix_upmix が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_upmix"),
         "build_ptx.sh の targets_all に mix_upmix が無い: {targets}"
@@ -9786,10 +9723,7 @@ fn mix_split_gemm_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_split)    echo \"kernels_mix_split.cu|fmad\""),
         "build_ptx.sh の mix_split の spec 行が変わった"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_split"),
         "build_ptx.sh の targets_all に mix_split が無い: {targets}"
@@ -9864,10 +9798,7 @@ fn mix_inj2_gemv_kernel_is_wired() {
         BUILD_PTX_SH.contains("mix_inj2)     echo \"kernels_mix_inj2.cu|nofmad\""),
         "build_ptx.sh の mix_inj2 の spec 行が変わった"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("mix_inj2"),
         "build_ptx.sh の targets_all に mix_inj2 が無い: {targets}"
@@ -10376,10 +10307,7 @@ fn task225_ba225_kernel_is_wired() {
         BUILD_PTX_SH.contains("gemm_ba225)   echo \"kernels_gemm_ba225.cu|nofmad\""),
         "build_ptx.sh の gemm_ba225 が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gemm_ba225"),
         "targets_all に gemm_ba225 が無い"
@@ -10461,10 +10389,7 @@ fn task225_router225_kernel_is_wired() {
         BUILD_PTX_SH.contains("router225)    echo \"kernels_router225.cu|nofmad\""),
         "build_ptx.sh の router225 が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("router225"),
         "targets_all に router225 が無い"
@@ -10529,10 +10454,7 @@ fn task225_gdn_pf3_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf3)      echo \"kernels_gdn_pf3.cu|nofmad|compute_90\""),
         "build_ptx.sh の gdn_pf3 が nofmad/compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gdn_pf3"),
         "targets_all に gdn_pf3 が無い"
@@ -11109,10 +11031,7 @@ fn task228_gdn_pf_wy_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf_wy)   echo \"kernels_gdn_pf_wy.cu|nofmad|compute_90\""),
         "build_ptx.sh の gdn_pf_wy が nofmad/compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(targets.contains("gdn_pf_wy"), "targets_all に gdn_pf_wy が無い");
 }
 
@@ -11205,10 +11124,7 @@ fn task311_gdn_pf_wy4_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf_wy4)  echo \"kernels_gdn_pf_wy4.cu|nofmad|compute_90\""),
         "build_ptx.sh の gdn_pf_wy4 が nofmad/compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gdn_pf_wy4"),
         "targets_all に gdn_pf_wy4 が無い"
@@ -11326,14 +11242,11 @@ fn task397_gdn_pf_wy5_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf_wy5)  echo \"kernels_gdn_pf_wy5.cu|nofmad|compute_90\""),
         "build_ptx.sh の gdn_pf_wy5 が nofmad/compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(targets.contains("gdn_pf_wy5"), "targets_all に gdn_pf_wy5 が無い");
     // task 407: 末尾は wy6 / wy6p (自分の分を足すときは必ず末尾に足す)。
     assert!(
-        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        targets.trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に無い (merge で衝突する)"
     );
     // 書き戻しの非同期化 (`DENNO_PF_GDN_WB_ASYNC`)。
@@ -11415,10 +11328,7 @@ fn task278_seg_k_kernels_are_wired() {
         BUILD_PTX_SH.contains("seg_k)        echo \"kernels_seg_k.cu|fmad\""),
         "build_ptx.sh の seg_k が無い"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(targets.contains("seg_k"), "targets_all に seg_k が無い");
     // ホスト側のゲート名 (gate_audit の台帳に載せる前の固定)
     assert!(cuda_rs().contains("\"DENNO_SEG_K\""), "DENNO_SEG_K のゲートが無い");
@@ -11584,11 +11494,7 @@ fn exp_iq_v3_uses_only_compact_tables() {
         "build_ptx.sh の exp_iq_v3 が fmad でない"
     );
     assert!(
-        BUILD_PTX_SH
-            .lines()
-            .find(|l| l.starts_with("targets_all="))
-            .unwrap_or("")
-            .contains("exp_iq_v3"),
+        build_ptx_targets_all_text().contains("exp_iq_v3"),
         "targets_all に exp_iq_v3 が無い"
     );
 }
@@ -11620,11 +11526,7 @@ fn mix_dev3_down_inj_is_wired() {
         "build_ptx.sh の mix_dev3 が nofmad でない"
     );
     assert!(
-        BUILD_PTX_SH
-            .lines()
-            .find(|l| l.starts_with("targets_all="))
-            .unwrap_or("")
-            .contains("mix_dev3"),
+        build_ptx_targets_all_text().contains("mix_dev3"),
         "targets_all に mix_dev3 が無い"
     );
 }
@@ -12878,7 +12780,7 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
         "build_ptx.sh に wy6p の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
     // kprof: 未完了の段を捨てない (捨てると段の合計が小さく出る)。
@@ -12995,7 +12897,7 @@ fn task407_gdn_pf_wy7_kernel_is_wired() {
         "build_ptx.sh に wy7q の target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
 }
@@ -13186,11 +13088,11 @@ fn task418_mix_dn5_kernel_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
+        build_ptx_targets_all_text().contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13280,11 +13182,11 @@ fn task422_mix_dn6_kernel_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
+        build_ptx_targets_all_text().contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
         "targets_all に足していない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾を動かしている (他ブランチと衝突する)"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13358,7 +13260,7 @@ fn task496_mix_dn8_lane_packed_gemv_is_wired() {
         "build_ptx.sh に target が無い"
     );
     assert!(
-        BUILD_PTX_SH.contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に足していない"
     );
     // 収録済みの PTX (lab が生成) があるなら entry と引数の数を検査する。
@@ -13385,7 +13287,7 @@ fn task496_mix_dn8_lane_packed_gemv_is_wired() {
 fn task427_dn6_reused_for_full_and_head_is_wired() {
     // 新しい .cu / .ptx / target は要らない (task 422 のカーネルを再利用する)。
     assert!(
-        BUILD_PTX_SH.contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
+        build_ptx_targets_all_text().contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
         "build_ptx.sh の targets_all を触っている (再利用なので不要)"
     );
     // 呼び出し点の門番と起動。
@@ -13464,7 +13366,7 @@ fn task427_dn6_reused_for_full_and_head_is_wired() {
 fn task504_dn7_reused_for_out_head_and_gate_audit() {
     // 再生成は不要 (既存カーネルの再利用)。
     assert!(
-        BUILD_PTX_SH.contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
+        build_ptx_targets_all_text().contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
         "build_ptx.sh の targets_all を触っている (再利用なので不要)"
     );
     // 門番 (型 Q8_0 + 起動形 + PTX) と起動。
@@ -13567,7 +13469,7 @@ fn task419_iq_min_rows_is_wired_into_the_stream_split() {
 fn task431_mix_zc_out_with_fused_up_and_side_stream_h2d_are_wired() {
     // 新しい .cu / .ptx / target は要らない (ホスト側の配線だけ)。
     assert!(
-        BUILD_PTX_SH.contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
+        build_ptx_targets_all_text().contains("mix_upmix_q8 mix_dn5 mix_dn6 gdn_pf_wy5"),
         "build_ptx.sh の targets_all を触っている (カーネルは増やしていない)"
     );
     // (1) 融合版の出力先が mdev (= zc_out のとき device から見える pinned)。
@@ -13696,7 +13598,7 @@ fn task431_dn7_down_four_lanes_per_pair_is_wired() {
     // 新しい .cu と target を足した (PTX は lab が生成して commit する)。
     // task 437 が末尾に mix_up4 を足したので、末尾の 1 つ手前までを見る。
     assert!(
-        BUILD_PTX_SH.contains("gdn_pf_wy7q mix_dn7"),
+        build_ptx_targets_all_text().contains("gdn_pf_wy7q mix_dn7"),
         "build_ptx.sh の targets_all に mix_dn7 が無い"
     );
     assert!(
@@ -13763,7 +13665,7 @@ fn task431_dn7_down_four_lanes_per_pair_is_wired() {
 fn task437_up4_four_lanes_per_pair_up_is_wired() {
     // 新しい .cu と target を足した (PTX は lab が生成して commit する)。
     assert!(
-        BUILD_PTX_SH.contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "build_ptx.sh の targets_all に mix_up4 が無い"
     );
     assert!(
@@ -14018,10 +13920,7 @@ fn task448_flashdec_tile_kernel_and_wiring() {
         BUILD_PTX_SH.contains("attn_dec2)    echo \"kernels_attn_dec2.cu|nofmad\""),
         "build_ptx.sh に attn_dec2 の spec が無い"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(targets.contains("attn_dec2"), "targets_all に attn_dec2 が無い");
 
     // 6. PTX があれば ABI (引数 11 本) を数える。無ければ lab が生成する
@@ -14192,10 +14091,7 @@ fn task460_flashdec_combine_gate_kernel_and_wiring() {
         BUILD_PTX_SH.contains("attn_dec4)    echo \"kernels_attn_dec4.cu|nofmad\""),
         "build_ptx.sh に attn_dec4 の spec が無い"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all=("))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     // task 461 が末尾に `pf_ple` を足したので、末尾一致ではなく語の有無で見る。
     assert!(targets.contains("attn_dec4"), "targets_all に attn_dec4 が無い");
 
@@ -14270,10 +14166,7 @@ fn task457_pf_elem_kernel_and_wiring() {
         BUILD_PTX_SH.contains("pf_elem)      echo \"kernels_pf_elem.cu|fmad\""),
         "build_ptx.sh に pf_elem の spec が無い"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("pf_elem"),
         "targets_all に pf_elem が無い: {targets}"
@@ -14360,10 +14253,7 @@ fn task461_pf_ple_kernel_and_wiring() {
         BUILD_PTX_SH.contains("pf_ple)       echo \"kernels_pf_ple.cu|nofmad\""),
         "build_ptx.sh に pf_ple の spec が無い"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("pf_ple"),
         "targets_all に pf_ple が無い: {targets}"
@@ -15504,7 +15394,7 @@ fn task520_flashdec_two_key_kernel_and_wiring() {
         "build_ptx.sh に attn_dec5 の spec が無い"
     );
     assert!(
-        sh.contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all に attn_dec5 が無い"
     );
     let ptx = root.join("kernels_attn_dec5.ptx");
@@ -15623,10 +15513,7 @@ fn exp_iq_lut_kernels_are_wired() {
         BUILD_PTX_SH.contains("exp_iq_lut)   echo \"kernels_exp_iq_lut.cu|fmad\""),
         "build_ptx.sh の exp_iq_lut が fmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("exp_iq_v3 exp_iq_lut mix_dev3"),
         "targets_all の exp_iq_lut の位置が想定と違う: {targets}"
@@ -15760,10 +15647,7 @@ fn exp_iq_ld2_kernels_are_wired() {
         BUILD_PTX_SH.contains("exp_iq_ld2)   echo \"kernels_exp_iq_ld2.cu|fmad\""),
         "build_ptx.sh の exp_iq_ld2 が fmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("exp_k_tc exp_iq_ld2 mix_inj3"),
         "targets_all の exp_iq_ld2 の位置が想定と違う: {targets}"
@@ -15927,13 +15811,9 @@ fn t945_cuda_kv_q8_is_wired() {
         sh.contains("attn_kvq8)    echo \"kernels_attn_kvq8.cu|nofmad\""),
         "build_ptx.sh に attn_kvq8 の spec が無い"
     );
-    let targets = sh
-        .split_once("targets_all=(")
-        .and_then(|x| x.1.split_once(')'))
-        .map(|x| x.0)
-        .expect("targets_all");
+    let targets = build_ptx_targets_all_text();
     assert!(
-        targets.trim_end().ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
+        targets.ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に attn_kvq8 が無い: {targets}"
     );
 
@@ -17210,7 +17090,7 @@ fn qkv_post_kernel_wiring() {
         "build_ptx.sh の qkv_post が nofmad でない"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に qkv_post が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・ABI の本数。
@@ -17267,7 +17147,7 @@ fn kv_bf16_mirror_wiring() {
         "build_ptx.sh の attn_dec6 の spec が違う"
     );
     assert!(
-        BUILD_PTX_SH.contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        build_ptx_targets_all_text().contains("gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾に attn_dec6 が無い"
     );
     // ホスト側: ゲート名・PTX のパス・カーネル名・変換の呼び出し・
@@ -18215,13 +18095,10 @@ fn task3025_exp_mt_kernels_are_wired() {
         BUILD_PTX_SH.contains("exp_mt)       echo \"kernels_exp_mt.cu|fmad\""),
         "build_ptx.sh の exp_mt が fmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
     assert!(
-        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk)"),
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk"),
         "targets_all の末尾が動いた"
     );
 }
@@ -18453,13 +18330,10 @@ fn task3510_gdn_chain3_kernel_is_wired() {
         sh.contains(r#"gdn_chain3)   echo "kernels_gdn_chain3.cu|nofmad" ;;"#),
         "build_ptx.sh の spec() に gdn_chain3 が無い"
     );
-    let targets = sh
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     // 末尾固定テストを壊さないよう先頭に足していること。
     assert!(
-        targets.starts_with("targets_all=(gdn_chain3 "),
+        targets.starts_with("gdn_chain3 "),
         "gdn_chain3 が targets_all の先頭に無い: {targets}"
     );
 }
@@ -18515,10 +18389,7 @@ fn dec_argmax_kernel_is_wired() {
         BUILD_PTX_SH.contains("dec_argmax)   echo \"kernels_dec_argmax.cu|nofmad\""),
         "build_ptx.sh の dec_argmax が nofmad でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("dec_argmax"),
         "build_ptx.sh の targets_all に dec_argmax が無い: {targets}"
@@ -18640,10 +18511,7 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf_c64)   echo \"kernels_gdn_pf_c64.cu|fmad|compute_90\""),
         "build_ptx.sh の gdn_pf_c64 が fmad/compute_90 でない"
     );
-    let targets = BUILD_PTX_SH
-        .lines()
-        .find(|l| l.starts_with("targets_all="))
-        .unwrap_or("");
+    let targets = build_ptx_targets_all_text();
     assert!(
         targets.contains("gdn_pf_c64"),
         "targets_all に gdn_pf_c64 が無い"
