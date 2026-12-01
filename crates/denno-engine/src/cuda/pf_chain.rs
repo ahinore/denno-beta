@@ -2126,6 +2126,16 @@ pub fn pf_pool_acquire(n: &crate::model::pf_pool::Need) -> PfPoolGuard {
     )
 }
 
+/// task 3637: 縮小レイアウトで借りる版 (層優先のデバイス経路専用)。
+#[cfg(feature = "cuda")]
+pub fn pf_pool_acquire_capped_slim(
+    n: &crate::model::pf_pool::Need,
+    cap: usize,
+    reserve: usize,
+) -> PfPoolGuard {
+    pf_pool_acquire_inner(n, cap, reserve, crate::model::pf_pool::pf_work_slim_on())
+}
+
 
 /// task 279: 上限を指定して借りる (大きい計画は `DENNO_PF_POOL_BIG_MB` を使う)。
 ///
@@ -2143,14 +2153,26 @@ pub fn pf_pool_acquire_capped(
     cap: usize,
     reserve: usize,
 ) -> PfPoolGuard {
+    pf_pool_acquire_inner(n, cap, reserve, false)
+}
+
+/// task 3637: レイアウトの `slim` を指定できる本体。
+#[cfg(feature = "cuda")]
+fn pf_pool_acquire_inner(
+    n: &crate::model::pf_pool::Need,
+    cap: usize,
+    reserve: usize,
+    slim: bool,
+) -> PfPoolGuard {
     let not_held = PfPoolGuard { owned: false };
     // ゲート / しきい値 / 上限は純関数で決める (既定では何も借りない =
     // 従来の `alloc_tagged` と 1 バイトも変わらない)。
-    let Some(l) = crate::model::pf_pool::borrow_plan(
+    let Some(l) = crate::model::pf_pool::borrow_plan_slim(
         n,
         crate::model::pf_pool::pf_pool_on(),
         crate::model::pf_pool::pf_pool_min_tok(),
         cap,
+        slim,
     ) else {
         return not_held;
     };
