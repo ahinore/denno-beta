@@ -904,7 +904,7 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     // task 3772: decode の expert VRAM ヒット率 (常時 on、リクエスト終端で 1 行)。
     // 分母は decode の forward 回数だけ。prefill のリクエストでは出さない。
     if tag == "decode" {
-        if let Some(line) = denno_engine::model::dec_hit::line() {
+        for line in denno_engine::model::dec_hit::lines() {
             eprintln!("{line}");
         }
         denno_engine::model::dec_hit::reset();

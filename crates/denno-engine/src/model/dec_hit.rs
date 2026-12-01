@@ -65,6 +65,11 @@ static MISS_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static LAYER_LOOK: [AtomicU64; MAX_LAYERS] = [const { AtomicU64::new(0) }; MAX_LAYERS];
 static LAYER_HIT: [AtomicU64; MAX_LAYERS] = [const { AtomicU64::new(0) }; MAX_LAYERS];
 
+/// expert id (0..n_expert) ごとのミス本数。PROFILE のときだけ積む
+/// (「ミスが一部の expert に偏るか」を読むため)。
+pub const MAX_EXPERTS: usize = 256;
+static MISS_BY_EXPERT: [AtomicU64; MAX_EXPERTS] = [const { AtomicU64::new(0) }; MAX_EXPERTS];
+
 /// decode の 1 トークンを数える (層ループの手前で 1 回)。
 pub fn note_token() {
     if !enabled() {
@@ -99,6 +104,16 @@ pub fn note_miss_other(n: u32) {
         return;
     }
     MISS_OTHER.fetch_add(n as u64, Ordering::Relaxed);
+}
+
+/// ミスした expert の id を積む。PROFILE のときだけ (ミスの数だけ atomic 加算)。
+pub fn note_miss_experts(ids: &[u16]) {
+    if !enabled() || !crate::model::q4ledger::enabled() {
+        return;
+    }
+    for &id in ids {
+        MISS_BY_EXPERT[(id as usize).min(MAX_EXPERTS - 1)].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// ミスを CPU で計算した時間 (ns)。PROFILE のときだけ呼ばれる。
@@ -182,6 +197,67 @@ pub fn line() -> Option<String> {
     ))
 }
 
+/// 層ごとのヒット率 (層番号の昇順、参照のあった層だけ)。
+fn layer_rates() -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    for i in 0..MAX_LAYERS {
+        let l = LAYER_LOOK[i].load(Ordering::Relaxed);
+        if l == 0 {
+            continue;
+        }
+        let h = LAYER_HIT[i].load(Ordering::Relaxed);
+        out.push((i, h as f64 / l as f64));
+    }
+    out
+}
+
+/// PROFILE のときだけ出す補助行 (層ごとのヒット率 / ミスの多い expert)。
+fn detail_lines() -> Vec<String> {
+    if !crate::model::q4ledger::enabled() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let rates = layer_rates();
+    if !rates.is_empty() {
+        let mut s = String::from("[dec-hit-layers] 層ごとのヒット率:");
+        for (i, r) in &rates {
+            s.push_str(&format!(" {i}:{r:.3}"));
+        }
+        out.push(s);
+    }
+    let mut top: Vec<(usize, u64)> = (0..MAX_EXPERTS)
+        .map(|i| (i, MISS_BY_EXPERT[i].load(Ordering::Relaxed)))
+        .filter(|&(_, n)| n > 0)
+        .collect();
+    if !top.is_empty() {
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let total: u64 = top.iter().map(|&(_, n)| n).sum();
+        let head: u64 = top.iter().take(10).map(|&(_, n)| n).sum();
+        let mut s = format!(
+            "[dec-hit-experts] ミス本数 {total} / 相異なる id {} / 上位10本で {:.1}%:",
+            top.len(),
+            head as f64 * 100.0 / total as f64
+        );
+        for &(id, n) in top.iter().take(8) {
+            s.push_str(&format!(" e{id}:{n}"));
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// 1 リクエストぶんの行 (先頭が [`line`]、PROFILE なら補助行が続く)。
+pub fn lines() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(l) = line() {
+        out.push(l);
+    }
+    if !out.is_empty() {
+        out.extend(detail_lines());
+    }
+    out
+}
+
 /// 積算を 0 に戻す (リクエスト終端で 1 回)。
 pub fn reset() {
     for c in [
@@ -198,6 +274,9 @@ pub fn reset() {
     for i in 0..MAX_LAYERS {
         LAYER_LOOK[i].store(0, Ordering::Relaxed);
         LAYER_HIT[i].store(0, Ordering::Relaxed);
+    }
+    for i in 0..MAX_EXPERTS {
+        MISS_BY_EXPERT[i].store(0, Ordering::Relaxed);
     }
 }
 
@@ -291,6 +370,30 @@ mod tests {
         let l = line().expect("行が出る");
         assert!(l.contains("miss_cpu_ms_tok=1.000"), "{l}");
         assert!(l.contains("miss_wait_ms_tok=0.250"), "{l}");
+        reset();
+    }
+
+    #[test]
+    fn profile_detail_lines_show_layers_and_experts() {
+        let _g = lock();
+        reset();
+        crate::model::q4ledger::set_for_test(true);
+        note_token();
+        note_layer(3, 10, 8);
+        note_layer(7, 10, 5);
+        note_miss_cpu(7);
+        note_miss_experts(&[4, 4, 9]);
+        let ls = lines();
+        assert!(ls[0].starts_with("[dec-hit]"), "{ls:?}");
+        let layers = ls.iter().find(|l| l.starts_with("[dec-hit-layers]")).expect("層の行");
+        assert!(layers.contains("3:0.800") && layers.contains("7:0.500"), "{layers}");
+        let experts = ls
+            .iter()
+            .find(|l| l.starts_with("[dec-hit-experts]"))
+            .expect("expert の行");
+        assert!(experts.contains("e4:2") && experts.contains("e9:1"), "{experts}");
+        assert!(experts.contains("相異なる id 2"), "{experts}");
+        crate::model::q4ledger::set_for_test(false);
         reset();
     }
 

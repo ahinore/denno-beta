@@ -1580,14 +1580,19 @@ where
             if serial_cpu {
                 // 診断 (`DENNO_DEC_MISS_SERIAL`): 重ね打ちを完全に切る。
                 finish_gpu()?;
+                let t_cpu = std::time::Instant::now();
                 call_mid()?;
+                // task 3772: GPU は完全に終わっているので、この時間は丸ごと待ち。
+                crate::cuda::dec_exp_kprof::note_cpu_miss(t_cpu.elapsed().as_nanos() as u64);
                 crate::model::exp_iq::note_miss_serial_layer();
             } else if spawn_cpu {
                 // CPU ミスは呼び出し側がプールで走らせている (`run_body` の後で join)。
                 finish_gpu()?;
             } else {
                 // 従来: デバイスの完了を待たずに CPU ミスを回す (GPU と重ね打ち)。
+                let t_cpu = std::time::Instant::now();
                 call_mid()?;
+                crate::cuda::dec_exp_kprof::note_cpu_miss(t_cpu.elapsed().as_nanos() as u64);
                 finish_gpu()?;
             }
         } else {
@@ -1618,18 +1623,31 @@ where
     if spawn_cpu {
         // `Scope::spawn` は join ハンドルを返さないので、結果は channel で受ける
         // (scope の終端でタスクの完了は待たれる = `recv` で詰まらない)。
-        let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
+        // task 3772: CPU ミスの所要時間も一緒に返し、GPU の待ちを出す。
+        let (tx, rx) = std::sync::mpsc::channel::<(Result<()>, u64)>();
+        let t_spawn = std::time::Instant::now();
+        let mut t_body_done = t_spawn;
         rayon::in_place_scope(|s| {
             s.spawn(move |_| {
+                let t = std::time::Instant::now();
                 let r = call_mid();
-                let _ = tx.send(r);
+                let _ = tx.send((r, t.elapsed().as_nanos() as u64));
             });
             body_res = run_body(&call_mid);
+            t_body_done = std::time::Instant::now();
         });
         crate::model::exp_iq::note_miss_spawn_layer();
         body_res?;
         match rx.recv() {
-            Ok(r) => r?,
+            Ok((r, cpu_ns)) => {
+                // task 3772: GPU の仕事 (`run_body` = 起動 + 同期) が終わった時刻より
+                // 後に CPU ミスが終わったぶんだけ、次の層は発行できず GPU が空転する。
+                let cpu_end = t_spawn + std::time::Duration::from_nanos(cpu_ns);
+                if cpu_end > t_body_done {
+                    crate::model::dec_hit::note_wait((cpu_end - t_body_done).as_nanos() as u64);
+                }
+                r?
+            }
             Err(_) => return Err(anyhow!("iq layer: cpu_miss の結果が返らない")),
         }
     } else {
