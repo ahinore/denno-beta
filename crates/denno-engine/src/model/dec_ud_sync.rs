@@ -35,23 +35,25 @@
 //! 和の待ち / ルータの待ち / その他の同期の回数と時間、待ちに入った時点で
 //! GPU が既に終わっていた割合 (`ready`)、統合した回数 (`merged`) が読める。
 //!
-//! 既定は off。ゲート off では `AtomicBool` 1 回だけで従来と同一。
+//! **既定 on** (`DENNO_DEC_UD_SYNC=0` / `off` / `false` / `no` で従来の 2 段待ちへ)。
+//! 純粋な仕事の削除 (同期 D2H → 非同期 pinned、待ち 2 回 → 1 回) で、数値は
+//! 同じバイト列。A/B と切り戻しのためにゲートは残す。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `DENNO_DEC_UD_SYNC`: 和の D2H を非同期化し、和カーネルとコピーを 1 本の
-/// イベントで待つ。**既定 off**。`1` / `on` / `true` / `yes` だけ真。
+/// イベントで待つ。**既定 on**、明示的な偽値だけ切る。
 pub const ENV: &str = "DENNO_DEC_UD_SYNC";
 
 /// `DENNO_DEC_UD_SYNC_LEDGER=1`: リクエスト終端に `[dec-ud-sync]` を出す。
 /// **既定 off** (ゲートが on のときだけ意味がある)。
 pub const LEDGER_ENV: &str = "DENNO_DEC_UD_SYNC_LEDGER";
 
-/// [`ENV`] の解釈 (純関数)。明示的な真値だけ真。
+/// [`ENV`] の解釈 (純関数)。**既定 on**、明示的な偽値だけ偽。
 pub fn from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1") | Some("on") | Some("true") | Some("yes")
+    !matches!(
+        v.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("0") | Some("off") | Some("false") | Some("no")
     )
 }
 
@@ -244,13 +246,16 @@ mod tests {
 
     #[test]
     fn dec_ud_sync_gate_truth_table() {
+        // 既定 on (未設定・空文字・不正値は既定に落ちる)。
         for v in ["1", "on", "true", "yes", " ON ", "Yes"] {
             assert!(from_value(Some(v)), "{v}");
         }
-        for v in ["0", "off", "false", "no", "", "2", "enabled"] {
+        for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!from_value(Some(v)), "{v}");
         }
-        assert!(!from_value(None));
+        assert!(from_value(None));
+        assert!(from_value(Some("")));
+        assert!(from_value(Some("2")));
         assert!(ledger_from_value(Some("1")));
         assert!(!ledger_from_value(Some("0")));
         assert!(!ledger_from_value(None));

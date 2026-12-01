@@ -11894,5 +11894,6 @@ fn task3762_dec_ud_sync_merges_sum_wait_and_copy() {
     let du = std::fs::read_to_string(manifest.join("src/model/dec_ud_sync.rs"))
         .expect("dec_ud_sync.rs が読めない");
     assert!(du.contains("pub const ENV: &str = \"DENNO_DEC_UD_SYNC\";"));
-    assert!(du.contains("Some(\"1\") | Some(\"on\") | Some(\"true\") | Some(\"yes\")"));
+    // 既定 on (明示的な偽値だけ切る)。
+    assert!(du.contains("Some(\"0\") | Some(\"off\") | Some(\"false\") | Some(\"no\")"));
 }

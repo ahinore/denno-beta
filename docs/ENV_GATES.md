@@ -123,7 +123,7 @@ Total: 730 names.
 | `DENNO_PF_MIRROR_DELTA` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_PF_MISS_CPU2` | `crates/denno-engine/src/model/pf_m1.rs` |
 | `DENNO_PF_MISS_CPU2_R` | `crates/denno-engine/src/model/pf_m1.rs` |
-| `DENNO_PF_MISS_LEDGER` | `crates/denno-engine/src/model/pf_m1.rs` |
+| `DENNO_PF_MISS_LEDGER` | `crates/denno-engine/src/model/dec_ud_sync.rs` |
 | `DENNO_PF_MISS_PROBE` | `crates/denno-engine/src/model/exp_miss_up.rs` |
 | `DENNO_PF_MIXDEVIN` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_PF_MIXKEEP` | `crates/denno-engine/src/cuda/mix.rs` |
@@ -396,7 +396,7 @@ Total: 730 names.
 | `DENNO_DEC_SH_PREBIND` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_SH_V5` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_SYNC_STREAM` | `crates/denno-engine/src/cuda/mod.rs` |
-| `DENNO_DEC_UD_SYNC` | `crates/denno-engine/src/model/dec_ud_sync.rs` |
+| `DENNO_DEC_UD_SYNC` | `crates/denno-engine/src/cuda/dec_argmax.rs` |
 | `DENNO_DEC_UD_SYNC_LEDGER` | `crates/denno-engine/src/model/dec_ud_sync.rs` |
 | `DENNO_DEC_UP_STREAM` | `crates/denno-engine/src/model/exp_pf.rs` |
 | `DENNO_DEC_UP_WORKER` | `crates/denno-engine/src/cuda/dec_argmax.rs` |
