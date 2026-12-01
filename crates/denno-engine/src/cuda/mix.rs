@@ -2251,10 +2251,25 @@ pub(crate) fn pf_small_splitk2_gemm(
     let Some(nsplit) = pf_splitk2_plan(nt, n_in, n_out) else {
         return Ok(false);
     };
-    let (Some(fns), Some(part)) = (
-        mix_sk_kernels(),
-        super::pf_chain::pf_sk2_part_ptr(nt, n_out, nsplit),
-    ) else {
+    // 診断 (lab 用。`DENNO_PF_SK2_DBG` があるときだけ 1 形 1 行)。
+    let dbg = std::env::var_os("DENNO_PF_SK2_DBG").is_some();
+    let fns = mix_sk_kernels();
+    let part = super::pf_chain::pf_sk2_part_ptr(nt, n_out, nsplit);
+    if dbg {
+        PF_SK2_NOTE.with(|c| {
+            let mut v = c.borrow_mut();
+            let key = (nt, n_in, n_out, nsplit);
+            if !v.contains(&key) {
+                v.push(key);
+                eprintln!(
+                    "[pf-sk2] nt={nt} k={n_in} n={n_out} nsplit={nsplit} fns={} part={}",
+                    fns.is_some(),
+                    part.is_some()
+                );
+            }
+        });
+    }
+    let (Some(fns), Some(part)) = (fns, part) else {
         return Ok(false);
     };
     let (mut pw, mut px, mut pp) = (w, x, part);
@@ -2311,6 +2326,12 @@ pub(crate) fn pf_small_splitk2_gemm(
 
 /// task 3666: k 分割の一般 GEMM を撃った回数 (発火の証拠)。
 pub(crate) static PF_SK2_CALLS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// 診断 (`DENNO_PF_SK2_DBG`) で 1 形 1 行だけ出すための記録。
+    static PF_SK2_NOTE: std::cell::RefCell<Vec<(usize, usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// `kernels_mix_sk.cu` の関数一式。
 pub(crate) struct MixSkKernels {
