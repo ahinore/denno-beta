@@ -15,6 +15,14 @@ per-crate env helpers, and `const NAME = "DENNO_.."` values that are
 referenced. Names passed to a helper only through a runtime variable are
 out of scope.
 
+Counts are checked, not hand-trusted: `crates/denno-engine/tests/env_gate_counts_3689.rs`
+verifies that the `Total:` line equals the number of table rows, that each
+`## PREFIX (N)` header equals the rows under it, that every row carries its
+section's prefix, and that sections are ordered by descending row count (ties
+alphabetically by prefix). When adding or removing a gate, update the section
+header and the `Total:` line in the same commit; the test names the exact
+section and numbers that drifted.
+
 Total: 724 names.
 
 ## PF (230)
