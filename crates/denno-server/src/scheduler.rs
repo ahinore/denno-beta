@@ -102,7 +102,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use axum::response::sse::Event;
 use denno_engine::{
     prof, ChatMessage, ChatOutput, ChatSession, Engine, GenParams, TokenLogprob, ToolConstraint,
@@ -758,13 +758,21 @@ fn worker(
         // --- prefill (優先): 未 prefill のセッションを 1 つ進める ---
         // (prefill はプロンプト全体の 1 forward — バッチ化せず個別実行。
         //  decode の合間に割り込ませることで新規リクエストの TTFT を抑える)
-        if let Some(i) = active
-            .iter()
-            .position(|r| !r.sess.as_ref().unwrap().prefill_done())
-        {
+        if let Some(i) = active.iter().position(|r| {
+            !r.sess
+                .as_ref()
+                .expect("active の run は admit 済みなので sess は必ず Some")
+                .prefill_done()
+        }) {
             let step = {
                 let mut g = crate::lock_recover(&engine);
-                g.step_chat(active[i].sess.as_mut().unwrap(), &mut |_| {})
+                g.step_chat(
+                    active[i]
+                        .sess
+                        .as_mut()
+                        .expect("active の run は admit 済みなので sess は必ず Some"),
+                    &mut |_| {},
+                )
             };
             match step {
                 Ok(_) => {
@@ -843,8 +851,14 @@ fn worker(
                 })
                 .collect();
             let mut g = crate::lock_recover(&engine);
-            let mut sess_refs: Vec<&mut ChatSession> =
-                active.iter_mut().map(|r| r.sess.as_mut().unwrap()).collect();
+            let mut sess_refs: Vec<&mut ChatSession> = active
+                .iter_mut()
+                .map(|r| {
+                    r.sess
+                        .as_mut()
+                        .expect("active の run は admit 済みなので sess は必ず Some")
+                })
+                .collect();
             g.step_chat_batch(&mut sess_refs, &mut boxed_cbs)
         };
         match step {
@@ -1234,6 +1248,18 @@ impl std::error::Error for AdmitFailure {
     }
 }
 
+/// admit 済みの run からセッションを取り出す。
+///
+/// `build_run` はセッション構築に失敗したとき `sess=None, error=Some` を作り、
+/// `admit` は先頭で `error` を返すため、ここへ来る run の `sess` は必ず Some。
+/// それでも不変条件が破れた場合にサーバを落とさないよう、panic ではなく
+/// 500 相当のエラーにする (task 3679)。
+fn admit_session(run: &mut Run) -> Result<&mut ChatSession> {
+    run.sess
+        .as_mut()
+        .ok_or_else(|| anyhow!("内部エラー: admit 対象の run にセッションが無い"))
+}
+
 /// セッションを live にする (install) + 初回なら SSE プリアンブルを送る。
 ///
 /// P57: プリアンブル送信は [`send_bounded`] にする。旧実装の `blocking_send` は
@@ -1245,7 +1271,7 @@ fn admit(engine: &Arc<Mutex<Engine>>, run: &mut Run, live: usize, send_timeout: 
     }
     {
         let mut g = crate::lock_recover(engine);
-        let sess = run.sess.as_mut().unwrap();
+        let sess = admit_session(run)?;
         if let Err(e) = g.install_session(sess) {
             // s146 (B8-3): install_session の失敗を **分類してから** 返す。
             // 旧コードはここで `e.context("KVキャッシュスロットの取得に失敗")` を
@@ -1260,9 +1286,13 @@ fn admit(engine: &Arc<Mutex<Engine>>, run: &mut Run, live: usize, send_timeout: 
     if let (Some(events), false) = (run.events.as_ref(), run.started) {
         run.started = true;
         let model = crate::lock_recover(engine).name.clone();
-        let input_tokens = run.sess.as_ref().unwrap().input_tokens();
+        let sess = run
+            .sess
+            .as_ref()
+            .ok_or_else(|| anyhow!("内部エラー: admit 済みの run にセッションが無い"))?;
+        let input_tokens = sess.input_tokens();
         // P805: prefix cache から再利用した長さ (Anthropic 互換 usage)。
-        let reused = run.sess.as_ref().unwrap().reused_prefix_tokens();
+        let reused = sess.reused_prefix_tokens();
         let send = |v: serde_json::Value| -> bool {
             send_bounded(events, to_event(&v), send_timeout)
         };
@@ -1303,7 +1333,11 @@ fn admit(engine: &Arc<Mutex<Engine>>, run: &mut Run, live: usize, send_timeout: 
     if let (Some(raw), false) = (run.raw.as_ref(), run.started) {
         run.started = true;
         let raw = raw.clone();
-        let input_tokens = run.sess.as_ref().unwrap().input_tokens();
+        let input_tokens = run
+            .sess
+            .as_ref()
+            .ok_or_else(|| anyhow!("内部エラー: admit 済みの run にセッションが無い"))?
+            .input_tokens();
         if !send_raw_bounded(&raw, RawEvent::Start { input_tokens }, send_timeout) {
             bail!("sse send failed (client disconnected)");
         }
@@ -1500,5 +1534,39 @@ fn send_bounded(
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod task3679_tests {
+    use super::*;
+
+    /// task 3679: `sess=None` の run は admit 前に弾かれている前提だが、
+    /// 不変条件が破れたときに panic せずエラーを返すことを固定する。
+    fn run_without_session() -> Run {
+        Run {
+            sess: None,
+            error: None,
+            respond: None,
+            events: None,
+            raw: None,
+            started: false,
+            asm: None,
+            req_mark: None,
+            last_progress: Instant::now(),
+            accepted: Instant::now(),
+            first_token_at: None,
+            deadline: None,
+            send_dead: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn admit_session_reports_error_instead_of_panicking() {
+        let mut run = run_without_session();
+        let err = admit_session(&mut run)
+            .err()
+            .expect("sess=None で Ok になった");
+        assert!(err.to_string().contains("セッション"), "{err}");
     }
 }
