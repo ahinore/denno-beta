@@ -104,6 +104,17 @@ impl OllamaError {
     fn server(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
+    /// task 3759: テスト用フック (`role_probe`) が 4xx のメッセージ本文を
+    /// 読むためのアクセサ。
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+    /// task 3759: `role_probe` がハンドラの返すステータスを再現するためのアクセサ。
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn status(&self) -> u16 {
+        self.status.as_u16()
+    }
 }
 
 impl IntoResponse for OllamaError {
@@ -320,7 +331,9 @@ fn content_to_text(v: &Option<Value>) -> String {
 }
 
 /// Ollama の `messages` を (system, chat_messages) へ写す。
-fn split_chat_messages(
+///
+/// task 3759: `role_probe` (test-hooks) が経路横断比較で直接呼ぶため crate 内公開。
+pub(crate) fn split_chat_messages(
     msgs: &[OllamaMessage],
 ) -> Result<(Option<String>, Vec<ChatMessage>), OllamaError> {
     let mut system: Vec<String> = Vec::new();
@@ -342,6 +355,11 @@ fn split_chat_messages(
             }
         }
     }
+    // task 3759: OpenAI 経路 (`split_messages`) と同じく、空の system メッセージは
+    // 連結に参加させない。従来は `["s1", "", "s2"].join("\n")` = `"s1\n\ns2"` に
+    // なり、同じ会話を OpenAI で送ったとき (`"s1\ns2"`) と描画プロンプトが
+    // 食い違っていた (空 system 1 個だけなら brief_system が吸収して差は出ない)。
+    system.retain(|s| !s.is_empty());
     let system = if system.is_empty() { None } else { Some(system.join("\n")) };
     Ok((system, out))
 }
