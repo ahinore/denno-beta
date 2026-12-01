@@ -66,8 +66,8 @@ static LAYER_LOOK: [AtomicU64; MAX_LAYERS] = [const { AtomicU64::new(0) }; MAX_L
 static LAYER_HIT: [AtomicU64; MAX_LAYERS] = [const { AtomicU64::new(0) }; MAX_LAYERS];
 
 /// expert id (0..n_expert) ごとのミス本数。PROFILE のときだけ積む
-/// (「ミスが一部の expert に偏るか」を読むため)。
-pub const MAX_EXPERTS: usize = 256;
+/// (「ミスが一部の expert に偏るか」を読むため)。既定モデルは 1 層 512 本。
+pub const MAX_EXPERTS: usize = 1024;
 static MISS_BY_EXPERT: [AtomicU64; MAX_EXPERTS] = [const { AtomicU64::new(0) }; MAX_EXPERTS];
 
 /// decode の 1 トークンを数える (層ループの手前で 1 回)。
@@ -383,6 +383,8 @@ mod tests {
         note_layer(7, 10, 5);
         note_miss_cpu(7);
         note_miss_experts(&[4, 4, 9]);
+        // 既定モデルは 1 層 512 本。255 で丸めず、そのままの id で数える。
+        note_miss_experts(&[300, 300, 511]);
         let ls = lines();
         assert!(ls[0].starts_with("[dec-hit]"), "{ls:?}");
         let layers = ls.iter().find(|l| l.starts_with("[dec-hit-layers]")).expect("層の行");
@@ -392,7 +394,8 @@ mod tests {
             .find(|l| l.starts_with("[dec-hit-experts]"))
             .expect("expert の行");
         assert!(experts.contains("e4:2") && experts.contains("e9:1"), "{experts}");
-        assert!(experts.contains("相異なる id 2"), "{experts}");
+        assert!(experts.contains("相異なる id 4"), "{experts}");
+        assert!(experts.contains("e300:2") && experts.contains("e511:1"), "{experts}");
         crate::model::q4ledger::set_for_test(false);
         reset();
     }
