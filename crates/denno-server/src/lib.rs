@@ -183,6 +183,118 @@ pub mod param_capture {
     }
 }
 
+/// task 3759: テスト専用フック。
+///
+/// 5 API スタイル (`/v1/messages` / `/v1/chat/completions` / `/v1/completions` /
+/// `/api/chat` / `/api/generate`) のうち role を表現できる経路について、
+/// リクエスト本文を **ハンドラと同じ純関数** で (system, messages) へ写す。
+/// 統合テストはこの結果を engine の chat template で描画し、経路間で
+/// 同じプロンプトになること / 非対応の形は 4xx のメッセージになることを固定する。
+/// 既定ビルドではコンパイルされない。
+///
+/// `ollama_generate` は system + 単一 user しか表現できないため、比較に使えるのは
+/// system+user / 空 system のケースだけ (raw 経路 `/v1/completions` と
+/// `/api/generate?raw` は chat template を通らないので対象外)。
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod role_probe {
+    use super::*;
+
+    /// 1 経路分の role マッピング結果。
+    #[derive(Debug, Clone)]
+    pub struct Parsed {
+        pub system: Option<String>,
+        pub messages: Vec<ChatMessage>,
+    }
+
+    /// 非対応の形を表す。`status` はハンドラが実際に返す HTTP ステータスで、
+    /// これらはすべて 4xx (400 / 404 など) になる。
+    #[derive(Debug, Clone)]
+    pub struct ProbeError {
+        pub status: u16,
+        pub message: String,
+    }
+
+    impl ProbeError {
+        fn bad(message: impl Into<String>) -> Self {
+            Self { status: 400, message: message.into() }
+        }
+    }
+
+    /// テストが回す経路名 (報告用の固定順)。
+    pub const STYLES: &[&str] = &["openai", "anthropic", "ollama", "ollama_generate"];
+
+    /// `style` のリクエスト本文を (system, messages) へ写す。
+    ///
+    /// 成功は `Ok(Parsed)`、非対応の形はハンドラが返すのと同じステータス + 本文を
+    /// `Err(ProbeError)` で返す (テストは 4xx と field 名を確認する)。
+    pub fn parse(style: &str, body: &serde_json::Value) -> Result<Parsed, ProbeError> {
+        match style {
+            "openai" => {
+                let req: openai::ChatCompletionRequest = serde_json::from_value(body.clone())
+                    .map_err(|e| ProbeError::bad(format!("body: {e}")))?;
+                let (system, messages) = openai::split_messages(&req.messages).map_err(|e| {
+                    ProbeError { status: e.status(), message: e.message().to_string() }
+                })?;
+                // ハンドラは split 後に「user/assistant が 1 件も無い」を 400 にする。
+                if messages.is_empty() {
+                    return Err(ProbeError::bad(
+                        "messages: at least one user or assistant message is required",
+                    ));
+                }
+                Ok(Parsed { system, messages })
+            }
+            "anthropic" => {
+                let req: MessagesRequest = serde_json::from_value(body.clone())
+                    .map_err(|e| ProbeError::bad(format!("body: {e}")))?;
+                // ハンドラは map 前に空 messages を 400 にする。
+                if req.messages.is_empty() {
+                    return Err(ProbeError::bad(
+                        "messages: at least one message is required",
+                    ));
+                }
+                let (system, messages) = map_anthropic_messages(&req).map_err(|e| {
+                    let (status, _, message) = debug_api_error(e);
+                    ProbeError { status, message }
+                })?;
+                Ok(Parsed { system, messages })
+            }
+            "ollama" => {
+                let req: ollama::ChatRequest = serde_json::from_value(body.clone())
+                    .map_err(|e| ProbeError::bad(format!("body: {e}")))?;
+                if req.messages.is_empty() {
+                    return Err(ProbeError::bad(
+                        "messages: at least one message is required",
+                    ));
+                }
+                let (system, messages) = ollama::split_chat_messages(&req.messages).map_err(|e| {
+                    ProbeError { status: e.status(), message: e.message().to_string() }
+                })?;
+                if messages.is_empty() {
+                    return Err(ProbeError::bad(
+                        "messages: at least one user or assistant message is required",
+                    ));
+                }
+                Ok(Parsed { system, messages })
+            }
+            "ollama_generate" => {
+                let req: ollama::GenerateRequest = serde_json::from_value(body.clone())
+                    .map_err(|e| ProbeError::bad(format!("body: {e}")))?;
+                let prompt = req.prompt.clone().unwrap_or_default();
+                if prompt.is_empty() {
+                    return Err(ProbeError::bad("prompt: must be a non-empty string"));
+                }
+                let system = req.system.clone().filter(|s| !s.is_empty());
+                Ok(Parsed {
+                    system,
+                    messages: vec![ChatMessage { role: "user".to_string(), content: prompt }],
+                })
+            }
+            other => Err(ProbeError::bad(format!("unknown style {other:?}"))),
+        }
+    }
+}
+
 /// serve 設定
 pub struct ServeConfig {
     pub model_dir: std::path::PathBuf,
@@ -2994,6 +3106,32 @@ pub(crate) struct PreparedChat {
     pub tools_active: bool,
 }
 
+/// Anthropic Messages の `messages[]` + トップレベル `system` を chat template へ
+/// 渡す (system, messages) へ写す。
+///
+/// task 3759: `prepare_chat` から切り出した純関数。`role_probe` (test-hooks) が
+/// 他経路と同じ比較をするために直接呼ぶ。
+fn map_anthropic_messages(
+    req: &MessagesRequest,
+) -> Result<(Option<String>, Vec<ChatMessage>), ApiError> {
+    let mut tool_use_ids = HashSet::new();
+    let mut messages = Vec::with_capacity(req.messages.len());
+    for m in &req.messages {
+        if m.role != "user" && m.role != "assistant" {
+            return Err(ApiError::invalid_request(format!(
+                "messages[].role: must be \"user\" or \"assistant\", got {:?}",
+                m.role
+            )));
+        }
+        messages.push(ChatMessage {
+            role: m.role.clone(),
+            content: m.to_text(&mut tool_use_ids)?,
+        });
+    }
+    let system = system_to_text(&req.system)?;
+    Ok((system, messages))
+}
+
 /// Anthropic Messages リクエストを検証し、chat template に渡す形へ正規化する。
 /// 不正は 400 (`ApiError::invalid_request`)、未知モデルは 404。
 fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat, ApiError> {
@@ -3046,21 +3184,7 @@ fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat,
         ToolChoice::Auto | ToolChoice::None => None,
     };
 
-    let mut tool_use_ids = HashSet::new();
-    let mut messages = Vec::with_capacity(req.messages.len());
-    for m in &req.messages {
-        if m.role != "user" && m.role != "assistant" {
-            return Err(ApiError::invalid_request(format!(
-                "messages[].role: must be \"user\" or \"assistant\", got {:?}",
-                m.role
-            )));
-        }
-        messages.push(ChatMessage {
-            role: m.role.clone(),
-            content: m.to_text(&mut tool_use_ids)?,
-        });
-    }
-    let system = system_to_text(&req.system)?;
+    let (system, messages) = map_anthropic_messages(req)?;
     // s47/s53c: thinking 制御。brief (既定) は system 冒頭に短答誘導文を注入し、
     // 併せて enable_thinking=false で思考を無効化する (実測: 思考 ON では 9B が
     // "Thinking Process:" を延々と書き回答に到達しない)。off も同じく無効化。

@@ -87,6 +87,17 @@ impl OaError {
         self.param = Some(p.into());
         self
     }
+    /// task 3759: テスト用フック (`role_probe`) が経路横断でメッセージを
+    /// 比較するときに、4xx のメッセージ本文だけを読むためのアクセサ。
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+    /// task 3759: `role_probe` がハンドラの返すステータスを再現するためのアクセサ。
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn status(&self) -> u16 {
+        self.status.as_u16()
+    }
 }
 
 impl IntoResponse for OaError {
@@ -785,7 +796,11 @@ fn tool_call_to_xml(c: &OaToolCall) -> Result<String, OaError> {
 ///   (`/v1/messages` の tool_use block と同じテキスト)
 /// - `tool` / `function` (実行結果) → user 発話の `<tool_response>` 包み
 ///   (`/v1/messages` の tool_result block と同じテキスト)
-fn split_messages(msgs: &[OaMessage]) -> Result<(Option<String>, Vec<ChatMessage>), OaError> {
+///
+/// task 3759: `role_probe` (test-hooks) が経路横断比較で直接呼ぶため crate 内公開。
+pub(crate) fn split_messages(
+    msgs: &[OaMessage],
+) -> Result<(Option<String>, Vec<ChatMessage>), OaError> {
     let mut system: Vec<String> = Vec::new();
     let mut out = Vec::with_capacity(msgs.len());
     for (i, m) in msgs.iter().enumerate() {

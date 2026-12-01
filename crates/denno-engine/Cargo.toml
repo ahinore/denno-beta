@@ -38,6 +38,10 @@ cuda = []
 [dev-dependencies]
 # 統合テスト (tests/) から test-utils (ダミーモデル) を使うための自己参照。
 denno-engine = { path = ".", features = ["test-utils"] }
+# task 3759: API 経路ごとの role マッピング (denno-server) を engine 側の
+# chat template 描画と突き合わせる統合テスト用。dev-dependency 経由の循環は
+# Cargo が許可する (本体ビルドには入らない)。
+denno-server = { path = "../denno-server", features = ["test-hooks"] }
 # 統合テストで `Model` を実装するため (本体と同じ版)。
 anyhow.workspace = true
 # 統合テストが rayon のプールを明示して「スレッド数を変えても値が動かない」ことを
