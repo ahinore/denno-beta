@@ -15,9 +15,9 @@ per-crate env helpers, and `const NAME = "DENNO_.."` values that are
 referenced. Names passed to a helper only through a runtime variable are
 out of scope.
 
-Total: 723 names.
+Total: 724 names.
 
-## PF (229)
+## PF (230)
 
 | Variable | Read in |
 | --- | --- |
@@ -207,6 +207,7 @@ Total: 723 names.
 | `DENNO_PF_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
 | `DENNO_PF_SMALL_DEV` | `crates/denno-engine/src/gate_audit.rs` |
 | `DENNO_PF_SMALL_SPLITK` | `crates/denno-engine/src/cuda/mix.rs` |
+| `DENNO_PF_SMALL_SPLITK2` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_PF_SN2_PTX` | `crates/denno-engine/src/cuda/gemm.rs` |
 | `DENNO_PF_SN3_PTX` | `crates/denno-engine/src/cuda/gemm.rs` |
 | `DENNO_PF_SN_PTX` | `crates/denno-engine/src/cuda/mod.rs` |
