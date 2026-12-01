@@ -325,13 +325,17 @@ fn parse_resident_min_tok(src: &str) -> usize {
 }
 
 /// 常駐 prefill の閾値は 64 で、境界判定は `first_nt < 64` の 1 か所。
+///
+/// task 3644: 閾値の参照は `Self::PF_RESIDENT_MIN_TOK` から
+/// `pf_resident_min_tok()` (同じ定数を返す純関数) に変わっていた。値も判定の
+/// 位置も変わっていないので、ピンを現在の綴りに合わせる。
 #[test]
 fn resident_prefill_threshold_is_64_and_uses_first_nt() {
     let src = engine_source();
     assert_eq!(parse_resident_min_tok(&src), 64, "閾値が変わっている");
     let squashed: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        squashed.contains("iffirst_nt<Self::PF_RESIDENT_MIN_TOK{"),
+        squashed.contains("iffirst_nt<pf_resident_min_tok(){"),
         "常駐経路の見送り判定 (first_nt) が変わっている"
     );
     assert!(
