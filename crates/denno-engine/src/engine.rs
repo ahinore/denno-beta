@@ -1408,6 +1408,22 @@ impl Engine {
             sess.text.truncate(confirmed);
             sess.text.push_str(&full[confirmed..]);
         }
+        // 保留を解放した結果はじめて未送出部分に現れる停止語 / ロールラベルを
+        // 取りこぼさない (トークン途中で停止語が完成し、末尾が未完成 UTF-8 の
+        // ためそのトークン全体が保留されていた場合、EOS / max_tokens の flush
+        // まで判定が走らない)。停止語が無ければ従来どおり全文を流す。
+        if let Some((at, seq)) = find_stream_stop(sess) {
+            if at > sess.sent_len {
+                let start = sess.sent_len;
+                sess.sent_len = at;
+                on_delta(&sess.text[start..at]);
+            }
+            sess.text.truncate(at);
+            sess.sent_len = sess.text.len();
+            sess.stop_reason = StopReason::StopSequence;
+            sess.stop_sequence = Some(seq);
+            return Ok(());
+        }
         if sess.sent_len < sess.text.len() {
             let start = sess.sent_len;
             sess.sent_len = sess.text.len();
@@ -1461,22 +1477,7 @@ impl Engine {
         // 最も早い出現**で打ち切る (同位置は組込マーカー優先)。別々に判定して
         // マーカーを先に見ると、同じ decode ステップで両方が確定したときに
         // 後方のマーカーが勝ち、手前の stop 文字列が本文に漏れる。
-        let client_stop = sess
-            .stop_sequences
-            .iter()
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| {
-                sess.text[sess.sent_len..]
-                    .find(s.as_str())
-                    .map(|i| (sess.sent_len + i, s.clone()))
-            })
-            .min_by_key(|(i, _)| *i);
-        let marker = find_stop_marker(&sess.text, sess.sent_len);
-        let hit = match (marker, client_stop) {
-            (Some((mi, ms)), Some((ci, cs))) => Some(if mi <= ci { (mi, ms) } else { (ci, cs) }),
-            (Some(m), None) => Some(m),
-            (None, c) => c,
-        };
+        let hit = find_stream_stop(sess);
         if let Some((at, seq)) = hit {
             // 打ち切り位置より手前の未送出テキストは確定済み (停止語を含まない)
             // なので先に流す。ここを落とすとストリームの連結が非ストリームの
@@ -1895,6 +1896,33 @@ fn partial_holdback(s: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// 未送出部分 (`text[sent_len..]`) で最も早く現れる停止位置 (バイト位置, 停止語)。
+/// 組込マーカーと client stop の早い方で、同位置は組込マーカー優先 (task 3277)。
+///
+/// 通常は decode 1 ステップごとの `emit_delta_and_check_stop` が使うが、
+/// **終了時 flush** も同じ判定を行う: 末尾が未完成 UTF-8 のトークンは丸ごと
+/// 保留されるため、そのトークンの途中で停止語が完成していると、EOS /
+/// max_tokens で保留を解放するまで判定が走らない (解放後に判定しないと
+/// 停止語が本文へ漏れる)。
+fn find_stream_stop(sess: &ChatSession) -> Option<(usize, String)> {
+    let client_stop = sess
+        .stop_sequences
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            sess.text[sess.sent_len..]
+                .find(s.as_str())
+                .map(|i| (sess.sent_len + i, s.clone()))
+        })
+        .min_by_key(|(i, _)| *i);
+    let marker = find_stop_marker(&sess.text, sess.sent_len);
+    match (marker, client_stop) {
+        (Some((mi, ms)), Some((ci, cs))) => Some(if mi <= ci { (mi, ms) } else { (ci, cs) }),
+        (Some(m), None) => Some(m),
+        (None, c) => c,
+    }
 }
 
 /// テキスト `text` の中で (まだ確定していない位置 `i` 以降で) 最初に現れる
