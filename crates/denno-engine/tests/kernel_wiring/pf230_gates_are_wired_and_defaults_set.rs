@@ -56,9 +56,12 @@ fn pf230_gates_are_wired_and_defaults_set() {
         "mix の D2H を飛ばす分岐が無い"
     );
     // task 317: ゲートは層種別ごと (full = MIXKEEP、ssm = MIXKEEP_SSM)。
+    // task 3786: 短い nt のぶん (`DENNO_PF_MIX_D2H`) を同じ match に足した。
     assert!(
-        qwen4exp_src().contains("Some(LayerKind::FullAttn) => crate::cuda::pf_mix_keep_on()")
-            && qwen4exp_src().contains("crate::cuda::pf_mix_keep_ssm_on() && pf_gdn_chain_on()"),
+        qwen4exp_src().contains("Some(LayerKind::FullAttn) => {")
+            && qwen4exp_src().contains("crate::cuda::pf_mix_keep_on()")
+            && qwen4exp_src().contains("crate::cuda::pf_mix_keep_ssm_on() && pf_gdn_chain_on()")
+            && qwen4exp_src().contains("crate::cuda::pf_mix_d2h_on()"),
         "MIXKEEP の層種別の切り分けが無い"
     );
     assert!(

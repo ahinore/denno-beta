@@ -1406,7 +1406,12 @@ mod tests {
         assert_eq!(SUB_NAMES[SUB_PF_ITRES], "iter_res");
         assert_eq!(SUB_PF_ITPLE, 45);
         assert_eq!(SUB_PF_ITRES, 46);
-        assert_eq!(SUB_N, SUB_PF_ITRES + 1);
+        // task 3786: mix の D2H を待ちと写しに割る 2 つを末尾に足した。
+        assert_eq!(SUB_NAMES[SUB_MIXWAIT], "mixwait");
+        assert_eq!(SUB_NAMES[SUB_MIXCOPY], "mixcopy");
+        assert_eq!(SUB_MIXWAIT, 47);
+        assert_eq!(SUB_MIXCOPY, 48);
+        assert_eq!(SUB_N, SUB_MIXCOPY + 1);
         assert_eq!(SUB_NAMES[SUB_PF_ITTOP], "iter_top", "既存の添字が動いた");
         assert_eq!(SUB_NAMES[SUB_PF_KVPUSH], "kv_push", "既存の添字が動いた");
         assert_eq!(SUB_NAMES.len(), SUB_N, "名前の本数が SUB_N と違う");
