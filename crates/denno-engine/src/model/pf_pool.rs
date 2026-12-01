@@ -694,15 +694,29 @@ pub const DEFAULT_POOL_BIG_MB: usize = 4864;
 /// 常駐に戻るので `up_MB` が下がる。
 pub const PF_WORK_SLIM_ENV: &str = "DENNO_PF_WORK_SLIM_UD";
 
-/// [`PF_WORK_SLIM_ENV`] の既定 (task 3637 の lab で決める)。
-pub const DEFAULT_PF_WORK_SLIM: bool = false;
+/// [`PF_WORK_SLIM_ENV`] の既定 (**on**。task 3637 の lab で採用)。
+///
+/// # 実測 (task 3637、lab t3637b / t3637c、`DENNO_START_DROP_CACHE=1`)
+///
+/// UD-Q4_K_XL 14k cold: プール 4,094 → 3,478 MiB、追い出し 4,906 → 1,250 MiB、
+/// 常駐 17,709 → 21,473 MiB、`up_MB` 53,778 → 50,033 (**-6.96%**、決定的)、
+/// `up_wait` 5,895 → 5,435 ms (-7.8%)。壁は 10.92 → 10.48 s だが、同じ base の
+/// 繰り返しが 10.22 s で run 内のディスクばらつき (±7%) の内側。
+/// 3,826 cold は 8.87 → 8.79 s (-0.9%、ノイズ帯)。
+///
+/// 既定モデル (UD-IQ3_XXS) 14k cold: **6.96 → 6.46 s (-7.2%)** が 2 サンプル一致
+/// (t3637c の slim / slim2 が同じ 6.46)。c2000 cold は 8.99 → 8.96 s、
+/// decode は 9.8 → 9.7-9.9 ms/tok、14k decode 12.9 → 12.6 ms/tok。
+/// md5 は base と SAME (slim / slim2 が base と同一)、errors 0、text sane。
+pub const DEFAULT_PF_WORK_SLIM: bool = true;
 
-/// [`PF_WORK_SLIM_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+/// [`PF_WORK_SLIM_ENV`] の解釈 (純関数)。未設定・空は既定 ([`DEFAULT_PF_WORK_SLIM`])、
+/// **明示的な偽値だけ off**、それ以外は on。
 pub fn pf_work_slim_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
+    match v.map(str::trim) {
+        None | Some("") => DEFAULT_PF_WORK_SLIM,
+        Some(s) => !matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
 }
 
 /// 作業域の縮小ゲート (プロセスで 1 回だけ env を読む)。
@@ -1839,23 +1853,29 @@ mod tests {
         }
     }
 
-    /// ゲートは**明示的な真値だけ** on (既定 off)。
+    /// ゲートは既定 on、**明示的な偽値だけ off** (他の既定 on ゲートと同じ規約)。
     #[test]
-    fn work_slim_gate_reads_only_explicit_true() {
+    fn work_slim_gate_is_on_unless_explicitly_off() {
         for v in [
-            None,
-            Some(""),
             Some("0"),
             Some("off"),
             Some("false"),
             Some("no"),
+            Some(" NO "),
         ] {
-            assert!(!pf_work_slim_from_value(v), "{v:?} は off");
+            assert!(!pf_work_slim_from_value(v), "{v:?} が on");
         }
-        for v in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {
-            assert!(pf_work_slim_from_value(v), "{v:?} は on");
+        for v in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some("yes"),
+        ] {
+            assert!(pf_work_slim_from_value(v), "{v:?} が off");
         }
-        assert!(!DEFAULT_PF_WORK_SLIM, "既定は off (lab で採否を決める)");
+        assert!(DEFAULT_PF_WORK_SLIM, "既定は on (lab t3637b/c で採用)");
     }
 
     /// 台帳のゲートも同じ規約。
