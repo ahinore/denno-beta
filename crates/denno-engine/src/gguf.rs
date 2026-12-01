@@ -453,8 +453,24 @@ impl GgufFile {
     /// (既定 off。理由は `open` のコメント参照)。壊れた・途中で切れたファイルを
     /// その場で `Err` にしたい呼び出し側は明示的に呼ぶ。
     pub fn validate_layout(&self) -> Result<(), GgufError> {
+        // 2026-12-02 (task 3744): 各テンソルの範囲がファイル長に収まることに加え、
+        // 同じパート内でテンソルの範囲が重ならないことも検査する。重なりは
+        // 壊れたテンソル表 (offset の取り違え・切り詰め) の典型で、後段が
+        // 別テンソルのデータを読む原因になる。
+        let mut ranges: Vec<(usize, u64, u64, &str)> = Vec::with_capacity(self.tensor_order.len());
         for name in &self.tensor_order {
-            self.tensor_abs_range(name)?;
+            let (file, start, end) = self.tensor_abs_range(name)?;
+            ranges.push((file, start, end, name.as_str()));
+        }
+        ranges.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for w in ranges.windows(2) {
+            let (fa, _sa, ea, na) = w[0];
+            let (fb, sb, _eb, nb) = w[1];
+            if fa == fb && sb < ea {
+                return err(format!(
+                    "テンソルが重複: {na} [終端 {ea}) と {nb} [開始 {sb}) が重なる"
+                ));
+            }
         }
         Ok(())
     }
@@ -1380,7 +1396,17 @@ impl GgufFile {
         let n_ffn = kv("expert_feed_forward_length")?;
         let n_shared = kv("expert_shared_count").unwrap_or(0);
         let n_shared_ffn = kv("expert_shared_feed_forward_length").unwrap_or(0);
-        let n_layer = kv("block_count").unwrap_or_else(|| self.infer_layer_count());
+        // 2026-12-02 (task 3744): `block_count` は u64 由来で u64::MAX 級の値を
+        // 書ける。そのまま `Vec::with_capacity` と `0..n_layer` に渡すと確保で
+        // パニックし、ループも事実上終わらない。実在するモデルの層数より十分
+        // 大きい上限を設け、超える値は破損とみなして `None` (この API の
+        // エラー表現) を返す。通常の値では従来どおり宣言値をそのまま使う。
+        const MAX_MOE_LAYERS: usize = 4096;
+        let n_layer = match kv("block_count") {
+            Some(n) if n > MAX_MOE_LAYERS => return None,
+            Some(n) => n,
+            None => self.infer_layer_count(),
+        };
 
         let mut per_layer = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
