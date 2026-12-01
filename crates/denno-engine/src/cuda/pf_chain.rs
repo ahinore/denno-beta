@@ -1957,9 +1957,10 @@ pub fn pf_begin(nt: usize, hc: usize, e: usize, lr: usize) -> bool {
         ensure_region(&mut d.inj, crate::model::pf_pool::R::DevInj, 0, nt * hc * 4)?;
         ensure_region(&mut d.bo, crate::model::pf_pool::R::DevBo, 0, nt * e * 4)?;
         ensure_region(&mut d.gamma, crate::model::pf_pool::R::DevGamma, 0, hc_dim * 4)?;
-        // task 3636: k 分割 GEMM の部分和 (ゲート on のときだけ)。nt < 64 の
-        // ときだけ使うので高々 1 MB。プール (nt >= 2048) とは重ならない。
-        if super::pf_small_splitk_on() {
+        // task 3636: k 分割 GEMM の部分和。分割は nt < 64 でしか発火しないので、
+        // そのときだけ確保する (最大 64*320*8*4 = 655 KiB。長いプロンプトの
+        // expert 予算を削らない)。プール (nt >= 2048) とも重ならない。
+        if super::pf_small_splitk_on() && nt < super::PF_SPLITK_MAX_TOK {
             let want = nt
                 .saturating_mul(lr)
                 .saturating_mul(super::PF_SPLITK_NSPLIT)

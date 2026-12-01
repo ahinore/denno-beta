@@ -2106,7 +2106,7 @@ pub(crate) fn pf_mix_fastsig_ok(e: usize, hc: usize, nt: usize) -> bool {
 
 
 /// task 3636: 小さい nt の hc mix down GEMM を k 分割するゲート
-/// (`DENNO_PF_SMALL_SPLITK`、既定 off)。
+/// (`DENNO_PF_SMALL_SPLITK`、**既定 on**。`=0` で従来経路)。
 ///
 /// 19 トークン (turn2) の down は `dno_gemm_q8_0_w` で grid = (n_out/16, 1) =
 /// (20, 1)、1 ブロックが k/32 = 320 個の量子ブロックを順に回す。lab t3636a の
@@ -2127,11 +2127,15 @@ pub(crate) const PF_SPLITK_MAX_BLOCKS: usize = 64;
 /// 1 ブロックの出力行数 (カーネルの SK_ROWS)。
 pub(crate) const PF_SPLITK_ROWS: usize = 16;
 
-/// `DENNO_PF_SMALL_SPLITK` の解釈 (純関数)。明示的な真値だけ on。
+/// `DENNO_PF_SMALL_SPLITK` の解釈 (純関数)。**明示的な偽値だけ off**。
+///
+/// lab t3636b (939d93417、PTX=mix_sk) で採択: c2000_turn2 0.38 -> 0.28/0.27 s
+/// (-26/-28%)、c8000_turn2 0.38 -> 0.32/0.31 s (-16/-18%)、短い prefill
+/// 0.43 -> 0.34 s (-21%)、cold/decode は悪化なし、text sane、errors 0。
 pub(crate) fn pf_small_splitk_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-        None => false,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
     }
 }
 
@@ -8570,11 +8574,11 @@ mod mix_mcol_tests {
 mod mix_sk_tests {
     use super::*;
 
-    /// 既定は off。明示的な真値だけ on。
+    /// 既定は on (lab t3636b で採択)。明示的な偽値だけ off。
     #[test]
     fn mix_sk_gate_truth_table() {
-        assert!(!pf_small_splitk_from_value(None), "未設定は既定 off");
-        for v in ["0", "off", "false", "no", "", " off ", "2"] {
+        assert!(pf_small_splitk_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no", "", " off ", "no "] {
             assert!(!pf_small_splitk_from_value(Some(v)), "{v:?} が on になった");
         }
         for v in ["1", "on", "true", "yes", " ON "] {

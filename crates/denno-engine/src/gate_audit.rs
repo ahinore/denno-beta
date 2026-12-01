@@ -349,6 +349,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PTX",
         on: crate::cuda::gdn_pf_c64_smem2_on,
     },
+    // 3636: 小さい nt (turn2 の 19 トークン) の hc mix down (Q8_0) を k 分割し、
+    // 部分和を s 昇順で足す (決定論)。既定 on (lab t3636b)。
+    GatePtx {
+        env: "DENNO_PF_SMALL_SPLITK",
+        ptx: "kernels_mix_sk.ptx",
+        entries: &["dno_mix_sk_q8_0", "dno_mix_sk_reduce"],
+        path_env: "DENNO_MIX_SK_PTX",
+        on: || crate::cuda::pf_small_splitk_on(),
+    },
     GatePtx {
         env: "DENNO_PF_FULL_DEV",
         ptx: "kernels_pf2.ptx",
@@ -548,14 +557,6 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         ],
         path_env: "DENNO_EXP_MT_PTX",
         on: dec_mt_exp_on,
-    },
-    // 3636: 小さい nt の hc mix down (Q8_0) を k 分割する GEMM。既定 off。
-    GatePtx {
-        env: "DENNO_PF_SMALL_SPLITK",
-        ptx: "kernels_mix_sk.ptx",
-        entries: &["dno_mix_sk_q8_0", "dno_mix_sk_reduce"],
-        path_env: "DENNO_MIX_SK_PTX",
-        on: crate::cuda::pf_small_splitk_on,
     },
 ];
 
