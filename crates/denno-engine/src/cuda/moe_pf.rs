@@ -1008,7 +1008,7 @@ fn fuse_moe_ptx_path() -> std::path::PathBuf {
 
 /// task 3720: 融合 MoE のカーネル一式 (初回だけ読む。失敗は `None` を焼き付ける)。
 ///
-/// 引数の数は **gate+up+silu が 9 / down+和が 11**。違う PTX を掴むと
+/// 引数の数は **gate+up+silu が 9 / down+和が 12**。違う PTX を掴むと
 /// `cuLaunchKernel` が足りない引数を不定のまま読むので、ABI をここで門番する。
 fn fuse_moe_kernels() -> Option<&'static FuseMoeKernels> {
     FUSE_MOE_KERNELS
@@ -1047,7 +1047,7 @@ fn fuse_moe_kernels() -> Option<&'static FuseMoeKernels> {
                 ) else {
                     return None;
                 };
-                for (name, want, f) in [(gname, 9usize, &mut gu[i]), (dname, 11usize, &mut dc[i])]
+                for (name, want, f) in [(gname, 9usize, &mut gu[i]), (dname, 12usize, &mut dc[i])]
                 {
                     match crate::cuda::ptx_entry_params(&text, name) {
                         Some(n) if n == want => {}

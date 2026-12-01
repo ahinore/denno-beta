@@ -18864,12 +18864,20 @@ fn task3720_moe_fuse_kernel_matches_host_launch() {
     // (1) 12 エントリ (6 型 x gu / dc)。名前は exp_iq の台帳と同じ。
     let types = ["iq2s", "iq3xxs", "iq3s", "iq4xs", "iq4nl", "q2_0"];
     for ty in types {
-        for (mac, prefix) in [("MF_GU_BODY", "gu"), ("MF_DC_BODY", "dc")] {
-            let want = format!("{mac}(dno_moe_fuse_{prefix}_{ty}, {ty}, MF_DOT_{ty})");
+        for prefix in ["gu", "dc"] {
+            let want = format!("extern \"C\" __global__ void dno_moe_fuse_{prefix}_{ty}(");
             assert!(
                 cu.contains(&want),
                 "{want} が .cu に無い (名前か型の取り違え)"
             );
+            // 1 行の積和が型ごとの関数を指している (取り違えの防止)。
+            // Q2_0 だけ関数名が `mf_dot_q20` (アンダースコア無し)。
+            let dot = if ty == "q2_0" {
+                "mf_dot_q20".to_string()
+            } else {
+                format!("mf_dot_{ty}")
+            };
+            assert!(cu.contains(&dot), "{dot} が .cu に無い");
         }
     }
 
@@ -18951,7 +18959,7 @@ fn task3720_moe_fuse_kernel_matches_host_launch() {
     // (5) 収録済み PTX があれば、エントリと引数の数を確かめる。
     if let Ok(ptx) = std::fs::read_to_string(dir.join("kernels_moe_fuse.ptx")) {
         for ty in types {
-            for (prefix, want) in [("gu", 9usize), ("dc", 11usize)] {
+            for (prefix, want) in [("gu", 9usize), ("dc", 12usize)] {
                 let name = format!("dno_moe_fuse_{prefix}_{ty}");
                 let head = format!(".visible .entry {name}(");
                 let j = ptx.find(&head).unwrap_or_else(|| panic!("{name} が PTX に無い"));

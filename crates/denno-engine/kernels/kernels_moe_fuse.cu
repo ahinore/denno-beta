@@ -490,167 +490,572 @@ __device__ __forceinline__ float mf_dot_q20(const unsigned char* __restrict__ ro
 //
 // どの warp も「1 行 = 1 warp」のまま (warp 数を減らさない。P476 の反省) で、
 // 1 warp が持つ未完了ロードも ld2 と同一。
+//
+// 型ごとに 1 本ずつ書く (マクロで畳むと kernel_invariants の
+// `.cu` と `.ptx` の突き合わせが entry を抽出できない)。
 // ---------------------------------------------------------------------------
-#define MF_GU_BODY(TY, TAG, DOT)                                                             \
-    extern "C" __global__ void TY(                                                           \
-        const unsigned char* const* __restrict__ wg,                                         \
-        const unsigned char* const* __restrict__ wu,                                         \
-        const float* __restrict__ xbase,                                                     \
-        float* __restrict__ actbase,                                                         \
-        const unsigned int* __restrict__ seg,                                                \
-        int nseg, int n_in, int n_out, int row_bytes)                                        \
-    {                                                                                        \
-        MF_TABLES_##TAG                                                                      \
-        const int si = (int)blockIdx.y;                                                      \
-        if (si >= nseg) return;                                                              \
-        const unsigned int* sg = mf_seg(seg, si);                                            \
-        if ((int)sg[1] != 1) return;                                                         \
-        const int t = (int)threadIdx.x;                                                      \
-        const int warp = t >> 5;                                                             \
-        const int lane = t & 31;                                                             \
-        const bool is_up = warp >= (MF_WARPS / 2);                                           \
-        const int rl = warp & ((MF_WARPS / 2) - 1);                                          \
-        const int row = (int)blockIdx.x * MF_ROWS + rl;                                      \
-        const bool valid = row < n_out;                                                      \
-        const float* x = xbase + (size_t)sg[2];                                              \
-        float acc = 0.0f;                                                                    \
-        if (valid) {                                                                         \
-            const unsigned char* rowp =                                                      \
-                (is_up ? wu[si] : wg[si]) + (size_t)row * (size_t)row_bytes;                 \
-            acc = DOT;                                                                       \
-        }                                                                                    \
-        if (lane == 0 && valid && !is_up) sh_g[rl] = acc;                                    \
-        __syncthreads();                                                                     \
-        if (lane == 0 && valid && is_up) {                                                   \
-            const float g = sh_g[rl];                                                        \
-            const float s = g / (1.0f + expf(-g));                                           \
-            actbase[(size_t)sg[3] + (size_t)row] = s * acc;                                  \
-        }                                                                                    \
+extern "C" __global__ void dno_moe_fuse_gu_iq2s(
+    const unsigned char* const* __restrict__ wg,
+    const unsigned char* const* __restrict__ wu,
+    const float* __restrict__ xbase,
+    float* __restrict__ actbase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ unsigned short sh[1024];
+    __shared__ float sh_g[MF_ROWS];
+    for (int i = (int)threadIdx.x; i < 1024; i += (int)blockDim.x) {
+        sh[i] = dno_iq2s_grid2[i];
     }
+    __syncthreads();
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const bool is_up = warp >= (MF_WARPS / 2);
+    const int rl = warp & ((MF_WARPS / 2) - 1);
+    const int row = (int)blockIdx.x * MF_ROWS + rl;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    float acc = 0.0f;
+    if (valid) {
+        const unsigned char* rowp =
+            (is_up ? wu[si] : wg[si]) + (size_t)row * (size_t)row_bytes;
+        acc = mf_dot_iq2s(rowp, x, lane, n_in >> 8, sh);
+    }
+    if (lane == 0 && valid && !is_up) sh_g[rl] = acc;
+    __syncthreads();
+    if (lane == 0 && valid && is_up) {
+        const float g = sh_g[rl];
+        const float s = g / (1.0f + expf(-g));
+        actbase[(size_t)sg[3] + (size_t)row] = s * acc;
+    }
+}
 
-// 表の読み込みと shared の宣言 (型ごとに違う)。
-#define MF_TABLES_iq2s                                                                       \
-    __shared__ unsigned short sh[1024];                                                      \
-    __shared__ float sh_g[MF_ROWS];                                                          \
-    for (int i = (int)threadIdx.x; i < 1024; i += (int)blockDim.x) {                          \
-        sh[i] = dno_iq2s_grid2[i];                                                           \
-    }                                                                                        \
+extern "C" __global__ void dno_moe_fuse_gu_iq3xxs(
+    const unsigned char* const* __restrict__ wg,
+    const unsigned char* const* __restrict__ wu,
+    const float* __restrict__ xbase,
+    float* __restrict__ actbase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ unsigned int sh_grid[256];
+    __shared__ unsigned char sh_sign[128];
+    __shared__ float sh_g[MF_ROWS];
+    for (int i = (int)threadIdx.x; i < 256; i += (int)blockDim.x) {
+        sh_grid[i] = dno_iq3xxs_grid[i];
+    }
+    for (int i = (int)threadIdx.x; i < 128; i += (int)blockDim.x) {
+        sh_sign[i] = dno_ksigns_iq2xs[i];
+    }
     __syncthreads();
-#define MF_TABLES_iq3xxs                                                                     \
-    __shared__ unsigned int sh_grid[256];                                                    \
-    __shared__ unsigned char sh_sign[128];                                                   \
-    __shared__ float sh_g[MF_ROWS];                                                          \
-    for (int i = (int)threadIdx.x; i < 256; i += (int)blockDim.x) {                           \
-        sh_grid[i] = dno_iq3xxs_grid[i];                                                     \
-    }                                                                                        \
-    for (int i = (int)threadIdx.x; i < 128; i += (int)blockDim.x) {                           \
-        sh_sign[i] = dno_ksigns_iq2xs[i];                                                    \
-    }                                                                                        \
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const bool is_up = warp >= (MF_WARPS / 2);
+    const int rl = warp & ((MF_WARPS / 2) - 1);
+    const int row = (int)blockIdx.x * MF_ROWS + rl;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    float acc = 0.0f;
+    if (valid) {
+        const unsigned char* rowp =
+            (is_up ? wu[si] : wg[si]) + (size_t)row * (size_t)row_bytes;
+        acc = mf_dot_iq3xxs(rowp, x, lane, n_in >> 8, sh_grid, sh_sign);
+    }
+    if (lane == 0 && valid && !is_up) sh_g[rl] = acc;
     __syncthreads();
-#define MF_TABLES_iq3s                                                                       \
-    __shared__ unsigned int sh[512];                                                         \
-    __shared__ float sh_g[MF_ROWS];                                                          \
-    for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) {                           \
-        sh[i] = dno_iq3s_grid32[i];                                                          \
-    }                                                                                        \
-    __syncthreads();
-#define MF_TABLES_iq4xs                                                                      \
-    __shared__ signed char sh_kv[16];                                                        \
-    __shared__ float sh_g[MF_ROWS];                                                          \
-    for (int i = (int)threadIdx.x; i < 16; i += (int)blockDim.x) {                            \
-        sh_kv[i] = dno_kvalues_iq4nl[i];                                                     \
-    }                                                                                        \
-    __syncthreads();
-#define MF_TABLES_iq4nl                                                                      \
-    __shared__ signed char sh_kv[16];                                                        \
-    __shared__ float sh_g[MF_ROWS];                                                          \
-    for (int i = (int)threadIdx.x; i < 16; i += (int)blockDim.x) {                            \
-        sh_kv[i] = dno_kvalues_iq4nl[i];                                                     \
-    }                                                                                        \
-    __syncthreads();
-#define MF_TABLES_q2_0                                                                       \
-    __shared__ float sh_g[MF_ROWS];                                                          \
-    __syncthreads();
+    if (lane == 0 && valid && is_up) {
+        const float g = sh_g[rl];
+        const float s = g / (1.0f + expf(-g));
+        actbase[(size_t)sg[3] + (size_t)row] = s * acc;
+    }
+}
 
-#define MF_DOT_iq2s    mf_dot_iq2s(rowp, x, lane, n_in >> 8, sh)
-#define MF_DOT_iq3xxs  mf_dot_iq3xxs(rowp, x, lane, n_in >> 8, sh_grid, sh_sign)
-#define MF_DOT_iq3s    mf_dot_iq3s(rowp, x, lane, n_in >> 8, sh)
-#define MF_DOT_iq4xs   mf_dot_iq4xs(rowp, x, lane, n_in >> 8, sh_kv)
-#define MF_DOT_iq4nl   mf_dot_iq4nl(rowp, x, lane, n_in >> 5, sh_kv)
-#define MF_DOT_q2_0    mf_dot_q20(rowp, x, lane, n_in >> 6)
+extern "C" __global__ void dno_moe_fuse_gu_iq3s(
+    const unsigned char* const* __restrict__ wg,
+    const unsigned char* const* __restrict__ wu,
+    const float* __restrict__ xbase,
+    float* __restrict__ actbase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ unsigned int sh[512];
+    __shared__ float sh_g[MF_ROWS];
+    for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) {
+        sh[i] = dno_iq3s_grid32[i];
+    }
+    __syncthreads();
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const bool is_up = warp >= (MF_WARPS / 2);
+    const int rl = warp & ((MF_WARPS / 2) - 1);
+    const int row = (int)blockIdx.x * MF_ROWS + rl;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    float acc = 0.0f;
+    if (valid) {
+        const unsigned char* rowp =
+            (is_up ? wu[si] : wg[si]) + (size_t)row * (size_t)row_bytes;
+        acc = mf_dot_iq3s(rowp, x, lane, n_in >> 8, sh);
+    }
+    if (lane == 0 && valid && !is_up) sh_g[rl] = acc;
+    __syncthreads();
+    if (lane == 0 && valid && is_up) {
+        const float g = sh_g[rl];
+        const float s = g / (1.0f + expf(-g));
+        actbase[(size_t)sg[3] + (size_t)row] = s * acc;
+    }
+}
 
-MF_GU_BODY(dno_moe_fuse_gu_iq2s, iq2s, MF_DOT_iq2s)
-MF_GU_BODY(dno_moe_fuse_gu_iq3xxs, iq3xxs, MF_DOT_iq3xxs)
-MF_GU_BODY(dno_moe_fuse_gu_iq3s, iq3s, MF_DOT_iq3s)
-MF_GU_BODY(dno_moe_fuse_gu_iq4xs, iq4xs, MF_DOT_iq4xs)
-MF_GU_BODY(dno_moe_fuse_gu_iq4nl, iq4nl, MF_DOT_iq4nl)
-MF_GU_BODY(dno_moe_fuse_gu_q2_0, q2_0, MF_DOT_q2_0)
+extern "C" __global__ void dno_moe_fuse_gu_iq4xs(
+    const unsigned char* const* __restrict__ wg,
+    const unsigned char* const* __restrict__ wu,
+    const float* __restrict__ xbase,
+    float* __restrict__ actbase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ signed char sh_kv[16];
+    __shared__ float sh_g[MF_ROWS];
+    for (int i = (int)threadIdx.x; i < 16; i += (int)blockDim.x) {
+        sh_kv[i] = dno_kvalues_iq4nl[i];
+    }
+    __syncthreads();
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const bool is_up = warp >= (MF_WARPS / 2);
+    const int rl = warp & ((MF_WARPS / 2) - 1);
+    const int row = (int)blockIdx.x * MF_ROWS + rl;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    float acc = 0.0f;
+    if (valid) {
+        const unsigned char* rowp =
+            (is_up ? wu[si] : wg[si]) + (size_t)row * (size_t)row_bytes;
+        acc = mf_dot_iq4xs(rowp, x, lane, n_in >> 8, sh_kv);
+    }
+    if (lane == 0 && valid && !is_up) sh_g[rl] = acc;
+    __syncthreads();
+    if (lane == 0 && valid && is_up) {
+        const float g = sh_g[rl];
+        const float s = g / (1.0f + expf(-g));
+        actbase[(size_t)sg[3] + (size_t)row] = s * acc;
+    }
+}
+
+extern "C" __global__ void dno_moe_fuse_gu_iq4nl(
+    const unsigned char* const* __restrict__ wg,
+    const unsigned char* const* __restrict__ wu,
+    const float* __restrict__ xbase,
+    float* __restrict__ actbase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ signed char sh_kv[16];
+    __shared__ float sh_g[MF_ROWS];
+    for (int i = (int)threadIdx.x; i < 16; i += (int)blockDim.x) {
+        sh_kv[i] = dno_kvalues_iq4nl[i];
+    }
+    __syncthreads();
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const bool is_up = warp >= (MF_WARPS / 2);
+    const int rl = warp & ((MF_WARPS / 2) - 1);
+    const int row = (int)blockIdx.x * MF_ROWS + rl;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    float acc = 0.0f;
+    if (valid) {
+        const unsigned char* rowp =
+            (is_up ? wu[si] : wg[si]) + (size_t)row * (size_t)row_bytes;
+        acc = mf_dot_iq4nl(rowp, x, lane, n_in >> 5, sh_kv);
+    }
+    if (lane == 0 && valid && !is_up) sh_g[rl] = acc;
+    __syncthreads();
+    if (lane == 0 && valid && is_up) {
+        const float g = sh_g[rl];
+        const float s = g / (1.0f + expf(-g));
+        actbase[(size_t)sg[3] + (size_t)row] = s * acc;
+    }
+}
+
+extern "C" __global__ void dno_moe_fuse_gu_q2_0(
+    const unsigned char* const* __restrict__ wg,
+    const unsigned char* const* __restrict__ wu,
+    const float* __restrict__ xbase,
+    float* __restrict__ actbase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ float sh_g[MF_ROWS];
+    __syncthreads();
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const bool is_up = warp >= (MF_WARPS / 2);
+    const int rl = warp & ((MF_WARPS / 2) - 1);
+    const int row = (int)blockIdx.x * MF_ROWS + rl;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    float acc = 0.0f;
+    if (valid) {
+        const unsigned char* rowp =
+            (is_up ? wu[si] : wg[si]) + (size_t)row * (size_t)row_bytes;
+        acc = mf_dot_q20(rowp, x, lane, n_in >> 6);
+    }
+    if (lane == 0 && valid && !is_up) sh_g[rl] = acc;
+    __syncthreads();
+    if (lane == 0 && valid && is_up) {
+        const float g = sh_g[rl];
+        const float s = g / (1.0f + expf(-g));
+        actbase[(size_t)sg[3] + (size_t)row] = s * acc;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // down + 重み付き和の融合本体 (split-K の last-block 縮約)。
 //
 //   grid = (ceil(n_out / MF_ROWS), nseg)、block = MF_ROWS * 32
 //   1) 各 block が自分の segment の MF_ROWS 行を計算し h[seg[3] + row] へ書く。
-//   2) 全 warp が書き終わったら block の threadIdx.x == 0 が threadfence +
+//   2) 全スレッドが __threadfence してから、block の threadIdx.x == 0 が
 //      atomicAdd(cnt[blockIdx.x], 1)。戻り値が `base + nseg - 1` の block が
 //      「その行範囲を最後に書き終えた block」= 縮約を担当する。
-//   3) 縮約は warp rl の lane 0 が行 (blockIdx.x*MF_ROWS + rl) を
-//      t 昇順の 1 アキュムレータで足す (dno_dec_exp_sum と同じ演算列)。
+//   3) 縮約は warp の lane 0 が行 (blockIdx.x*MF_ROWS + warp) を t 昇順の
+//      1 アキュムレータで足す (dno_dec_exp_sum と同じ演算列)。
 //
 // cnt は**層をまたいで単調増加**する (ホストが base を積む)。0 に戻さないので
 // 余分な memset の起動も要らない。決定的 (足す順は t の昇順で固定)。
 // ---------------------------------------------------------------------------
-#define MF_DC_BODY(TY, TAG, DOT)                                                             \
-    extern "C" __global__ void TY(                                                           \
-        const unsigned char* const* __restrict__ wptrs,                                      \
-        const float* __restrict__ xbase,                                                     \
-        float* __restrict__ obase,                                                           \
-        const unsigned int* __restrict__ seg,                                                \
-        int nseg, int n_in, int n_out, int row_bytes,                                        \
-        const float* __restrict__ w,                                                         \
-        float* __restrict__ hbuf,                                                            \
-        unsigned long long* __restrict__ cnt,                                                \
-        unsigned long long base)                                                             \
-    {                                                                                        \
-        MF_TABLES_##TAG                                                                      \
-        __shared__ int sh_last;                                                              \
-        const int si = (int)blockIdx.y;                                                      \
-        if (si >= nseg) return;                                                              \
-        const unsigned int* sg = mf_seg(seg, si);                                            \
-        if ((int)sg[1] != 1) return;                                                         \
-        const int t = (int)threadIdx.x;                                                      \
-        const int warp = t >> 5;                                                             \
-        const int lane = t & 31;                                                             \
-        const int row = (int)blockIdx.x * MF_ROWS + warp;                                    \
-        const bool valid = row < n_out;                                                      \
-        const float* x = xbase + (size_t)sg[2];                                              \
-        if (valid) {                                                                         \
-            const unsigned char* rowp = wptrs[si] + (size_t)row * (size_t)row_bytes;          \
-            const float acc = DOT;                                                           \
-            if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;                          \
-        }                                                                                    \
-        __threadfence();                                                                     \
-        __syncthreads();                                                                     \
-        if (t == 0) {                                                                        \
-            const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);                 \
-            sh_last = (old == base + (unsigned long long)nseg - 1ULL) ? 1 : 0;                \
-        }                                                                                    \
-        __syncthreads();                                                                     \
-        if (sh_last == 0) return;                                                            \
-        if (lane != 0) return;                                                               \
-        if (row >= n_out) return;                                                            \
-        float acc = 0.0f;                                                                    \
-        for (int s = 0; s < nseg; ++s) {                                                     \
-            const unsigned int* g = mf_seg(seg, s);                                          \
-            const float hv = hbuf[(size_t)g[3] + (size_t)row];                               \
-            acc = __fadd_rn(acc, __fmul_rn(w[s], hv));                                       \
-        }                                                                                    \
-        obase[row] = acc;                                                                    \
+extern "C" __global__ void dno_moe_fuse_dc_iq2s(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes,
+    const float* __restrict__ w,
+    float* __restrict__ hbuf,
+    unsigned long long* __restrict__ cnt,
+    unsigned long long base)
+{
+    __shared__ unsigned short sh[1024];
+    for (int i = (int)threadIdx.x; i < 1024; i += (int)blockDim.x) {
+        sh[i] = dno_iq2s_grid2[i];
     }
+    __syncthreads();
+    __shared__ int sh_last;
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int row = (int)blockIdx.x * MF_ROWS + warp;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    if (valid) {
+        const unsigned char* rowp = wptrs[si] + (size_t)row * (size_t)row_bytes;
+        const float acc = mf_dot_iq2s(rowp, x, lane, n_in >> 8, sh);
+        if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
+        sh_last = (old == base + (unsigned long long)nseg - 1ULL) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sh_last == 0) return;
+    if (lane != 0) return;
+    if (row >= n_out) return;
+    float acc = 0.0f;
+    for (int s = 0; s < nseg; ++s) {
+        const unsigned int* g = mf_seg(seg, s);
+        const float hv = hbuf[(size_t)g[3] + (size_t)row];
+        acc = __fadd_rn(acc, __fmul_rn(w[s], hv));
+    }
+    obase[row] = acc;
+}
 
-MF_DC_BODY(dno_moe_fuse_dc_iq2s, iq2s, MF_DOT_iq2s)
-MF_DC_BODY(dno_moe_fuse_dc_iq3xxs, iq3xxs, MF_DOT_iq3xxs)
-MF_DC_BODY(dno_moe_fuse_dc_iq3s, iq3s, MF_DOT_iq3s)
-MF_DC_BODY(dno_moe_fuse_dc_iq4xs, iq4xs, MF_DOT_iq4xs)
-MF_DC_BODY(dno_moe_fuse_dc_iq4nl, iq4nl, MF_DOT_iq4nl)
-MF_DC_BODY(dno_moe_fuse_dc_q2_0, q2_0, MF_DOT_q2_0)
+extern "C" __global__ void dno_moe_fuse_dc_iq3xxs(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes,
+    const float* __restrict__ w,
+    float* __restrict__ hbuf,
+    unsigned long long* __restrict__ cnt,
+    unsigned long long base)
+{
+    __shared__ unsigned int sh_grid[256];
+    __shared__ unsigned char sh_sign[128];
+    for (int i = (int)threadIdx.x; i < 256; i += (int)blockDim.x) {
+        sh_grid[i] = dno_iq3xxs_grid[i];
+    }
+    for (int i = (int)threadIdx.x; i < 128; i += (int)blockDim.x) {
+        sh_sign[i] = dno_ksigns_iq2xs[i];
+    }
+    __syncthreads();
+    __shared__ int sh_last;
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int row = (int)blockIdx.x * MF_ROWS + warp;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    if (valid) {
+        const unsigned char* rowp = wptrs[si] + (size_t)row * (size_t)row_bytes;
+        const float acc = mf_dot_iq3xxs(rowp, x, lane, n_in >> 8, sh_grid, sh_sign);
+        if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
+        sh_last = (old == base + (unsigned long long)nseg - 1ULL) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sh_last == 0) return;
+    if (lane != 0) return;
+    if (row >= n_out) return;
+    float acc = 0.0f;
+    for (int s = 0; s < nseg; ++s) {
+        const unsigned int* g = mf_seg(seg, s);
+        const float hv = hbuf[(size_t)g[3] + (size_t)row];
+        acc = __fadd_rn(acc, __fmul_rn(w[s], hv));
+    }
+    obase[row] = acc;
+}
+
+extern "C" __global__ void dno_moe_fuse_dc_iq3s(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes,
+    const float* __restrict__ w,
+    float* __restrict__ hbuf,
+    unsigned long long* __restrict__ cnt,
+    unsigned long long base)
+{
+    __shared__ unsigned int sh[512];
+    for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) {
+        sh[i] = dno_iq3s_grid32[i];
+    }
+    __syncthreads();
+    __shared__ int sh_last;
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int row = (int)blockIdx.x * MF_ROWS + warp;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    if (valid) {
+        const unsigned char* rowp = wptrs[si] + (size_t)row * (size_t)row_bytes;
+        const float acc = mf_dot_iq3s(rowp, x, lane, n_in >> 8, sh);
+        if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
+        sh_last = (old == base + (unsigned long long)nseg - 1ULL) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sh_last == 0) return;
+    if (lane != 0) return;
+    if (row >= n_out) return;
+    float acc = 0.0f;
+    for (int s = 0; s < nseg; ++s) {
+        const unsigned int* g = mf_seg(seg, s);
+        const float hv = hbuf[(size_t)g[3] + (size_t)row];
+        acc = __fadd_rn(acc, __fmul_rn(w[s], hv));
+    }
+    obase[row] = acc;
+}
+
+extern "C" __global__ void dno_moe_fuse_dc_iq4xs(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes,
+    const float* __restrict__ w,
+    float* __restrict__ hbuf,
+    unsigned long long* __restrict__ cnt,
+    unsigned long long base)
+{
+    __shared__ signed char sh_kv[16];
+    for (int i = (int)threadIdx.x; i < 16; i += (int)blockDim.x) {
+        sh_kv[i] = dno_kvalues_iq4nl[i];
+    }
+    __syncthreads();
+    __shared__ int sh_last;
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int row = (int)blockIdx.x * MF_ROWS + warp;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    if (valid) {
+        const unsigned char* rowp = wptrs[si] + (size_t)row * (size_t)row_bytes;
+        const float acc = mf_dot_iq4xs(rowp, x, lane, n_in >> 8, sh_kv);
+        if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
+        sh_last = (old == base + (unsigned long long)nseg - 1ULL) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sh_last == 0) return;
+    if (lane != 0) return;
+    if (row >= n_out) return;
+    float acc = 0.0f;
+    for (int s = 0; s < nseg; ++s) {
+        const unsigned int* g = mf_seg(seg, s);
+        const float hv = hbuf[(size_t)g[3] + (size_t)row];
+        acc = __fadd_rn(acc, __fmul_rn(w[s], hv));
+    }
+    obase[row] = acc;
+}
+
+extern "C" __global__ void dno_moe_fuse_dc_iq4nl(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes,
+    const float* __restrict__ w,
+    float* __restrict__ hbuf,
+    unsigned long long* __restrict__ cnt,
+    unsigned long long base)
+{
+    __shared__ signed char sh_kv[16];
+    for (int i = (int)threadIdx.x; i < 16; i += (int)blockDim.x) {
+        sh_kv[i] = dno_kvalues_iq4nl[i];
+    }
+    __syncthreads();
+    __shared__ int sh_last;
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int row = (int)blockIdx.x * MF_ROWS + warp;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    if (valid) {
+        const unsigned char* rowp = wptrs[si] + (size_t)row * (size_t)row_bytes;
+        const float acc = mf_dot_iq4nl(rowp, x, lane, n_in >> 5, sh_kv);
+        if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
+        sh_last = (old == base + (unsigned long long)nseg - 1ULL) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sh_last == 0) return;
+    if (lane != 0) return;
+    if (row >= n_out) return;
+    float acc = 0.0f;
+    for (int s = 0; s < nseg; ++s) {
+        const unsigned int* g = mf_seg(seg, s);
+        const float hv = hbuf[(size_t)g[3] + (size_t)row];
+        acc = __fadd_rn(acc, __fmul_rn(w[s], hv));
+    }
+    obase[row] = acc;
+}
+
+extern "C" __global__ void dno_moe_fuse_dc_q2_0(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes,
+    const float* __restrict__ w,
+    float* __restrict__ hbuf,
+    unsigned long long* __restrict__ cnt,
+    unsigned long long base)
+{
+    __syncthreads();
+    __shared__ int sh_last;
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = mf_seg(seg, si);
+    if ((int)sg[1] != 1) return;
+    const int t = (int)threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const int row = (int)blockIdx.x * MF_ROWS + warp;
+    const bool valid = row < n_out;
+    const float* x = xbase + (size_t)sg[2];
+    if (valid) {
+        const unsigned char* rowp = wptrs[si] + (size_t)row * (size_t)row_bytes;
+        const float acc = mf_dot_q20(rowp, x, lane, n_in >> 6);
+        if (lane == 0) hbuf[(size_t)sg[3] + (size_t)row] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned long long old = atomicAdd(&cnt[blockIdx.x], 1ULL);
+        sh_last = (old == base + (unsigned long long)nseg - 1ULL) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sh_last == 0) return;
+    if (lane != 0) return;
+    if (row >= n_out) return;
+    float acc = 0.0f;
+    for (int s = 0; s < nseg; ++s) {
+        const unsigned int* g = mf_seg(seg, s);
+        const float hv = hbuf[(size_t)g[3] + (size_t)row];
+        acc = __fadd_rn(acc, __fmul_rn(w[s], hv));
+    }
+    obase[row] = acc;
+}
