@@ -983,6 +983,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         eprintln!("{line}");
     }
     denno_engine::model::exp_up_worker::stats_reset();
+    // task 3762: UD decode の層ごとの同期の台帳
+    // (`DENNO_DEC_UD_SYNC=1` かつ `DENNO_DEC_UD_SYNC_LEDGER=1` のときだけ 1 行)。
+    if let Some(line) = denno_engine::model::dec_ud_sync::stats_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::model::dec_ud_sync::reset();
     // task 356: expert 段の D2H を専用ストリームへ出した本数
     // (`DENNO_DEC_EXP_D2H_STREAM=1` のときだけ 1 行 = 分岐が発火した証拠)。
     if let Some(line) = denno_engine::model::exp_iq::d2h_stream_line() {

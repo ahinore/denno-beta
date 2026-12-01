@@ -599,6 +599,8 @@ where
     let ng = nseg * ff;
     let nh = nseg * e;
     let prof = crate::model::seg_prof::enabled();
+    // task 3762: 台帳 (`DENNO_DEC_UD_SYNC_LEDGER`) の分母 (seg 層の数)。
+    crate::model::dec_ud_sync::note_layer();
 
     SEG_LAYER_SCRATCH.with(|cell| -> Result<()> {
         let mut sc = cell.borrow_mut();
@@ -844,9 +846,22 @@ where
         // 6. のミス CPU 計算 (1 層 ~100 us) の裏に完全に隠れる。同期の
         // `cuMemcpyDtoH` はこの文脈の仕事を待つため 12-17 us/層 かかり、
         // task 498 の pinned 同期版でも縮まなかった (t498c)。
-        let async_ok = crate::model::seg_prof::seg_sum_async_on()
+        //
+        // task 3762: `DENNO_DEC_UD_SYNC` では同じコピーを積んだうえで、**コピーの
+        // 後に**イベント (slot 9) を打ち、和カーネルとコピーを 1 回の待ちで押さえる
+        // (下の 7.)。既定の 2 段待ち (和を待つ → 同期 D2H) より待ちが 1 回減る。
+        let ud_merge = crate::model::dec_ud_sync::enabled();
+        let async_ok = (ud_merge || crate::model::seg_prof::seg_sum_async_on())
             && e * 4 <= SEG_PIN_BYTES
             && seg_async_d2h_issue(outb.ptr, e * 4);
+        let merged = ud_merge && async_ok && seg_async_d2h_record_merged();
+        if ud_merge {
+            if merged {
+                crate::model::dec_ud_sync::note_merged();
+            } else {
+                crate::model::dec_ud_sync::note_fallback();
+            }
+        }
 
         // 6. GPU を待つ間にミスの CPU 計算を走らせる (重ね打ち)。
         let _t_miss = crate::model::seg_prof::stamp();
@@ -856,7 +871,17 @@ where
         // 7. 待ちは null ストリームのイベント 1 本だけ (文脈同期はしない)。
         //    文脈同期 (cuCtxSynchronize) は背景の上げ直しまで待つので使わない。
         let _t_sync = crate::model::seg_prof::stamp();
-        let sync_r = if timed {
+        // task 3762: 統合できた層は slot 9 (和カーネル + コピー) を待つ。
+        let ud_ledger = crate::model::dec_ud_sync::note_on();
+        let t_wait = ud_ledger.then(std::time::Instant::now);
+        let ready = if ud_ledger && merged {
+            seg_async_d2h_ready()
+        } else {
+            None
+        };
+        let sync_r = if merged && seg_async_d2h_wait_merged() {
+            Ok(())
+        } else if timed {
             seg_ev::wait(5)
         } else if seg_ev::record_raw(6) {
             seg_ev::wait(6)
@@ -864,6 +889,12 @@ where
             // イベントが張れない環境では文脈同期へ (安全側)。
             ctx.sync()
         };
+        if let Some(t) = t_wait {
+            crate::model::dec_ud_sync::note_seg_wait(
+                ready == Some(true),
+                t.elapsed().as_nanos() as u64,
+            );
+        }
         crate::model::seg_prof::add(crate::model::seg_prof::PH_SYNC, _t_sync);
         miss_r?;
         sync_r?;
@@ -881,10 +912,19 @@ where
         // (lab t498b の `[seg-prof] d2h=13.3-14.8/層`)。失敗したら従来経路へ
         // 丸ごと落ちる (値は同じバイト列)。
         let _t_d2h = crate::model::seg_prof::stamp();
+        let t_d2h_led = ud_ledger.then(std::time::Instant::now);
         let mut d2h_done = false;
+        // task 3762: 統合した層は pinned バンスから写すだけ (コピーは待ちで終わって
+        // いる)。待ちは増やさない。
+        if merged {
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(out[..e].as_mut_ptr() as *mut u8, e * 4)
+            };
+            d2h_done = seg_async_d2h_collect_nowait(dst);
+        }
         // task 502: 非同期で出したコピーの完了を待って pinned から写す
         // (コピーはミス計算の裏で終わっている)。失敗したら下の同期経路へ。
-        if async_ok {
+        if !d2h_done && async_ok {
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(out[..e].as_mut_ptr() as *mut u8, e * 4)
             };
@@ -898,6 +938,9 @@ where
         }
         if !d2h_done {
             outb.to_slice(&mut out[..e])?;
+        }
+        if let Some(t) = t_d2h_led {
+            crate::model::dec_ud_sync::note_d2h(t.elapsed().as_nanos() as u64);
         }
         dbg_d2h(e * 4);
         crate::model::seg_prof::add(crate::model::seg_prof::PH_D2H, _t_d2h);

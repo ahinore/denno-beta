@@ -30,7 +30,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 728 names.
+Total: 730 names.
 
 ## PF (234)
 
@@ -345,7 +345,7 @@ Total: 728 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` |
 
-## DEC (50)
+## DEC (52)
 
 | Variable | Read in |
 | --- | --- |
@@ -396,6 +396,8 @@ Total: 728 names.
 | `DENNO_DEC_SH_PREBIND` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_SH_V5` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_SYNC_STREAM` | `crates/denno-engine/src/cuda/mod.rs` |
+| `DENNO_DEC_UD_SYNC` | `crates/denno-engine/src/model/dec_ud_sync.rs` |
+| `DENNO_DEC_UD_SYNC_LEDGER` | `crates/denno-engine/src/model/dec_ud_sync.rs` |
 | `DENNO_DEC_UP_STREAM` | `crates/denno-engine/src/model/exp_pf.rs` |
 | `DENNO_DEC_UP_WORKER` | `crates/denno-engine/src/cuda/dec_argmax.rs` |
 | `DENNO_DEC_UP_WORKER_MAX` | `crates/denno-engine/src/model/exp_markov.rs` |

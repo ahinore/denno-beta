@@ -210,6 +210,9 @@ pub(crate) type FnCuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> CUr
 
 pub(crate) type FnCuEventSynchronize = unsafe extern "C" fn(CUevent) -> CUresult;
 
+/// task 3762: イベントの完了を**待たずに**問い合わせる (`CU_EVENT_NOT_READY` = 600)。
+pub(crate) type FnCuEventQuery = unsafe extern "C" fn(CUevent) -> CUresult;
+
 // s169 (P8): prefill 位相計測 — ストリーム上の 2 点間の経過 (ms) を読む。
 pub(crate) type FnCuEventElapsedTime = unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult;
 
@@ -296,6 +299,8 @@ pub(crate) struct CudaLib {
     event_destroy: Option<FnCuEventDestroy>,
     event_record: Option<FnCuEventRecord>,
     event_sync: Option<FnCuEventSynchronize>,
+    // task 3762: 台帳の `ready` (待つ前に完了していたか) を読む。無ければ計測だけ OFF。
+    event_query: Option<FnCuEventQuery>,
     // s169 (P8): 位相計測 (cuEventElapsedTime)。無ければ計測は静かに OFF。
     event_elapsed_time: Option<FnCuEventElapsedTime>,
     // task 1577: L2 persisting cache (`DENNO_CUDA_L2_PERSIST` 既定 off)。
@@ -727,6 +732,8 @@ unsafe fn open_libcuda() -> Result<CudaLib> {
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuEventRecord>(p) }),
         event_sync: sym_opt(handle, "cuEventSynchronize")
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuEventSynchronize>(p) }),
+        event_query: sym_opt(handle, "cuEventQuery")
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuEventQuery>(p) }),
         // s169 (P8): 位相計測用 (無い driver では計測だけが OFF になる)。
         event_elapsed_time: sym_opt(handle, "cuEventElapsedTime")
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuEventElapsedTime>(p) }),
@@ -3551,6 +3558,63 @@ pub(crate) fn seg_async_d2h_collect(dst: &mut [u8]) -> bool {
     }
     if seg_ev::wait(SEG_ASYNC_EV).is_err() {
         crate::model::seg_prof::note_seg_async_fallback();
+        return false;
+    }
+    SEG_ASYNC_PIN.with(|c| {
+        let g = c.borrow();
+        match g.as_ref() {
+            Some(p) => {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p.ptr as *const u8, dst.as_mut_ptr(), bytes)
+                };
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+
+// ===========================================================================
+// task 3762: 和カーネルと和の D2H を 1 本のイベントで待つ
+// ===========================================================================
+//
+// 既定の seg 層は「和カーネルを待つ (`seg_ev::wait(5)`)」→「pageable の同期
+// D2H で 10 KB を写す」の 2 段で、後者は待ちではなくドライバの staging
+// コスト (`[seg-prof] d2h` 実測 7.6 us/層) だった。コピーを和カーネルの直後に
+// 非同期で積み、**コピーの後に**イベントを打てば、1 回の待ちで両方が終わる。
+//
+// イベントは slot 9 (0..=6 は区間計測、7 は `DEC_SYNC_SLOT` / `SEG_ASYNC_EV`、
+// 8 は mix の鎖が使う)。記録と待ちの間に別の利用者が同じスロットを打ち直さない
+// よう、専用の番号を取る。
+
+/// task 3762: 和カーネル + 和の D2H をまとめて押さえるイベントのスロット。
+const UD_SYNC_EV: usize = 9;
+
+/// コピーを積んだ**後**にイベントを打つ。`false` = イベントが張れない
+/// (呼び出し側は従来の 2 段待ちへ落ちる)。
+pub(crate) fn seg_async_d2h_record_merged() -> bool {
+    seg_ev::record_raw(UD_SYNC_EV)
+}
+
+/// 統合イベントが既に完了しているか (台帳の `ready` 用)。`None` = 問い合わせ不可。
+pub(crate) fn seg_async_d2h_ready() -> Option<bool> {
+    let ev = seg_ev::slot(UD_SYNC_EV)?;
+    let l = lib().ok()?;
+    let q = l.event_query?;
+    Some(unsafe { q(ev) } == CUDA_SUCCESS)
+}
+
+/// 統合イベントを待つ (和カーネル + コピー)。`false` = 待てなかった。
+pub(crate) fn seg_async_d2h_wait_merged() -> bool {
+    seg_ev::wait(UD_SYNC_EV).is_ok()
+}
+
+/// 統合済みのコピーの結果を pinned から `dst` へ写す (**待たない**)。
+/// `false` = pinned バンスが無い (呼び出し側は同期 D2H へ落ちる)。
+pub(crate) fn seg_async_d2h_collect_nowait(dst: &mut [u8]) -> bool {
+    let bytes = dst.len();
+    if bytes == 0 || bytes > SEG_PIN_BYTES {
         return false;
     }
     SEG_ASYNC_PIN.with(|c| {
