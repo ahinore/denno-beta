@@ -33,6 +33,11 @@
 //! expert 追い出しの停止だけ) なので [`DEFAULT_ON_GATES`] には載せない
 //! (載せるには PTX ファイル名が要る)。既定 on であることは
 //! `model::pf_pool::DEFAULT_PF_WORK_SLIM` と kernel_invariants が固定する。
+//!
+//! task 3711 で `DENNO_PF_MISS_CPU2` が既定 on になった (小さい m の IQ 系 GEMV を
+//! 専用カーネルへ。値は `gemm_iq_z` とビット一致)。これも **PTX を読まない**
+//! (CPU のカーネル選択だけ) ので [`DEFAULT_ON_GATES`] には載せない。既定 on は
+//! `model::pf_m1::cpu2_on` と kernel_invariants が固定する。
 
 // task 3584: 環境変数名の全登録簿。`gate_audit` の一部として再公開する。
 pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_GATES};

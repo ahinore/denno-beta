@@ -14579,6 +14579,9 @@ mod exp_kprof_tests {
 
             // (2) 退避 (FAST=0 相当): 同じ呼び出しが従来 gemv_iq 経路に落ち、
             //     出力は v1 とビット一致。
+            //     task 3711: m<=8 の専用カーネル (既定 on) はこの判定より前に
+            //     入るので、この節だけ切って退避路そのものを見る。
+            crate::model::pf_m1::set_cpu2_for_test(Some(false));
             set_fast(Some(false));
             kp::reset();
             let mut out2 = vec![0f32; m * n_out];
@@ -14611,6 +14614,7 @@ mod exp_kprof_tests {
                 "{ty:?}: 退避路の出力が従来 gemm_iq (v1) とビット不一致"
             );
 
+            crate::model::pf_m1::set_cpu2_for_test(None);
             set_fast(None);
         }
         kp::set_for_test(false);

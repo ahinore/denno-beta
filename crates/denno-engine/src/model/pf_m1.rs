@@ -48,7 +48,15 @@ fn env_on(name: &str) -> bool {
     on_from_value(v.as_deref())
 }
 
-/// m=1 専用カーネルを使うか (既定 off)。
+/// 真値の解釈のうち、**既定 on** のゲート用 (`0` / `off` / `false` / `no` だけ off)。
+pub fn off_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0") | Some("off") | Some("false") | Some("no")
+    )
+}
+
+/// 小さい m の専用カーネルを使うか (既定 on)。
 #[inline]
 pub fn cpu2_on() -> bool {
     match OVERRIDE.load(Ordering::Relaxed) {
@@ -57,7 +65,7 @@ pub fn cpu2_on() -> bool {
         _ => {}
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_on(CPU2_ENV))
+    *ON.get_or_init(|| !off_from_value(std::env::var(CPU2_ENV).ok().as_deref()))
 }
 
 /// 同時に回す行数 (既定 2)。テストからも差し替えられるようにしておく。
@@ -292,8 +300,10 @@ pub fn probe_line(gbs: f64, bytes: usize) -> String {
 
 /// 同じプロセスの**素の読み**を 1 回だけ測って stderr へ出す (プローブ on のとき)。
 ///
-/// `blocks` はミス経路が実際に読んでいる重み (1 expert の行列)。先頭 4 MiB までを
-/// 1 スレッドで読む。ミス経路の 1 スレッドあたり GB/s の分母にする。
+/// `blocks` はミス経路が実際に読んでいる重み (1 expert の行列 = 実形 0.6 MB)。
+/// 先頭 4 MiB までを 1 スレッドで読む。**この大きさは L2/L3 に載る**ので、出る値は
+/// 「同じプロセスの上限」であって DRAM の床ではない (lab t3711c は 14.4 GB/s)。
+/// DRAM の床と比べるときは台帳の `per_thread_GBs` と並べないこと。
 pub fn maybe_probe(blocks: &[u8]) {
     if !probe_on() {
         return;
@@ -316,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn gates_are_off_by_default() {
+    fn on_from_value_is_strict() {
         assert!(!on_from_value(None));
         assert!(!on_from_value(Some("")));
         assert!(!on_from_value(Some("0")));
@@ -334,7 +344,12 @@ mod tests {
         set_cpu2_for_test(Some(true));
         assert!(cpu2_on(), "on に固定したのに off");
         set_cpu2_for_test(None);
-        assert!(!cpu2_on(), "env 未設定で既定 on になっている");
+        // 既定 on (lab t3711c で採否 yes)。
+        assert!(cpu2_on(), "env 未設定で既定 off になっている");
+        assert!(off_from_value(Some("0")), "`0` で戻せない");
+        assert!(off_from_value(Some(" OFF ")), "`off` で戻せない");
+        assert!(!off_from_value(None), "未設定を off と読んでいる");
+        assert!(!off_from_value(Some("1")), "`1` を off と読んでいる");
     }
 
     #[test]
