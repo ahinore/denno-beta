@@ -6434,9 +6434,23 @@ pub mod dec_exp_kprof {
         };
         /// この層のヒット本数 (end で束へ積む)。
         static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// task 3772: この層のミス CPU 計算の時間 (ns)。GPU の待ちを出すのに使う。
+        static CPU_MISS_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
     thread_local! {
         static POOL_DEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// task 3772: この層のミス CPU 計算の時間 (ns) を控える。
+    ///
+    /// [`end_layer`] がイベントで測った GPU の区間と比べ、
+    /// `max(0, CPU ミス - GPU 区間)` を「GPU が CPU の結果を待って空転した時間」
+    /// として積む。ミスが 0 本の層では呼ばれない。
+    pub fn note_cpu_miss(ns: u64) {
+        if !on() {
+            return;
+        }
+        CPU_MISS_NS.with(|c| c.set(c.get().saturating_add(ns)));
     }
 
     /// 層の入口。`hits` は GPU で回した expert 数。
@@ -6445,6 +6459,7 @@ pub mod dec_exp_kprof {
             return;
         }
         HITS.with(|c| c.set(hits));
+        CPU_MISS_NS.with(|c| c.set(0));
         POOL_USED.with(|c| c.set(0));
         PEND.with(|c| c.borrow_mut().clear());
         let ev = record();
@@ -6494,6 +6509,12 @@ pub mod dec_exp_kprof {
             }
             NS[i].fetch_add(acc[i], Ordering::Relaxed);
             CNT[i].fetch_add(1, Ordering::Relaxed);
+        }
+        // task 3772: ミスの CPU 計算が GPU の区間より長ければ、その差は GPU が
+        // CPU の結果を待って空転した時間 (カーネルでも起動間隔でもない)。
+        let cpu_miss = CPU_MISS_NS.with(|c| c.replace(0));
+        if cpu_miss > sum {
+            crate::model::dec_hit::note_wait(cpu_miss - sum);
         }
         let h = (HITS.with(|c| c.get()) as usize).min(MAX_HITS);
         BUCKET_N[h].fetch_add(1, Ordering::Relaxed);
