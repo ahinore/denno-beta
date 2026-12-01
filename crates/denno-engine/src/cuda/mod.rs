@@ -9976,6 +9976,14 @@ pub(crate) fn gguf_gemm_dev_launch(
     use crate::kquant::GgmlType as T;
     const ROWS: usize = 16; // kernels_gemm.cu の GEMM_ROWS
     const NTG_MAX: usize = 8; // kernels_gemm.cu の GEMM_NTG_MAX
+    // task 3666: 小さい nt で 16 行タイルの grid が SM を埋めない Q8_0 射影
+    // (ssm out_proj / shared 級) を k 分割 SIMT カーネルで回す
+    // (`DENNO_PF_SMALL_SPLITK2`、既定 off)。撃てなければ下の従来経路へ。
+    if matches!(ty, T::Q8_0)
+        && pf_small_splitk2_gemm(ctx, wptr, xptr, optr, nt, n_in, n_out)?
+    {
+        return Ok(true);
+    }
     // task 2435: MTP 検証の多列 (m = 2..=4) を重み 1 回読みで回す
     // (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)。1 列ぶんの値は dn8 とビット一致。
     // PTX が無い / 形が合わないときは下の従来経路へ静かに落ちる。

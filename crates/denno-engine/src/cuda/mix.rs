@@ -2170,6 +2170,148 @@ pub(crate) fn pf_splitk_plan(nt: usize, k: usize, n: usize, q8: bool) -> Option<
     }
 }
 
+/// task 3666: 小さい nt の **一般の Q8_0 GEMM** (ssm qkv/z/out、shared expert) を
+/// 同じ k 分割カーネルで回すゲート (`DENNO_PF_SMALL_SPLITK2`。既定 off)。
+///
+/// lab t3666b の ncu (28 トークンの短い prefill) では、shared expert の gate/up
+/// (`dno_gemm_q8_0_w`、grid (40,1,1) = 0.24 wave) が 1 発 355 us / achieved
+/// occupancy 16.7% / DRAM 0.33% で、prefill 1 回あたり ~96 発 = 34 ms だった。
+/// 重みは 1.74 MB で L2 に載っており (DRAM 0.33%)、遅さは 1 ブロックが k/32 個の
+/// 量子ブロックを `__syncthreads` 付きで**順に**回す直列鎖のレイテンシ。
+/// k を割ってブロックを増やすと鎖が短くなる (mix down の t3636b と同じ理屈)。
+pub const PF_SMALL_SPLITK2_ENV: &str = "DENNO_PF_SMALL_SPLITK2";
+
+/// 分割の対象にする grid の上限 (これ以上は 16 行タイルでも SM を埋めている)。
+pub(crate) const PF_SPLITK2_MAX_BLOCKS: usize = 170;
+
+/// 分割で目指す総ブロック数 (SM 170 x 2 ウェーブ)。
+pub(crate) const PF_SPLITK2_TARGET_BLOCKS: usize = 340;
+
+/// `DENNO_PF_SMALL_SPLITK2` の解釈 (純関数)。**明示的な真値だけ on**。
+pub(crate) fn pf_small_splitk2_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// ゲートが on か (プロセスで 1 回だけ読む)。
+pub(crate) fn pf_small_splitk2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_small_splitk2_from_value(std::env::var(PF_SMALL_SPLITK2_ENV).ok().as_deref())
+    })
+}
+
+/// その形を k 分割で回すか (純関数)。`Some(nsplit)` = 分割数。
+///
+/// 条件: nt が [`PF_SPLITK_MAX_TOK`] 未満 / k が 32 の倍数 / 16 行タイルの
+/// ブロック数が [`PF_SPLITK2_MAX_BLOCKS`] 未満 (= SM を埋めていない) /
+/// 1 分割あたり 2 量子ブロック以上残る。分割数は総ブロックが
+/// [`PF_SPLITK2_TARGET_BLOCKS`] に届く最小の値 (上限 [`PF_SPLITK_NSPLIT`])。
+pub(crate) fn pf_splitk2_plan(nt: usize, k: usize, n: usize) -> Option<usize> {
+    if nt == 0 || nt >= PF_SPLITK_MAX_TOK || k < 64 || k % 32 != 0 || n == 0 {
+        return None;
+    }
+    let nb = k / 32;
+    let blocks = n.div_ceil(PF_SPLITK_ROWS);
+    if blocks == 0 || blocks >= PF_SPLITK2_MAX_BLOCKS {
+        return None;
+    }
+    let want = PF_SPLITK2_TARGET_BLOCKS.div_ceil(blocks);
+    let s = want.min(PF_SPLITK_NSPLIT).min(nb / 2);
+    if s < 2 {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// task 3666: 一般の Q8_0 GEMM (`y = w x`) を k 分割 SIMT カーネルで撃つ。
+///
+/// カーネルは mix down 用に書いた `dno_mix_sk_q8_0` (16 行タイル / blockIdx.z =
+/// 分割番号 / 部分和を s 昇順で足す reduce) をそのまま使う。レイアウトは
+/// `dno_gemm_q8_0_w` と同一 (`w[n_out][row_bytes]`, `x[nt][n_in]`,
+/// `y[nt][n_out]`) なので、形が合えば任意の Q8_0 射影に使える。
+///
+/// 撃てたら `Ok(true)`。ゲート off / 形が対象外 / PTX が無い / 部分和バッファが
+/// 取れないときは `Ok(false)` (呼び出し側は従来経路へ)。
+pub(crate) fn pf_small_splitk2_gemm(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    y: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+) -> Result<bool> {
+    if !pf_small_splitk2_on() {
+        return Ok(false);
+    }
+    let Some(nsplit) = pf_splitk2_plan(nt, n_in, n_out) else {
+        return Ok(false);
+    };
+    let (Some(fns), Some(part)) = (
+        mix_sk_kernels(),
+        super::pf_chain::pf_sk2_part_ptr(nt, n_out, nsplit),
+    ) else {
+        return Ok(false);
+    };
+    let (mut pw, mut px, mut pp) = (w, x, part);
+    let (mut nt_c, mut k_c, mut n_c) = (nt as c_int, n_in as c_int, n_out as c_int);
+    let mut rb_c = (n_in / 32 * 34) as c_int;
+    let mut s_c = nsplit as c_int;
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut pp as *mut _ as *mut c_void,
+        &mut nt_c as *mut _ as *mut c_void,
+        &mut k_c as *mut _ as *mut c_void,
+        &mut n_c as *mut _ as *mut c_void,
+        &mut rb_c as *mut _ as *mut c_void,
+        &mut s_c as *mut _ as *mut c_void,
+    ];
+    let grid = (
+        n_out.div_ceil(PF_SPLITK_ROWS) as u32,
+        1,
+        nsplit as u32,
+    );
+    unsafe {
+        ctx.launch_async(
+            fns.sk,
+            grid,
+            (PF_SPLITK_ROWS as u32, 16, 1),
+            (PF_SPLITK_ROWS * 32 * 4) as u32,
+            &mut args,
+        )
+        .map_err(|e| anyhow::anyhow!("pf_sk2 gemm launch: {e:#}"))?;
+    }
+    let total = nt * n_out;
+    let mut py = y;
+    let mut tot_c = total as c_int;
+    let mut nt2_c = nt as c_int;
+    let mut n2_c = n_out as c_int;
+    let mut s2_c = nsplit as c_int;
+    let mut args2 = [
+        &mut pp as *mut _ as *mut c_void,
+        &mut py as *mut _ as *mut c_void,
+        &mut tot_c as *mut _ as *mut c_void,
+        &mut nt2_c as *mut _ as *mut c_void,
+        &mut n2_c as *mut _ as *mut c_void,
+        &mut s2_c as *mut _ as *mut c_void,
+    ];
+    let rgrid = (total.div_ceil(256) as u32, 1, 1);
+    unsafe {
+        ctx.launch_async(fns.reduce, rgrid, (256, 1, 1), 0, &mut args2)
+            .map_err(|e| anyhow::anyhow!("pf_sk2 reduce launch: {e:#}"))?;
+    }
+    PF_SK2_CALLS.fetch_add(1, Ordering::Relaxed);
+    Ok(true)
+}
+
+/// task 3666: k 分割の一般 GEMM を撃った回数 (発火の証拠)。
+pub(crate) static PF_SK2_CALLS: AtomicU64 = AtomicU64::new(0);
+
 /// `kernels_mix_sk.cu` の関数一式。
 pub(crate) struct MixSkKernels {
     #[allow(dead_code)]
@@ -8640,5 +8782,63 @@ mod mix_sk_tests {
             cu.contains("part[((size_t)blockIdx.z * nt + t) * n_out + row0 + tx]"),
             "部分和の書き込み形が変わった"
         );
+    }
+}
+
+
+/// task 3666: 一般の Q8_0 射影の k 分割 (ゲート・計画・部分和の量)。
+#[cfg(test)]
+mod mix_sk2_tests {
+    use super::*;
+
+    /// 既定は off (明示的な真値だけ on)。lab の採否で決める。
+    #[test]
+    fn mix_sk2_gate_is_off_by_default() {
+        assert!(!pf_small_splitk2_from_value(None), "未設定で on になった");
+        for v in ["0", "off", "false", "no", "", " 1x "] {
+            assert!(!pf_small_splitk2_from_value(Some(v)), "{v:?} が on になった");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_small_splitk2_from_value(Some(v)), "{v:?} が off のまま");
+        }
+    }
+
+    /// 実形 (e=2560 / sff=640 / vd=6144 / conv_dim=10240) の計画。
+    ///
+    /// lab t3666b の ncu で 16 行タイルの grid が SM 170 を埋めていなかったのは
+    /// shared gate/up (40)・shared down / out_proj (160)。qkv (640) は対象外。
+    #[test]
+    fn mix_sk2_plan_matches_real_shapes() {
+        // shared gate/up: k=2560, n=640 → 40 ブロック → 8 分割 (320 ブロック)。
+        assert_eq!(pf_splitk2_plan(28, 2560, 640), Some(8));
+        assert_eq!(pf_splitk2_plan(19, 2560, 640), Some(8));
+        // shared down: k=640, n=2560 → 160 ブロック → 3 分割 (480 ブロック)。
+        assert_eq!(pf_splitk2_plan(28, 640, 2560), Some(3));
+        // ssm out_proj: k=6144, n=2560 → 3 分割。
+        assert_eq!(pf_splitk2_plan(19, 6144, 2560), Some(3));
+        // ssm qkv: n=10240 → 640 ブロック (既に 3.8 ウェーブ)。対象外。
+        assert_eq!(pf_splitk2_plan(19, 2560, 10240), None);
+        // ssm z: n=6144 → 384 ブロック。対象外。
+        assert_eq!(pf_splitk2_plan(19, 2560, 6144), None);
+        // nt の上限は mix down と同じ 64 (sn3 の担当域には入らない)。
+        assert_eq!(pf_splitk2_plan(64, 2560, 640), None);
+        // 形の前提外。
+        assert_eq!(pf_splitk2_plan(0, 2560, 640), None);
+        assert_eq!(pf_splitk2_plan(19, 2560, 0), None);
+        assert_eq!(pf_splitk2_plan(19, 100, 640), None, "k が 32 の倍数でない");
+        // 1 分割あたり 2 量子ブロック以上 (k=64 は nb=2 で分割 1 になり対象外)。
+        assert_eq!(pf_splitk2_plan(19, 64, 640), None);
+        assert_eq!(pf_splitk2_plan(19, 128, 640), Some(2));
+    }
+
+    /// 部分和バッファの量 (nsplit x nt x n_out x 4 B)。
+    #[test]
+    fn mix_sk2_part_bytes() {
+        // 実形の最大: shared gate/up (640) を 8 分割、28 トークン。
+        assert_eq!(28 * 640 * 8 * 4, 573_440);
+        // out_proj (2560) を 3 分割。
+        assert_eq!(19 * 2560 * 3 * 4, 583_680);
+        // どちらも 1 MiB 未満 (層ごとには確保しない)。
+        assert!(28 * 640 * 8 * 4 < (1 << 20));
     }
 }

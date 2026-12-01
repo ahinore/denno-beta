@@ -1874,6 +1874,10 @@ pub(crate) struct PfDev {
     /// task 3636: mix down の k 分割 GEMM の部分和 [nsplit][nt][low_rank]
     /// (`DENNO_PF_SMALL_SPLITK` のときだけ確保する)。
     pub(crate) sk: Option<DevBuffer>,
+    /// task 3666: 一般の Q8_0 射影 (ssm qkv/z/out、shared) の k 分割 GEMM の
+    /// 部分和 [nsplit][nt][n_out] (`DENNO_PF_SMALL_SPLITK2` のときだけ確保する)。
+    /// 形が呼び出しごとに違うので、初回に grow-only で取る。
+    pub(crate) sk2: Option<DevBuffer>,
     /// task 227: 層優先のとき、チャンクの残差を層のあいだ退避しておく置き場
     /// (D2D で出し入れする。ホスト経由より 1 桁速い)。
     park: Vec<DevBuffer>,
@@ -1896,6 +1900,7 @@ impl PfDev {
             bo: None,
             gamma: None,
             sk: None,
+            sk2: None,
             park: Vec::new(),
             nt: 0,
             hc: 0,
@@ -1973,6 +1978,27 @@ pub fn pf_begin(nt: usize, hc: usize, e: usize, lr: usize) -> bool {
         Ok(()) => true,
         Err(e) => pf_fail(&format!("作業域の確保に失敗: {e:#}")),
     }
+}
+
+
+/// task 3666: 一般の Q8_0 射影 (ssm qkv/z/out、shared) の k 分割 GEMM の
+/// 部分和バッファ `[nsplit][nt][n_out]` の先頭を返す (grow-only)。
+///
+/// `DENNO_PF_SMALL_SPLITK2` のときだけ呼ばれる。形が射影ごとに違うので
+/// (n_out = 640 / 2560)、初回だけ `cuMemAlloc` が 1 本出る (最大 nt x 2560 x 3 x 4
+/// = 28 トークンで 860 KiB)。層ごとには確保しない。
+pub(crate) fn pf_sk2_part_ptr(nt: usize, n_out: usize, nsplit: usize) -> Option<CUdeviceptr> {
+    let want = nt
+        .checked_mul(n_out)?
+        .checked_mul(nsplit)?
+        .checked_mul(4)?;
+    PF_DEV.with(|cell| {
+        let mut d = cell.borrow_mut();
+        if MoeScratch::ensure(&mut d.sk2, want).is_err() {
+            return None;
+        }
+        d.sk2.as_ref().map(|b| b.ptr())
+    })
 }
 
 
