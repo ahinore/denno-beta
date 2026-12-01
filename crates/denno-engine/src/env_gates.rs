@@ -5,6 +5,10 @@
 //! 名前を足す/消すときは、この台帳と `docs/ENV_GATES.md` を同じコミットで直す。
 //! 台帳は gate_audit から再公開している (`gate_audit::KNOWN_ENV_GATES`)。
 //!
+//! task 3654: 未設定時の値がコード上でリテラルに決まるゲートは
+//! [`KNOWN_ENV_DEFAULTS`] に持つ。`tests/env_gate_defaults_3654.rs` がコードの
+//! 読み取り・この既定台帳・`docs/ENV_GATES.md` の Default 列の三者一致を検査する。
+//!
 //! 並びは ASCII 昇順。生成物なので手で並べ替えない。
 
 /// 環境から読まれる `DENNO_*` 名の全体 (既定 on の PTX 台帳 [`super::DEFAULT_ON_GATES`] を
@@ -633,6 +637,8 @@ pub const KNOWN_ENV_GATES: &[&str] = &[
     "DENNO_PF_UP_GPUWAIT",
     "DENNO_PF_UP_SPLIT_KB",
     "DENNO_PF_UP_WORKERS",
+    "DENNO_PF_WORK_LEDGER",
+    "DENNO_PF_WORK_SLIM_UD",
     "DENNO_PF_XFER_DBG",
     "DENNO_PLE_BATCH",
     "DENNO_PLE_PAR",
@@ -738,3 +744,72 @@ pub const KNOWN_ENV_GATES: &[&str] = &[
 ///
 /// テスト専用の欠落 PTX を模す名前だけ。利用者向けのゲートはここに入れない。
 pub const INTERNAL_ENV_GATES: &[&str] = &["DENNO_TEST_MISSING_PTX", "DENNO_TEST_OPT_IN_MISSING"];
+
+/// task 3654: 未設定のときの値がコード上で**リテラルに決まる**ゲートの既定台帳。
+///
+/// 1 行 = (名前, 既定)。既定は `"on"` / `"off"` / 整数の 10 進表記だけ。並びは
+/// 名前の ASCII 昇順で、`KNOWN_ENV_GATES` の部分集合。
+///
+/// ここに載るのは、読み取りサイトが
+/// `env_usize(NAME, 123)` / `env::var(NAME).map(|v| v == "1").unwrap_or(bool)` /
+/// `env::var(NAME).ok().and_then(..).unwrap_or(123)` /
+/// `env::var(NAME).ok().as_deref() != Some("0")` のように、既定をリテラルから
+/// 読める形のゲートだけ。ヘルパの既定やモデル/カード依存で決まるゲートは
+/// ここに入れない (`docs/ENV_GATES.md` の Default 列は `-`)。
+///
+/// `crates/denno-engine/tests/env_gate_defaults_3654.rs` がコードの走査結果・
+/// この台帳・`docs/ENV_GATES.md` の三者一致を検査する。既定を変えるときは
+/// コードと台帳と文書を同じコミットで直す (コードが真実)。
+pub const KNOWN_ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("DENNO_ATTN_GQA_CHUNK", "0"),
+    ("DENNO_ATTN_GQA_FAST", "on"),
+    ("DENNO_CUDA_DEVICE", "0"),
+    ("DENNO_CUDA_GEMM", "on"),
+    ("DENNO_CUDA_GEMM_MIN_M", "256"),
+    ("DENNO_CUDA_MAX_M", "16"),
+    ("DENNO_DEBUG_LAYER_CHKSUM", "off"),
+    ("DENNO_DECODE_DBG", "off"),
+    ("DENNO_DEV_PROFILE", "off"),
+    ("DENNO_EXPERT_IQ_PF_MIN_HITS", "4"),
+    ("DENNO_EXPERT_IQ_PF_UPLOAD_MB", "0"),
+    ("DENNO_EXPERT_IQ_PF_UPLOAD_ROWS", "8"),
+    ("DENNO_EXPERT_PF_CHECK_LAYERS", "3"),
+    ("DENNO_EXPERT_PF_CHECK_ROWS", "8"),
+    ("DENNO_EXPERT_VRAM_DYNAMIC_HYST_MB", "64"),
+    ("DENNO_EXPERT_VRAM_DYNAMIC_HYST_TOKENS", "1024"),
+    ("DENNO_EXPERT_VRAM_DYNAMIC_KV_PCT", "100"),
+    ("DENNO_EXPERT_VRAM_DYNAMIC_MIN_MB", "4096"),
+    ("DENNO_FAST_REDUCE", "off"),
+    ("DENNO_FC_KPROF", "off"),
+    ("DENNO_FLASH_MAX_HEADERS", "100"),
+    ("DENNO_GDN_KPROF", "off"),
+    ("DENNO_GEMV_TRACE", "0"),
+    ("DENNO_GPU_ATTN", "off"),
+    ("DENNO_GPU_W_DBG", "off"),
+    ("DENNO_MEM_BT", "off"),
+    ("DENNO_MEM_DBG", "off"),
+    ("DENNO_MOE_GROUPED_MAX_PACK_MB", "2560"),
+    ("DENNO_PF_ATT_ILP", "on"),
+    ("DENNO_PF_ATT_INPLACE", "on"),
+    ("DENNO_PF_ATT_ROPE_TAB", "on"),
+    ("DENNO_PF_DBG", "off"),
+    ("DENNO_PF_GDN_SUB", "1024"),
+    ("DENNO_PF_PROBE_MB", "256"),
+    ("DENNO_PF_QKV_PIN_DBG", "off"),
+    ("DENNO_PF_REG_MB", "16384"),
+    ("DENNO_PF_ROPE_TAB", "on"),
+    ("DENNO_PF_STREAM_CHUNK_KB", "0"),
+    ("DENNO_PF_STREAM_GROUP", "32"),
+    ("DENNO_PF_STREAM_MB", "512"),
+    ("DENNO_PF_STREAM_MIN_TOK", "512"),
+    ("DENNO_PF_STREAM_PIN", "1"),
+    ("DENNO_PLE_PAR", "8"),
+    ("DENNO_PREFILL_BATCH", "on"),
+    ("DENNO_PREFILL_WORK_MB", "0"),
+    ("DENNO_QKV_POST_XCHECK", "0"),
+    ("DENNO_QSA", "off"),
+    ("DENNO_REQUANT_Q8", "off"),
+    ("DENNO_SCRATCH_ARENA_DBG", "off"),
+    ("DENNO_SPEC_K", "4"),
+    ("DENNO_TELEMETRY", "on"),
+];
