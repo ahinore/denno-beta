@@ -122,6 +122,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_ATTN_FLASHDEC_PTX",
         on: crate::cuda::attn_flashdec_enabled,
     },
+    // task 3630: 長文脈 (>= 8192 key) の decode で bf16 の flashdec を 3 波
+    // (n_split 255、block 510) に割る。bf16 の PTX (kernels_attn_dec6.ptx) が
+    // 無い / 引数が 7 本でない回は f32 の第 3 版へ静かに落ちるので台帳に載せる。
+    GatePtx {
+        env: "DENNO_DEC_FA_LONG",
+        ptx: "kernels_attn_dec6.ptx",
+        entries: &["dno_attn_flashdec_t2b"],
+        path_env: "DENNO_KV_BF16_PTX",
+        on: crate::cuda::dec_fa_long_on,
+    },
     GatePtx {
         env: "DENNO_GDN_DEC_GEMV",
         ptx: "kernels_moe_v4.ptx",

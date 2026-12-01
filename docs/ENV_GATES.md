@@ -15,7 +15,7 @@ per-crate env helpers, and `const NAME = "DENNO_.."` values that are
 referenced. Names passed to a helper only through a runtime variable are
 out of scope.
 
-Total: 718 names.
+Total: 719 names.
 
 ## PF (227)
 
@@ -323,7 +323,7 @@ Total: 718 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` |
 
-## DEC (48)
+## DEC (49)
 
 | Variable | Read in |
 | --- | --- |
@@ -334,6 +334,7 @@ Total: 718 names.
 | `DENNO_DEC_EXP_HOSTFAST` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/gate_audit.rs` |
 | `DENNO_DEC_EXP_SUM_ZC` | `crates/denno-engine/src/model/exp_iq.rs` |
+| `DENNO_DEC_FA_LONG` | `crates/denno-engine/src/cuda/attn.rs` |
 | `DENNO_DEC_GDN_V3` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_DEC_GDN_V3_SPLIT` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_DEC_HEAD_FAST` | `crates/denno-engine/src/cuda/mod.rs` |

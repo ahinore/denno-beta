@@ -1685,8 +1685,15 @@ pub(crate) mod dec_full_dev {
             if let Some(k) = fdec_kernels() {
                 // task 3502: bf16-only の回は block 数 (n_split x n_kv) が SM の
                 // 2 波以上になるよう、文脈長から 1 分割の key 数を選ぶ。
+                // task 3630: 長文脈 (>= 8192) でだけ波数を 3 に上げる
+                // (`DENNO_DEC_FA_LONG`)。
+                let waves = if bf16 && dec_kv_bf16_only_on() {
+                    fa_long_waves(len, dec_kv_bf16_waves())
+                } else {
+                    dec_kv_bf16_waves()
+                };
                 let chunk_keys = if bf16 && dec_kv_bf16_only_on() {
-                    dec_bf16_only_chunk(len, n_kv, gemv_sm_count(), dec_kv_bf16_waves())
+                    dec_bf16_only_chunk(len, n_kv, gemv_sm_count(), waves)
                 } else {
                     attn_flashdec_chunk_for(len)
                 };
@@ -1763,7 +1770,11 @@ pub(crate) mod dec_full_dev {
                 // (chunk_splits 本) ごとの部分和を別カーネルで作り、既存の cbg で
                 // 区切りを畳む (24 block の直列ループを 1/区切り に短くする)。
                 // PTX か形が欠けたら 1 段へ落ちる。
-                let chunk_splits = dec_kv_bf16_chunk();
+                let chunk_splits = fa_long_chunk_splits(len, dec_kv_bf16_chunk());
+                // task 3630: 長文脈の門が開いたことを 1 回だけ残す。
+                if bf16 && dec_kv_bf16_only_on() && len >= FA_LONG_MIN_CTX && dec_fa_long_on() {
+                    fa_long_log(len, waves, chunk_splits);
+                }
                 let chunk_k = if cbg_k.is_some()
                     && bf16
                     && dec_kv_bf16_only_on()
@@ -5039,6 +5050,112 @@ pub(crate) fn dec_bf16_only_chunk(t_total: usize, n_kv: usize, sm: usize, waves:
         chunk -= 1;
     }
     chunk
+}
+
+
+// ---- task 3630: 長文脈だけ分割数と combine の区切りを詰める ------------------
+//
+// 14k の full 段は bf16-only の波数 2 (n_split 170 x n_kv 2 = 340 block) で
+// 止まり、1 block が 83 key を直列に回す。SM 170 に対して 2 block/SM
+// (24 warp) しか出ていないので、依存鎖とメモリ並列が足りない。
+// 文脈長 >= 8192 でだけ波数を 3 (n_split 255、block 510) に上げ、
+// combine の 2 段目の区切りも 16/32 に細かくする。短い文脈と 2k はこの門の
+// 外なので経路が 1 ビットも変わらない (prefill も通らない)。
+//
+// 値を 1/2/3 で切り替える (3 は区切り 32)。既定 off。
+
+/// `DENNO_DEC_FA_LONG` の env 名。
+pub const FA_LONG_ENV: &str = "DENNO_DEC_FA_LONG";
+
+/// この key 数未満では fa_long を適用しない。
+pub(crate) const FA_LONG_MIN_CTX: usize = 8192;
+
+/// fa_long の目標波数。
+pub(crate) const FA_LONG_WAVES: usize = 3;
+
+/// fa_long mode 2 の combine 区切り数。
+pub(crate) const FA_LONG_CHUNK_SPLITS_16: usize = 16;
+
+/// fa_long mode 3 の combine 区切り数。
+pub(crate) const FA_LONG_CHUNK_SPLITS_32: usize = 32;
+
+
+/// `DENNO_DEC_FA_LONG` の解釈 (純関数)。**既定 on (mode 1)**、明示的な偽値だけ off。
+pub(crate) fn parse_dec_fa_long(v: Option<&str>) -> u8 {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => match s.as_str() {
+            "1" | "on" | "true" | "yes" => 1,
+            "2" => 2,
+            "3" => 3,
+            "" => 1,
+            _ => 0,
+        },
+        None => 1,
+    }
+}
+
+
+/// テスト用の強制値 (-1 = env を見る)。
+#[cfg(test)]
+pub(crate) static FA_LONG_FORCE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+
+/// `DENNO_DEC_FA_LONG` の実値 (1 回だけ読む)。
+pub(crate) fn dec_fa_long_mode() -> u8 {
+    #[cfg(test)]
+    {
+        let f = FA_LONG_FORCE.load(std::sync::atomic::Ordering::Relaxed);
+        if f >= 0 {
+            return f as u8;
+        }
+    }
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| parse_dec_fa_long(std::env::var(FA_LONG_ENV).ok().as_deref()))
+}
+
+
+/// fa_long が既定で有効か (監査台帳の `on` 用)。
+pub(crate) fn dec_fa_long_on() -> bool {
+    dec_fa_long_mode() >= 1
+}
+
+
+/// fa_long 適用時の波数。門の外は `base` のまま。
+pub(crate) fn fa_long_waves(len: usize, base: usize) -> usize {
+    if dec_fa_long_mode() >= 1 && len >= FA_LONG_MIN_CTX {
+        base.max(FA_LONG_WAVES)
+    } else {
+        base
+    }
+}
+
+
+/// fa_long 適用時の combine 区切り数。門の外と mode 1 は `base` のまま。
+pub(crate) fn fa_long_chunk_splits(len: usize, base: usize) -> usize {
+    if len < FA_LONG_MIN_CTX {
+        return base;
+    }
+    match dec_fa_long_mode() {
+        2 => base.max(FA_LONG_CHUNK_SPLITS_16),
+        3 => base.max(FA_LONG_CHUNK_SPLITS_32),
+        _ => base,
+    }
+}
+
+
+/// fa_long が選ばれたことを 1 回だけ記録する (lab のログで発火を確かめる)。
+pub(crate) fn fa_long_log(len: usize, waves: usize, chunk_splits: usize) {
+    static LAST: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let key = len / 1024;
+    if LAST.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
+        eprintln!(
+            "[attn-fa-long] len={len} waves={waves} chunk_splits={chunk_splits} \
+             (DENNO_DEC_FA_LONG={})",
+            dec_fa_long_mode()
+        );
+    }
 }
 
 
@@ -10760,6 +10877,97 @@ mod q4_attn_tests {
         assert_eq!(parse_dec_kv_bf16_chunk(Some("16")), 16);
         assert_eq!(parse_dec_kv_bf16_chunk(Some("999")), 64);
         assert_eq!(parse_dec_kv_bf16_chunk(Some("x")), DEC_BF16_CHUNK_DEFAULT);
+    }
+
+    /// task 3630: `DENNO_DEC_FA_LONG` の解釈 (既定 on、明示的な偽値だけ off)。
+    #[test]
+    fn dec_fa_long_parses() {
+        for v in [Some("0"), Some("off"), Some("no"), Some("x"), Some("4")] {
+            assert_eq!(parse_dec_fa_long(v), 0, "{v:?} が有効になった");
+        }
+        assert_eq!(parse_dec_fa_long(None), 1, "未設定が既定 on でない");
+        assert_eq!(parse_dec_fa_long(Some("")), 1, "空文字は既定 (on) でない");
+        assert_eq!(parse_dec_fa_long(Some("1")), 1);
+        assert_eq!(parse_dec_fa_long(Some(" on ")), 1);
+        assert_eq!(parse_dec_fa_long(Some("2")), 2);
+        assert_eq!(parse_dec_fa_long(Some("3")), 3);
+    }
+
+    /// task 3630: fa_long は長文脈 (>= 8192) でだけ波数と区切りを上げる。
+    /// 強制値はプロセス共通なので、このテストの中では直列化する。
+    fn fa_long_lock() -> std::sync::MutexGuard<'static, ()> {
+        static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        M.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct FaLongForce(i8);
+    impl FaLongForce {
+        fn set(v: i8) -> Self {
+            let prev = FA_LONG_FORCE.load(std::sync::atomic::Ordering::Relaxed);
+            FA_LONG_FORCE.store(v, std::sync::atomic::Ordering::Relaxed);
+            FaLongForce(prev)
+        }
+    }
+    impl Drop for FaLongForce {
+        fn drop(&mut self) {
+            FA_LONG_FORCE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn dec_fa_long_only_touches_long_context() {
+        let _g = fa_long_lock();
+        {
+            let _f = FaLongForce::set(0);
+            for len in [3965usize, 8000, 8191, 14018] {
+                assert_eq!(fa_long_waves(len, 2), 2, "off で波数が動いた len={len}");
+                assert_eq!(fa_long_chunk_splits(len, 8), 8, "off で区切りが動いた");
+            }
+        }
+        {
+            let _f = FaLongForce::set(1);
+            for len in [3965usize, 8000, 8191] {
+                assert_eq!(fa_long_waves(len, 2), 2, "短い文脈で波数が動いた len={len}");
+                assert_eq!(fa_long_chunk_splits(len, 8), 8, "短い文脈で区切りが動いた");
+            }
+            assert_eq!(fa_long_waves(8192, 2), 3);
+            assert_eq!(fa_long_waves(14018, 2), 3);
+            assert_eq!(fa_long_chunk_splits(14018, 8), 8);
+        }
+        {
+            let _f = FaLongForce::set(2);
+            assert_eq!(fa_long_chunk_splits(14018, 8), 16);
+            assert_eq!(fa_long_chunk_splits(3965, 8), 8);
+        }
+        {
+            let _f = FaLongForce::set(3);
+            assert_eq!(fa_long_chunk_splits(14018, 8), 32);
+        }
+        // 明示的に大きい波数を指定した回は下げない。
+        {
+            let _f = FaLongForce::set(1);
+            assert_eq!(fa_long_waves(14018, 5), 5);
+        }
+    }
+
+    /// task 3630: 14k で波数 3 にすると block 数が SM の 3 波 (510) になり、
+    /// 1 分割の key 数は下限 16 を割らない。
+    #[test]
+    fn dec_fa_long_waves_give_three_waves_at_14k() {
+        let (t, sm, n_kv) = (14018usize, 170usize, 2usize);
+        let base = dec_bf16_only_chunk(t, n_kv, sm, 2);
+        let long = dec_bf16_only_chunk(t, n_kv, sm, FA_LONG_WAVES);
+        let (ns0, _) = q4_fdec_split_min(t, base, DEC_BF16_ONLY_CHUNK_MIN);
+        let (ns1, _) = q4_fdec_split_min(t, long, DEC_BF16_ONLY_CHUNK_MIN);
+        assert!(ns0 * n_kv >= 340, "既存の波数 2 が 340 block 未満: {}", ns0 * n_kv);
+        assert!(
+            ns1 * n_kv >= 3 * sm,
+            "波数 3 が SM の 3 波に届かない: {} block",
+            ns1 * n_kv
+        );
+        assert!(ns1 > ns0, "分割が増えていない: {ns0} -> {ns1}");
+        assert!(long >= DEC_BF16_ONLY_CHUNK_MIN);
+        assert!(ns1 <= ATTN_FDEC_SPLIT_MAX);
     }
 
     /// task 3502: bf16-only の分割は block 数 (n_split x n_kv) を SM の
