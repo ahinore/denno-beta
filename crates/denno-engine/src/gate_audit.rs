@@ -581,6 +581,22 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_IQ_LUT_PTX",
         on: crate::model::exp_iq::iq_lut_enabled,
     },
+    // 3645: IQ 系 expert GEMV を協調読み + x 先読みの版で回す。無いと v2/v3 へ。
+    GatePtx {
+        env: "DENNO_DEC_EXP_IQ_LD2",
+        ptx: "kernels_exp_iq_ld2.ptx",
+        entries: &[
+            "dno_exp_gemv_iq2s",
+            "dno_exp_gemv_iq3xxs",
+            "dno_exp_gemv_iq3s",
+            "dno_exp_gemv_iq4xs",
+            "dno_exp_gemv_iq4nl",
+            "dno_exp_gemv_q2_0",
+            "dno_exp_silu_mul",
+        ],
+        path_env: "DENNO_EXP_IQ_LD2_PTX",
+        on: crate::model::exp_iq::iq_ld2_enabled,
+    },
     // 3015: 多トークン検証の Q8_0 多列 GEMV。無いと従来の GEMM へ。
     GatePtx {
         env: "DENNO_CUDA_DEC_MT_MCOL",

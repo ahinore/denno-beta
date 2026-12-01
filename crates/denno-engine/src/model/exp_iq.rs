@@ -213,6 +213,37 @@ pub const IQ_LUT_SLOTS: [usize; 2] = [1, 2];
 /// LUT 版の PTX のエントリ名の接尾辞 (`dno_exp_gemv_iq3xxs_lut` など)。
 pub const IQ_LUT_SUFFIX: &str = "_lut";
 
+/// task 3645: `DENNO_DEC_EXP_IQ_LD2` — IQ 系 expert GEMV の decode 経路を
+/// LD2 版 (`kernels_exp_iq_ld2.ptx`) で回す。**既定 off**。
+///
+/// 変えるのは**読み方だけ**:
+/// - 1 ブロック (IQ2_S 82 B / IQ3_XXS 98 B / IQ3_S 110 B) を warp 全体で
+///   1 語 / レーンずつ協調読みする (1 要求 / 4-5 セクタ。v2 は 1 warp あたり
+///   40-50 セクタを 8-9 本のバイトロードで要求していた)。
+/// - 次のブロックの活性化 (x) を 1 ブロック先まで読んでレジスタに置く。
+///
+/// 格子・起動形・segment 表・積の順・アキュムレータ 4 本・warp の木は v2 と
+/// 同一なので**出力はビット一致**(性能だけのゲート)。1 レーン = 1 ブロックの
+/// 型 (IQ4_NL / Q2_0) と 136 B の IQ4_XS は v2 のまま (協調読みが効かない)。
+///
+/// PTX が無い / 6 スロット + silu が揃っていないときは v2 / v3 のまま
+/// (fail closed)。明示的な真値だけ on。
+pub const EXPERT_IQ_LD2_ENV: &str = "DENNO_DEC_EXP_IQ_LD2";
+
+/// [`EXPERT_IQ_LD2_ENV`] の解釈 (純関数)。既定 off、`1` / `true` / `on` だけが真。
+pub fn iq_ld2_from_value(v: Option<&str>) -> bool {
+    crate::model::expert_vram::flag_on(v)
+}
+
+/// LD2 版を使うか (プロセスで 1 回だけ env を読む)。
+pub fn iq_ld2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| iq_ld2_from_value(std::env::var(EXPERT_IQ_LD2_ENV).ok().as_deref()))
+}
+
+/// LD2 版の PTX のエントリ名の接尾辞 (無し = v2 と同じ名前)。
+pub const IQ_LD2_SUFFIX: &str = "";
+
 // ---------------------------------------------------------------------------
 // task 356: expert 段の寄与 D2H を専用ストリームへ (`DENNO_DEC_EXP_D2H_STREAM`)
 // ---------------------------------------------------------------------------
@@ -1896,6 +1927,48 @@ mod tests {
         assert_eq!(kernel_name(IQ_LUT_SLOTS[1]), Some("dno_exp_gemv_iq3s"));
         assert_eq!(IQ_LUT_SUFFIX, "_lut");
         assert_eq!(EXPERT_IQ_LUT_ENV, "DENNO_CUDA_IQ3_LUT_OPT");
+    }
+
+    /// task 3645: ゲート `DENNO_DEC_EXP_IQ_LD2` は既定 off。明示的な真値だけ on。
+    #[test]
+    fn ld2_gate_defaults_off() {
+        assert!(!iq_ld2_from_value(None));
+        assert!(!iq_ld2_from_value(Some("")));
+        assert!(!iq_ld2_from_value(Some("0")));
+        assert!(!iq_ld2_from_value(Some("off")));
+        assert!(!iq_ld2_from_value(Some("false")));
+        assert!(!iq_ld2_from_value(Some("no")));
+        assert!(iq_ld2_from_value(Some("1")));
+        assert!(iq_ld2_from_value(Some(" on ")));
+        assert!(iq_ld2_from_value(Some("true")));
+        assert_eq!(EXPERT_IQ_LD2_ENV, "DENNO_DEC_EXP_IQ_LD2");
+        // v2 と同じ名前で 6 スロット全部を差し替える (接尾辞なし)。
+        assert_eq!(IQ_LD2_SUFFIX, "");
+        for i in 0..SLOTS {
+            assert!(kernel_name(i).is_some(), "slot {i}");
+        }
+    }
+
+    /// task 3645: コミット済みの LD2 版 PTX (あれば) が 8 引数で、`.cu` と同じ
+    /// エントリ名を 7 本 (6 スロット + silu) 持つこと。無いツリーでは何も言わない。
+    #[test]
+    fn ld2_committed_ptx_has_expected_params() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+        let Ok(ptx) = std::fs::read_to_string(dir.join("kernels_exp_iq_ld2.ptx")) else {
+            return;
+        };
+        for i in 0..SLOTS {
+            let name = kernel_name(i).expect("slot");
+            let head = format!(".visible .entry {name}(");
+            let at = ptx.find(&head).unwrap_or_else(|| panic!("{name} が PTX に無い"));
+            let rest = &ptx[at + head.len()..];
+            let end = rest.find(')').unwrap_or(rest.len());
+            assert_eq!(rest[..end].matches(".param").count(), 8, "{name} の引数の数");
+        }
+        assert!(
+            ptx.contains(".visible .entry dno_exp_silu_mul("),
+            "silu が PTX に無い"
+        );
     }
 
     /// task 940: コミット済みの LUT 版 PTX (あれば) が 8 引数で、`.cu` と同じ
