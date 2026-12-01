@@ -23,6 +23,7 @@
 //!    - 上記すべてで 500 + 内部情報 (`panicked` / `src/` 等) を返さない。
 //!
 //! 決定論的 (DummyModel)。GPU / ネットワーク / 実時間に依存しない。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};

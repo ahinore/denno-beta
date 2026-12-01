@@ -468,7 +468,7 @@ async fn bearer_token_is_accepted_but_never_echoed() {
         "body = {}",
         missing.body
     );
-    assert_no_secret("401-body", &missing.body.to_string(), &[token.clone()]);
+    assert_no_secret("401-body", &missing.body.to_string(), std::slice::from_ref(&token));
 
     let wrong = get(&app, "/v1/models", Some("Bearer sk-live-wrong")).await;
     assert_eq!(
@@ -483,7 +483,7 @@ async fn bearer_token_is_accepted_but_never_echoed() {
     assert_eq!(ok.status, StatusCode::OK, "body = {}", ok.body);
     let body = ok.body.to_string();
     assert!(body.contains(CANONICAL), "モデル一覧が返っていない: {body}");
-    assert_no_secret("200-body", &body, &[token.clone()]);
+    assert_no_secret("200-body", &body, std::slice::from_ref(&token));
 
     // 起動サマリ側も同じキーからは本数しか出さない。
     let summary = format_startup_summary(&StartupSummary {

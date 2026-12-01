@@ -23,6 +23,7 @@
 //!
 //! カウンタはプロセス全体の累積 (Relaxed の原子) なので、このバイナリの
 //! テストは `gate()` で直列化する (`cache_admin_926` と同じ方針)。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

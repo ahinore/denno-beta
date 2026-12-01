@@ -23,6 +23,7 @@
 //!
 //! カウンタはプロセス全体の累積 (Relaxed の原子) なので、このバイナリの
 //! テストは `gate()` で直列化する。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -373,6 +374,9 @@ async fn open_server_allows_requests_without_credentials() {
 // no-store はステータス横断 (200 / 401 / 405 / 204)
 // ---------------------------------------------------------------------------
 
+/// (メソッド, パス, 認証ヘッダ, 期待ステータス, 本文を載せるか)。
+type AuthCase = (&'static str, &'static str, Option<(&'static str, &'static str)>, StatusCode, bool);
+
 #[tokio::test]
 async fn no_store_is_present_on_every_admin_response_status() {
     let _g = gate();
@@ -380,7 +384,7 @@ async fn no_store_is_present_on_every_admin_response_status() {
     let ok = Some(("x-api-key", KEY));
 
     // (メソッド, パス, 認証, 期待ステータス, 本文を載せるか)
-    let cases: &[(&str, &str, Option<(&str, &str)>, StatusCode, bool)] = &[
+    let cases: &[AuthCase] = &[
         ("GET", STATS, ok, StatusCode::OK, false),
         ("HEAD", STATS, ok, StatusCode::OK, false),
         ("GET", STATS, None, StatusCode::UNAUTHORIZED, false),

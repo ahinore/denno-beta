@@ -609,8 +609,7 @@ fn alpha_boundaries_are_accepted() {
         let apply = mock
             .reqs()
             .into_iter()
-            .filter(|r| r.method == "POST" && r.route() == "/v1/steer/apply")
-            .last()
+            .rfind(|r| r.method == "POST" && r.route() == "/v1/steer/apply")
             .expect("apply が送られていない");
         let sent = apply.json()["alpha"].as_f64().unwrap();
         assert!(

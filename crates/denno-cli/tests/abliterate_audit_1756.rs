@@ -542,10 +542,13 @@ fn alpha_bounds_are_enforced_before_any_request() {
 // 3. 層範囲
 // ---------------------------------------------------------------------------
 
+/// (mode, ok?, 期待する [from,to), エラーに含まれる語, 全層警告か)。
+type LayerCase = (u8, bool, Option<[usize; 2]>, &'static str, bool);
+
 #[test]
 fn layer_ranges_are_normalized_clamped_or_rejected() {
     // (mode, ok?, 期待する [from,to), エラーに含まれる語, 全層警告か)
-    let cases: &[(u8, bool, Option<[usize; 2]>, &str, bool)] = &[
+    let cases: &[LayerCase] = &[
         (0, true, Some([2, 5]), "", false),
         (1, true, Some([2, LAYERS]), "", false),
         (2, false, None, "recommended_range", false),

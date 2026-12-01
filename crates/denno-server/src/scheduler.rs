@@ -573,6 +573,7 @@ impl Scheduler {
     }
 
     /// SSE ストリーミング生成をキューに入れる。満杯なら `QueueFull`。
+    #[allow(clippy::too_many_arguments)] // 公開 API: 引数の並びを変えない
     pub fn submit_stream(
         &self,
         system: Option<String>,
@@ -589,6 +590,7 @@ impl Scheduler {
     /// P793: OpenAI 互換ストリーミング生成をキューに入れる。
     /// セッション・KV・上限の扱いは [`Scheduler::submit_stream`] と同一で、
     /// 流すイベントだけが `RawEvent` (生 delta) になる。
+    #[allow(clippy::too_many_arguments)] // 公開 API: 引数の並びを変えない
     pub fn submit_openai_stream(
         &self,
         system: Option<String>,
@@ -660,6 +662,9 @@ impl Scheduler {
         })
     }
 }
+
+/// ステップ完了後に asms を Run へ move し戻すため、借用と move の区間を重ねない。
+type StepCallback<'a> = Box<dyn FnMut(&str) + 'a>;
 
 /// ワーカーメインループ。エンジン Mutex を 1 ステップ単位で取得し、
 /// 複数リクエストを並行して進める (decode は 1 forward にバッチ)。
@@ -794,7 +799,7 @@ fn worker(
         // move の区間を重ねない (E0505 対策)
         let send_timeout = limits.send;
         let step = {
-            let mut boxed_cbs: Vec<Box<dyn FnMut(&str) + '_>> = asms
+            let mut boxed_cbs: Vec<StepCallback<'_>> = asms
                 .iter_mut()
                 .zip(active.iter())
                 .map(|(asm, run)| -> Box<dyn FnMut(&str) + '_> {
@@ -1252,9 +1257,8 @@ fn admit(engine: &Arc<Mutex<Engine>>, run: &mut Run, live: usize, send_timeout: 
             return Err(AdmitFailure::classify(e, &g, live).into());
         }
     }
-    if run.events.is_some() && !run.started {
+    if let (Some(events), false) = (run.events.as_ref(), run.started) {
         run.started = true;
-        let events = run.events.as_ref().unwrap();
         let model = crate::lock_recover(engine).name.clone();
         let input_tokens = run.sess.as_ref().unwrap().input_tokens();
         // P805: prefix cache から再利用した長さ (Anthropic 互換 usage)。
@@ -1296,9 +1300,9 @@ fn admit(engine: &Arc<Mutex<Engine>>, run: &mut Run, live: usize, send_timeout: 
     }
     // P793: OpenAI 互換ストリームのプリアンブル (入力トークン数だけ先に渡す)。
     // `events` の側とは排他なので、両方送られることはない。
-    if run.raw.is_some() && !run.started {
+    if let (Some(raw), false) = (run.raw.as_ref(), run.started) {
         run.started = true;
-        let raw = run.raw.as_ref().unwrap().clone();
+        let raw = raw.clone();
         let input_tokens = run.sess.as_ref().unwrap().input_tokens();
         if !send_raw_bounded(&raw, RawEvent::Start { input_tokens }, send_timeout) {
             bail!("sse send failed (client disconnected)");
@@ -1362,7 +1366,7 @@ fn finish_run(mut run: Run, send_timeout: Duration) {
         };
         // 4. content_block_stop (アセンブラが残りテキストのフラッシュ + open block の
         //    close を行う。tool block を出した場合 stop_reason は "tool_use")
-        let tool_use = asm.as_ref().map_or(false, |a| a.blocks_emitted() > 0);
+        let tool_use = asm.as_ref().is_some_and(|a| a.blocks_emitted() > 0);
         if let Some(asm) = asm.as_mut() {
             asm.finish();
             for ev in asm.take_events() {

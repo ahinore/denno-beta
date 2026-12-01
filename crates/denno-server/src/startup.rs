@@ -120,7 +120,7 @@ pub struct StartupSummary<'a> {
 /// ボディ上限の表示。MiB で割り切れる場合は整数、割り切れない場合は小数 2 桁。
 fn body_limit_label(bytes: usize) -> String {
     const MIB: usize = 1024 * 1024;
-    if bytes % MIB == 0 {
+    if bytes.is_multiple_of(MIB) {
         format!("{} MiB ({} bytes)", bytes / MIB, bytes)
     } else {
         format!("{:.2} MiB ({} bytes)", bytes as f64 / MIB as f64, bytes)

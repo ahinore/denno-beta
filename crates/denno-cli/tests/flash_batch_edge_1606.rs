@@ -171,6 +171,9 @@ fn decode_batch_is_bounded_and_sorted() {
     }
 }
 
+/// `Ref::plan` が返す (即時 prefill 1 本, 待機列から詰める分)。
+type Plan = (Option<(u64, usize)>, Vec<(u64, usize)>);
+
 /// 独立に書いた参照実装 (Vec だけ。`SlotAssign` も共有しない)。
 struct Ref {
     slots: Vec<Option<u64>>,
@@ -191,7 +194,7 @@ impl Ref {
         self.queue.push(id);
         true
     }
-    fn plan(&mut self) -> (Option<(u64, usize)>, Vec<(u64, usize)>) {
+    fn plan(&mut self) -> Plan {
         let mut pre = None;
         if let Some(slot) = self.slots.iter().position(|s| s.is_none()) {
             if !self.queue.is_empty() {

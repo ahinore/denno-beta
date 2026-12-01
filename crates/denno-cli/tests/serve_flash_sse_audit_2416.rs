@@ -155,9 +155,9 @@ fn json_content_length_is_exact_byte_count() {
         let declared: usize = cls[0].parse().expect("Content-Length が数でない");
         assert_eq!(
             declared,
-            got_body.as_bytes().len(),
+            got_body.len(),
             "宣言 {declared} と本文 {} が食い違う",
-            got_body.as_bytes().len()
+            got_body.len()
         );
         // 本文は往復しても同じ JSON。
         let back: Value = serde_json::from_str(got_body).expect("本文が JSON でない");
@@ -182,7 +182,7 @@ fn text_and_metrics_content_length_is_exact() {
         let raw = format!("{h}{body}");
         let (head, got) = split_head_body(&raw);
         let declared: usize = header_values(head, "Content-Length")[0].parse().unwrap();
-        assert_eq!(declared, got.as_bytes().len(), "{ctype} {body:?}");
+        assert_eq!(declared, got.len(), "{ctype} {body:?}");
         assert_strict_crlf(&raw);
     }
 }
@@ -325,7 +325,7 @@ fn error_envelope_shape_is_stable() {
         let framed = format!("{h}{}", std::str::from_utf8(&raw_body).unwrap());
         let (head, got) = split_head_body(&framed);
         let declared: usize = header_values(head, "Content-Length")[0].parse().unwrap();
-        assert_eq!(declared, got.as_bytes().len());
+        assert_eq!(declared, got.len());
         assert_strict_crlf(&format!("{h}{}", std::str::from_utf8(&raw_body).unwrap()));
     }
 }

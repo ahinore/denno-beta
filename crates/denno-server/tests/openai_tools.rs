@@ -223,7 +223,7 @@ async fn tools_not_declared_keeps_text_verbatim() {
     let (status, v) = post(&app, chat_body(false, false)).await;
     assert_eq!(status, StatusCode::OK, "body = {v}");
     assert!(v["choices"][0]["message"].get("tool_calls").is_none());
-    assert!(v["choices"][0]["message"]["content"].as_str().unwrap().len() > 0);
+    assert!(!v["choices"][0]["message"]["content"].as_str().unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------

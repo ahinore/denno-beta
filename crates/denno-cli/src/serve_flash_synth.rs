@@ -144,7 +144,7 @@ fn type_size(ty: u32) -> u64 {
 fn nbytes(dims: &[u64], ty: u32) -> u64 {
     let ne: u64 = dims.iter().product();
     let bs = blck_size(ty);
-    ne / bs * type_size(ty) + if ne % bs == 0 { 0 } else { type_size(ty) }
+    ne / bs * type_size(ty) + if ne.is_multiple_of(bs) { 0 } else { type_size(ty) }
 }
 
 fn align_up(v: usize, a: usize) -> usize {
@@ -1883,9 +1883,8 @@ fn aux_ctx_evicted_at_memory_limit() {
     flash.generate(&small, no_emit).expect("small");
     assert_eq!(last_pick(), CtxPick::Aux, "上限内の短い要求が脇に載らない");
     assert!(flash.aux_ctx().is_some(), "上限内の短い要求が保存されていない");
-    assert_eq!(
+    assert!(
         flash.main_ctx().expect("A").toks.len() > 200,
-        true,
         "主の文脈が置き換わった"
     );
     // B のプロンプトは 24 トークンより長い → 脇には入らない (捨てて主へ)。
@@ -2199,13 +2198,13 @@ fn model_choices_and_select_http() {
     let dir = TempDir::new("flash-model-select");
     let mut flash = build_flash(&dir);
     let cur = flash.parts[0].parent().unwrap().to_path_buf();
-    let other = PathBuf::from(dir.path("other"));
+    let other = dir.path("other");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("m-00001-of-00001.gguf"), b"x").unwrap();
-    let empty = PathBuf::from(dir.path("empty"));
+    let empty = dir.path("empty");
     std::fs::create_dir_all(&empty).unwrap();
-    let conf = PathBuf::from(dir.path("models.conf"));
-    let sel = PathBuf::from(dir.path("model_select"));
+    let conf = dir.path("models.conf");
+    let sel = dir.path("model_select");
     std::fs::write(
         &conf,
         format!(
@@ -2272,11 +2271,11 @@ fn model_select_saves_expert_stats() {
     let dir = TempDir::new("flash-select-stats");
     let mut flash = build_flash(&dir);
     let cur = flash.parts[0].parent().unwrap().to_path_buf();
-    let other = PathBuf::from(dir.path("other"));
+    let other = dir.path("other");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("m-00001-of-00001.gguf"), b"x").unwrap();
-    let conf = PathBuf::from(dir.path("models.conf"));
-    let sel = PathBuf::from(dir.path("model_select"));
+    let conf = dir.path("models.conf");
+    let sel = dir.path("model_select");
     std::fs::write(
         &conf,
         format!(
@@ -2896,6 +2895,7 @@ fn kv_slots_four_interleaved_conversations_reuse() {
         seen.push(toks);
     }
     // 最後のターンの出力は新規構築の full prefill と同じ。
+    #[allow(clippy::needless_range_loop)] // hist / first_prompt / last_len を同じ index で引く
     for i in 0..N {
         let sys = format!("sys{i}");
         let dir2 = TempDir::new(&format!("flash-kv4-fresh{i}"));
@@ -3271,12 +3271,12 @@ fn http_drain_state_machine() {
     //    drain 中でも 503 にならない。ここで実際に投げると、並列に走る他のテストの
     //    生成を止めてしまう (GENERATING / ABORT はプロセス全体) ため、判定の順序
     //    だけで固定する: abort の判定は `rejects_new_request` より前にある。
-    assert_eq!(super::is_abort_req(&super::HttpReq {
+    assert!(super::is_abort_req(&super::HttpReq {
         method: "POST".into(),
         path: "/v1/abort".into(),
         headers: Vec::new(),
         body: Vec::new(),
-    }), true);
+    }));
     assert!(super::rejects_new_request("POST"), "drain 中は POST を拒否する側");
 
     // 3. GET は止めない。

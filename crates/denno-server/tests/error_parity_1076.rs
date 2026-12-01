@@ -235,10 +235,10 @@ fn assert_envelope(
                 .expect("error がオブジェクトでない")
                 .keys()
                 .count();
-            if expect_code.is_some() {
+            if let Some(code) = expect_code {
                 // 429 の既存契約 (ratelimit_931) が code / param を読む。
                 assert_eq!(keys, 4, "{label}/Anthropic: 429 のキー数: {v}");
-                assert_eq!(v["error"]["code"], expect_code.unwrap(), "{v}");
+                assert_eq!(v["error"]["code"], code, "{v}");
                 assert!(v["error"]["param"].is_null(), "{v}");
             } else {
                 assert_eq!(keys, 2, "{label}/Anthropic: キーは type/message だけ: {v}");

@@ -71,7 +71,7 @@ impl Proto {
 
     /// 1 ターン分のメッセージ。
     fn turn(self, i: usize, content: Value) -> Value {
-        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        let role = if i.is_multiple_of(2) { "user" } else { "assistant" };
         json!({ "role": role, "content": content })
     }
 

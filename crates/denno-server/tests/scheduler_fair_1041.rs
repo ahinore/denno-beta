@@ -16,6 +16,7 @@
 //!    Ollama = 503) + `Retry-After` で返り、受理済みジョブは取りこぼさない。
 //!
 //! すべて CPU のみ (ダミーモデル / ダミートークナイザ)。実モデルは使わない。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,7 +88,10 @@ impl Model for AuditModel {
 // ヘルパ
 // ---------------------------------------------------------------------------
 
-fn recording_model(delay: Duration) -> (Box<dyn Model>, Arc<Mutex<Vec<Vec<u32>>>>) {
+/// 記録用モデルと、その prefill 記録の共有ハンドル。
+type RecordingModel = (Box<dyn Model>, Arc<Mutex<Vec<Vec<u32>>>>);
+
+fn recording_model(delay: Duration) -> RecordingModel {
     let prefills = Arc::new(Mutex::new(Vec::new()));
     let model = AuditModel { delay, eos: false, prefills: prefills.clone() };
     (Box::new(model), prefills)

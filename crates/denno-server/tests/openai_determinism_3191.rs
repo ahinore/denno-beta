@@ -16,7 +16,7 @@
 //!   - stream と non-stream の content / usage / finish_reason 一致
 //!   - 同一リクエストの同時実行 (stream 混在) が全て同じ本文になる
 //!   - logprobs 付きでも temperature = 0 の繰り返しが一致する
-//! を検証する。`src/` は変更しない (test-only スコープ)。
+//!     を検証する。`src/` は変更しない (test-only スコープ)。
 //!
 //! ダミーモデルは 2 種:
 //! - `dummy_engine`: greedy で t5..t11 → EOS の `finish_reason = "stop"`

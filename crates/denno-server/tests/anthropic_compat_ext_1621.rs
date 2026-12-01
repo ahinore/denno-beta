@@ -165,7 +165,7 @@ async fn thinking_sdk_map_forms_are_accepted() {
         let v = gen_ok(&app, body).await;
         assert_eq!(v["stop_reason"], "end_turn", "thinking={thinking}: {v}");
         assert!(
-            v["content"].as_array().map_or(false, |a| !a.is_empty()),
+            v["content"].as_array().is_some_and(|a| !a.is_empty()),
             "thinking={thinking}: {v}"
         );
     }

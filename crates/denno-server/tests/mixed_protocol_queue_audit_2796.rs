@@ -12,9 +12,9 @@
 //!      - Anthropic: 503 `{"type":"error","error":{"type":"overloaded_error",...}}`
 //!      - OpenAI:    429 `{"error":{"type":"rate_limit_exceeded",...}}`
 //!      - Ollama:    503 `{"error":"..."}`
-//!    いずれも `Retry-After: 1` を持ち、SSE / NDJSON を 1 バイトも流さない
-//!    (`content-type: application/json`、`event:` / `data:` / `"done":true` 無し)。
-//!    拒否は会計 (`in_flight` / `pending` / `RunStats`) を動かさない。
+//!        いずれも `Retry-After: 1` を持ち、SSE / NDJSON を 1 バイトも流さない
+//!        (`content-type: application/json`、`event:` / `data:` / `"done":true` 無し)。
+//!        拒否は会計 (`in_flight` / `pending` / `RunStats`) を動かさない。
 //! 2. 拒否の計数 (`denno_http_requests_total{endpoint,status}`) は波ごとに
 //!    ちょうど拒否数だけ単調増加し、受理した要求の 200 は増えない。
 //! 3. リクエスト期限 (`Limits::request`) を跨いだ 6 種は、非 stream が 500 の

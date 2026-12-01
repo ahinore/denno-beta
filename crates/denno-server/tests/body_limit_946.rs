@@ -6,6 +6,7 @@
 //!   `{"type":"error","error":{"type":...,"message":...}}` で返す
 //! - `Content-Length` がある経路 (早期判定) と無い経路
 //!   (`DefaultBodyLimit` が読み込み中に打ち切る) の両方で同じ封筒になる
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex};
 

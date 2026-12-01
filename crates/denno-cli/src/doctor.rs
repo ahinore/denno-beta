@@ -382,7 +382,7 @@ fn fd_limits() -> FdLimitReport {
         if v == libc::RLIM_INFINITY {
             (None, true)
         } else {
-            (Some(v as u64), false)
+            (Some(v), false)
         }
     };
     let (soft, soft_unlimited) = split(rl.rlim_cur);
@@ -587,7 +587,7 @@ fn recommend(report: &Report) -> Vec<String> {
     }
 
     let n = report.cpu.logical_cores;
-    if n >= 1 && n <= 4 {
+    if (1..=4).contains(&n) {
         v.push(format!(
             "論理コア {n} 本: RAYON_NUM_THREADS を明示しないと既定 (論理-2) で 2 本になる"
         ));
@@ -1134,7 +1134,7 @@ mod tests {
         let r = synth(true, true, false);
         let t = render_text(&r);
         assert!(t.contains("(未指定: --dir で検査する)"), "{t}");
-        assert!(r.model.ok == false); // default は ok=false だが dir が None なので run() は Err にしない
+        assert!(!r.model.ok); // default は ok=false だが dir が None なので run() は Err にしない
         assert!(r
             .recommendations
             .iter()

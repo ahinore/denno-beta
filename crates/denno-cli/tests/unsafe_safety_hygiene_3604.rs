@@ -54,9 +54,9 @@ fn is_unsafe_usage(code: &str) -> bool {
         let before_ok = code[..abs]
             .chars()
             .next_back()
-            .map_or(true, |c| !is_ident(c));
+            .is_none_or(|c| !is_ident(c));
         let after = &code[abs + "unsafe".len()..];
-        let after_ok = after.chars().next().map_or(true, |c| !is_ident(c));
+        let after_ok = after.chars().next().is_none_or(|c| !is_ident(c));
         if before_ok && after_ok {
             let rest = after.trim_start();
             if rest.starts_with('{') {

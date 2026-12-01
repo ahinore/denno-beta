@@ -28,7 +28,7 @@
 //!   案内する。`--max-ctx 0` も同じ段で終了コード 1、許容範囲を出す。
 //! - `tokenize` の自前経路は stderr を `denno tokenize: ` で始める
 //!   (既存の tokenize 系テストが固定している契約。ここでも同じ前置きを要求
-//!    するが、`error:` 前置きは要求しない)。
+//!   するが、`error:` 前置きは要求しない)。
 //! - 引数なしの `denno` は `error:` 行を出さずヘルプ全文を stderr に出して
 //!   終了コード 2 で止まる (clap の missing subcommand 経路)。
 

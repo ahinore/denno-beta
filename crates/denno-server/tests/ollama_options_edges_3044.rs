@@ -502,8 +502,8 @@ async fn keep_alive_is_inert_next_to_format_raw_and_stream() {
                             "{uri} raw={raw} format={fmt} stream={stream} keep_alive={ka}: {}",
                             r.body
                         );
-                        let leaked;
-                        if stream {
+                        
+                        let leaked = if stream {
                             assert!(
                                 r.content_type.starts_with("application/x-ndjson"),
                                 "{uri} keep_alive={ka} content-type = {}",
@@ -522,7 +522,7 @@ async fn keep_alive_is_inert_next_to_format_raw_and_stream() {
                                 "{uri} keep_alive={ka}"
                             );
                             assert_eq!(last["done_reason"].as_str(), Some(want.3.as_str()), "{uri} keep_alive={ka}");
-                            leaked = last.get("keep_alive").is_some();
+                            last.get("keep_alive").is_some()
                         } else {
                             let v = non_stream(uri, &r);
                             assert_eq!(
@@ -530,8 +530,8 @@ async fn keep_alive_is_inert_next_to_format_raw_and_stream() {
                                 want,
                                 "{uri} raw={raw} format={fmt} keep_alive={ka} が結果を変えた"
                             );
-                            leaked = v.get("keep_alive").is_some();
-                        }
+                            v.get("keep_alive").is_some()
+                        };
                         assert!(
                             !leaked,
                             "{uri} keep_alive が応答へ漏れた: {}",

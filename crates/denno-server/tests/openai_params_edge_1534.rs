@@ -186,7 +186,7 @@ async fn post_sse(app: &Router, body: Value) -> Vec<Value> {
         Some("text/event-stream")
     );
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    sse_chunks(&String::from_utf8(bytes.to_vec()).unwrap())
+    sse_chunks(core::str::from_utf8(&bytes).unwrap())
 }
 
 fn assert_invalid(status: StatusCode, v: &Value, param: Option<&str>) {

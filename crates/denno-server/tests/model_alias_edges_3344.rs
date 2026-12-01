@@ -349,7 +349,7 @@ async fn long_alias_resolves_but_unknown_long_id_is_truncated_in_message() {
     let long = "z".repeat(100);
     let _env = EnvGuard::set(&long);
     let app = app();
-    assert_eq!(env_aliases(&app).await, [long.clone()]);
+    assert_eq!(env_aliases(&app).await, std::slice::from_ref(&long));
     assert_resolves(&app, &format!("/v1/models/{long}")).await;
 
     // 未知の長い ID は 64 文字 + `...` に畳まれる (モデルラベルの上限)。

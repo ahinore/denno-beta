@@ -564,7 +564,7 @@ async fn streaming_and_non_streaming_parity_for_tool_result_history() {
     let last_finish = chunks
         .iter()
         .filter_map(|c| c["choices"][0]["finish_reason"].as_str())
-        .last()
+        .next_back()
         .expect("finish_reason が無い");
     assert_eq!(
         last_finish,

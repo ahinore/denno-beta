@@ -26,7 +26,6 @@
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/flash_batch.rs"]
-#[allow(dead_code)]
 mod flash_batch;
 #[path = "../src/kv_radix.rs"]
 #[allow(dead_code)]

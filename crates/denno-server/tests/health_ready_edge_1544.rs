@@ -127,7 +127,10 @@ impl Model for GatedModel {
     }
 }
 
-fn gated_app() -> (Router, Arc<AppState>, Arc<(Mutex<bool>, Condvar)>) {
+/// `gated_app` が返す (ルータ, 状態, 生成を止めるゲート)。
+type GatedApp = (Router, Arc<AppState>, Arc<(Mutex<bool>, Condvar)>);
+
+fn gated_app() -> GatedApp {
     let (model, gate) = GatedModel::new();
     let tok = dummy_tokenizer().unwrap();
     let engine = Engine::from_parts(Box::new(model), tok, "denno-test", None);

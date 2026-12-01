@@ -222,13 +222,13 @@ fn embedded_carriage_return_is_rejected() {
 fn oversized_head_is_431() {
     // 改行の無い 9000 バイトの要求行。
     let mut raw = b"GET /".to_vec();
-    raw.extend(std::iter::repeat(b'a').take(DEFAULT_MAX_LINE));
+    raw.extend(std::iter::repeat_n(b'a', DEFAULT_MAX_LINE));
     expect_err(&raw, "431 Request Header Fields Too Large");
 
     // 上限 32 バイトで、改行前に 40 バイトのヘッダ行。
     let long_line = ReqLimits::fixed(32, DEFAULT_MAX_HEADERS, 1024);
     let mut raw = b"GET / HTTP/1.1\r\nHost: h\r\nX: ".to_vec();
-    raw.extend(std::iter::repeat(b'a').take(40));
+    raw.extend(std::iter::repeat_n(b'a', 40));
     raw.extend_from_slice(b"\r\n\r\n");
     let e = read_limited(&raw, &long_line).expect_err("431 になるはず");
     assert_eq!(e.status, "431 Request Header Fields Too Large");
@@ -354,7 +354,7 @@ fn malformed_inputs_fail_closed_without_leaking_paths() {
             v
         },
         // 改行の無い長い行。
-        std::iter::repeat(b'a').take(DEFAULT_MAX_LINE * 2).collect(),
+        std::iter::repeat_n(b'a', DEFAULT_MAX_LINE * 2).collect(),
         // NUL と制御文字の羅列。
         (0u8..=31).collect(),
     ];

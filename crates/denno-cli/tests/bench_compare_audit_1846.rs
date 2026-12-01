@@ -127,7 +127,7 @@ fn cells(line: &str) -> Vec<String> {
         .collect()
 }
 
-fn find_row<'a>(text: &'a str, case: &str) -> Vec<String> {
+fn find_row(text: &str, case: &str) -> Vec<String> {
     text.lines()
         .find(|l| l.starts_with('|') && l.contains(case))
         .map(cells)

@@ -352,7 +352,7 @@ async fn each_429_increments_the_rejection_counter() {
         let (s, _, text) = send(&app, post_json("/v1/chat/completions")).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{i} 個目: {text}");
         assert!(
-            denno_server::metrics::rate_limit_rejections() >= before + i + 1,
+            denno_server::metrics::rate_limit_rejections() > before + i,
             "拒否カウンタが増えない ({i} 個目)"
         );
     }

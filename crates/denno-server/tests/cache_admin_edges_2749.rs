@@ -29,6 +29,7 @@
 //!
 //! カウンタはプロセス全体の累積 (Relaxed の原子) なので、このバイナリの
 //! テストは `gate()` で直列化する。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -474,7 +475,7 @@ async fn malformed_query_strings_are_ignored_on_both_admin_routes() {
 
     // 構文として壊れた / 未知 / 値を書き換えようとするクエリ。どれも
     // ハンドラは読まないので 200 で同じスキーマ、予算は変わらない。
-    let huge = format!("{}", "k=v&".repeat(200));
+    let huge = "k=v&".repeat(200).to_string();
     let queries = [
         "?",
         "?=",

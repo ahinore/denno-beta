@@ -262,10 +262,13 @@ async fn message_start_id_is_unique_across_stream_and_nonstream() {
 // 2. message_delta の output_tokens と message_stop の位置
 // ---------------------------------------------------------------------------
 
+/// (説明, body 変更, 期待 output_tokens)。
+type Scenario = (&'static str, fn(&mut Value), u64);
+
 #[tokio::test]
 async fn message_delta_output_tokens_matches_nonstream_in_all_stop_paths() {
     // (説明, body 変更, 期待 output_tokens)
-    let scenarios: [(&str, fn(&mut Value), u64); 3] = [
+    let scenarios: [Scenario; 3] = [
         ("eos", |_b| {}, GREEDY_OUTPUT_TOKENS),
         ("max_tokens", |b| b["max_tokens"] = json!(1), MAX_ONE_OUTPUT_TOKENS),
         (

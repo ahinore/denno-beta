@@ -319,7 +319,7 @@ async fn send_req(
     timeout(WAIT, s.read_to_end(&mut raw))
         .await
         .expect("HTTP 応答が完了しない (hang)")
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(std::io::Error::other)?;
     // 応答ヘッダが 1 バイトも無い / 途中で切れた場合は「応答前の close」として
     // io エラーにする (graceful shutdown が idle 接続を閉じる正常経路)。
     if !raw.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -724,26 +724,20 @@ async fn run_case(specs: Vec<Spec>, trigger: Trigger) -> CaseObs {
     .await;
 
     // --- /ready は draining、/health は 200 のまま (listener が閉じた後は省略) ---
-    match send_req(addr, "GET", "/ready", None).await {
-        Ok(ready) => {
-            assert_eq!(ready.status, 503, "drain 中の /ready: {}", ready.text());
-            let v = ready.json("/ready");
-            assert_eq!(v["status"], "draining", "body = {v}");
-            assert_eq!(v["draining"], true, "body = {v}");
-        }
-        Err(_) => {}
+    if let Ok(ready) = send_req(addr, "GET", "/ready", None).await {
+        assert_eq!(ready.status, 503, "drain 中の /ready: {}", ready.text());
+        let v = ready.json("/ready");
+        assert_eq!(v["status"], "draining", "body = {v}");
+        assert_eq!(v["draining"], true, "body = {v}");
     }
-    match send_req(addr, "GET", "/health", None).await {
-        Ok(health) => {
-            assert_eq!(
-                health.status,
-                200,
-                "drain 中も liveness は 200: {}",
-                health.text()
-            );
-            assert_eq!(health.json("/health"), json!({"status": "ok"}));
-        }
-        Err(_) => {}
+    if let Ok(health) = send_req(addr, "GET", "/health", None).await {
+        assert_eq!(
+            health.status,
+            200,
+            "drain 中も liveness は 200: {}",
+            health.text()
+        );
+        assert_eq!(health.json("/health"), json!({"status": "ok"}));
     }
 
     // --- 停止開始後の新規要求はきれいに拒否される ---

@@ -441,7 +441,7 @@ fn assert_block_contract(body: &[(String, Value)]) -> Vec<(u64, String)> {
                     assert!(
                         ev["content_block"]["id"]
                             .as_str()
-                            .map_or(false, |s| s.starts_with("toolu_")),
+                            .is_some_and(|s| s.starts_with("toolu_")),
                         "tool_use id が不正: {ev}"
                     );
                     assert!(

@@ -7,7 +7,7 @@
 //! - 見せかけたドメイン (`localhost.evil.example` 等) の拒否
 //! - `*` / カンマ一覧 / 既定での `Vary: Origin` と `Expose-Headers` の差
 //! - 未知パス 404・未対応メソッド 405 の OpenAI 封筒のキー集合
-//! を追加で固定する。
+//!   を追加で固定する。
 
 use std::sync::{Arc, Mutex};
 

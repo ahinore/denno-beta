@@ -907,7 +907,7 @@ pub mod diag {
 
         for (name, value) in env {
             let upper = name.to_ascii_uppercase();
-            let exact = known.iter().any(|k| *k == name.as_str())
+            let exact = known.contains(&name.as_str())
                 || KNOWN_NON_CONFIG_ENV.contains(&name.as_str());
             let deprecated = DEPRECATED_ENV
                 .iter()
@@ -1000,29 +1000,26 @@ pub mod diag {
                 .map(|s| s.0)
                 .unwrap_or("");
 
-            match kind_of(key) {
-                Some(Kind::Int { min, max }) => {
-                    let raw = value.trim();
-                    match raw.parse::<u64>() {
-                        Ok(n) if n >= min && n <= max => {}
-                        Ok(n) => out.push(Diag::new(
-                            Level::Error,
-                            "env_out_of_range",
-                            vec![name.clone()],
-                            format!("`{key}` の範囲は {min}..={max} (指定値 {n})"),
-                        )),
-                        Err(_) => out.push(Diag::new(
-                            Level::Error,
-                            "env_not_integer",
-                            vec![name.clone()],
-                            format!(
-                                "`{key}` は 10 進整数 {min}..={max} で書く (指定値 {})",
-                                show_value(name, value)
-                            ),
-                        )),
-                    }
+            if let Some(Kind::Int { min, max }) = kind_of(key) {
+                let raw = value.trim();
+                match raw.parse::<u64>() {
+                    Ok(n) if n >= min && n <= max => {}
+                    Ok(n) => out.push(Diag::new(
+                        Level::Error,
+                        "env_out_of_range",
+                        vec![name.clone()],
+                        format!("`{key}` の範囲は {min}..={max} (指定値 {n})"),
+                    )),
+                    Err(_) => out.push(Diag::new(
+                        Level::Error,
+                        "env_not_integer",
+                        vec![name.clone()],
+                        format!(
+                            "`{key}` は 10 進整数 {min}..={max} で書く (指定値 {})",
+                            show_value(name, value)
+                        ),
+                    )),
                 }
-                _ => {}
             }
 
             if name == "DENNO_KV_SLOTS" && value.trim() == "0" {

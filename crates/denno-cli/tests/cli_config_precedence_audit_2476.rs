@@ -513,9 +513,8 @@ fn print_config_precedence_wiring_cli_over_env_over_file_over_default() {
         "{out}"
     );
     // default
-    assert_eq!(
+    assert!(
         line_of(&out, "max_tokens").is_some(),
-        true,
         "max_tokens が無い:\n{out}"
     );
     // 既定値を持たないキーは <unset> のまま (空文字で埋めない)。

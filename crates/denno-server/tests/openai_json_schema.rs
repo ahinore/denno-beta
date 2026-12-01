@@ -11,6 +11,7 @@
 //! - 壊れたスキーマ (name 無し / schema がオブジェクトでない / strict が bool でない)
 //!   は 400
 //! - `json_object` / `text` は従来どおり (回帰)
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex};
 

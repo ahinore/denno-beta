@@ -13,12 +13,12 @@
 //!       `messages[i].tool_calls[j]` の param 付き 400 封筒 (stream でも同じ)
 //!    6. `function` 欠落 / `function.name` 空 / 非対応 `type` / 非文字列 `id` も
 //!       400 封筒で、panic も 500 も出さない
-//! B. `tool_choice`
+//!       B. `tool_choice`
 //!    1. `none` は tools をプロンプトから外し抽出もしない
 //!    2. `auto` / `required` / 名前指定は受理され、名前指定は他の名前を伏せる
 //!    3. 未定義名・不正値・tools 無しは `param: "tool_choice"` の 400
 //!    4. stream でも同じ JSON 400 (SSE を開かない)
-//! C. 奇妙な payload の表で 5xx / panic が出ないこと
+//!       C. 奇妙な payload の表で 5xx / panic が出ないこと
 //!
 //! fixture は `tests/openai_tool_loop_audit_2441.rs` と同一方式
 //! (ダミーモデル + ダミートークナイザ / `ScriptModel`)。GPU 不要・sleep 無し。

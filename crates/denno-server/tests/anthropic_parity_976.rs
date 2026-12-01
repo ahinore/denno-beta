@@ -8,7 +8,7 @@
 //! - stop_reason: end_turn / max_tokens / stop_sequence (stop_sequence 文字列入り) / tool_use
 //! - usage: input_tokens / output_tokens / cache_read_input_tokens
 //!   (SSE は message_start に input/cache、message_delta に output が分かれるため
-//!    Anthropic の意味論どおり畳んで比較する。キャッシュ再利用ありの連続リクエストも含む)
+//!   Anthropic の意味論どおり畳んで比較する。キャッシュ再利用ありの連続リクエストも含む)
 //!
 //! 注意: ScriptModel は 1 セッション専用 (forward 呼び出し回数 = スクリプト位置) なので、
 //! パリティ比較では非ストリーミング用とストリーミング用に **別々の app** を作る。

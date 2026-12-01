@@ -9,8 +9,8 @@
 //!      - Anthropic: 503 `{"type":"error","error":{"type":"overloaded_error"}}`
 //!      - OpenAI:    429 `{"error":{"type":"rate_limit_exceeded"}}`
 //!      - Ollama:    503 `{"error":"..."}`
-//!    いずれも `Retry-After: 1`、`application/json`、ストリーム断片 0 バイト。
-//!    拒否は会計 (`in_flight` / `pending` / `RunStats`) を動かさない。
+//!        いずれも `Retry-After: 1`、`application/json`、ストリーム断片 0 バイト。
+//!        拒否は会計 (`in_flight` / `pending` / `RunStats`) を動かさない。
 //! 2. 拒否の計数 (`denno_http_requests_total{endpoint,status}`) は、拒否した
 //!    本数だけ単調増加し、受理 (200) は受理した本数だけ増える。プロトコル間で
 //!    計数が混ざらない (公平性の台帳)。
@@ -367,7 +367,7 @@ fn assert_overflow_envelope_with(r: &Resp, accept: impl Fn(usize) -> bool, what:
             .and_then(|rest| {
                 rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<usize>().ok())
             })
-            .is_some_and(|n| accept(n))
+            .is_some_and(&accept)
     };
     if is_anthropic(r.kind) {
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{}] 503 でない: {}", r.kind, r.body);

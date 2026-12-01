@@ -160,7 +160,7 @@ fn assert_strict_error(status: StatusCode, ct: &str, v: &Value) {
     );
     assert_eq!(v["error"]["type"], "invalid_request_error", "body = {v}");
     assert!(
-        v["error"]["message"].as_str().unwrap_or_default().len() > 0,
+        !v["error"]["message"].as_str().unwrap_or_default().is_empty(),
         "body = {v}"
     );
     assert!(v["error"]["code"].is_null(), "code が null でない: {v}");

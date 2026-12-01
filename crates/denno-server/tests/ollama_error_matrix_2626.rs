@@ -562,7 +562,7 @@ async fn malformed_and_mistyped_json_400_matrix() {
         ),
         // /api/show の型違いは値が文字列でないので引用されない (診断のみ残す)。
         ("/api/show", json!({"model": 42}).to_string(), false),
-        ("/api/show", format!("{{\"model\": "), false),
+        ("/api/show", "{\"model\": ".to_string(), false),
     ];
 
     for (path, body, expect_redaction) in cases {
@@ -1006,8 +1006,7 @@ async fn engine_failure_500_non_stream_and_ndjson_error_stream() {
         let last = r
             .body
             .lines()
-            .filter(|l| !l.trim().is_empty())
-            .last()
+            .rfind(|l| !l.trim().is_empty())
             .unwrap_or_else(|| panic!("{what}: 本文が空"));
         let v: Value = serde_json::from_str(last)
             .unwrap_or_else(|e| panic!("{what}: 最終行が JSON でない ({e}): {last}"));

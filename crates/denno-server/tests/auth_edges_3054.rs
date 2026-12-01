@@ -157,7 +157,7 @@ async fn non_bearer_and_non_ascii_schemes_are_rejected() {
         format!("Basic {key}"),
         format!("Token {key}"),
         format!("Bearer2 {key}"),
-        format!("{key}"),
+        key.to_string(),
         key.to_string(),
     ] {
         let (s, _, _) = send(&app, get_bearer(MODELS, &value)).await;

@@ -339,6 +339,9 @@ async fn ollama_ndjson_disconnect_midstream_cleans_up() {
     assert_clean_abort(&state, addr).await;
 }
 
+/// (path, body, delta 判定)。
+type Case = (&'static str, Value, fn(&str) -> bool);
+
 /// 3 プロトコルを同じサーバー (別 `AppState` ではなく 1 つ) で連続して切断し、
 /// 計数が 3 で止まり・スロットが漏れず・最後に全経路が健常であることを確認する。
 #[tokio::test]
@@ -347,7 +350,7 @@ async fn three_protocols_sequential_disconnect_no_leak() {
     let addr = serve(state.clone()).await;
 
     // (path, body, delta 判定)
-    let cases: [(&str, Value, fn(&str) -> bool); 3] = [
+    let cases: [Case; 3] = [
         (
             "/v1/messages",
             json!({

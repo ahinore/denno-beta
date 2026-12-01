@@ -641,7 +641,9 @@ mod tests {
     use super::*;
 
     /// 1 行が「コメント」か「名前{ラベル} 値」のどちらかであること。
-    fn parse_line(line: &str) -> Result<(String, Vec<(String, String)>, f64), String> {
+    type ParsedLine = (String, Vec<(String, String)>, f64);
+
+    fn parse_line(line: &str) -> Result<ParsedLine, String> {
         if line.starts_with('#') {
             return Err(String::new()); // コメント扱い (呼び側で捨てる)
         }
