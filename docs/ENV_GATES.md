@@ -1,9 +1,12 @@
+<!-- regenerate: cargo run -q -p denno-engine --bin gen-env-gates -->
 # DENNO_* Gate Index
 
 Complete index of every `DENNO_*` environment variable that the crates in
 this workspace read at runtime. Generated from the source tree by
-`crates/denno-engine/tests/env_gate_consistency_3584.rs`; that test fails if a
-name is read in code but missing here, or listed here but no longer read.
+`cargo run -q -p denno-engine --bin gen-env-gates`; the page is derived data,
+so never resolve a merge conflict here by hand: take either side, run that
+command, and commit the result. `crates/denno-engine/tests/env_gate_doc_3699.rs`
+fails when the committed page differs from the generator's output.
 
 `crates/denno-engine/src/env_gates.rs` holds the same names as
 `KNOWN_ENV_GATES` (re-exported as `denno_engine::gate_audit::KNOWN_ENV_GATES`),
@@ -15,13 +18,17 @@ per-crate env helpers, and `const NAME = "DENNO_.."` values that are
 referenced. Names passed to a helper only through a runtime variable are
 out of scope.
 
-Counts are checked, not hand-trusted: `crates/denno-engine/tests/env_gate_counts_3689.rs`
-verifies that the `Total:` line equals the number of table rows, that each
+The *Read in* column names the first file, in path order, that reads the gate.
+The PTX requirement table in `gate_audit` names gates it audits but does not
+read them, so it is used only for gates with no direct read site; `(const only)`
+means the name is reached only through a referenced `const NAME = "DENNO_.."`.
+When a gate is read from several files the column shows one of them.
+
+Counts are generated, not hand-trusted: `crates/denno-engine/tests/env_gate_counts_3689.rs`
+also verifies that the `Total:` line equals the number of table rows, that each
 `## PREFIX (N)` header equals the rows under it, that every row carries its
 section's prefix, and that sections are ordered by descending row count (ties
-alphabetically by prefix). When adding or removing a gate, update the section
-header and the `Total:` line in the same commit; the test names the exact
-section and numbers that drifted.
+alphabetically by prefix).
 
 Total: 724 names.
 
@@ -76,9 +83,9 @@ Total: 724 names.
 | `DENNO_PF_F32BLK_SMALL` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
 | `DENNO_PF_FADV_END` | `crates/denno-engine/src/model/expert_ram.rs` |
 | `DENNO_PF_FFN_FUSED` | `crates/denno-engine/src/cuda/mod.rs` |
-| `DENNO_PF_FULL_DEV` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_PF_FULL_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
 | `DENNO_PF_FULL_DEVRES` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
-| `DENNO_PF_FULL_FUSED` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_PF_FULL_FUSED` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
 | `DENNO_PF_GDN_C32` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_GDN_C64` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_GDN_C64_PAD` | `crates/denno-engine/src/cuda/gdn.rs` |
@@ -213,7 +220,7 @@ Total: 724 names.
 | `DENNO_PF_SCAN_WY7_PTX` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_SCAN_WY_PTX` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
-| `DENNO_PF_SMALL_DEV` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_PF_SMALL_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
 | `DENNO_PF_SMALL_SPLITK` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_PF_SMALL_SPLITK2` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_PF_SN2_PTX` | `crates/denno-engine/src/cuda/gemm.rs` |
@@ -264,7 +271,7 @@ Total: 724 names.
 
 | Variable | Read in |
 | --- | --- |
-| `DENNO_EXPERT_BATCH` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_EXPERT_BATCH` | `crates/denno-engine/src/model/expert_batch.rs` |
 | `DENNO_EXPERT_CACHE_CAP_MB` | `crates/denno-engine/src/model/expert_cache.rs` |
 | `DENNO_EXPERT_CACHE_MB` | `crates/denno-engine/src/model/expert_cache.rs` |
 | `DENNO_EXPERT_CACHE_POLICY` | `crates/denno-engine/src/model/cache_policy.rs` |
@@ -343,8 +350,8 @@ Total: 724 names.
 | `DENNO_DEC_EXPGU` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_EXP_D2H_STREAM` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_DEC_EXP_HOSTFAST` | `crates/denno-engine/src/model/exp_iq.rs` |
-| `DENNO_DEC_EXP_IQ_LD2` | `crates/denno-engine/src/model/exp_iq.rs` |
-| `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_DEC_EXP_IQ_LD2` | `crates/denno-engine/src/cuda/moe_dec.rs` |
+| `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` |
 | `DENNO_DEC_EXP_SUM_ZC` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_DEC_FA_LONG` | `crates/denno-engine/src/cuda/attn.rs` |
 | `DENNO_DEC_GDN_V3` | `crates/denno-engine/src/cuda/gdn.rs` |
@@ -380,7 +387,7 @@ Total: 724 names.
 | `DENNO_DEC_PRO_ASYNC` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_DEC_ROUTER_EARLY` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_ROUTER_TOPK_FAST` | `crates/denno-engine/src/model/qwen4exp/mod.rs` |
-| `DENNO_DEC_SHARED_DEV` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_DEC_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` |
 | `DENNO_DEC_SH_GU` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_DEC_SH_PREBIND` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_DEC_SH_V5` | `crates/denno-engine/src/cuda/mod.rs` |
@@ -419,7 +426,7 @@ Total: 724 names.
 | `DENNO_MIX_NORM_HOST` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_MIX_NOWAIT` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_MIX_PF_PTX` | `crates/denno-engine/src/cuda/mix.rs` |
-| `DENNO_MIX_QCHAIN` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_MIX_QCHAIN` | `crates/denno-engine/src/model/qwen4exp/mix.rs` |
 | `DENNO_MIX_QK` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_MIX_QUANT_GPU` | `crates/denno-engine/src/model/qwen4exp/mix.rs` |
 | `DENNO_MIX_SK_PTX` | `crates/denno-engine/src/cuda/mix.rs` |
@@ -484,7 +491,7 @@ Total: 724 names.
 | `DENNO_CUDA_GDN_POOL` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_CUDA_GEMM` | `crates/denno-engine/src/cuda/gemm.rs` |
 | `DENNO_CUDA_GEMM_MIN_M` | `crates/denno-engine/src/cuda/gemm.rs` |
-| `DENNO_CUDA_IQ3_LUT_OPT` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_CUDA_IQ3_LUT_OPT` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_CUDA_KV_BF16` | `crates/denno-engine/src/cuda/attn.rs` |
 | `DENNO_CUDA_KV_Q8` | `crates/denno-engine/src/cuda/kv_q8.rs` |
 | `DENNO_CUDA_KV_Q8_KEEP_F32` | `crates/denno-engine/src/cuda/kv_q8.rs` |
@@ -496,7 +503,7 @@ Total: 724 names.
 | `DENNO_CUDA_MMA_I8` | `crates/denno-engine/src/cuda/gemm.rs` |
 | `DENNO_CUDA_MMA_I8_PTX` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_CUDA_PDL` | `crates/denno-engine/src/cuda/pdl.rs` |
-| `DENNO_CUDA_PF_CHUNK_AUTO` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_CUDA_PF_CHUNK_AUTO` | `crates/denno-engine/src/model/exp_pf.rs` |
 
 ## EXP (19)
 
@@ -633,7 +640,7 @@ Total: 724 names.
 | `DENNO_SEG_H2D_PIN` | `crates/denno-engine/src/model/seg_prof.rs` |
 | `DENNO_SEG_K` | `crates/denno-engine/src/cuda/moe_dec.rs` |
 | `DENNO_SEG_K_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` |
-| `DENNO_SEG_LAYER` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_SEG_LAYER` | `crates/denno-engine/src/model/expert_batch.rs` |
 | `DENNO_SEG_PROF` | `crates/denno-engine/src/cuda/dec_argmax.rs` |
 | `DENNO_SEG_SUM_ASYNC` | `crates/denno-engine/src/model/seg_prof.rs` |
 | `DENNO_SEG_SUM_PIN` | `crates/denno-engine/src/model/seg_prof.rs` |
