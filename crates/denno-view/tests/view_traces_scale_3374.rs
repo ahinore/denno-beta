@@ -96,17 +96,10 @@ fn try_probe(addr: &str) -> Option<Resp> {
 }
 
 fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    // 並列テスト同士が同じ番号を引くと相手の子プロセスに接続してしまうので、
-    // プロセス内カウンタで必ず別の番号を選び、bind 可否で空きを確かめる。
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 30000 + (std::process::id() % 400) as u16 * 16;
-    for _ in 0..512 {
-        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 512;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    // OS に空きポートを選ばせる (port 0)。固定範囲 + プロセス内カウンタでは、
+    // 範囲の 512 幅が隣り合うテストバイナリの base (16 刻み) を覆うため、別
+    // バイナリの子プロセスと同じ番号を引きうる。ephemeral なら稼働中の
+    // listener と重複しないので、子プロセスの bind 衝突も起きにくい。
     TcpListener::bind("127.0.0.1:0")
         .expect("bind ephemeral port")
         .local_addr()
