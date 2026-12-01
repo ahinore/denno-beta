@@ -1448,12 +1448,7 @@ pub(crate) fn ple_inject(
 /// task 195: `DENNO_PF_PLE_FAST` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
 ///
 /// **既定 on** (lab t195a/t195b: 単独で -1.4%、値はビット一致)。
-pub(crate) fn pf_ple_fast_from_value(v: Option<&str>) -> bool {
-    match v {
-        None => true,
-        Some(s) => !matches!(s.trim(), "0" | "off" | "false" | "no" | ""),
-    }
-}
+pub(crate) fn pf_ple_fast_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 195: 平坦な res をその場で更新する PLE 注入を使うか
 /// (`DENNO_PF_PLE_FAST`。task 198 で既定 on)。

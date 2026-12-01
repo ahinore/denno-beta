@@ -52,10 +52,8 @@ pub(crate) const ENV_MAX_BATCH: &str = "DENNO_FLASH_MAX_BATCH";
 ///
 /// 前後の空白は許す (`" 4 "` → 4)。
 pub(crate) fn max_batch_from(v: Option<&str>) -> usize {
-    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
-        Some(n) => n.clamp(DEFAULT_MAX_BATCH, MAX_BATCH),
-        None => DEFAULT_MAX_BATCH,
-    }
+    denno_telemetry::env_parse::parse_usize(ENV_MAX_BATCH, v, DEFAULT_MAX_BATCH)
+        .clamp(DEFAULT_MAX_BATCH, MAX_BATCH)
 }
 
 /// リクエスト id と、それが載っているスロット番号。

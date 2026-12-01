@@ -131,7 +131,7 @@ static MT_LAUNCHES: AtomicU64 = AtomicU64::new(0);
 /// `[dec-mt-exp]` を出すか (`DENNO_MTP_STATS=1` のときだけ)。
 fn stats_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DENNO_MTP_STATS").is_some())
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_MTP_STATS").ok().as_deref(), false))
 }
 
 /// 1 層ぶんを積む。

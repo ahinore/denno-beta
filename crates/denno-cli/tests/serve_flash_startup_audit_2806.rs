@@ -183,9 +183,9 @@ fn assert_clean_failure(out: &Output, needles: &[&str]) {
 // 1. env の解釈 (純関数を実物で固定)
 // ---------------------------------------------------------------------------
 
-/// 真偽フラグ 3 つ (`AUX_CTX` / `MODEL_REUSE` / `PREFIX_SPLICE`) は同じ規約。
-/// 既定 true、`0` / `false` / `no` **だけ** false。前後の空白は見ない
-/// (「` 0 `」は typo 扱いで既定に落ちる) ので、その境界も固定する。
+/// 真偽フラグ 3 つ (`AUX_CTX` / `MODEL_REUSE` / `PREFIX_SPLICE`) は同じ規約
+/// (task 3754)。既定 true、`0` / `false` / `no` / `off` だけ false。前後の
+/// 空白は無視し、大文字小文字は区別しない。未知の値は既定 true。
 #[test]
 fn flag_env_truth_table_is_deterministic() {
     let cases: &[(Option<&str>, bool)] = &[
@@ -196,14 +196,17 @@ fn flag_env_truth_table_is_deterministic() {
         (Some("0"), false),
         (Some("false"), false),
         (Some("no"), false),
+        (Some("off"), false),
         (Some("1"), true),
         (Some("true"), true),
         (Some("yes"), true),
         (Some("on"), true),
-        // 空白付き・大文字は「その他」= 既定 true (黙って経路を変えない)。
-        (Some(" 0 "), true),
-        (Some("FALSE"), true),
-        (Some("No"), true),
+        // 空白付き・大文字も同じ綴りとして読む。
+        (Some(" 0 "), false),
+        (Some("FALSE"), false),
+        (Some("No"), false),
+        (Some(" OFF "), false),
+        (Some(" ON "), true),
         (Some("00"), true),
         (Some("-1"), true),
         (Some("18446744073709551616"), true),
@@ -220,26 +223,27 @@ fn flag_env_truth_table_is_deterministic() {
     }
 }
 
-/// task 3515: `DENNO_CUDA_FAST_INIT` は既定 on。`0` / `false` / `off` / `no` /
-/// 空だけが off で、数値風の typo は off に落ちる (誤設定で新経路に入れない)。
+/// task 3515/3754: `DENNO_CUDA_FAST_INIT` は既定 on。`0` / `false` / `off` /
+/// `no` だけが off。空は未設定と同じ (既定 on)、未知の値も既定 on。
 #[test]
 fn fast_init_env_truth_table_is_deterministic() {
     use denno_engine::model::start_warm::fast_init_from;
     // task 3515: 既定 on になった (起動時の二重構築 1.07 s を消すだけ)。
     let cases: &[(Option<&str>, bool)] = &[
         (None, true),
-        (Some(""), false),
-        (Some(" "), false),
+        (Some(""), true),
+        (Some(" "), true),
         (Some("0"), false),
         (Some("false"), false),
         (Some("no"), false),
+        (Some("off"), false),
         (Some("1"), true),
         (Some("true"), true),
         (Some("on"), true),
         (Some("ON"), true),
         (Some("yes"), true),
-        (Some(" 1 "), false), // 前後の空白は見ない (trim はする)
-        (Some("2"), false),
+        (Some(" 1 "), true),
+        (Some("2"), true),
     ];
     for &(input, want) in cases {
         assert_eq!(fast_init_from(input), want, "FAST_INIT input={input:?}");

@@ -9,7 +9,7 @@ fn pf_attn_devres_gate_defaults_on_and_is_wired() {
         .expect("pf_attn_devres_from_value が無い");
     let body: String = qwen4exp_src()[i..].chars().take(260).collect();
     assert!(
-        body.contains("None => true,"),
+        body.contains("None => true,") || body.contains("bool_or(v, true)"),
         "pf_attn_devres_from_value(None) が on でない: {body}"
     );
     for k in [

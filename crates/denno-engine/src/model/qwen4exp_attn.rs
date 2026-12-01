@@ -120,7 +120,7 @@ static ROPE_TAB: OnceLock<AtomicBool> = OnceLock::new();
 
 fn rope_tab_on() -> bool {
     ROPE_TAB
-        .get_or_init(|| AtomicBool::new(std::env::var("DENNO_PF_ATT_ROPE_TAB").ok().as_deref() != Some("0")))
+        .get_or_init(|| AtomicBool::new(denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_ATT_ROPE_TAB").ok().as_deref(), true)))
         .load(AtomicOrdering::Relaxed)
 }
 
@@ -1338,7 +1338,7 @@ static ATTN_GQA_FAST: OnceLock<AtomicBool> = OnceLock::new();
 fn attn_gqa_fast() -> bool {
     ATTN_GQA_FAST
         .get_or_init(|| {
-            AtomicBool::new(std::env::var("DENNO_ATTN_GQA_FAST").ok().as_deref() != Some("0"))
+            AtomicBool::new(denno_telemetry::env_parse::bool_or(std::env::var("DENNO_ATTN_GQA_FAST").ok().as_deref(), true))
         })
         .load(AtomicOrdering::Relaxed)
 }
@@ -2168,7 +2168,7 @@ static ATTEND_ILP: OnceLock<AtomicBool> = OnceLock::new();
 fn attend_ilp_on() -> bool {
     ATTEND_ILP
         .get_or_init(|| {
-            AtomicBool::new(std::env::var("DENNO_PF_ATT_ILP").ok().as_deref() != Some("0"))
+            AtomicBool::new(denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_ATT_ILP").ok().as_deref(), true))
         })
         .load(AtomicOrdering::Relaxed)
 }

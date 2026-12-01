@@ -117,7 +117,7 @@ pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DENNO_PF_HOSTPROF") {
         Ok(v) => value_on(Some(v.as_str())),
-        Err(_) => std::env::var_os("DENNO_Q4_PROFILE").is_some(),
+        Err(_) => denno_telemetry::env_parse::bool_or(std::env::var("DENNO_Q4_PROFILE").ok().as_deref(), false),
     })
 }
 

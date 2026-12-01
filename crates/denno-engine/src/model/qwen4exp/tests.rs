@@ -1321,7 +1321,7 @@
         assert!(!expert_w_stats_from_value(Some("")), "空は off");
         assert!(!expert_w_stats_from_value(Some("0")), "0 は off");
         assert!(!expert_w_stats_from_value(Some("2")), "2 は off (曖昧値は拒む)");
-        assert!(!expert_w_stats_from_value(Some("yes")), "yes は off");
+        assert!(expert_w_stats_from_value(Some("yes")), "yes は on");
         assert!(expert_w_stats_from_value(Some("1")));
         assert!(expert_w_stats_from_value(Some("on")));
         assert!(expert_w_stats_from_value(Some("ON")));
@@ -1733,13 +1733,13 @@
     #[test]
     fn router_sanitize_gate_truth_table() {
         assert!(!router_sanitize_from_value(None), "未設定は既定 off");
-        for v in ["0", "off", "false", "no", "", "2", "yes"] {
+        for v in ["0", "off", "false", "no", "", "2"] {
             assert!(
                 !router_sanitize_from_value(Some(v)),
                 "{v:?} が on になった"
             );
         }
-        for v in ["1", "on", "ON", "true", " 1 ", " true "] {
+        for v in ["1", "on", "ON", "true", "yes", " 1 ", " true "] {
             assert!(router_sanitize_from_value(Some(v)), "{v:?} が off のまま");
         }
     }
@@ -4248,7 +4248,8 @@
     #[test]
     fn pf182_gates_default_on() {
         assert!(pf182_from_value(None), "未設定が off になった (lab t182b で既定 on)");
-        for v in ["0", "off", "false", "no", "", " 0 ", "OFF"] {
+        assert!(pf182_from_value(Some("")), "空は未設定と同じ (既定 on)");
+        for v in ["0", "off", "false", "no", " 0 ", "OFF"] {
             assert!(!pf182_from_value(Some(v)), "{v:?} が on になった");
         }
         for v in ["1", "on", "true", "yes", " ON ", "Yes"] {

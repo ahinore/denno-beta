@@ -3158,7 +3158,7 @@ mod tests {
         // 参照: ローダ (gguf_rows_quantized_chunked_with_sink) と同じチャンクで
         // dequant した f32 表の同じ行。
         let chunk_rows = crate::quant::chunk_rows_for(k).clamp(1, n);
-        let sweep_on = std::env::var("DENNO_P42_SWEEP").map(|v| v.trim() != "0").unwrap_or(true);
+        let sweep_on = denno_telemetry::env_parse::bool_or(std::env::var("DENNO_P42_SWEEP").ok().as_deref(), true);
         let sample = p38_sample_rows(n, chunk_rows, 40);
         let t_cmp = std::time::Instant::now();
         let mut buf = vec![0.0f32; k];

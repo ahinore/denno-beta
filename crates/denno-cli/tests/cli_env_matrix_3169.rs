@@ -123,8 +123,9 @@ fn codes(diags: &[config::diag::Diag]) -> Vec<&'static str> {
 
 #[test]
 fn default_on_flags_only_turn_off_on_0_false_no() {
-    // 既定 on の 3 フラグ + metrics のゲートは同じ規約。
-    // 空白・大文字・その他の値は「typo 扱い」で既定 on に落ちる。
+    // 既定 on の 3 フラグ + metrics のゲートは同じ規約 (task 3754)。
+    // 前後の空白は無視、大文字小文字は区別しない。on/off の明示表記だけが
+    // 効き、未知の値は既定 on に落ちる。
     let cases: &[(Option<&str>, bool)] = &[
         (None, true),
         (Some(""), true),
@@ -132,13 +133,18 @@ fn default_on_flags_only_turn_off_on_0_false_no() {
         (Some("1"), true),
         (Some("true"), true),
         (Some("yes"), true),
+        (Some("on"), true),
+        (Some(" ON "), true),
         (Some("0"), false),
         (Some("false"), false),
         (Some("no"), false),
-        (Some(" 0 "), true),
-        (Some("FALSE"), true),
+        (Some("off"), false),
+        (Some(" 0 "), false),
+        (Some("FALSE"), false),
+        (Some("No"), false),
         (Some("00"), true),
         (Some("-1"), true),
+        (Some("2"), true),
         (Some("18446744073709551616"), true),
     ];
     for &(input, want) in cases {
@@ -174,12 +180,15 @@ fn opt_in_radix_flag_accepts_only_explicit_true_spellings() {
         (Some("0"), false),
         (Some("false"), false),
         (Some("no"), false),
-        (Some("TRUE"), false),
-        (Some(" 1 "), false),
+        (Some("off"), false),
+        (Some("TRUE"), true),
+        (Some("Yes"), true),
+        (Some(" 1 "), true),
         (Some("1"), true),
         (Some("true"), true),
         (Some("yes"), true),
         (Some("on"), true),
+        (Some("2"), false),
     ];
     for &(input, want) in cases {
         assert_eq!(kv_radix::kv_radix_enabled(input), want, "{input:?}");

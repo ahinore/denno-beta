@@ -102,7 +102,7 @@ pub fn audit_on() -> bool {
         return v;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DENNO_Q4_PROFILE").is_some() || invariant_on())
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_Q4_PROFILE").ok().as_deref(), false) || invariant_on())
 }
 
 /// task 2505: `DENNO_MEM_INVARIANT` — リクエスト境界で台帳の前回差分を 1 行出す。

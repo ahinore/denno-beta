@@ -183,18 +183,12 @@ pub fn dec_tok() -> usize {
 
 /// [`MIN_TOK_ENV`] の解釈 (純関数)。0 は明示的な「常に」、解析不能は既定。
 pub fn min_tok_from_value(v: Option<&str>) -> usize {
-    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
-        Some(n) => n,
-        None => DEFAULT_MIN_TOK,
-    }
+    denno_telemetry::env_parse::parse_usize(MIN_TOK_ENV, v, DEFAULT_MIN_TOK)
 }
 
 /// [`WARM_MB_ENV`] の解釈 (純関数)。解析不能は既定、0 は無制限。
 pub fn warm_mb_from_value(v: Option<&str>) -> u64 {
-    match v.map(str::trim).and_then(|s| s.parse::<u64>().ok()) {
-        Some(n) => n,
-        None => DEFAULT_WARM_MB,
-    }
+    denno_telemetry::env_parse::parse_u64(WARM_MB_ENV, v, DEFAULT_WARM_MB)
 }
 
 /// 読み直す上限 (MiB。0 = 無制限)。

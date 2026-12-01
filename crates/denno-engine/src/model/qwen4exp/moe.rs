@@ -372,9 +372,7 @@ pub(crate) fn expert_gate_record(hits: u32, lookups: u32) {
 ///
 /// env を読む部分から切り離してあるのは、テストが環境変数を触らずに
 /// 両方の分岐を確かめられるようにするため。
-pub(crate) fn moe_par_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0"))
-}
+pub(crate) fn moe_par_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// expert ループの並列化が有効か (`DENNO_MOE_PAR`, 既定 1)。プロセスで 1 回だけ読む。
 pub(crate) fn moe_par_enabled() -> bool {
@@ -403,12 +401,7 @@ pub(crate) fn expert_loop_enabled() -> bool {
 /// **既定 (未設定・空) は off**。`1` / `on` / `true` のときだけ on にする
 /// (`DENNO_MOE_PAR` のような「0 以外は on」にしない。誤設定で新経路に入ると
 /// 比較の基準が無くなるため)。
-pub(crate) fn expert_loop_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim),
-        Some("1") | Some("on") | Some("ON") | Some("true")
-    )
-}
+pub(crate) fn expert_loop_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// P74: 平坦化経路のテスト用上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
 ///
@@ -513,12 +506,7 @@ pub(crate) static EXPERT_PREFETCH_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
 /// `DENNO_EXPERT_PREFETCH` の値解釈 (純粋関数)。既定 off、`1` / `on` / `true` で on。
-pub(crate) fn expert_prefetch_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim),
-        Some("1") | Some("on") | Some("ON") | Some("true")
-    )
-}
+pub(crate) fn expert_prefetch_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 pub(crate) fn expert_prefetch_enabled() -> bool {
     match EXPERT_PREFETCH_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -544,12 +532,7 @@ pub(crate) static EXPERT_HUGEPAGE_OVERRIDE: std::sync::atomic::AtomicU8 =
 
 /// `DENNO_EXPERT_HUGEPAGE` の値解釈 (純粋関数)。既定 off、
 /// `1` / `on` / `true` のときだけ on (`DENNO_EXPERT_LOOP` と同じ厳しさ)。
-pub(crate) fn expert_hugepage_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim),
-        Some("1") | Some("on") | Some("ON") | Some("true")
-    )
-}
+pub(crate) fn expert_hugepage_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 pub(crate) fn expert_hugepage_enabled() -> bool {
     match EXPERT_HUGEPAGE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -603,12 +586,7 @@ pub(crate) fn expert_min_w_from_value(v: Option<&str>) -> Option<f32> {
 
 /// `DENNO_EXPERT_W_STATS` の値解釈 (純粋関数)。`DENNO_EXPERT_LOOP` と同じ厳しさ
 /// (`1` / `on` / `ON` / `true` だけ on)。
-pub(crate) fn expert_w_stats_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim),
-        Some("1") | Some("on") | Some("ON") | Some("true")
-    )
-}
+pub(crate) fn expert_w_stats_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// 測定 harness 専用の上書き (env より優先)。品質 harness
 /// (`tests/expert_prune_quality.rs`) が 1 プロセスで設定を切り替えるためのもの。
@@ -695,12 +673,7 @@ pub(crate) const EXPERT_W_RANKS: usize = 10;
 /// ゲート on では GEMV の直後に非有限値だけを有限へ丸める
 /// ([`sanitize_router_logits`])。有限の logits には触らないので、通常のモデルでは
 /// 1 ビットも変わらない。**既定 off**。
-pub(crate) fn router_sanitize_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim),
-        Some("1") | Some("on") | Some("ON") | Some("true")
-    )
-}
+pub(crate) fn router_sanitize_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// task 922: テスト用の上書き (-1 = env 読み / 0 = off / 1 = on)。
 pub(crate) static ROUTER_SANITIZE_OVERRIDE: std::sync::atomic::AtomicI8 =
@@ -828,12 +801,7 @@ pub(crate) static EXPERT_SCRATCH_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
 /// `DENNO_EXPERT_SCRATCH` の値解釈 (純粋関数)。既定 off、`1` / `on` / `true` で on。
-pub(crate) fn expert_scratch_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(str::trim),
-        Some("1") | Some("on") | Some("ON") | Some("true")
-    )
-}
+pub(crate) fn expert_scratch_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 pub(crate) fn expert_scratch_enabled() -> bool {
     match EXPERT_SCRATCH_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1274,9 +1242,7 @@ pub(crate) fn moe_ffn_quant_mt_batch(
 
 /// `DENNO_SHARED_OVERLAP` の生値 → 重ね打ちの on/off (純関数)。**既定 on**、
 /// `0` / `off` / `false` で従来の順序 (router → expert → shared) に戻る。
-pub(crate) fn shared_overlap_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("off") | Some("false"))
-}
+pub(crate) fn shared_overlap_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// shared expert の重ね打ちを使うか (`DENNO_SHARED_OVERLAP`、既定 on)。
 ///
@@ -1311,9 +1277,7 @@ pub(crate) struct SharedExpertOverlap {
 
 /// task 155: `DENNO_SHARED_TAIL` の値解釈 (純関数・テスト用)。**既定 on**、
 /// `0` / `off` / `false` で従来の順序 (down → gate_inp の 2 往復) に戻る。
-pub(crate) fn shared_tail_from_value(v: Option<&str>) -> bool {
-    !matches!(v, Some("0") | Some("off") | Some("false"))
-}
+pub(crate) fn shared_tail_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// task 155: shared expert の **down** をサイドストリームへ先に積むか
 /// (`DENNO_SHARED_TAIL`、既定 on)。
@@ -4082,7 +4046,7 @@ pub(crate) fn moe_experts_flat(
     crate::model::gemm_iq_kprof::record_experts(n, by_expert.len());
 
     // フェーズ内訳 (`DENNO_MOE_FLAT_PHASE=1` のときだけ stderr へ出す)。
-    let ph = std::env::var_os("DENNO_MOE_FLAT_PHASE").is_some();
+    let ph = denno_telemetry::env_parse::bool_or(std::env::var("DENNO_MOE_FLAT_PHASE").ok().as_deref(), false);
     let mut ph_t = std::time::Instant::now();
     macro_rules! lap {
         ($name:expr) => {

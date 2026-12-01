@@ -537,7 +537,7 @@ fn pf_prepare_row(
 /// このスイッチは**速度だけ**を切り替える。
 fn pf_att_inplace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DENNO_PF_ATT_INPLACE").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_ATT_INPLACE").ok().as_deref(), true))
 }
 
 /// s172 (P12): prefill の full attention (attend) をどこで確定したか。
@@ -3292,7 +3292,7 @@ impl Qwen35 {
 /// 同一 (ビット一致) なので、このスイッチは**速度だけ**を切り替える。
 fn rope_tab_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DENNO_PF_ROPE_TAB").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_ROPE_TAB").ok().as_deref(), true))
 }
 
 /// s63: prefill の作業バッファを必要長に合わせる。長さが一致していれば再確保も
@@ -3368,7 +3368,7 @@ fn concat_rows(a: &Linear, b: &Linear, what: &str) -> Result<Linear> {
 // ---------------------------------------------------------------------------
 fn lchk_enabled() -> bool {
     static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *G.get_or_init(|| std::env::var("DENNO_DEBUG_LAYER_CHKSUM").ok().as_deref() == Some("1"))
+    *G.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_DEBUG_LAYER_CHKSUM").ok().as_deref(), false))
 }
 
 fn lchk(stage: &str, v: &[f32]) {

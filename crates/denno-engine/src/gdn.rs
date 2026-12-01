@@ -346,7 +346,7 @@ pub mod kprof {
             return v;
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("DENNO_GDN_KPROF").ok().as_deref() == Some("1"))
+        *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_GDN_KPROF").ok().as_deref(), false))
     }
 
     // env はプロセスで 1 回しか読めず、テストは並列なので上書き口を置く
@@ -475,9 +475,7 @@ pub fn forward_token_core_gate(
 /// decode の GDN は 1 トークン 1 層 1 回なので、並列版と旧実装の出力は
 /// ビット一致する (要素ごとの演算順序を変えない)。実機で A/B するための
 /// 逃げ道として残す。既定 off。
-fn core_scalar_from_value(v: Option<&str>) -> bool {
-    v.map(|s| s.trim() == "1").unwrap_or(false)
-}
+fn core_scalar_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// [`core_scalar_from_value`] の実効値 (env はプロセスで 1 回)。
 fn core_scalar() -> bool {

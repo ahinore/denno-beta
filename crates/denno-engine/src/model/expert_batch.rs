@@ -43,9 +43,7 @@
 pub const EXPERT_BATCH_ENV: &str = "DENNO_EXPERT_BATCH";
 
 /// [`EXPERT_BATCH_ENV`] の解釈 (純関数)。`DENNO_MOE_PAR` と同じ集合。
-pub fn batch_from_value(v: Option<&str>) -> bool {
-    !matches!(v.map(str::trim), Some("0") | Some("off") | Some("false"))
-}
+pub fn batch_from_value(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, true) }
 
 /// 層一括経路が有効か (プロセスで 1 回だけ env を読む)。
 pub fn batch_enabled() -> bool {

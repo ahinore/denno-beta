@@ -110,7 +110,7 @@ pub const NAMES: [&str; N] = [
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // q4prof と同じ解釈 (値は見ない。`DENNO_Q4_PROFILE=0` でも有効)。
-    *ON.get_or_init(|| std::env::var_os("DENNO_Q4_PROFILE").is_some())
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_Q4_PROFILE").ok().as_deref(), false))
 }
 
 /// テストが env を立てずに台帳を通すための強制フラグ (env は `OnceLock`)。
@@ -289,7 +289,7 @@ pub fn current() -> usize {
 /// task 153: CUDA イベントの時系列を取るか (`DENNO_Q4_TLINE` があるとき)。
 fn tline_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DENNO_Q4_TLINE").is_some())
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_Q4_TLINE").ok().as_deref(), false))
 }
 
 /// 時系列の記録が開いているか (decode の窓の間だけ真)。
@@ -786,7 +786,7 @@ const NO_SUB: usize = usize::MAX;
 /// 呼び出し元 (残差 1 本 / chunk 1 枚 / 活性 1 枚) が分かる。
 fn xfer_dbg(is_h2d: bool, bytes: usize) {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("DENNO_PF_XFER_DBG").is_some()) {
+    if !*ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_XFER_DBG").ok().as_deref(), false)) {
         return;
     }
     let sub = CUR_SUB.with(|c| c.get());

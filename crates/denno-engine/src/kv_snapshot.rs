@@ -240,8 +240,7 @@ pub fn dir_from_value(v: Option<&str>) -> Option<PathBuf> {
 
 /// `DENNO_KV_SNAPSHOT_MB` の値の解釈 (純関数)。未設定 / 不正は既定値。
 pub fn quota_mb_from_value(v: Option<&str>) -> u64 {
-    v.and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_QUOTA_MB)
+    denno_telemetry::env_parse::parse_u64(QUOTA_MB_ENV, v, DEFAULT_QUOTA_MB)
 }
 
 /// ゲートされたディレクトリ (env を毎回読む。未設定 = `None` = off)。

@@ -32,9 +32,7 @@
 /// なお、この関数が true を返してもスロット数 2 では不活性
 /// (選択は従来の main/aux `pick_ctx` のまま)。効くのは
 /// `--kv-slots` / `DENNO_KV_SLOTS` が 3 以上のときだけ。
-pub(crate) fn kv_radix_enabled(v: Option<&str>) -> bool {
-    matches!(v, Some("1") | Some("true") | Some("yes") | Some("on"))
-}
+pub(crate) fn kv_radix_enabled(v: Option<&str>) -> bool { denno_telemetry::env_parse::bool_or(v, false) }
 
 /// パス圧縮トライの 1 ノード。
 #[derive(Debug)]

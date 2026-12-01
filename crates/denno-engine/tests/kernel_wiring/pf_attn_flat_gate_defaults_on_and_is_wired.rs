@@ -10,11 +10,14 @@ fn pf_attn_flat_gate_defaults_on_and_is_wired() {
         .expect("pf_attn_flat_from_value が無い");
     let body: String = qwen4exp_src()[i..].chars().take(260).collect();
     assert!(
-        body.contains("None => true,"),
+        body.contains("None => true,") || body.contains("bool_or(v, true)"),
         "pf_attn_flat_from_value(None) が on でない: {body}"
     );
     assert!(
-        body.contains("\"off\"") && body.contains("\"false\"") && body.contains("\"no\""),
+        body.contains("bool_or(v, true)")
+            || (body.contains("\"off\"")
+                && body.contains("\"false\"")
+                && body.contains("\"no\"")),
         "明示 off の表が無い: {body}"
     );
     // 層ループ (常駐経路) が平坦入口を呼び、両分岐の通過を数えていること。

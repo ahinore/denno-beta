@@ -61,7 +61,7 @@ pub fn on() -> bool {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DENNO_GEMM_IQ_KPROF").is_some())
+    *ON.get_or_init(|| denno_telemetry::env_parse::bool_or(std::env::var("DENNO_GEMM_IQ_KPROF").ok().as_deref(), false))
 }
 
 // テストが env を立てずに計測経路を通すための強制フラグ

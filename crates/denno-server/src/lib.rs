@@ -708,10 +708,9 @@ pub const MAX_QUEUE_DEPTH_LIMIT: usize = 65_536;
 pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
 
 /// P873: env から非負整数を読む (空白は無視、解析できなければ None)。
-fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
+fn env_u64(name: &'static str) -> Option<u64> {
+    let raw = std::env::var(name).ok();
+    denno_telemetry::env_parse::parse_num_opt(name, raw.as_deref())
 }
 
 /// P873: 実効の待ち行列上限。優先順は CLI > env > 既存フィールド > 既定。
