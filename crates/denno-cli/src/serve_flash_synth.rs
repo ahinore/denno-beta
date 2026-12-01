@@ -662,6 +662,12 @@ fn build_flash_n(dir: &TempDir, n_slots: usize) -> Flash {
     let _g = super::flash_tests::STEER825_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // task 3634: `steer::init` は `DENNO_STEER_DIR` を読む (未設定なら実運用の
+    // 既定パス)。前のテストが残した値や実機のディレクトリを拾わないよう、
+    // このテストの一時ディレクトリを明示してから組む (steer テストは
+    // スナップショットを置いた自前のディレクトリを使うので `_inner` を直接呼ぶ)。
+    let mut env = EnvScope::new();
+    env.set("DENNO_STEER_DIR", dir.path("steer"));
     build_flash_n_inner(dir, n_slots)
 }
 
@@ -743,6 +749,53 @@ fn builds() -> usize {
 /// 注入スイッチを触るテスト同士が重なると build 数の assert が割れる。
 pub(super) static REUSE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// task 3634: テストが書き換える env を「最初に触ったときの値」へ戻す RAII ガード。
+///
+/// 以前は各テストが末尾で `remove_var` を呼んで戻していたので、途中で assert が
+/// 落ちると値がプロセスに残り、後続のテスト (同じバイナリで走る) を巻き添えに
+/// していた。`Drop` で戻すので panic しても漏れない。
+///
+/// 錠 (`REUSE_ENV_LOCK` など) を取った**後**に作ること。drop は宣言の逆順なので、
+/// ガードが先に戻してから錠が外れる。
+pub(super) struct EnvScope {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvScope {
+    pub(super) fn new() -> Self {
+        Self { saved: Vec::new() }
+    }
+
+    /// 値を設定する (このガードで最初に触ったキーだけ元の値を控える)。
+    pub(super) fn set(&mut self, key: &'static str, val: impl AsRef<std::ffi::OsStr>) {
+        self.remember(key);
+        std::env::set_var(key, val);
+    }
+
+    /// 未設定にする (このガードで最初に触ったキーだけ元の値を控える)。
+    pub(super) fn unset(&mut self, key: &'static str) {
+        self.remember(key);
+        std::env::remove_var(key);
+    }
+
+    fn remember(&mut self, key: &'static str) {
+        if !self.saved.iter().any(|(k, _)| *k == key) {
+            self.saved.push((key, std::env::var_os(key)));
+        }
+    }
+}
+
+impl Drop for EnvScope {
+    fn drop(&mut self) {
+        for (k, v) in self.saved.drain(..).rev() {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 /// task 123: K 番目の差分で失敗する emit (それまでは成功)。クライアント切断
 /// (broken pipe) の代わり。失敗のエラーはそのまま呼び出し元へ返る。
 fn fail_at(k: usize) -> impl FnMut(&str) -> anyhow::Result<()> {
@@ -775,7 +828,8 @@ fn prompt_toks(flash: &Flash, content: &str) -> Vec<u32> {
 #[test]
 fn disconnect_caches_consistent_decoder() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
 
     // fail_at(1): 最初の差分で失敗 → step は 0 回。toks はプロンプトのまま。
     let dir = TempDir::new("flash-disc-a1");
@@ -817,7 +871,8 @@ fn disconnect_caches_consistent_decoder() {
 #[test]
 fn disconnect_then_other_prompt_reuses_model_without_rebuild() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
 
     let dir = TempDir::new("flash-disc-b");
     let mut flash = build_flash(&dir);
@@ -852,7 +907,8 @@ fn disconnect_then_other_prompt_reuses_model_without_rebuild() {
 #[test]
 fn disconnect_then_extended_prompt_reuses_prefix() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
 
     let dir = TempDir::new("flash-disc-c");
     let mut flash = build_flash(&dir);
@@ -902,7 +958,8 @@ fn disconnect_then_extended_prompt_reuses_prefix() {
 #[test]
 fn engine_failure_drops_decoder_and_rebuilds() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
 
     let dir = TempDir::new("flash-disc-d");
     let mut flash = build_flash(&dir);
@@ -928,7 +985,8 @@ fn engine_failure_drops_decoder_and_rebuilds() {
 #[test]
 fn gate_off_disconnect_keeps_old_behaviour() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DENNO_FLASH_MODEL_REUSE", "0");
+    let mut env = EnvScope::new();
+    env.set("DENNO_FLASH_MODEL_REUSE", "0");
 
     let dir = TempDir::new("flash-disc-e");
     let mut flash = build_flash(&dir);
@@ -940,7 +998,7 @@ fn gate_off_disconnect_keeps_old_behaviour() {
     let b1 = builds();
     flash.generate(&gen_req("yo"), no_emit).expect("generate 2");
     assert_eq!(builds() - b1, 1, "gate off で build_model が走っていない");
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_MODEL_REUSE");
 }
 
 /// (e) `model_reuse_enabled` の真偽表。
@@ -988,9 +1046,10 @@ fn model_reuse_truth_table() {
 fn flash_no_reuse_resets_decoder_without_rebuilding() {
     // task 123: env を書き替えるので env を触る他のテストと直列化する。
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env = EnvScope::new();
     let dir = TempDir::new("flash-reuse");
     let mut flash = build_flash(&dir);
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_MODEL_REUSE");
 
     let b0 = builds();
     let g1 = flash.generate(&gen_req("hi"), no_emit).expect("generate 1");
@@ -1011,13 +1070,13 @@ fn flash_no_reuse_resets_decoder_without_rebuilding() {
     assert!(g2.n_out > 0, "生成が空 (stop={})", g2.stop_reason);
 
     // gate off なら従来どおり組み直す。出力は reset 経路と同じ。
-    std::env::set_var("DENNO_FLASH_MODEL_REUSE", "0");
+    env.set("DENNO_FLASH_MODEL_REUSE", "0");
     let g3 = flash.generate(&gen_req("yo"), no_emit).expect("generate 3");
     assert_eq!(builds() - b0, 2, "gate off で build_model が走っていない");
     assert_eq!(g3.text, g2.text, "reset 経路の出力が組み直しと一致しない");
 
     // gate を戻して "hi" → reset 経路。出力は新規構築 (手順 1) と同じ。
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_MODEL_REUSE");
     let g4 = flash.generate(&gen_req("hi"), no_emit).expect("generate 4");
     assert_eq!(
         builds() - b0,
@@ -1038,17 +1097,21 @@ fn flash_no_reuse_resets_decoder_without_rebuilding() {
 
 /// `DENNO_CUDA_FAST_INIT` の発火テスト。
 ///
-/// 既定 (off) は起動時に 1 回組んで捨て、最初のリクエストで 1 回組み直す
-/// (build_model は合計 2 回)。on は起動時に組んだ decoder を保持して最初の
+/// off (`=0`) は起動時に 1 回組んで捨て、最初のリクエストで 1 回組み直す
+/// (build_model は合計 2 回)。on (`=1`) は起動時に組んだ decoder を保持して最初の
 /// リクエストで組み直さない (build_model は合計 1 回)。出力は両者で一致する
 /// (保持する decoder は空 = 新規構築と同じ)。
+///
+/// task 3515 で既定が on に変わったので、off 側は未設定に頼らず `=0` を明示する
+/// (task 3634: 未設定の意味は既定の変更で変わる。テストは依存する状態を自分で置く)。
 #[test]
 fn fast_init_reuses_startup_decoder_without_rebuild() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_CUDA_FAST_INIT");
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
+    let mut env = EnvScope::new();
+    env.set("DENNO_CUDA_FAST_INIT", "0");
+    env.unset("DENNO_FLASH_MODEL_REUSE");
 
-    // off (既定): 起動 1 回 + 最初のリクエストで 1 回 = 2 回。
+    // off: 起動 1 回 + 最初のリクエストで 1 回 = 2 回。
     let dir_off = TempDir::new("flash-fastinit-off");
     let mut flash_off = build_flash(&dir_off);
     let b0 = builds();
@@ -1064,7 +1127,7 @@ fn fast_init_reuses_startup_decoder_without_rebuild() {
     assert!(g_off.n_out > 0, "off: 生成が空 (stop={})", g_off.stop_reason);
 
     // on: 起動 1 回だけ。最初のリクエストは保持した decoder を使い回す。
-    std::env::set_var("DENNO_CUDA_FAST_INIT", "1");
+    env.set("DENNO_CUDA_FAST_INIT", "1");
     let dir_on = TempDir::new("flash-fastinit-on");
     let mut flash_on = build_flash(&dir_on);
     let b1 = builds();
@@ -1079,7 +1142,7 @@ fn fast_init_reuses_startup_decoder_without_rebuild() {
     );
     assert_eq!(g_on.text, g_off.text, "on で出力が変わった (ビット一致でない)");
 
-    std::env::remove_var("DENNO_CUDA_FAST_INIT");
+    env.unset("DENNO_CUDA_FAST_INIT");
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,8 +1216,9 @@ fn prefix_miss_line_reports_first_mismatch() {
 #[test]
 fn trimmed_assistant_tail_keeps_reuse_by_splice() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
 
     let dir = TempDir::new("flash-splice");
     let mut flash = build_flash(&dir);
@@ -1224,8 +1288,9 @@ fn trimmed_assistant_tail_keeps_reuse_by_splice() {
 #[test]
 fn changed_assistant_echo_falls_back_to_full_prefill() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
 
     let dir = TempDir::new("flash-splice-fb");
     let mut flash = build_flash(&dir);
@@ -1255,8 +1320,9 @@ fn changed_assistant_echo_falls_back_to_full_prefill() {
 #[test]
 fn prefix_splice_gate_off_keeps_full_prefill() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::set_var("DENNO_FLASH_PREFIX_SPLICE", "0");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.set("DENNO_FLASH_PREFIX_SPLICE", "0");
 
     let dir = TempDir::new("flash-splice-off");
     let mut flash = build_flash(&dir);
@@ -1264,7 +1330,7 @@ fn prefix_splice_gate_off_keeps_full_prefill() {
     let b1 = builds();
     let req2 = gen_req_msgs(&[("user", "hi"), ("assistant", &g1.text), ("user", "yo")]);
     let g2 = flash.generate(&req2, no_emit).expect("generate 2");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
     assert_eq!(TEST_LAST_REUSE.load(Ordering::Relaxed), 0, "gate off で reuse した");
     assert_eq!(builds() - b1, 0, "gate off で build_model が走った");
     assert!(g2.n_out > 0, "生成が空 (stop={})", g2.stop_reason);
@@ -1279,8 +1345,9 @@ fn prefix_splice_gate_off_keeps_full_prefill() {
 #[test]
 fn six_turn_conversation_reuses_prefix_in_serve() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
 
     let dir = TempDir::new("flash-6turn");
     let mut flash = build_flash(&dir);
@@ -1310,8 +1377,9 @@ fn six_turn_conversation_reuses_prefix_in_serve() {
 #[test]
 fn different_history_does_not_reuse_prefix() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
 
     let dir = TempDir::new("flash-otherconv");
     let mut flash = build_flash(&dir);
@@ -1475,11 +1543,12 @@ fn aux_env_truth_table() {
 #[test]
 fn long_ctx_survives_side_request() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "1");
-    std::env::remove_var("DENNO_FLASH_AUX_TOK");
-    std::env::remove_var("DENNO_FLASH_AUX_RATIO");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.set("DENNO_FLASH_AUX_CTX", "1");
+    env.unset("DENNO_FLASH_AUX_TOK");
+    env.unset("DENNO_FLASH_AUX_RATIO");
 
     let dir = TempDir::new("flash-aux-a");
     let mut flash = build_flash(&dir);
@@ -1543,7 +1612,7 @@ fn long_ctx_survives_side_request() {
     );
 
     // 5. ゲート off (従来経路) と同じ出力か。off では B が A を潰す。
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "0");
+    env.set("DENNO_FLASH_AUX_CTX", "0");
     let dir2 = TempDir::new("flash-aux-a2");
     let mut off = build_flash(&dir2);
     off.max_ctx = 512;
@@ -1564,15 +1633,19 @@ fn long_ctx_survives_side_request() {
     );
     assert_eq!(g3.text, o3.text, "ゲート on と off で A の続きの出力が違う");
     assert_eq!(g2.text, o2.text, "ゲート on と off で B の出力が違う");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_FLASH_AUX_CTX");
 }
 
 /// task 206 (4): 文脈を持ち回っても出力は新規構築 + full prefill と一致する。
 #[test]
 fn aux_ctx_output_matches_fresh_build() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "1");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    // task 3634: 出力一致は splice 経路 (既定 on) 込みで固定している。
+    // 環境から `DENNO_FLASH_PREFIX_SPLICE=0` が入っていても落ちないよう明示する。
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.set("DENNO_FLASH_AUX_CTX", "1");
 
     let dir = TempDir::new("flash-aux-b");
     let mut flash = build_flash(&dir);
@@ -1592,15 +1665,18 @@ fn aux_ctx_output_matches_fresh_build() {
     // 比べない。比べるのは出力本文 (ビット) と生成トークン数。
     assert_eq!(g3.n_out, f.n_out, "生成トークン数が違う");
     assert_eq!(g3.text, f.text, "状態を持ち回った出力が新規構築と違う");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_FLASH_AUX_CTX");
 }
 
 /// task 206 (4): B のクライアント切断は A を壊さない。
 #[test]
 fn disconnect_in_side_request_keeps_main_ctx() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "1");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    // task 3634: 前置きの再利用 (splice、既定 on) を前提にした出力一致。
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.set("DENNO_FLASH_AUX_CTX", "1");
 
     let dir = TempDir::new("flash-aux-c");
     let mut flash = build_flash(&dir);
@@ -1630,7 +1706,7 @@ fn disconnect_in_side_request_keeps_main_ctx() {
         "切断のあと A の前置きを再利用できない"
     );
     assert_eq!(g3.text, "\t\t\t\t\t\t");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_FLASH_AUX_CTX");
 }
 
 /// task 917: 履歴から 1 ターンの要求を作る (max_tokens 6, temperature 0)。
@@ -1658,14 +1734,15 @@ fn hist_req(sys: Option<&str>, hist: &[(String, String)]) -> GenReq {
 #[test]
 fn aux_multi_turn_interleaved_matches_fresh_build() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "1");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.set("DENNO_FLASH_AUX_CTX", "1");
     // 3 ターンで B のプロンプトが伸びるため、既定の比 4 だと 3 ターン目に
     // 「主より十分短い」条件を外れて主へ回る。比 3 なら全ターンで脇に載る
     // (比は「短い要求を脇へ回す」閾値で、数値経路には影響しない)。
-    std::env::set_var("DENNO_FLASH_AUX_RATIO", "3");
-    std::env::remove_var("DENNO_FLASH_AUX_TOK");
+    env.set("DENNO_FLASH_AUX_RATIO", "3");
+    env.unset("DENNO_FLASH_AUX_TOK");
 
     let dir = TempDir::new("flash-aux-mt");
     let mut flash = build_flash(&dir);
@@ -1775,8 +1852,8 @@ fn aux_multi_turn_interleaved_matches_fresh_build() {
     // 最後まで両方の文脈が残っている (追い出しなし)。
     assert!(a_ctx_len > 0 && b_ctx_len > 0);
     assert_eq!(flash.aux_ctx().expect("B").toks, b_toks);
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
-    std::env::remove_var("DENNO_FLASH_AUX_RATIO");
+    env.unset("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_FLASH_AUX_RATIO");
 }
 
 /// task 206 (4): 脇の容量 (メモリ上限) を超える短いリクエストは、脇を捨てて
@@ -1784,9 +1861,10 @@ fn aux_multi_turn_interleaved_matches_fresh_build() {
 #[test]
 fn aux_ctx_evicted_at_memory_limit() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "1");
-    std::env::set_var("DENNO_FLASH_AUX_TOK", "24");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.set("DENNO_FLASH_AUX_CTX", "1");
+    env.set("DENNO_FLASH_AUX_TOK", "24");
 
     let dir = TempDir::new("flash-aux-d");
     let mut flash = build_flash(&dir);
@@ -1818,8 +1896,8 @@ fn aux_ctx_evicted_at_memory_limit() {
         "容量超過で脇を捨てていない"
     );
     assert!(flash.aux_ctx().is_none(), "容量超過なのに脇の文脈が残った");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
-    std::env::remove_var("DENNO_FLASH_AUX_TOK");
+    env.unset("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_FLASH_AUX_TOK");
 }
 
 // ---------------------------------------------------------------------------
@@ -1953,11 +2031,12 @@ fn intervene_http_shape_get_set_delete() {
 fn intervene_epoch_invalidates_both_contexts() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _l = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "1");
-    std::env::remove_var("DENNO_FLASH_AUX_TOK");
-    std::env::remove_var("DENNO_FLASH_AUX_RATIO");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.set("DENNO_FLASH_AUX_CTX", "1");
+    env.unset("DENNO_FLASH_AUX_TOK");
+    env.unset("DENNO_FLASH_AUX_RATIO");
 
     let dir = TempDir::new("flash-iv-epoch");
     let mut flash = build_flash(&dir);
@@ -1989,7 +2068,7 @@ fn intervene_epoch_invalidates_both_contexts() {
         0,
         "epoch 変更後に古い prefix を再利用した"
     );
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_FLASH_AUX_CTX");
 }
 
 /// ビューワの「clear KV cache」: GET /v1/cache が main / aux を返し、
@@ -1998,11 +2077,12 @@ fn intervene_epoch_invalidates_both_contexts() {
 fn cache_http_get_delete_drops_both_contexts() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _l = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::set_var("DENNO_FLASH_AUX_CTX", "1");
-    std::env::remove_var("DENNO_FLASH_AUX_TOK");
-    std::env::remove_var("DENNO_FLASH_AUX_RATIO");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.set("DENNO_FLASH_AUX_CTX", "1");
+    env.unset("DENNO_FLASH_AUX_TOK");
+    env.unset("DENNO_FLASH_AUX_RATIO");
 
     let dir = TempDir::new("flash-cache-http");
     let mut flash = build_flash(&dir);
@@ -2047,7 +2127,7 @@ fn cache_http_get_delete_drops_both_contexts() {
         0,
         "cache clear のあとに古い prefix を再利用した"
     );
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_FLASH_AUX_CTX");
 }
 
 /// `POST /v1/abort`: 生成中の要求で次のトークンから止まる。生成していないときの
@@ -2057,9 +2137,10 @@ fn abort_stops_generation_and_is_not_carried_over() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _l = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _a = super::ABORT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.unset("DENNO_FLASH_AUX_CTX");
 
     let dir = TempDir::new("flash-abort");
     let mut flash = build_flash(&dir);
@@ -2114,6 +2195,7 @@ fn abort_stops_generation_and_is_not_carried_over() {
 fn model_choices_and_select_http() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _l = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env = EnvScope::new();
     let dir = TempDir::new("flash-model-select");
     let mut flash = build_flash(&dir);
     let cur = flash.parts[0].parent().unwrap().to_path_buf();
@@ -2136,15 +2218,15 @@ fn model_choices_and_select_http() {
     .unwrap();
 
     // env が無ければ切り替え不可
-    std::env::remove_var("DENNO_MODEL_CHOICES");
-    std::env::remove_var("DENNO_MODEL_SELECT");
+    env.unset("DENNO_MODEL_CHOICES");
+    env.unset("DENNO_MODEL_SELECT");
     let v = http_json(&http_roundtrip(&mut flash, &http_req("GET", "/v1/model/choices", "")));
     assert_eq!(v["switchable"], false);
     let resp = http_roundtrip(&mut flash, &http_req("POST", "/v1/model/select", r#"{"id":"B"}"#));
     assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
 
-    std::env::set_var("DENNO_MODEL_CHOICES", &conf);
-    std::env::set_var("DENNO_MODEL_SELECT", &sel);
+    env.set("DENNO_MODEL_CHOICES", &conf);
+    env.set("DENNO_MODEL_SELECT", &sel);
     let v = http_json(&http_roundtrip(&mut flash, &http_req("GET", "/v1/model/choices", "")));
     assert_eq!(v["switchable"], true);
     assert_eq!(v["current"], "A");
@@ -2175,8 +2257,8 @@ fn model_choices_and_select_http() {
     assert_eq!(std::fs::read_to_string(&sel).unwrap().trim(), "B");
     assert_eq!(super::EXIT_AFTER.load(Ordering::SeqCst), super::EXIT_MODEL_SWITCH);
     super::EXIT_AFTER.store(0, Ordering::SeqCst);
-    std::env::remove_var("DENNO_MODEL_CHOICES");
-    std::env::remove_var("DENNO_MODEL_SELECT");
+    env.unset("DENNO_MODEL_CHOICES");
+    env.unset("DENNO_MODEL_SELECT");
 }
 
 /// task 271: モデルの切り替え (POST /v1/model/select) は、応答の前に
@@ -2186,6 +2268,7 @@ fn model_select_saves_expert_stats() {
     use denno_engine::model::exp_stats;
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _l = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env = EnvScope::new();
     let dir = TempDir::new("flash-select-stats");
     let mut flash = build_flash(&dir);
     let cur = flash.parts[0].parent().unwrap().to_path_buf();
@@ -2203,13 +2286,13 @@ fn model_select_saves_expert_stats() {
         ),
     )
     .unwrap();
-    std::env::set_var("DENNO_MODEL_CHOICES", &conf);
-    std::env::set_var("DENNO_MODEL_SELECT", &sel);
+    env.set("DENNO_MODEL_CHOICES", &conf);
+    env.set("DENNO_MODEL_SELECT", &sel);
 
     // 記録先をこのテスト用にする。1 セルだけ数えて dirty にする。
     let sdir = TempDir::new("flash-select-stats-dir");
-    std::env::remove_var(exp_stats::STATS_FILE_ENV);
-    std::env::set_var(exp_stats::STATS_DIR_ENV, sdir.path("stats"));
+    env.unset(exp_stats::STATS_FILE_ENV);
+    env.set(exp_stats::STATS_DIR_ENV, sdir.path("stats"));
     exp_stats::set_identity("modelA", 3_072_000, 0, 2, 4);
     let path = exp_stats::stats_path().expect("記録先が決まらない");
     exp_stats::install_prior(&exp_stats::Counts::zeros("modelA", 3_072_000, 2, 4));
@@ -2230,9 +2313,9 @@ fn model_select_saves_expert_stats() {
 
     // 後片付け: ゲートを閉じ、数えたぶんを 0 に戻す (他のテストに持ち越さない)。
     super::EXIT_AFTER.store(0, Ordering::SeqCst);
-    std::env::remove_var("DENNO_MODEL_CHOICES");
-    std::env::remove_var("DENNO_MODEL_SELECT");
-    std::env::remove_var(exp_stats::STATS_DIR_ENV);
+    env.unset("DENNO_MODEL_CHOICES");
+    env.unset("DENNO_MODEL_SELECT");
+    env.unset(exp_stats::STATS_DIR_ENV);
     exp_stats::configure("modelA", 3_072_000);
     if let Some(c) = exp_stats::session() {
         c.reset();
@@ -2321,13 +2404,14 @@ fn sigterm_child_saves_and_exits() {
 fn steer_http_record_stop_apply_delete() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _l = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env = EnvScope::new();
     // steer のグローバルと `DENNO_STEER_DIR` を触るので、flash_tests の steer
     // テストと同じ錠を `REUSE_ENV_LOCK` -> `IV_LOCK` -> `STEER825_LOCK` の順で取る。
     let _s = super::flash_tests::STEER825_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let sdir = TempDir::new("steer-http-store");
-    std::env::set_var("DENNO_STEER_DIR", sdir.path("steer"));
+    env.set("DENNO_STEER_DIR", sdir.path("steer"));
     let dir = TempDir::new("flash-steer-http");
     let mut flash = build_flash_n_inner(&dir, 2);
     flash.max_ctx = 512;
@@ -2446,7 +2530,7 @@ fn steer_http_record_stop_apply_delete() {
         &http_req("DELETE", "/v1/steer/snapshots/A", ""),
     );
     assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
-    std::env::remove_var("DENNO_STEER_DIR");
+    env.unset("DENNO_STEER_DIR");
 }
 
 /// task 218: 実際に減算するとテキストが変わる (効いている証拠)。
@@ -2454,13 +2538,14 @@ fn steer_http_record_stop_apply_delete() {
 fn steer_subtract_changes_the_text() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _l = IV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env = EnvScope::new();
     // steer のグローバルと `DENNO_STEER_DIR` を触るので、flash_tests の steer
     // テストと同じ錠を `REUSE_ENV_LOCK` -> `IV_LOCK` -> `STEER825_LOCK` の順で取る。
     let _s = super::flash_tests::STEER825_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let sdir = TempDir::new("steer-sub-store");
-    std::env::set_var("DENNO_STEER_DIR", sdir.path("steer"));
+    env.set("DENNO_STEER_DIR", sdir.path("steer"));
     let dir = TempDir::new("flash-steer-sub");
     let mut flash = build_flash_n_inner(&dir, 2);
     flash.max_ctx = 512;
@@ -2494,7 +2579,7 @@ fn steer_subtract_changes_the_text() {
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
     let g2 = flash.generate(&req, no_emit).expect("back");
     assert_eq!(g2.text, g0.text, "解除してもテキストが戻らない");
-    std::env::remove_var("DENNO_STEER_DIR");
+    env.unset("DENNO_STEER_DIR");
 }
 
 // ---------------------------------------------------------------------------
@@ -2739,10 +2824,11 @@ fn slot_of(flash: &Flash, prompt: &[u32]) -> Vec<usize> {
 #[test]
 fn kv_slots_four_interleaved_conversations_reuse() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::remove_var("DENNO_KV_SLOT_TOK");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.unset("DENNO_KV_SLOT_TOK");
+    env.unset("DENNO_FLASH_AUX_CTX");
 
     const N: usize = 4;
     let dir = TempDir::new("flash-kv4");
@@ -2825,9 +2911,10 @@ fn kv_slots_four_interleaved_conversations_reuse() {
 #[test]
 fn kv_slots_evicts_least_recently_used() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::remove_var("DENNO_KV_SLOT_TOK");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.unset("DENNO_KV_SLOT_TOK");
 
     let dir = TempDir::new("flash-kv4-lru");
     let mut flash = build_flash_n(&dir, 4);
@@ -2880,8 +2967,9 @@ fn kv_slots_evicts_least_recently_used() {
 #[test]
 fn kv_slots_default_two_keeps_legacy_shape() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_KV_SLOTS");
-    std::env::remove_var("DENNO_KV_SLOT_TOK");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_KV_SLOTS");
+    env.unset("DENNO_KV_SLOT_TOK");
 
     let dir = TempDir::new("flash-kv2-default");
     let mut flash = build_flash(&dir);
@@ -2940,11 +3028,12 @@ fn slot_holding(flash: &Flash, text: &str) -> usize {
 #[test]
 fn kv_radix_shared_system_prompt_reuses_both() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::remove_var("DENNO_KV_SLOT_TOK");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
-    std::env::set_var("DENNO_KV_RADIX", "1");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.unset("DENNO_KV_SLOT_TOK");
+    env.unset("DENNO_FLASH_AUX_CTX");
+    env.set("DENNO_KV_RADIX", "1");
 
     const SYS: &str = "you are a shared system prompt";
     let dir = TempDir::new("flash-kv-radix-share");
@@ -2992,7 +3081,7 @@ fn kv_radix_shared_system_prompt_reuses_both() {
         b.len()
     );
     assert_eq!(idx.lcps(&a, flash.slots.len())[0], a.len());
-    std::env::remove_var("DENNO_KV_RADIX");
+    env.unset("DENNO_KV_RADIX");
 }
 
 /// task 866: 分岐 (turn 1 の assistant を別の内容に差し替える) の扱い。
@@ -3004,11 +3093,12 @@ fn kv_radix_shared_system_prompt_reuses_both() {
 #[test]
 fn kv_radix_branch_turn2_keeps_parent() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::remove_var("DENNO_KV_SLOT_TOK");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
-    std::env::set_var("DENNO_KV_RADIX", "1");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.unset("DENNO_KV_SLOT_TOK");
+    env.unset("DENNO_FLASH_AUX_CTX");
+    env.set("DENNO_KV_RADIX", "1");
 
     let dir = TempDir::new("flash-kv-radix-branch");
     let mut flash = build_flash_n(&dir, 4);
@@ -3065,7 +3155,7 @@ fn kv_radix_branch_turn2_keeps_parent() {
     fresh.max_ctx = 512;
     let g3 = fresh.generate(&conv_req("parent sys", &cont), no_emit).expect("fresh");
     assert_eq!(g2.text, g3.text, "再利用経路と新規構築で出力が違う");
-    std::env::remove_var("DENNO_KV_RADIX");
+    env.unset("DENNO_KV_RADIX");
 }
 
 /// task 866: 同じ分岐シナリオを radix off (従来の LRU) で回すと、一番古い
@@ -3074,11 +3164,12 @@ fn kv_radix_branch_turn2_keeps_parent() {
 #[test]
 fn kv_radix_off_evicts_parent_lru() {
     let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("DENNO_FLASH_MODEL_REUSE");
-    std::env::remove_var("DENNO_FLASH_PREFIX_SPLICE");
-    std::env::remove_var("DENNO_KV_SLOT_TOK");
-    std::env::remove_var("DENNO_FLASH_AUX_CTX");
-    std::env::remove_var("DENNO_KV_RADIX");
+    let mut env = EnvScope::new();
+    env.unset("DENNO_FLASH_MODEL_REUSE");
+    env.unset("DENNO_FLASH_PREFIX_SPLICE");
+    env.unset("DENNO_KV_SLOT_TOK");
+    env.unset("DENNO_FLASH_AUX_CTX");
+    env.unset("DENNO_KV_RADIX");
 
     let dir = TempDir::new("flash-kv-radix-off-branch");
     let mut flash = build_flash_n(&dir, 4);

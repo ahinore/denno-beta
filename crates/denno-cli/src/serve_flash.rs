@@ -5741,7 +5741,11 @@ mod flash_tests {
     pub(super) static STEER825_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// 小さな形 (4 層) で A/B の 2 スナップショットを用意する。
-    fn steer825_fixture() -> std::path::PathBuf {
+    ///
+    /// task 3634: `DENNO_STEER_DIR` は呼び出し元の `EnvScope` 経由で設定する
+    /// (テスト終了時に元へ戻す)。以前はここで `set_var` するだけで戻さず、
+    /// 後続のテストが別テストの一時ディレクトリを steer の保存先として拾っていた。
+    fn steer825_fixture(env: &mut super::flash_synth::EnvScope) -> std::path::PathBuf {
         let n = {
             static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -5749,7 +5753,7 @@ mod flash_tests {
         let dir = std::env::temp_dir().join(format!("denno-cli-825-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("DENNO_STEER_DIR", &dir);
+        env.set("DENNO_STEER_DIR", &dir);
         let s = steer::Shape {
             n_layer: 4,
             n_hc: 2,
@@ -5776,7 +5780,8 @@ mod flash_tests {
     #[test]
     fn analyze_handler_reports_per_layer_metrics() {
         let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = steer825_fixture();
+        let mut env = super::flash_synth::EnvScope::new();
+        let dir = steer825_fixture(&mut env);
         let v = analyze_steer(&json!({"pos": "ablit_A", "neg": "ablit_B"})).expect("analyze");
         assert!(serde_json::to_string(&v).is_ok(), "JSON にできない: {v}");
         assert_eq!(v["pos"], "ablit_A");
@@ -5819,7 +5824,8 @@ mod flash_tests {
     #[test]
     fn analyze_handler_never_panics_on_bad_input() {
         let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = steer825_fixture();
+        let mut env = super::flash_synth::EnvScope::new();
+        let dir = steer825_fixture(&mut env);
         for body in [
             json!(null),
             json!([1, 2]),
@@ -5849,7 +5855,8 @@ mod flash_tests {
     #[test]
     fn export_and_import_handlers_round_trip() {
         let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = steer825_fixture();
+        let mut env = super::flash_synth::EnvScope::new();
+        let dir = steer825_fixture(&mut env);
         let (body, ctype, fname) =
             export_body("/v1/steer/export?name=ablit_A").expect("export raw");
         assert_eq!(ctype, "application/octet-stream");
@@ -5937,7 +5944,8 @@ mod flash_tests {
     #[test]
     fn steer_status_exposes_capture_mode() {
         let _g = STEER825_LOCK.lock().unwrap();
-        let _ = steer825_fixture();
+        let mut env = super::flash_synth::EnvScope::new();
+        let _ = steer825_fixture(&mut env);
         steer::start_record_mode("cm_A", steer::CaptureMode::LastPromptToken).expect("記録開始");
         assert_eq!(
             steer_status_to_json()["capture_mode"],
@@ -6008,7 +6016,8 @@ mod flash_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = steer825_fixture();
+        let mut env = super::flash_synth::EnvScope::new();
+        let dir = steer825_fixture(&mut env);
         recipe833_apply();
 
         // 適用中の設定から (埋め込み無し)。
@@ -6120,7 +6129,8 @@ mod flash_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _g = STEER825_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = steer825_fixture();
+        let mut env = super::flash_synth::EnvScope::new();
+        let dir = steer825_fixture(&mut env);
         recipe833_apply();
         let emb = recipe_export(&json!({"name": "rc_start", "embed_snapshots": true}))
             .expect("export");
@@ -6134,7 +6144,7 @@ mod flash_tests {
         };
         let empty = dir.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        std::env::set_var("DENNO_STEER_DIR", &empty);
+        env.set("DENNO_STEER_DIR", &empty);
         steer::init(s, "cli-825");
         assert!(steer::snapshots().is_empty(), "ディスクに残っている");
 
@@ -6172,9 +6182,9 @@ mod flash_tests {
             steer_recipe: p,
             vram_budget: None,
         };
-        std::env::remove_var("DENNO_STEER_RECIPE");
+        env.unset("DENNO_STEER_RECIPE");
         assert!(steer_recipe_path(&cfg(None)).is_none());
-        std::env::set_var("DENNO_STEER_RECIPE", " /tmp/env_rc.json ");
+        env.set("DENNO_STEER_RECIPE", " /tmp/env_rc.json ");
         assert_eq!(
             steer_recipe_path(&cfg(None)),
             Some(std::path::PathBuf::from("/tmp/env_rc.json"))
@@ -6184,11 +6194,11 @@ mod flash_tests {
             Some(path.clone()),
             "フラグが優先されていない"
         );
-        std::env::remove_var("DENNO_STEER_RECIPE");
+        env.unset("DENNO_STEER_RECIPE");
         // 空文字の env は「未設定」と同じ。
-        std::env::set_var("DENNO_STEER_RECIPE", "  ");
+        env.set("DENNO_STEER_RECIPE", "  ");
         assert!(steer_recipe_path(&cfg(None)).is_none());
-        std::env::remove_var("DENNO_STEER_RECIPE");
+        env.unset("DENNO_STEER_RECIPE");
         steer::clear_apply();
         std::fs::remove_dir_all(&dir).ok();
     }
