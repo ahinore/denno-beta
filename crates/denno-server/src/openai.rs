@@ -200,7 +200,7 @@ pub(crate) fn model_aliases(state: &AppState) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for a in default_aliases(state).into_iter().chain(env_aliases(canonical)) {
         let a = a.trim().to_string();
-        if a.is_empty() || a == canonical || out.iter().any(|x| *x == a) {
+        if a.is_empty() || a == canonical || out.contains(&a) {
             continue;
         }
         out.push(a);
@@ -2141,8 +2141,8 @@ async fn completion_stream_response(
             async move { tx.send(Ok(sse_data(&v))).await.is_ok() }
         };
         // echo: プロンプト自身を最初の chunk として流す (OpenAI と同じ)
-        if echo && !prompt.is_empty() {
-            if !send(completion_chunk(
+        if echo && !prompt.is_empty()
+            && !send(completion_chunk(
                 &id,
                 created,
                 &model,
@@ -2154,7 +2154,6 @@ async fn completion_stream_response(
             {
                 return;
             }
-        }
         let mut reason = "stop";
         let (mut input_tokens, mut output_tokens) = (0usize, 0usize);
         while let Some(ev) = raw_rx.recv().await {

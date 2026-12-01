@@ -24,6 +24,7 @@
 //!   `name=value` になる場合 (`token%3Dsecret`) も伏せる。
 //!
 //! CPU のみ・決定論的 (DummyModel)。`src/` の数値経路には触れない。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};

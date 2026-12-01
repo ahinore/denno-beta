@@ -222,7 +222,7 @@ async fn burst_32_mixed_short_long_is_fifo_and_leaks_nothing() {
     let sched = Arc::new(Scheduler::spawn(engine.clone(), 64));
 
     // 短/長混在: 偶数 index = 短 (2)、奇数 index = 長 (24)
-    let max_tokens_for = |i: usize| if i % 2 == 0 { 2 } else { 24 };
+    let max_tokens_for = |i: usize| if i.is_multiple_of(2) { 2 } else { 24 };
 
     let guard = engine.lock().unwrap();
 

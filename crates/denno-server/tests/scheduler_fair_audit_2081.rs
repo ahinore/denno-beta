@@ -316,6 +316,7 @@ async fn mixed_wave_partitions_every_request_and_returns_to_zero() {
 /// 超過でタイムアウトさせる。1 件も KV スロットを install せず、会計は 0 に戻り、
 /// 直後の正常ジョブが完走する (permit / slot の漏れが無い)。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::assertions_on_constants)] // 前提条件を定数で固定する
 async fn many_queued_waiters_time_out_without_taking_slots() {
     const N: usize = 40;
     assert!(

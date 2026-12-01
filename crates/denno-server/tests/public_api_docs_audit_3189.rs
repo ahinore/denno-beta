@@ -72,9 +72,7 @@ fn top_level_pub_name(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("pub ")?;
     let mut words = rest.split_whitespace();
     let mut kind = words.next()?;
-    if matches!(kind, "async" | "unsafe") {
-        kind = words.next()?;
-    } else if kind == "const" && words.clone().next() == Some("fn") {
+    if matches!(kind, "async" | "unsafe") || (kind == "const" && words.clone().next() == Some("fn")) {
         kind = words.next()?;
     }
     if !matches!(

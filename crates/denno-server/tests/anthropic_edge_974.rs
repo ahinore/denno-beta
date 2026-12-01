@@ -9,7 +9,7 @@
 //! - system と messages 配列の `cache_control` (ephemeral) がエラー無く受理される
 //! - SSE のイベント順序不変量
 //!   (message_start -> content_block_start -> content_block_delta*
-//!    -> content_block_stop -> message_delta -> message_stop)
+//!   -> content_block_stop -> message_delta -> message_stop)
 //! - `anthropic-version` ヘッダの有無 (サーバーは現状このヘッダを要求しない)
 //!
 //! 注意: 本サーバーは `anthropic-version` を検証せず、usize 範囲内の

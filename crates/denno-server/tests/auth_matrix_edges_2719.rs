@@ -334,7 +334,7 @@ async fn x_api_key_surrounding_ows_is_trimmed_across_protocols() {
     let app = app(Some(key));
 
     for sent in [
-        format!("{key}"),
+        key.to_string(),
         format!(" {key}"),
         format!("{key} "),
         format!("  {key}  "),
@@ -353,7 +353,7 @@ async fn x_api_key_surrounding_ows_is_trimmed_across_protocols() {
 
     // 内部空白はキーの一部で、分割もされない。
     for sent in ["trim 2719", "trim-2719,trim-2719"] {
-        let (s, _, body) = send(&app, endpoint_request(&ENDPOINTS[0], &[("x-api-key", &sent)])).await;
+        let (s, _, body) = send(&app, endpoint_request(&ENDPOINTS[0], &[("x-api-key", sent)])).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "sent = {sent:?} body = {body}");
     }
 }
@@ -492,7 +492,7 @@ fn constant_time_comparison_has_no_prefix_or_length_shortcut() {
     // すべての延長は不一致。
     for extra in 1..=4 {
         let mut longer = secret.to_vec();
-        longer.extend(std::iter::repeat(b'x').take(extra));
+        longer.extend(std::iter::repeat_n(b'x', extra));
         assert!(!constant_time_eq(&longer, secret), "extension = {extra}");
     }
     // 同長の 1 バイト改変は全位置で不一致。

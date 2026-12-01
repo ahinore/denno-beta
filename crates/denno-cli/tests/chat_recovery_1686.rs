@@ -542,11 +542,9 @@ fn sse_error_event_is_reported_and_repl_continues() {
 
 #[test]
 fn steer_http_error_is_non_fatal() {
-    let mock = Mock::start(Arc::new(|req: &Req, idx: usize| {
+    let mock = Mock::start(Arc::new(|req: &Req, _idx: usize| {
         if req.path == "/v1/steer" {
             Reply::json(503, "Service Unavailable", "{\"error\":\"steer busy\"}")
-        } else if idx == 0 {
-            Reply::sse(&anthropic_sse(&req.body))
         } else {
             Reply::sse(&anthropic_sse(&req.body))
         }

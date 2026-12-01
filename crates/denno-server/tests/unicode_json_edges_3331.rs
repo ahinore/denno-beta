@@ -545,7 +545,7 @@ async fn four_byte_emoji_raw_and_escaped_forms_decode_identically() {
         out
     };
     // 生の本文には非 ASCII バイトが入り、エスケープ本文は純 ASCII である。
-    assert!(raw.is_ascii() == false && escaped.is_ascii());
+    assert!(!raw.is_ascii() && escaped.is_ascii());
 
     let mut counts = Vec::new();
     for (name, inner) in [("raw", json_inner(raw)), ("escaped", escaped.clone())] {
@@ -569,15 +569,15 @@ async fn four_byte_emoji_raw_and_escaped_forms_decode_identically() {
     // /v1/completions の echo でも、エスケープ形が生の文字列として返る。
     let label = "completions escaped echo";
     let body = body_with_prompt(ENDPOINTS[3].template, &escaped);
-    let reply = post(&app, ENDPOINTS[3].uri, body, &label).await;
-    assert_ok(&reply, &label);
+    let reply = post(&app, ENDPOINTS[3].uri, body, label).await;
+    assert_ok(&reply, label);
     let v = reply.json().expect("JSON");
     let text = v["choices"][0]["text"].as_str().expect("text");
     assert!(
         text.starts_with(raw),
         "エスケープ形の echo が生の絵文字列で始まらない: {text:?}"
     );
-    reply.assert_no_replacement(&label);
+    reply.assert_no_replacement(label);
 }
 
 // ---------------------------------------------------------------------------
@@ -774,9 +774,9 @@ async fn block_array_prompts_keep_zero_width_and_emoji() {
         r#"{{"model":"denno-test","max_tokens":16,"temperature":0.0,"stream":false,"system":[{{"type":"text","text":"{inner}"}}],"messages":[{{"role":"user","content":[{{"type":"text","text":"{inner}"}}]}}]}}"#
     );
     let label = "anthropic block arrays";
-    let reply = post(&app, "/v1/messages", body.into_bytes(), &label).await;
-    assert_ok(&reply, &label);
-    reply.assert_no_replacement(&label);
+    let reply = post(&app, "/v1/messages", body.into_bytes(), label).await;
+    assert_ok(&reply, label);
+    reply.assert_no_replacement(label);
     let v = reply.json().expect("JSON");
     assert_eq!(v["type"], "message", "{label}: {v}");
     assert!(
@@ -789,9 +789,9 @@ async fn block_array_prompts_keep_zero_width_and_emoji() {
         r#"{{"model":"denno-test","max_tokens":16,"temperature":0.0,"stream":false,"messages":[{{"role":"user","content":[{{"type":"text","text":"{inner}"}}]}}]}}"#
     );
     let label = "openai content parts";
-    let reply = post(&app, "/v1/chat/completions", body.into_bytes(), &label).await;
-    assert_ok(&reply, &label);
-    reply.assert_no_replacement(&label);
+    let reply = post(&app, "/v1/chat/completions", body.into_bytes(), label).await;
+    assert_ok(&reply, label);
+    reply.assert_no_replacement(label);
     let v = reply.json().expect("JSON");
     assert!(
         v["choices"][0]["message"]["content"].is_string(),
@@ -803,9 +803,9 @@ async fn block_array_prompts_keep_zero_width_and_emoji() {
         r#"{{"model":"denno-test","prompt":["{inner}"],"max_tokens":16,"temperature":0.0,"stream":false,"echo":true}}"#
     );
     let label = "openai completions array prompt";
-    let reply = post(&app, "/v1/completions", body.into_bytes(), &label).await;
-    assert_ok(&reply, &label);
-    reply.assert_no_replacement(&label);
+    let reply = post(&app, "/v1/completions", body.into_bytes(), label).await;
+    assert_ok(&reply, label);
+    reply.assert_no_replacement(label);
     let v = reply.json().expect("JSON");
     let text = v["choices"][0]["text"].as_str().expect("text");
     assert!(
@@ -826,8 +826,8 @@ async fn count_tokens_matches_generation_input_tokens_for_unicode_prompt() {
     // 生成 (非ストリーム) の usage.input_tokens。
     let label = "anthropic generation usage";
     let body = body_with_prompt(ENDPOINTS[0].template, &inner);
-    let reply = post(&app, ENDPOINTS[0].uri, body, &label).await;
-    assert_ok(&reply, &label);
+    let reply = post(&app, ENDPOINTS[0].uri, body, label).await;
+    assert_ok(&reply, label);
     let v = reply.json().expect("JSON");
     let generated = v["usage"]["input_tokens"]
         .as_u64()
@@ -836,8 +836,8 @@ async fn count_tokens_matches_generation_input_tokens_for_unicode_prompt() {
     // count_tokens の input_tokens。
     let label = "anthropic count_tokens";
     let body = body_with_prompt(ENDPOINTS[1].template, &inner);
-    let reply = post(&app, ENDPOINTS[1].uri, body, &label).await;
-    assert_ok(&reply, &label);
+    let reply = post(&app, ENDPOINTS[1].uri, body, label).await;
+    assert_ok(&reply, label);
     let counted = reply.json().expect("JSON")["input_tokens"]
         .as_u64()
         .unwrap_or_else(|| panic!("{label}: input_tokens が無い"));

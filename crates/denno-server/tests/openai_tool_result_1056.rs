@@ -676,7 +676,7 @@ async fn assert_stream_matches_nonstream(app: &Router, messages: Value) {
     let last_finish = chunks
         .iter()
         .filter_map(|c| c["choices"][0]["finish_reason"].as_str())
-        .last()
+        .next_back()
         .expect("finish_reason が無い");
     assert_eq!(
         last_finish,
@@ -832,7 +832,7 @@ async fn sse_with_declared_tools_matches_nonstream_for_tool_history() {
     let last_finish = chunks
         .iter()
         .filter_map(|c| c["choices"][0]["finish_reason"].as_str())
-        .last()
+        .next_back()
         .expect("finish_reason が無い");
     assert_eq!(
         last_finish,

@@ -183,7 +183,7 @@ pub fn md5_hex(input: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             *w = u32::from_le_bytes([
@@ -427,12 +427,12 @@ pub fn build_prompt(seed: u64, words: usize) -> String {
         let place = PLACES[rng.idx(PLACES.len())];
         let mut sw: Vec<&'static str> = Vec::with_capacity(24);
         sw.extend(subject.split(' '));
-        if rng.next() % 3 != 0 {
+        if !rng.next().is_multiple_of(3) {
             sw.push(adv);
         }
         sw.push(verb);
         sw.extend(object.split(' '));
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             sw.extend(place.split(' '));
         }
         if sw.len() > remaining {
@@ -1625,11 +1625,11 @@ fn fmt_delta(d: Option<f64>) -> String {
     }
 }
 
-fn find_pp<'a>(r: &'a BenchReport, pp: usize, depth: usize) -> Option<&'a PpRow> {
+fn find_pp(r: &BenchReport, pp: usize, depth: usize) -> Option<&PpRow> {
     r.pp.iter().find(|x| x.pp_tokens == pp && x.depth == depth)
 }
 
-fn find_tg<'a>(r: &'a BenchReport, gen: usize, depth: usize) -> Option<&'a TgRow> {
+fn find_tg(r: &BenchReport, gen: usize, depth: usize) -> Option<&TgRow> {
     r.tg
         .iter()
         .find(|x| x.gen_tokens == gen && x.depth == depth)

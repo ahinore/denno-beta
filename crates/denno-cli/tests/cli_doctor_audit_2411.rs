@@ -737,13 +737,10 @@ fn no_optional_tools_are_invoked_and_gpu_values_are_real() {
         "level_zero_loader",
         "level_zero_intel_driver",
     ] {
-        match v["gpu"][key].as_str() {
-            Some(p) => assert!(
-                Path::new(p).is_file(),
-                "gpu.{key} points to a non-existent path: {p}"
-            ),
-            None => {}
-        }
+        if let Some(p) = v["gpu"][key].as_str() { assert!(
+            Path::new(p).is_file(),
+            "gpu.{key} points to a non-existent path: {p}"
+        ) }
     }
     assert!(v["gpu"]["gpu_devices"].is_array());
     assert!(

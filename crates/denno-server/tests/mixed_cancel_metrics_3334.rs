@@ -10,7 +10,7 @@
 //! - 切断段階は固定シードの乱数 (`StdRng::seed_from_u64`) で 3 段階から選ぶ:
 //!   - `Early`  : 送信直後 (待ち行列中 / 受付直後) に socket を drop。
 //!   - `Mid`    : 最初のイベント (SSE / NDJSON) を 1 本受けてから drop。
-//!                 非 stream は応答ヘッダが完了時まで出ないため固定遅延で代替する。
+//!     非 stream は応答ヘッダが完了時まで出ないため固定遅延で代替する。
 //!   - `Late`   : 3 本目のイベントを受けてから drop (非 stream はより長い遅延)。
 //!
 //! 固定する不変条件:
@@ -455,7 +455,7 @@ async fn monitor(app: Router, stop: Arc<AtomicUsize>) -> MonitorResult {
         r.max_in_flight = r.max_in_flight.max(in_flight);
         r.max_pending = r.max_pending.max(pending);
 
-        if tick % 3 == 0 {
+        if tick.is_multiple_of(3) {
             let m = get_text(&app, "/metrics").await;
             let m_in_flight = gauge(&m, "denno_requests_in_flight");
             let m_queued = gauge(&m, "denno_requests_queued");

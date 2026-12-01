@@ -290,7 +290,7 @@ fn missing_middle_shard_reports_and_exits_nonzero() {
     );
     // NG の理由が recommendations に載る
     assert!(
-        v["recommendations"].as_array().map_or(false, |a| a
+        v["recommendations"].as_array().is_some_and(|a| a
             .iter()
             .any(|s| s.as_str().unwrap_or("").contains("00002"))),
         "no recommendation mentioning the missing shard: {v}"

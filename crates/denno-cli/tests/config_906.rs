@@ -140,7 +140,7 @@ fn print_config_from_file() {
     assert_eq!(line_of(&out, "max_tokens"), Some(("64".to_string(), src.clone())));
     assert_eq!(line_of(&out, "kv_slots"), Some(("4".to_string(), src.clone())));
     assert_eq!(line_of(&out, "vram_budget"), Some(("\"auto\"".to_string(), src)));
-    assert!(out.contains(&format!("mtp_path = \"/models/flash/mtp.safetensors\"")), "{out}");
+    assert!(out.contains(&"mtp_path = \"/models/flash/mtp.safetensors\"".to_string()), "{out}");
 }
 
 #[test]

@@ -234,7 +234,7 @@ fn env_line_limit_enforced_end_to_end() {
     // ヘッダ行にも同じ上限が効く (要求行 16 バイトは通る大きさに戻す)。
     std::env::set_var(ENV_MAX_LINE, "16");
     let mut raw = b"GET / HTTP/1.0\r\nX-Long: ".to_vec();
-    raw.extend(std::iter::repeat(b'a').take(20));
+    raw.extend(std::iter::repeat_n(b'a', 20));
     raw.extend_from_slice(b"\r\n\r\n");
     let e = read_env(&raw).expect_err("431 になるはず");
     assert_eq!(e.status, "431 Request Header Fields Too Large", "{e}");

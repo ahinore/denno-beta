@@ -324,6 +324,9 @@ fn max_batch_env_truth_table_is_deterministic() {
     assert_eq!(MAX_BATCH, 8);
 }
 
+/// (env 3 つ, 期待する (line, headers, body))。
+type EnvCase = ([Option<&'static str>; 3], (usize, usize, usize));
+
 /// `DENNO_FLASH_MAX_LINE` / `MAX_HEADERS` / `MAX_BODY` は本番の読み手
 /// (`ReqLimits::from_env`) で確かめる。0 / 負 / 非数 / 空 / 桁あふれは既定。
 #[test]
@@ -348,7 +351,7 @@ fn http_limit_env_truth_table_is_deterministic() {
         (l.max_line, l.max_headers, l.max_body)
     };
 
-    let cases: &[([Option<&str>; 3], (usize, usize, usize))] = &[
+    let cases: &[EnvCase] = &[
         ([None, None, None], defaults),
         ([Some(""), Some(""), Some("")], defaults),
         ([Some("   "), Some("\t"), Some("\n")], defaults),

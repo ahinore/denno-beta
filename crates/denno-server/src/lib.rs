@@ -835,8 +835,8 @@ pub struct MessagesRequest {
     /// - Anthropic マップ (Hermes 互換): {"type":"enabled", ...} = brief 扱い /
     ///   {"type":"disabled"} = off 扱い (budget_tokens 等は無視・決定的)。
     ///   未知の type は 400。
-    /// 未指定のリクエストは brief が適用される (prompt に短答誘導文が注入される
-    /// 意図的変更)。未知フィールドを拒否しない現行パーサの挙動は維持。
+    ///   未指定のリクエストは brief が適用される (prompt に短答誘導文が注入される
+    ///   意図的変更)。未知フィールドを拒否しない現行パーサの挙動は維持。
     pub thinking: Option<serde_json::Value>,
 }
 
@@ -1011,7 +1011,7 @@ pub fn parse_anti_repetition(req: &MessagesRequest) -> Result<GenAntiRepetition,
             Some(x) if !x.is_finite() => Err(ApiError::invalid_request(format!(
                 "{name} must be a finite number (got {x})"
             ))),
-            Some(x) if x == 0.0 => Ok(None),
+            Some(0.0) => Ok(None),
             Some(x) => Ok(Some(x)),
         }
     };
@@ -2069,10 +2069,10 @@ fn method_not_allowed_response(method: &axum::http::Method, path: &str) -> Respo
     )
 }
 
-/// task 3144: `GET /v1/telemetry/ws` の HEAD。`get()` は HEAD を暗黙に受けるが、
-/// `WebSocketUpgrade` 抽出器が HEAD を 405 で弾くと `method_not_allowed_fallback`
-/// を通らず `Allow` ヘッダも JSON 封筒も付かない。抽出器の前に HEAD を判定し、
-/// ルータの他メソッドと同じ 405 (`Allow: GET,HEAD`) に揃える。
+// task 3144: `GET /v1/telemetry/ws` の HEAD。`get()` は HEAD を暗黙に受けるが、
+// `WebSocketUpgrade` 抽出器が HEAD を 405 で弾くと `method_not_allowed_fallback`
+// を通らず `Allow` ヘッダも JSON 封筒も付かない。抽出器の前に HEAD を判定し、
+// ルータの他メソッドと同じ 405 (`Allow: GET,HEAD`) に揃える。
 
 /// OpenAI 互換のエラー封筒
 /// `{"error":{"message","type","param","code"}}` を組み立てる。
@@ -3306,7 +3306,7 @@ pub(crate) fn to_event(v: &serde_json::Value) -> Event {
     if v.get("type").and_then(|t| t.as_str()) == Some("message_delta")
         && v.pointer("/delta/stop_reason").and_then(|r| r.as_str()) == Some("tool_use")
         && v.pointer("/delta/stop_sequence")
-            .map_or(false, |s| !s.is_null())
+            .is_some_and(|s| !s.is_null())
     {
         let mut n = v.clone();
         if let Some(d) = n.get_mut("delta").and_then(|d| d.as_object_mut()) {

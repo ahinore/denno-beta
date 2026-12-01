@@ -368,7 +368,7 @@ async fn queue_overflow_returns_503_overloaded() {
     // 残りは 503 で即座に拒否される。
     assert!(overloaded >= 1, "503 が 1 件も無い (キュー上限が効いていない)");
     assert!(
-        ok >= 2 && ok <= MAX_ACTIVE_SESSIONS,
+        (2..=MAX_ACTIVE_SESSIONS).contains(&ok),
         "受理数が想定範囲外: ok={ok} overloaded={overloaded}"
     );
     // 満杯で拒否された後もサーバーは継続して応答できる

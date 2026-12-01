@@ -674,7 +674,7 @@ fn find_gguf(dir: &std::path::Path) -> Option<PathBuf> {
             p.is_file()
                 && p.extension()
                     .and_then(|x| x.to_str())
-                    .map_or(false, |x| x.eq_ignore_ascii_case("gguf"))
+                    .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
         })
         .collect();
     found.sort();

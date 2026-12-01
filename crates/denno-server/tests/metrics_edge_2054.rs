@@ -668,7 +668,8 @@ async fn sample_values_are_finite_decimal_numbers() {
         }
     }
     // 比率ゲージは [0, 1] (分母 0 のときは 0)。
-    for name in ["denno_prefix_cache_hit_rate"] {
+    {
+        let name = "denno_prefix_cache_hit_rate";
         if let Some(s) = find_sample(&doc, name) {
             assert!(
                 (0.0..=1.0).contains(&s.value),

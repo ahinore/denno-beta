@@ -409,7 +409,7 @@ async fn spec_model_schema_documents_every_runtime_field() {
     let documented = schema_properties("Model");
     for key in object_keys(&entry) {
         assert!(
-            documented.iter().any(|d| *d == key),
+            documented.contains(&key),
             "実行時のフィールド {key} が docs/openapi.yaml の Model に無い (記載: {documented:?})"
         );
     }

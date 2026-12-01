@@ -825,7 +825,7 @@ fn eval_off_on(
         .collect();
 
     println!("\nOFF vs ON ({} prompts, {} tokens/prompt)", rows.len(), max_tokens);
-    println!("  {:>3}  {:>6}  {:>5} {:>5}  {:>5}  {}", "#", "sim", "off", "on", "diff@", "output (off => on)");
+    println!("  {:>3}  {:>6}  {:>5} {:>5}  {:>5}  output (off => on)", "#", "sim", "off", "on", "diff@");
     for (i, r) in rows.iter().enumerate() {
         println!(
             "  {:>3}  {:>6.3}  {:>5} {:>5}  {:>5}  {} => {}",

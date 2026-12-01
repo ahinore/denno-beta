@@ -30,6 +30,7 @@
 //! `in_flight()` / `pending()` / `stats()` / `slot_busy_count()` を期限付きで
 //! ポーリングして観測する。ワーカーを意図的に止めるときはエンジン Mutex を
 //! テストが保持する (admit の `build_run` がそこで止まる)。CPU のみ。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

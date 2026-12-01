@@ -15,6 +15,7 @@
 //!
 //! `DENNO_MODEL_ALIASES` はプロセス全体に効くため、触るテストは [`ENV_LOCK`] で
 //! 直列化し、終了時に必ず消す。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex};
 

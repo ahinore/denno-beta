@@ -379,7 +379,7 @@ fn value_of(doc: &Doc, name: &str) -> f64 {
 }
 
 /// `family_bucket` の `(le, 累積値)` を出力順のまま返す。
-fn buckets_of<'a>(doc: &'a Doc, family: &str) -> Vec<(String, f64)> {
+fn buckets_of(doc: &Doc, family: &str) -> Vec<(String, f64)> {
     let bucket_name = format!("{family}_bucket");
     doc.samples
         .iter()
@@ -662,9 +662,9 @@ async fn gauges_and_counters_are_finite_and_non_negative() {
                 s.name,
                 s.value
             ),
-            Some("histogram") => {
+            Some("histogram")
                 // バケット / _count は整数。_sum は観測値の和なので小数を持つ。
-                if !s.name.ends_with("_sum") {
+                if !s.name.ends_with("_sum") => {
                     assert_eq!(
                         s.value,
                         s.value.trunc(),
@@ -673,7 +673,6 @@ async fn gauges_and_counters_are_finite_and_non_negative() {
                         s.value
                     );
                 }
-            }
             _ => {}
         }
     }

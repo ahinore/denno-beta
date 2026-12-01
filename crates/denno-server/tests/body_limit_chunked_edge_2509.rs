@@ -317,14 +317,17 @@ async fn invalid_utf8_body_is_400_on_all_protocols() {
 // ヘッダのプロトコル横断一致
 // ---------------------------------------------------------------------------
 
+/// (プロトコル名, 送ったフィールドの (名前, 値) 列)。
+type Fingerprint = Option<(&'static str, Vec<(&'static str, Option<String>)>)>;
+
 #[tokio::test]
 async fn error_headers_are_identical_across_protocols() {
     let limit = 4096;
     let app = app_with_body_limit(limit);
 
-    let mut over_fp: Option<(&'static str, Vec<(&'static str, Option<String>)>)> = None;
-    let mut empty_fp: Option<(&'static str, Vec<(&'static str, Option<String>)>)> = None;
-    let mut bad_fp: Option<(&'static str, Vec<(&'static str, Option<String>)>)> = None;
+    let mut over_fp: Fingerprint = None;
+    let mut empty_fp: Fingerprint = None;
+    let mut bad_fp: Fingerprint = None;
 
     for route in ROUTES {
         let mut over = route.exact_body(limit);

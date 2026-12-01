@@ -141,7 +141,7 @@ async fn post_sse(app: &Router, uri: &str, body: Value) -> Vec<Value> {
         Some("text/event-stream")
     );
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    sse_chunks(&String::from_utf8(bytes.to_vec()).unwrap())
+    sse_chunks(core::str::from_utf8(&bytes).unwrap())
 }
 
 /// `choices[0].delta.content` を連結する (chat / completions の chunk 共通)。

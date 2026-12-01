@@ -16,8 +16,8 @@
 //! - 封筒の形:
 //!   - 400 / 401 / 404(model) / 429 / 503 は **プロトコル固有**
 //!     (Anthropic = `{"type":"error","error":{...}}`、
-//!      OpenAI = `{"error":{message,type,param,code}}`、
-//!      Ollama = `{"error":"..."}`)
+//!     OpenAI = `{"error":{message,type,param,code}}`、
+//!     Ollama = `{"error":"..."}`)
 //!   - 404(未知ルート) / 405 / 501 は **ルータ共通の fallback** なので
 //!     経路のプロトコルに依らず常に OpenAI 形 (`unknown_route` /
 //!     `method_not_allowed` / `not_implemented`)

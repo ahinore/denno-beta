@@ -17,7 +17,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -324,7 +324,7 @@ fn assert_no_panic(o: &Output, ctx: &str) {
     assert!(!se.contains("RUST_BACKTRACE"), "{ctx}: stderr: {se}");
 }
 
-fn base_args(pos: &PathBuf, neg: &PathBuf, out_dir: &PathBuf) -> Vec<String> {
+fn base_args(pos: &Path, neg: &Path, out_dir: &Path) -> Vec<String> {
     vec![
         "--pos-file".into(),
         pos.display().to_string(),

@@ -370,7 +370,7 @@ fn secret_values_never_appear_and_correlation_survives() {
     assert!(!out.log.contains(SECRET), "秘密がアクセスログに漏れた:\n{}", out.log);
     let lines = json_lines(&out.log);
     assert_eq!(lines.len(), 1, "JSON 行が 1 本でない:\n{}", out.log);
-    let logged_path = format!("/v1/models?api_key=REDACTED&limit=2");
+    let logged_path = "/v1/models?api_key=REDACTED&limit=2".to_string();
     let rid = assert_correlated_line(&lines[0], "GET", &logged_path, 200);
     assert_eq!(rid, "sec-1696-corr");
     assert_eq!(out.header_id.as_deref(), Some("sec-1696-corr"));

@@ -561,6 +561,7 @@ async fn concurrent_burst_with_disconnects_counts_and_recovers() {
 
 /// `QUEUE_RETRY_AFTER_SECS` が正の値であること (HTTP テストの前提)。
 #[test]
+#[allow(clippy::assertions_on_constants)] // 定数の契約を実行時にも確かめる
 fn retry_after_constant_is_positive() {
     assert!(QUEUE_RETRY_AFTER_SECS >= 1);
 }

@@ -9,6 +9,7 @@
 //!
 //! カウンタはプロセス全体の累積 (Relaxed の原子) なので、このバイナリのテストは
 //! `gate()` で直列化し、値は「前後の差分」で見る。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

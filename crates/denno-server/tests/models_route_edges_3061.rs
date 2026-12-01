@@ -32,6 +32,7 @@
 //! すべて [`TEST_LOCK`] で直列化する ([`EnvGuard`] の Drop で必ず消す)。
 //! 環境変数を触らないテストも、隣が env を立てている間に `app()` を組むと
 //! 別名が混ざるので同じロックを取る (既定の `--test-threads` でも決定的)。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex, MutexGuard};
 

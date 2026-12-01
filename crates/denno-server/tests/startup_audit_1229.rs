@@ -37,7 +37,7 @@ fn secret(tag: &str) -> String {
 
 /// 出力に現れてはならない断片 (キーの値そのもの + 特徴的な接頭辞)。
 fn forbidden_needles(raw_keys: &[String]) -> Vec<String> {
-    let mut needles: Vec<String> = raw_keys.iter().cloned().collect();
+    let mut needles: Vec<String> = raw_keys.to_vec();
     needles.push("sk-live".to_string());
     needles.push("sk-".to_string());
     needles

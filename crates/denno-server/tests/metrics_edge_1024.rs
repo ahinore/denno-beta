@@ -661,7 +661,7 @@ fn endpoint_normalization_maps_unknown_paths_to_other() {
     for probe in KNOWN_ENDPOINTS
         .iter()
         .copied()
-        .chain(["other", "/whatever", "/v1/messages?x=1"].into_iter())
+        .chain(["other", "/whatever", "/v1/messages?x=1"])
     {
         let ep = metrics::normalize_endpoint(probe);
         assert!(

@@ -9,6 +9,7 @@
 //!   503 overloaded_error で**受付しない** (キューに積まれない = pending 0)。
 //! - drain 開始時に既に受付済みの要求は打ち切られず完走する
 //!   (「進行中の生成を短い上限まで待つ」の土台)。
+#![allow(clippy::await_holding_lock)] // テスト直列化ゲートをテスト全体で保持する (current_thread ランタイム)
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

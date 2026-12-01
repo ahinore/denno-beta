@@ -194,6 +194,12 @@ fn count_of(frames: &[(String, Value)], ty: &str) -> usize {
     frames.iter().filter(|(t, _)| t == ty).count()
 }
 
+/// (block index, block type, 開始位置, 停止位置, delta 数)。
+type Block = (u64, String, usize, Option<usize>, Option<usize>);
+
+/// (label, max_tokens, stop_sequences, tools, script, 期待 stop_reason)。
+type StopCase<'a> = (&'a str, usize, Value, bool, Option<Vec<u32>>, &'a str);
+
 /// SSE 全体の骨格と block の入れ子を検査する。
 /// 戻り値は出現順の `(index, block type)`。
 ///
@@ -223,7 +229,7 @@ fn assert_sse_skeleton(frames: &[(String, Value)]) -> Vec<(u64, String)> {
         .iter()
         .position(|(t, _)| t == "message_delta")
         .unwrap();
-    let mut blocks: Vec<(u64, String, usize, Option<usize>, Option<usize>)> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
     let mut next_expected = 0u64;
     for (pos, (ty, ev)) in frames.iter().enumerate() {
         match ty.as_str() {
@@ -531,7 +537,7 @@ async fn thinking_enabled_sse_text_only_matches_off() {
 #[tokio::test]
 async fn stop_reason_parity_end_turn_max_tokens_stop_sequence_tool_use() {
     // (label, max_tokens, stop_sequences, tools, script, 期待 stop_reason)
-    let cases: Vec<(&str, usize, Value, bool, Option<Vec<u32>>, &str)> = vec![
+    let cases: Vec<StopCase> = vec![
         ("end_turn", 32, json!(null), false, None, "end_turn"),
         ("max_tokens_0", 0, json!(null), false, None, "max_tokens"),
         ("max_tokens_1", 1, json!(null), false, None, "max_tokens"),
@@ -571,11 +577,10 @@ async fn stop_reason_parity_end_turn_max_tokens_stop_sequence_tool_use() {
         // message_start の input と合わせて非負。
         let d = find(&frames, "message_delta");
         assert!(d["usage"]["output_tokens"].as_u64().is_some(), "{label}");
-        assert_eq!(
+        assert!(
             find(&frames, "message_start")["message"]["usage"]["input_tokens"]
                 .as_u64()
                 .is_some(),
-            true,
             "{label}"
         );
     }
