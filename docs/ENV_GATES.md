@@ -15,9 +15,9 @@ per-crate env helpers, and `const NAME = "DENNO_.."` values that are
 referenced. Names passed to a helper only through a runtime variable are
 out of scope.
 
-Total: 713 names.
+Total: 718 names.
 
-## PF (223)
+## PF (227)
 
 | Variable | Read in |
 | --- | --- |
@@ -75,6 +75,7 @@ Total: 713 names.
 | `DENNO_PF_GDN_C64` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_GDN_C64_PAD` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_GDN_C64_PTX` | `crates/denno-engine/src/cuda/gdn.rs` |
+| `DENNO_PF_GDN_C64_SMEM2` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_GDN_SUB` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_GDN_TC1` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_GDN_WB_ASYNC` | `crates/denno-engine/src/model/exp_pf.rs` |
@@ -205,12 +206,15 @@ Total: 713 names.
 | `DENNO_PF_SCAN_WY_PTX` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_PF_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` |
 | `DENNO_PF_SMALL_DEV` | `crates/denno-engine/src/gate_audit.rs` |
+| `DENNO_PF_SMALL_SPLITK` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_PF_SN2_PTX` | `crates/denno-engine/src/cuda/gemm.rs` |
 | `DENNO_PF_SN3_PTX` | `crates/denno-engine/src/cuda/gemm.rs` |
 | `DENNO_PF_SN_PTX` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_PF_SPLIT_WIDE_KB` | `crates/denno-engine/src/model/exp_pf.rs` |
 | `DENNO_PF_SSM_GEMM_GPU` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_PF_STAGE_NOSYNC` | `crates/denno-engine/src/model/exp_pf.rs` |
+| `DENNO_PF_STAGE_WAIT` | `crates/denno-engine/src/model/exp_pf.rs` |
+| `DENNO_PF_STAGE_WAIT_MS` | `crates/denno-engine/src/model/exp_pf.rs` |
 | `DENNO_PF_STREAM` | `crates/denno-engine/src/model/exp_pf.rs` |
 | `DENNO_PF_STREAM_CHUNK_KB` | `crates/denno-engine/src/model/exp_pf.rs` |
 | `DENNO_PF_STREAM_FIRST_G` | `crates/denno-engine/src/model/exp_pf.rs` |
@@ -372,7 +376,7 @@ Total: 713 names.
 | `DENNO_DEC_UP_WORKER` | `crates/denno-engine/src/cuda/dec_argmax.rs` |
 | `DENNO_DEC_UP_WORKER_MAX` | `crates/denno-engine/src/model/exp_markov.rs` |
 
-## MIX (37)
+## MIX (38)
 
 | Variable | Read in |
 | --- | --- |
@@ -405,6 +409,7 @@ Total: 713 names.
 | `DENNO_MIX_QCHAIN` | `crates/denno-engine/src/gate_audit.rs` |
 | `DENNO_MIX_QK` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_MIX_QUANT_GPU` | `crates/denno-engine/src/model/qwen4exp/mix.rs` |
+| `DENNO_MIX_SK_PTX` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_MIX_SPLIT_PTX` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_MIX_UP4_PTX` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_MIX_UPMIX_PTX` | `crates/denno-engine/src/cuda/mix.rs` |

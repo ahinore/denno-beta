@@ -69,6 +69,22 @@ fn braced(text: &str, open: usize) -> &str {
     &text[open..]
 }
 
+/// `at` の `fn` がテスト関数 (`#[test]` / `#[tokio::test]` / `#[cfg(test)]`) か。
+///
+/// task 3644: テスト関数 `gdn_dec_v2_from_value_truth_table` が名前の形
+/// (`*from_value*`) だけで env パーサとして抽出され、監査が落ちていた。
+/// 本番の env パーサはテスト属性を持たない純関数なので、属性で除外する。
+fn is_test_function(src: &str, at: usize) -> bool {
+    let before = src[..at].trim_end();
+    if !before.ends_with(']') {
+        return false;
+    }
+    let Some(start) = before.rfind("#[") else {
+        return false;
+    };
+    before[start..].contains("test")
+}
+
 /// `src` から env パーサ (`*_from_value` / `parse_*`) を全部取り出す。
 ///
 /// 署名は 1 行 (このモジュールの規約) とし、`{` までを署名として扱う。
@@ -80,6 +96,10 @@ fn parsers_in(file: &'static str, src: &'static str) -> Vec<Parser> {
         // 直前が識別子文字なら別の識別子の一部 (`myfn ` 等) なので飛ばす。
         let prev = src[..at].chars().next_back();
         if prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            from = at + 3;
+            continue;
+        }
+        if is_test_function(src, at) {
             from = at + 3;
             continue;
         }
