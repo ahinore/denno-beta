@@ -978,6 +978,9 @@ pub async fn chat(
     }
     let stop = normalize_stop(&req.options.stop)?;
     let params = build_params(&state, &req.options, stop)?;
+    // task 3739: 経路間パリティ比較用のテスト専用記録。
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::param_capture::record("/api/chat", &params);
     // task 1071: tools (OpenAI 形式) を template 用の JSON へ。形が不正な要素は
     // 読み飛ばすので 400 にはならない。
     let tool_defs = ollama_tool_defs(&req.tools);
@@ -1068,6 +1071,9 @@ pub async fn generate(
     }
     let stop = normalize_stop(&req.options.stop)?;
     let params = build_params(&state, &req.options, stop)?;
+    // task 3739: 経路間パリティ比較用のテスト専用記録。
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::param_capture::record("/api/generate", &params);
     let raw = req.raw.unwrap_or(false);
     let stream = req.stream.unwrap_or(true);
     // task 1071: `format` の JSON 指示と `think` の写像 (chat と同じ規則)。

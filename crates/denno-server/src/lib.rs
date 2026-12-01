@@ -141,6 +141,48 @@ pub struct AppState {
     pub temperature_cap: Option<f32>,
 }
 
+/// task 3739: テスト専用フック。
+///
+/// 各 API 経路 (`/v1/messages` / `/v1/chat/completions` / `/v1/completions` /
+/// `/api/chat` / `/api/generate`) が engine へ渡す直前に組んだ [`GenParams`] を
+/// 記録し、統合テストが経路間のマッピング (値・既定・範囲外の扱い) を直接
+/// 比較できるようにする。既定ビルドではコンパイルされない
+/// (`cfg(any(test, feature = "test-hooks"))`)。記録は上限 [`CAP`] 件で、
+/// あふれたら古いものから捨てる (テスト用なので上限で十分)。
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod param_capture {
+    use super::GenParams;
+    use std::sync::Mutex;
+
+    /// 保持する記録の上限。
+    pub const CAP: usize = 64;
+
+    static RECORDED: Mutex<Vec<(&'static str, GenParams)>> = Mutex::new(Vec::new());
+
+    /// 1 リクエスト分の engine 向け設定を記録する。
+    pub fn record(route: &'static str, params: &GenParams) {
+        let mut v = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+        if v.len() >= CAP {
+            v.remove(0);
+        }
+        v.push((route, params.clone()));
+    }
+
+    /// `route` の最新の記録を取り出す (取り出した 1 件は消える)。
+    pub fn take_last(route: &str) -> Option<GenParams> {
+        let mut v = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+        let i = v.iter().rposition(|(r, _)| *r == route)?;
+        Some(v.remove(i).1)
+    }
+
+    /// 記録をすべて捨てる。
+    pub fn clear() {
+        let mut v = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+        v.clear();
+    }
+}
+
 /// serve 設定
 pub struct ServeConfig {
     pub model_dir: std::path::PathBuf,
@@ -3041,7 +3083,15 @@ fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat,
         temperature: apply_temperature_cap(req.temperature, state.temperature_cap),
         top_p: req.top_p,
         top_k: req.top_k,
-        stop_sequences: req.stop_sequences.clone(),
+        // task 3739: 空文字列は OpenAI (`de_stop`) / Ollama (`normalize_stop`) と
+        // 同じく捨てる。engine も空 stop は無視するが、経路ごとに engine へ渡る
+        // 設定が食い違わないよう入口で正規化する (生成結果は不変)。
+        stop_sequences: req
+            .stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect(),
         seed: None,
         repetition_penalty: req.repetition_penalty.or(state.default_repetition_penalty),
         frequency_penalty: anti.frequency,
@@ -3095,6 +3145,11 @@ async fn messages_inner(
         enable_thinking,
         tools_active,
     } = prepare_chat(&state, &req)?;
+
+    // task 3739: 経路間の engine 向け設定パリティを統合テストで比較するための
+    // テスト専用記録 (既定ビルドではコンパイルされない)。
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::param_capture::record("/v1/messages", &params);
 
     if req.stream.unwrap_or(false) {
         // 第27: tools + stream を許可。SSE アセンブラ (stream_asm) が delta ストリームの

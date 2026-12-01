@@ -1034,7 +1034,14 @@ const MAX_TEMPERATURE: f32 = 2.0;
 /// 実効値を返す。非有限 (NaN/inf)・負値・上限超は 400。serve 側の cap が設定されて
 /// いる場合は、cap で丸めた実効値に対して上限判定する (cap の既存の意味を保つ)。
 fn check_temperature(requested: Option<f32>, cap: Option<f32>) -> Result<Option<f32>, OaError> {
-    let Some(t) = requested else { return Ok(None) };
+    // task 3739: 未指定でも cap を適用する。docs/api.md の `--temperature-cap` は
+    // 「temperature 未指定時は sampler 既定の 1.0 をクランプ」と定めており、
+    // /v1/messages と Ollama 経路は同じ `apply_temperature_cap` でそうしている。
+    // 以前はここで早期 return して cap を落としていた (cap 設定時に OpenAI だけ
+    // 既定温度が 1.0 のままになる経路差)。
+    let Some(t) = requested else {
+        return Ok(apply_temperature_cap(None, cap));
+    };
     if !t.is_finite() {
         return Err(OaError::invalid(
             "temperature: must be a finite number (got NaN or infinity)",
@@ -1364,6 +1371,10 @@ pub async fn chat_completions(
         presence_penalty: None,
         no_repeat_ngram_size: None,
     };
+
+    // task 3739: 経路間パリティ比較用のテスト専用記録。
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::param_capture::record("/v1/chat/completions", &params);
 
     if req.stream.unwrap_or(false) {
         stream_response(
@@ -2066,6 +2077,10 @@ pub async fn completions(
         no_repeat_ngram_size: None,
     };
     let echo = req.echo.unwrap_or(false);
+
+    // task 3739: 経路間パリティ比較用のテスト専用記録。
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::param_capture::record("/v1/completions", &params);
 
     if req.stream.unwrap_or(false) {
         return completion_stream_response(state, prompt, params, req.stream_options, echo).await;
