@@ -2767,6 +2767,13 @@ pub(crate) fn pf2_gemm_shared(
     n_out: usize,
 ) -> Result<()> {
     if let PfWKind::Quant(ty, _, rb, _) = kind {
+        // task 3666: 小さい nt で grid が SM を埋めない Q8_0 (shared の gate/up 640 と
+        // down 2560) を k 分割 SIMT カーネルで回す (`DENNO_PF_SMALL_SPLITK2`)。
+        if matches!(ty, crate::kquant::GgmlType::Q8_0)
+            && super::pf_small_splitk2_gemm(ctx, w, x, y, nt, n_in, n_out)?
+        {
+            return Ok(());
+        }
         // task 222: N が大きい側 (shared の down 2560) は tc2 の BM=128 タイルへ。
         // gate/up の 640 は 5 行タイルしか出ないので sn2 / sn3 のまま。
         if pf_tc_shared4_on() && pf_tc_shared4_eligible(ty, nt, n_in, n_out, 1) {

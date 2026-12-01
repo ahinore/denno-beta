@@ -387,6 +387,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_SK_PTX",
         on: || crate::cuda::pf_small_splitk_on(),
     },
+    // 3666: 小さい nt の一般の Q8_0 射影 (ssm qkv/z/out、shared expert) を同じ
+    // k 分割カーネルで回す (既定 off。lab t3666c の採否で決める)。
+    GatePtx {
+        env: "DENNO_PF_SMALL_SPLITK2",
+        ptx: "kernels_mix_sk.ptx",
+        entries: &["dno_mix_sk_q8_0", "dno_mix_sk_reduce"],
+        path_env: "DENNO_MIX_SK_PTX",
+        on: || crate::cuda::pf_small_splitk2_on(),
+    },
     GatePtx {
         env: "DENNO_PF_FULL_DEV",
         ptx: "kernels_pf2.ptx",
