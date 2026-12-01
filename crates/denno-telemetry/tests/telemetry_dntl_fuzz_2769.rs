@@ -36,18 +36,24 @@ struct PeakAlloc;
 static TRACK: AtomicBool = AtomicBool::new(false);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: 実装は System アロケータへそのまま委譲し、追加で行うのは
+// アトミックなピーク記録のみ。確保/解放の契約 (有効な layout / ptr) は
+// System のものと同一で、ここでは何も変更しない。
 unsafe impl GlobalAlloc for PeakAlloc {
+    // SAFETY: 呼び出し元は GlobalAlloc の契約 (有効な layout) を守る。
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if TRACK.load(Ordering::Relaxed) {
             PEAK.fetch_max(layout.size(), Ordering::Relaxed);
         }
         System.alloc(layout)
     }
-
+    // SAFETY: 呼び出し元は GlobalAlloc の契約 (alloc が返した ptr と
+    // 同じ layout) を守る。
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout)
     }
-
+    // SAFETY: 呼び出し元は GlobalAlloc の契約 (有効な ptr / layout /
+    // new_size) を守る。
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if TRACK.load(Ordering::Relaxed) {
             PEAK.fetch_max(new_size, Ordering::Relaxed);

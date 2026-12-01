@@ -455,6 +455,8 @@ fn set_linger_zero(s: &TcpStream) {
         l_onoff: 1,
         l_linger: 0,
     };
+    // SAFETY: `l` は Linger のローカル値、`s` は有効な TcpStream で fd は
+    // 生きており、setsockopt は SO_LINGER にこの構造体を読むだけ。
     unsafe {
         let _ = setsockopt(
             s.as_raw_fd(),
