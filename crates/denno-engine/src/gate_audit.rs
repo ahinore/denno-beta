@@ -740,6 +740,11 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_DEC_MT_ATTN",
         parse: crate::cuda::dec_mt_attn_from_value,
     },
+    // task 3720: decode MoE の融合 (`kernels_moe_fuse.ptx`)。既定 off。
+    OffGate {
+        env: "DENNO_DEC_FUSE_MOE",
+        parse: crate::model::exp_iq::fuse_moe_from_value,
+    },
     // task 3025: 多トークン検証の MoE 段を多列 expert カーネルで回す
     // (1 行の演算列は pf と同一)。既定 off。
     OffGate {

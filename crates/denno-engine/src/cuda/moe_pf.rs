@@ -975,6 +975,131 @@ pub(crate) fn load_exp_iq_module(path: &std::path::Path, tag: &str) -> Option<Ex
 }
 
 
+/// task 3720: 融合 `gate + up + silu` の block (8 warp = MF_ROWS 4 行 x 2)。
+const FUSE_GU_THREADS: usize = 256;
+/// task 3720: 融合 `down + 和` の block (MF_ROWS 4 行 = 4 warp)。
+const FUSE_DC_THREADS: usize = 128;
+
+/// task 3720: 融合 MoE のカーネル一式 (`kernels_moe_fuse.ptx`)。
+pub(crate) struct FuseMoeKernels {
+    #[allow(dead_code)]
+    pub(crate) module: CUmodule,
+    /// スロット順 (`exp_iq::slot`) の `gate + up + silu`。
+    pub(crate) gu: [CUfunction; crate::model::exp_iq::SLOTS],
+    /// 同スロット順の `down + 重み付き和`。
+    pub(crate) dc: [CUfunction; crate::model::exp_iq::SLOTS],
+}
+
+// CUDA の関数ハンドルはスレッドをまたいで使える (文脈を current にしてから撃つ)。
+unsafe impl Send for FuseMoeKernels {}
+unsafe impl Sync for FuseMoeKernels {}
+
+static FUSE_MOE_KERNELS: std::sync::OnceLock<Option<FuseMoeKernels>> = std::sync::OnceLock::new();
+
+/// task 3720: PTX の置き場所 (`DENNO_DEC_FUSE_MOE_PTX` で差し替え可)。
+fn fuse_moe_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_DEC_FUSE_MOE_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_moe_fuse.ptx"),
+    }
+}
+
+/// task 3720: 融合 MoE のカーネル一式 (初回だけ読む。失敗は `None` を焼き付ける)。
+///
+/// 引数の数は **gate+up+silu が 9 / down+和が 11**。違う PTX を掴むと
+/// `cuLaunchKernel` が足りない引数を不定のまま読むので、ABI をここで門番する。
+fn fuse_moe_kernels() -> Option<&'static FuseMoeKernels> {
+    FUSE_MOE_KERNELS
+        .get_or_init(|| {
+            let path = fuse_moe_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[moe-fuse] PTX が読めない ({}) : {e} → 従来経路へ",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            let text = String::from_utf8_lossy(&image).into_owned();
+            image.push(0);
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[moe-fuse] cuModuleLoadData 失敗 → 従来経路へ");
+                    return None;
+                }
+            }
+            let mut gu: [CUfunction; crate::model::exp_iq::SLOTS] =
+                [std::ptr::null_mut(); crate::model::exp_iq::SLOTS];
+            let mut dc: [CUfunction; crate::model::exp_iq::SLOTS] =
+                [std::ptr::null_mut(); crate::model::exp_iq::SLOTS];
+            for i in 0..crate::model::exp_iq::SLOTS {
+                let (Some(gname), Some(dname)) = (
+                    crate::model::exp_iq::fuse_gu_kernel_name(i),
+                    crate::model::exp_iq::fuse_dc_kernel_name(i),
+                ) else {
+                    return None;
+                };
+                for (name, want, f) in [(gname, 9usize, &mut gu[i]), (dname, 11usize, &mut dc[i])]
+                {
+                    match crate::cuda::ptx_entry_params(&text, name) {
+                        Some(n) if n == want => {}
+                        n => {
+                            eprintln!(
+                                "[moe-fuse] PTX の {name} が {want} 引数でない ({n:?}) → 従来経路へ"
+                            );
+                            return None;
+                        }
+                    }
+                    let mut cname = name.as_bytes().to_vec();
+                    cname.push(0);
+                    unsafe {
+                        if (lib.module_get_function)(f, module, cname.as_ptr() as *const c_char)
+                            != CUDA_SUCCESS
+                        {
+                            eprintln!("[moe-fuse] PTX に {name} が無い → 従来経路へ");
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(FuseMoeKernels { module, gu, dc })
+        })
+        .as_ref()
+}
+
+/// task 3720: 融合 MoE を使える形か (純関数)。`Some((slot_g, slot_d))` で使える。
+///
+/// - gate と up の量子型が同じ (1 つのカーネルで両方の行を回すため)
+/// - 3 行列とも IQ 系のスロットを持つ (`exp_iq::slot`)
+/// - `n_in` / `ff` が 8 の倍数 (float4 の読み出しと segment のオフセット整列)
+pub(crate) fn fuse_moe_shape(
+    ty_g: crate::kquant::GgmlType,
+    ty_u: crate::kquant::GgmlType,
+    ty_d: crate::kquant::GgmlType,
+    n_in: usize,
+    ff: usize,
+) -> Option<(usize, usize)> {
+    if ty_g != ty_u {
+        return None;
+    }
+    let sg = crate::model::exp_iq::slot(ty_g)?;
+    let sd = crate::model::exp_iq::slot(ty_d)?;
+    crate::model::exp_iq::row_bytes(ty_g, n_in)?;
+    crate::model::exp_iq::row_bytes(ty_d, ff)?;
+    if n_in == 0 || ff == 0 || n_in % 8 != 0 || ff % 8 != 0 {
+        return None;
+    }
+    Some((sg, sd))
+}
+
 /// PTX から**指定したスロットだけ**引く (task 275)。
 ///
 /// `load_exp_iq_module` は 6 スロット + silu が揃っていることを要求するが、v3 は
@@ -1312,6 +1437,33 @@ where
                     0,
                 ),
             };
+        // task 3720: 融合 MoE (`DENNO_DEC_FUSE_MOE`)。gate+up+silu を 1 発、
+        // down+重み付き和 を 1 発に畳む。形が 1 つでも合わなければ従来経路のまま
+        // (fail closed)。値は従来と同一 (1 行の積和と和の順序を写している)。
+        let fuse_mode = crate::model::exp_iq::fuse_moe_mode();
+        let fuse_k = if fuse_mode > 0 { fuse_moe_kernels() } else { None };
+        let fuse_slots = if fuse_k.is_some() {
+            fuse_moe_shape(ty_g, ty_u, ty_d, n_in, ff)
+        } else {
+            None
+        };
+        let fuse_gu = fuse_slots.is_some();
+        let fuse_dc = fuse_gu && fuse_mode >= 2 && sum_mode && sum_e == e && nseg > 0;
+        // 縮約カウンタ (u64 x grid.x)。バッファを作り直したら 0 に戻す (base も 0)。
+        // 層をまたいで単調増加させ、起動ごとに `base` を積む (memset を挟まない)。
+        if fuse_dc {
+            let want = e.div_ceil(4) * 8;
+            let before = sc.cnt.as_ref().map(|b| b.ptr).unwrap_or(0);
+            MoeScratch::ensure_tagged(&mut sc.cnt, want, crate::mem_audit::TAG_GDN_SC)?;
+            let after = sc.cnt.as_ref().map(|b| b.ptr).unwrap_or(0);
+            if before != after {
+                let z = vec![0u64; e.div_ceil(4)];
+                sc.cnt.as_ref().expect("確保済み").copy_from(&z)?;
+                sc.cnt_base = 0;
+            }
+        }
+        let cnt_ptr = sc.cnt.as_ref().map(|b| b.ptr).unwrap_or(0);
+        let cnt_base = sc.cnt_base;
         let g = sc.g.as_ref().expect("確保済み");
         let u = sc.u.as_ref().expect("確保済み");
         let act = sc.act.as_ref().expect("確保済み");
@@ -1339,7 +1491,40 @@ where
                     * (ff as u64 * (rb_g + rb_u) as u64 + e as u64 * rb_d as u64);
                 dec_exp_kprof::note_kind(slot_g, slot_u, slot_d, nseg, ff, e, bytes);
             }
-            if gu_fused {
+            if fuse_gu {
+                // task 3720: gate と up を同じ block で (warp 0-3 = gate、4-7 = up)
+                // 計算し、shared で 1 回受け渡して `silu(gate) * up` を書く。
+                // 起動 3 -> 1 本、g / u の往復 0。
+                let fk = fuse_k.expect("fuse_gu は kernels があるときだけ");
+                let mut pwg = pg_addr as *mut c_void;
+                let mut pwu = pu_addr as *mut c_void;
+                let mut px = x_addr as *mut c_void;
+                let mut pa = act.ptr;
+                let mut ps = sgu_addr as *mut c_void;
+                let (mut ns, mut ni, mut no, mut rb) =
+                    (nseg as c_int, n_in as c_int, ff as c_int, rb_g as c_int);
+                let mut args = [
+                    &mut pwg as *mut _ as *mut c_void,
+                    &mut pwu as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pa as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void,
+                    &mut ns as *mut _ as *mut c_void,
+                    &mut ni as *mut _ as *mut c_void,
+                    &mut no as *mut _ as *mut c_void,
+                    &mut rb as *mut _ as *mut c_void,
+                ];
+                ctx.launch_async(
+                    fk.gu[slot_g],
+                    (plan_g.grid.0, nseg as u32, 1),
+                    (FUSE_GU_THREADS as u32, 1, 1),
+                    0,
+                    &mut args,
+                )?;
+                dec_exp_kprof::mark(dec_exp_kprof::GATE);
+                dec_exp_kprof::mark(dec_exp_kprof::UP);
+                dec_exp_kprof::mark(dec_exp_kprof::SILU);
+            } else if gu_fused {
                 // task 204: gate と up を **1 起動**に畳む。segment 表の前半が
                 // gate、後半が up (出力オフセットだけ +ng)。1 行の計算は従来の
                 // カーネルと同一 (同じカーネル・同じ x・同じ行長) なので値は
@@ -1414,8 +1599,8 @@ where
                     gu += 1;
                 }
             }
-            // 2. act = silu(g) * u
-            {
+            // 2. act = silu(g) * u (task 3720: 融合版は gate+up の中で書いてある)
+            if !fuse_gu {
                 let n = ng as c_int;
                 let threads = 256usize;
                 let blocks = ng.div_ceil(threads) as u32;
@@ -1439,7 +1624,49 @@ where
                 dec_exp_kprof::mark(dec_exp_kprof::SILU);
             }
             // 3. down (expert ごとの act を読む)
-            {
+            if fuse_dc {
+                // task 3720: down と重み付き和を 1 発で (split-K の last-block 縮約)。
+                // 和の順は `dno_dec_exp_sum` と同じ t 昇順の 1 アキュムレータ。
+                let fk = fuse_k.expect("fuse_dc は kernels があるときだけ");
+                let psum = sc.psum.as_ref().expect("確保済み");
+                let mut pw = pd_addr as *mut c_void;
+                let mut px = act.ptr;
+                let mut po = psum.ptr;
+                let mut ps = sgd_addr as *mut c_void;
+                let (mut ns, mut ni, mut no, mut rb) = (
+                    nseg as c_int,
+                    ff as c_int,
+                    e as c_int,
+                    crate::model::exp_iq::row_bytes(ty_d, ff).unwrap_or(0) as c_int,
+                );
+                let mut pwv = w_addr as *mut c_void;
+                let mut ph = h.ptr;
+                let mut pc = cnt_ptr;
+                let mut pb = cnt_base;
+                let mut args = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void,
+                    &mut ns as *mut _ as *mut c_void,
+                    &mut ni as *mut _ as *mut c_void,
+                    &mut no as *mut _ as *mut c_void,
+                    &mut rb as *mut _ as *mut c_void,
+                    &mut pwv as *mut _ as *mut c_void,
+                    &mut ph as *mut _ as *mut c_void,
+                    &mut pc as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                ];
+                ctx.launch_async(
+                    fk.dc[slot_d],
+                    (plan_d.grid.0, nseg as u32, 1),
+                    (FUSE_DC_THREADS as u32, 1, 1),
+                    0,
+                    &mut args,
+                )?;
+                dec_exp_kprof::mark(dec_exp_kprof::DOWN);
+                dec_exp_kprof::mark(dec_exp_kprof::SUM);
+            } else {
                 let mut pw = pd_addr as *mut c_void;
                 let mut px = act.ptr;
                 let mut po = h.ptr;
@@ -1472,7 +1699,10 @@ where
             // 3.5 task 187: ヒットの寄与をデバイスで重み付き和にする
             //     (`out[j] = sum_t w[t] * h[t*e+j]`)。t 昇順の 1 アキュムレータ
             //     なので、ミスの無い層ではホストの足し込みとビット一致する。
-            let src_ptr = if let Some(sk) = sumk {
+            let src_ptr = if fuse_dc {
+                // task 3720: 和は down と同じ起動の中で psum へ書かれている。
+                sc.psum.as_ref().expect("確保済み").ptr
+            } else if let Some(sk) = sumk {
                 // task 356 (`DENNO_DEC_EXP_SUM_ZC`): 和の出力を pinned のホストへ
                 // 直接書かせる (UVA なのでホストのアドレスがそのままデバイスの
                 // アドレス)。これで 10 KB の D2H とその完了待ちが丸ごと消える。
@@ -1545,6 +1775,10 @@ where
                 // task 155: 逐次版も null ストリームぶんだけをイベントで待つ。
                 sync_default_or_ctx(ctx, dec_overlap_enabled())?;
             }
+        }
+        if fuse_dc {
+            // 次の層の起動は「今の層の nseg 本が全部書いたあと」の続きから数える。
+            sc.cnt_base += nseg as u64;
         }
         if overlap {
             // task 388: 同期と控えの写しを 1 本にまとめ、CPU ミスをその
