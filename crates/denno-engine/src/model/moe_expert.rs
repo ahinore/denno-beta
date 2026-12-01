@@ -5377,7 +5377,8 @@ pub(crate) fn gemm_rows(
     // 行列 (`mat`) は呼び出し側 (moe_experts_flat) が `exp_kprof::set_mat` で立てる。
     let prof = crate::model::exp_kprof::stamp();
     let mat = crate::model::exp_kprof::cur_mat();
-    // task 3711: m=1 専用カーネルに振るか (ゲート off なら 1 回の atomic load で false)。
+    // task 3711: 小さい m (<= 8) の専用カーネルに振るか
+    // (ゲート off なら 1 回の atomic load で false)。
     let m1 = m <= 8
         && crate::model::pf_m1::cpu2_on()
         && fused
