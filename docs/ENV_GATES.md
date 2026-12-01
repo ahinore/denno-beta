@@ -106,6 +106,10 @@ Total: 724 names.
 | `DENNO_PF_MEMADAPT_ANON_STRICT` | `crates/denno-engine/src/model/pf_budget.rs` |
 | `DENNO_PF_MEMADAPT_HYST` | `crates/denno-engine/src/model/pf_budget.rs` |
 | `DENNO_PF_MIRROR_DELTA` | `crates/denno-engine/src/cuda/mod.rs` |
+| `DENNO_PF_MISS_CPU2` | `crates/denno-engine/src/model/pf_m1.rs` |
+| `DENNO_PF_MISS_CPU2_R` | `crates/denno-engine/src/model/pf_m1.rs` |
+| `DENNO_PF_MISS_LEDGER` | `crates/denno-engine/src/model/pf_m1.rs` |
+| `DENNO_PF_MISS_PROBE` | `crates/denno-engine/src/model/pf_m1.rs` |
 | `DENNO_PF_MIXDEVIN` | `crates/denno-engine/src/cuda/mod.rs` |
 | `DENNO_PF_MIXKEEP` | `crates/denno-engine/src/cuda/mix.rs` |
 | `DENNO_PF_MIXKEEP_SSM` | `crates/denno-engine/src/cuda/mix.rs` |
