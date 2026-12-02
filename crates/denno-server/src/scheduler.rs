@@ -96,6 +96,17 @@
 //!   `/metrics` の `denno_requests_in_flight` / `denno_requests_queued` は現在値に
 //!   一致し、切断後は 0、`completed_total` は切断では増えない。検証は
 //!   `crates/denno-server/tests/client_disconnect_reclaim_3041.rs`。
+//!
+//! - task 3924: 同時実行上限・待ち行列の背圧・許可の非漏洩の監査 (実装は変えず、
+//!   不変条件をテストで固定)。飽和 (実行中 [`MAX_ACTIVE_SESSIONS`] + キュー満杯) の
+//!   追加要求は、ハンドラのプロトコル別マッピングで Anthropic 503
+//!   `overloaded_error` / OpenAI 429 `rate_limit_exceeded` / Ollama 503 の
+//!   native 封筒 + `Retry-After: 1` として **待たされずに** 返り、キュー容量も
+//!   KV スロットも消費しない。実行中 (ストリーミング / 非ストリーミング) の
+//!   future を drop すると、次のステップ境界スイープが Run を打ち切り、
+//!   `in_flight` / `pending` / busy スロットはすべて 0 に戻る。32 本の同時
+//!   バーストに即時キャンセルを混ぜても許可は漏れず、後続の波は 200 で通る。
+//!   検証は `crates/denno-server/tests/concurrency_limits_3924.rs`。
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
