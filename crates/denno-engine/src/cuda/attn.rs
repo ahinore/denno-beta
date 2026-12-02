@@ -3339,7 +3339,7 @@ fn pf_attn_pf5_ptx_path() -> std::path::PathBuf {
 
 /// v5 の入口 (attention 本体だけ。K/V の bf16 ミラーは v4 のものを使う)。
 pub(crate) struct PfAttnV5 {
-    pub(crate) attn: CUfunction,
+    pub(crate) attn5: CUfunction,
 }
 
 
@@ -3375,9 +3375,9 @@ pub(crate) fn pf_attn_pf5_kernels() -> Option<&'static PfAttnV5> {
                 eprintln!("[pf-attn5] PTX を読めない → v4 へ");
                 return None;
             }
-            let mut attn: CUfunction = std::ptr::null_mut();
+            let mut attn5: CUfunction = std::ptr::null_mut();
             if (l.module_get_function)(
-                &mut attn,
+                &mut attn5,
                 module,
                 b"dno_attention_prefill5\0".as_ptr() as *const c_char,
             ) != CUDA_SUCCESS
@@ -3388,7 +3388,7 @@ pub(crate) fn pf_attn_pf5_kernels() -> Option<&'static PfAttnV5> {
             let ok = match l.func_set_attribute {
                 Some(fn_attr) => {
                     (fn_attr)(
-                        attn,
+                        attn5,
                         CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                         ATTN_PF5_SMEM_BYTES as c_int,
                     ) == 0
@@ -3403,7 +3403,7 @@ pub(crate) fn pf_attn_pf5_kernels() -> Option<&'static PfAttnV5> {
                 "[pf-attn5] 80 行ブロックの prefill attention を使う (smem {} B)",
                 ATTN_PF5_SMEM_BYTES
             );
-            Some(PfAttnV5 { attn })
+            Some(PfAttnV5 { attn5 })
         }
     })
     .as_ref()
@@ -3431,11 +3431,19 @@ pub(crate) const ATTN_PF6_BQ: usize = 64;
 pub(crate) const ATTN_PF6_THREADS: usize = 256;
 
 
-/// `DENNO_PF_ATTN_KVCOAL` の解釈 (純関数)。未設定は **off**。
+/// `DENNO_PF_ATTN_KVCOAL` の解釈 (純関数)。**既定 on** (lab t3876d で採択)。
+///
+/// 実測 (depth8k、14k cold、base/base2 の 2 点): `full` 段の GPU が
+/// 544.4 / 546.3 ms に対して **484.1 ms (-11.1% / -11.4%)**。同じ run の
+/// c2000 (3,826) も 79.8 / 79.9 -> 75.1 / 75.2 ms (-5.9%)。壁は
+/// c8000_cold 4.32 (base2) -> 4.15 s (-3.9%)、c2000_cold は round 2 で
+/// 1.66 -> 1.65 s。テキストは全 COND sane、errors 0。
+/// 切り戻しは `DENNO_PF_ATTN_KVCOAL=0` (v4 へ戻る)。
 pub(crate) fn pf_attn_kvcoal_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
+        // 未設定は既定 on。明示的な真値だけ on、`0` などで v4 へ戻す。
         Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-        None => false,
+        None => true,
     }
 }
 
@@ -3444,7 +3452,7 @@ pub(crate) fn pf_attn_kvcoal_from_value(v: Option<&str>) -> bool {
 static PF_ATTN_KVCOAL_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 
-/// prefill の attention で K/V タイルを連結に読むか (**既定 off**)。
+/// prefill の attention で K/V タイルを連結に読むか (**既定 on**)。
 pub(crate) fn pf_attn_kvcoal_on() -> bool {
     #[cfg(test)]
     {
@@ -3487,7 +3495,7 @@ fn pf_attn_pf6_ptx_path() -> std::path::PathBuf {
 
 /// v6 の入口 (attention 本体だけ。K/V の bf16 ミラーは v4 のものを使う)。
 pub(crate) struct PfAttnV6 {
-    pub(crate) attn: CUfunction,
+    pub(crate) attn6: CUfunction,
 }
 
 
@@ -3521,9 +3529,9 @@ pub(crate) fn pf_attn_pf6_kernels() -> Option<&'static PfAttnV6> {
                 eprintln!("[pf-attn6] PTX を読めない → v4 へ");
                 return None;
             }
-            let mut attn: CUfunction = std::ptr::null_mut();
+            let mut attn6: CUfunction = std::ptr::null_mut();
             if (l.module_get_function)(
-                &mut attn,
+                &mut attn6,
                 module,
                 b"dno_attention_prefill6\0".as_ptr() as *const c_char,
             ) != CUDA_SUCCESS
@@ -3534,7 +3542,7 @@ pub(crate) fn pf_attn_pf6_kernels() -> Option<&'static PfAttnV6> {
             let ok = match l.func_set_attribute {
                 Some(fn_attr) => {
                     (fn_attr)(
-                        attn,
+                        attn6,
                         CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                         ATTN_PF6_SMEM_BYTES as c_int,
                     ) == 0
@@ -3549,7 +3557,7 @@ pub(crate) fn pf_attn_pf6_kernels() -> Option<&'static PfAttnV6> {
                 "[pf-attn6] K/V タイルを連結で読む prefill attention を使う (smem {} B)",
                 ATTN_PF6_SMEM_BYTES
             );
-            Some(PfAttnV6 { attn })
+            Some(PfAttnV6 { attn6 })
         }
     })
     .as_ref()

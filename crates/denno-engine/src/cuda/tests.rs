@@ -203,10 +203,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// task 3876: `DENNO_PF_ATTN_KVCOAL` は既定 off。
+    /// task 3876: `DENNO_PF_ATTN_KVCOAL` は既定 on (lab t3876d で採択)。
     #[test]
     fn pf_attn_kvcoal_gate_truth_table() {
-        assert!(!pf_attn_kvcoal_from_value(None), "未設定は既定 off");
+        assert!(pf_attn_kvcoal_from_value(None), "未設定は既定 on");
         for v in ["", "0", "off", "false", "no", "2"] {
             assert!(!pf_attn_kvcoal_from_value(Some(v)), "raw={v:?}");
         }

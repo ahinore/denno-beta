@@ -5376,20 +5376,20 @@ pub fn pf_full_out(
                     &mut scale_c as *mut _ as *mut c_void,
                 ];
                 let v4f = if v4kv.is_some() { pf_attn_pf4_kernels() } else { None };
-                if let Some(f6) = v6f {
+                if let Some(fns) = v6f {
                     unsafe {
                         ctx.launch_async(
-                            f6.attn,
+                            fns.attn6,
                             (heads as u32, nt.div_ceil(ATTN_PF6_BQ) as u32, 1),
                             (ATTN_PF6_THREADS as u32, 1, 1),
                             ATTN_PF6_SMEM_BYTES as u32,
                             &mut args,
                         )?;
                     }
-                } else if let Some(f5) = v5f {
+                } else if let Some(fns) = v5f {
                     unsafe {
                         ctx.launch_async(
-                            f5.attn,
+                            fns.attn5,
                             (heads as u32, nt.div_ceil(ATTN_PF5_BQ) as u32, 1),
                             (ATTN_PF5_THREADS as u32, 1, 1),
                             ATTN_PF5_SMEM_BYTES as u32,

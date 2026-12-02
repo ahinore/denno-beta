@@ -75,6 +75,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_ATTN4_PTX",
         on: || crate::cuda::pf_attn_kvbf16_on(),
     },
+    // task 3876: prefill attention v6 (K/V タイルの連結読み)。v4 の上に重ねる
+    // ので、v4 の PTX が読めていることが前提 (読めなければ v3 へ落ちる)。
+    GatePtx {
+        env: "DENNO_PF_ATTN_KVCOAL",
+        ptx: "kernels_attn_pf6.ptx",
+        entries: &["dno_attention_prefill6"],
+        path_env: "DENNO_PF_ATTN6_PTX",
+        on: crate::cuda::pf_attn_kvcoal_on,
+    },
     GatePtx {
         env: "DENNO_FULL_DEC_DEV",
         ptx: "kernels_dec_dev.ptx",
@@ -816,11 +825,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_ATTN_BQ80",
         parse: crate::cuda::pf_attn_bq80_from_value,
-    },
-    // task 3876: prefill attention v6 (K/V タイルの連結読み)。既定 off。
-    OffGate {
-        env: "DENNO_PF_ATTN_KVCOAL",
-        parse: crate::cuda::pf_attn_kvcoal_from_value,
     },
 ];
 
