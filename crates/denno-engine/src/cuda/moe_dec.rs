@@ -980,6 +980,12 @@ pub(crate) struct IqScratch {
     pub(crate) psum_zc: Option<PinMem>,
     /// task 204: gate+up 融合 (`DENNO_DEC_EXPGU`) の連結出力 `[g[ng] | u[ng]]`。
     pub(crate) gu: Option<DevBuffer>,
+    /// task 3720: 融合 down+和 (`DENNO_DEC_FUSE_MOE=2`) の last-block 縮約カウンタ
+    /// (行範囲ごとに 1 本 = grid.x 本の u64)。
+    pub(crate) cnt: Option<DevBuffer>,
+    /// task 3720: 上のカウンタの**次の起動で期待される値**。層をまたいで積む
+    /// (カウンタを 0 に戻す起動を挟まないため)。バッファを作り直したら 0 に戻す。
+    pub(crate) cnt_base: u64,
 }
 
 
@@ -1001,6 +1007,8 @@ impl IqScratch {
             psum: None,
             psum_zc: None,
             gu: None,
+            cnt: None,
+            cnt_base: 0,
         }
     }
 }

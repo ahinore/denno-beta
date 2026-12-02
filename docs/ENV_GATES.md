@@ -30,7 +30,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 731 names.
+Total: 733 names.
 
 ## PF (234)
 
@@ -345,7 +345,7 @@ Total: 731 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` |
 
-## DEC (53)
+## DEC (55)
 
 | Variable | Read in |
 | --- | --- |
@@ -358,6 +358,8 @@ Total: 731 names.
 | `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` |
 | `DENNO_DEC_EXP_SUM_ZC` | `crates/denno-engine/src/model/exp_iq.rs` |
 | `DENNO_DEC_FA_LONG` | `crates/denno-engine/src/cuda/attn.rs` |
+| `DENNO_DEC_FUSE_MOE` | `crates/denno-engine/src/model/exp_iq.rs` |
+| `DENNO_DEC_FUSE_MOE_PTX` | `crates/denno-engine/src/cuda/moe_pf.rs` |
 | `DENNO_DEC_GDN_V3` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_DEC_GDN_V3_SPLIT` | `crates/denno-engine/src/cuda/gdn.rs` |
 | `DENNO_DEC_HEAD_FAST` | `crates/denno-engine/src/cuda/mod.rs` |

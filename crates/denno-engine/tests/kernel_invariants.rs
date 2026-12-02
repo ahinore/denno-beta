@@ -11912,3 +11912,128 @@ fn task3762_dec_ud_sync_merges_sum_wait_and_copy() {
     // 既定 on (明示的な偽値だけ切る)。
     assert!(du.contains("Some(\"0\") | Some(\"off\") | Some(\"false\") | Some(\"no\")"));
 }
+
+/// task 3720: decode MoE の融合カーネル (`kernels_moe_fuse.cu`)。
+///
+/// このコンテナには nvcc が無いので**中身は走らせられない**。ここで固定するのは
+/// 「ホストが撃つ名前と引数の並び」「1 行の積和と和が従来カーネルの写しであること」
+/// 「PTX の生成手順に載っていること」の 3 点。
+#[test]
+fn task3720_moe_fuse_kernel_matches_host_launch() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let cu = std::fs::read_to_string(dir.join("kernels_moe_fuse.cu"))
+        .expect("kernels_moe_fuse.cu が読めない");
+
+    // (1) 12 エントリ (6 型 x gu / dc)。名前は exp_iq の台帳と同じ。
+    let types = ["iq2s", "iq3xxs", "iq3s", "iq4xs", "iq4nl", "q2_0"];
+    for ty in types {
+        for prefix in ["gu", "dc"] {
+            let want = format!("extern \"C\" __global__ void dno_moe_fuse_{prefix}_{ty}(");
+            assert!(
+                cu.contains(&want),
+                "{want} が .cu に無い (名前か型の取り違え)"
+            );
+            // 1 行の積和が型ごとの関数を指している (取り違えの防止)。
+            // Q2_0 だけ関数名が `mf_dot_q20` (アンダースコア無し)。
+            let dot = if ty == "q2_0" {
+                "mf_dot_q20".to_string()
+            } else {
+                format!("mf_dot_{ty}")
+            };
+            assert!(cu.contains(&dot), "{dot} が .cu に無い");
+        }
+    }
+
+    // (2) 引数の並び (ホストの起動と 1 対 1)。
+    let gu_sig = [
+        "const unsigned char* const* __restrict__ wg,",
+        "const unsigned char* const* __restrict__ wu,",
+        "const float* __restrict__ xbase,",
+        "float* __restrict__ actbase,",
+        "const unsigned int* __restrict__ seg,",
+        "int nseg, int n_in, int n_out, int row_bytes)",
+    ];
+    let dc_sig = [
+        "const unsigned char* const* __restrict__ wptrs,",
+        "const float* __restrict__ xbase,",
+        "float* __restrict__ obase,",
+        "const unsigned int* __restrict__ seg,",
+        "int nseg, int n_in, int n_out, int row_bytes,",
+        "const float* __restrict__ w,",
+        "float* __restrict__ hbuf,",
+        "unsigned long long* __restrict__ cnt,",
+        "unsigned long long base)",
+    ];
+    let mut at = 0usize;
+    for line in gu_sig {
+        let i = cu[at..].find(line).unwrap_or_else(|| panic!("gu の引数 {line} が無い"));
+        at += i + line.len();
+    }
+    at = 0;
+    for line in dc_sig {
+        let i = cu[at..].find(line).unwrap_or_else(|| panic!("dc の引数 {line} が無い"));
+        at += i + line.len();
+    }
+
+    // (3) 数値の写し: silu の式と、和の t 昇順 1 アキュムレータ。
+    assert!(
+        cu.contains("const float s = g / (1.0f + expf(-g));"),
+        "silu の式が dno_exp_silu_mul と違う (expf を使う)"
+    );
+    assert!(
+        cu.contains("acc = __fadd_rn(acc, __fmul_rn(w[s], hv));"),
+        "和が dno_dec_exp_sum と同じ 1 積和 1 丸めでない"
+    );
+    assert!(
+        cu.contains("for (int s = 0; s < nseg; ++s)"),
+        "和のループが t 昇順の 1 本でない"
+    );
+    // warp の木は ld2 と同じ 16,8,4,2,1。
+    let body = cu
+        .split("__device__ __forceinline__ float mf_reduce")
+        .nth(1)
+        .expect("mf_reduce が無い");
+    let body = &body[..body.find('}').expect("mf_reduce の終端")];
+    let mut last = 0usize;
+    for off in [16, 8, 4, 2, 1] {
+        let pat = format!("__shfl_down_sync(0xffffffffu, acc, {off})");
+        let i = body.find(&pat).unwrap_or_else(|| panic!("{pat} が無い"));
+        assert!(i >= last, "mf_reduce の順が 16,8,4,2,1 でない");
+        last = i;
+    }
+    // 縮約の相手を確かめる (足す順が segment の昇順 = 選択順)。
+    assert!(
+        cu.contains("(old == base + (unsigned long long)nseg - 1ULL)"),
+        "last-block の判定が base 起点でない"
+    );
+
+    // (4) PTX の生成手順。
+    let sh = std::fs::read_to_string(dir.join("build_ptx.sh")).expect("build_ptx.sh が読めない");
+    let targets = sh
+        .lines()
+        .find(|l| l.starts_with("targets_all=("))
+        .expect("targets_all が無い");
+    assert!(targets.contains("moe_fuse"), "targets_all に moe_fuse が無い");
+    assert!(
+        sh.contains("moe_fuse)     echo \"kernels_moe_fuse.cu|fmad\""),
+        "spec() に moe_fuse が無い / fmad でない"
+    );
+
+    // (5) 収録済み PTX があれば、エントリと引数の数を確かめる。
+    if let Ok(ptx) = std::fs::read_to_string(dir.join("kernels_moe_fuse.ptx")) {
+        for ty in types {
+            for (prefix, want) in [("gu", 9usize), ("dc", 12usize)] {
+                let name = format!("dno_moe_fuse_{prefix}_{ty}");
+                let head = format!(".visible .entry {name}(");
+                let j = ptx.find(&head).unwrap_or_else(|| panic!("{name} が PTX に無い"));
+                let rest = &ptx[j + head.len()..];
+                let end = rest.find(')').unwrap_or(rest.len());
+                assert_eq!(
+                    rest[..end].matches(".param").count(),
+                    want,
+                    "{name} の引数の数が .cu と違う"
+                );
+            }
+        }
+    }
+}

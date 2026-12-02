@@ -9465,11 +9465,19 @@ mod task204_tests {
             sh.contains("mix_mcol)     echo \"kernels_mix_mcol.cu|nofmad\" ;;"),
             "build_ptx.sh の mix_mcol が nofmad でない"
         );
-        // task 3510 で gdn_chain3 を先頭に足した (末尾固定テストを壊さないため) ので、
-        // 「先頭の並び」ではなく「targets_all の中に居る」ことを見る。
+        // task 3704 が targets_all を 1 行 1 項目に整形し、旧テストの 1 行前提が
+        // 赤になった (task 3800)。並びや改行の入れ方に依らず「targets_all の
+        // 項目に mix_mcol が居る」ことだけを見る。
+        let start = sh
+            .find("targets_all=(")
+            .expect("build_ptx.sh に targets_all= が無い");
+        let body = &sh[start + "targets_all=(".len()..];
+        let end = body.find(')').expect("targets_all=( が閉じていない");
+        let items: Vec<&str> = body[..end].split_whitespace().collect();
         assert!(
-            sh.contains("targets_all=(gdn_chain3 dec_argmax mix_mcol "),
-            "targets_all に無い"
+            items.contains(&"mix_mcol"),
+            "targets_all に mix_mcol が無い: {:?}",
+            items
         );
     }
 

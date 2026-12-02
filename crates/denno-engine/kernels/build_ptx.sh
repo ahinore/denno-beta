@@ -29,6 +29,7 @@ targets_all=(
     gdn_chain3
     dec_argmax
     mix_mcol
+    moe_fuse
     int8
     elem
     gdn
@@ -176,6 +177,10 @@ spec() {
         # warp 全体で 1 語 / レーンずつ協調読みする版 (次の x も 1 ブロック先読み)。
         # 表の値も積の順も v2 と同じ (出力はビット一致) ので FMA を許可する。
         exp_iq_ld2)   echo "kernels_exp_iq_ld2.cu|fmad" ;;
+        # task 3720: decode MoE の融合 (gate+up+silu を 1 発 / down+重み付き和 を
+        # 1 発)。1 行の積和と和の順は exp_iq_ld2 と dec_epi の写しなので、
+        # **ld2 と同じく FMA を許可する** (同じ式から同じ融合が選ばれるように)。
+        moe_fuse)     echo "kernels_moe_fuse.cu|fmad" ;;
         # task 275: decode の hc mix で、down の epilogue に inject の内積を足した版。
         # 正規化・down・inject はどれも 1 演算 1 丸め (明示 __*_rn) なので -fmad=false。
         mix_dev3)     echo "kernels_mix_dev3.cu|nofmad" ;;

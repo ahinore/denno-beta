@@ -634,6 +634,27 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_MCOL_PTX",
         on: crate::cuda::dec_mt_mcol_on,
     },
+    // 3720: decode MoE の融合 (gate+up+silu / down+和)。無いと従来の 5 起動へ。
+    GatePtx {
+        env: "DENNO_DEC_FUSE_MOE",
+        ptx: "kernels_moe_fuse.ptx",
+        entries: &[
+            "dno_moe_fuse_gu_iq2s",
+            "dno_moe_fuse_gu_iq3xxs",
+            "dno_moe_fuse_gu_iq3s",
+            "dno_moe_fuse_gu_iq4xs",
+            "dno_moe_fuse_gu_iq4nl",
+            "dno_moe_fuse_gu_q2_0",
+            "dno_moe_fuse_dc_iq2s",
+            "dno_moe_fuse_dc_iq3xxs",
+            "dno_moe_fuse_dc_iq3s",
+            "dno_moe_fuse_dc_iq4xs",
+            "dno_moe_fuse_dc_iq4nl",
+            "dno_moe_fuse_dc_q2_0",
+        ],
+        path_env: "DENNO_DEC_FUSE_MOE_PTX",
+        on: || crate::model::exp_iq::fuse_moe_mode() > 0,
+    },
     // 3025: 多トークン検証の MoE 段。無いと単行経路へ。
     GatePtx {
         env: "DENNO_CUDA_DEC_MT_EXP",
@@ -744,6 +765,11 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_CUDA_DEC_MT_ATTN",
         parse: crate::cuda::dec_mt_attn_from_value,
+    },
+    // task 3720: decode MoE の融合 (`kernels_moe_fuse.ptx`)。既定 off。
+    OffGate {
+        env: "DENNO_DEC_FUSE_MOE",
+        parse: crate::model::exp_iq::fuse_moe_from_value,
     },
     // task 3025: 多トークン検証の MoE 段を多列 expert カーネルで回す
     // (1 行の演算列は pf と同一)。既定 off。
