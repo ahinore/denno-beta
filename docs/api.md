@@ -505,7 +505,9 @@ Anthropic 形式の `tool_use` block として返す。
   公式テンプレート形式の `<tool_call>` block へ強制する (`any` = 全定義ツール、`tool` = 指定ツールのみ許容)。
   block 完了 (`</tool_call>` 終端) まで EOS を抑制し、完了後は無マスク。
   `auto` / `none` / tools 無しは従来経路とビット同一
-- `tools` + `stream:true` は未対応 (400)。streaming の tool_use 対応は将来課題
+- `tools` + `stream:true` は対応する。`/v1/messages` は SSE の tool_use block、Ollama
+  `/api/chat` は NDJSON の `done:false` 行に `message.tool_calls` を載せ、どちらも
+  非ストリーミングと同じ本文・tool call・stop / done reason を返す
 
 ### 会話履歴 (assistant tool_use / user tool_result)
 
