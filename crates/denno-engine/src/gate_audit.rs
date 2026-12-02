@@ -402,6 +402,22 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PTX",
         on: crate::cuda::gdn_pf_c64_smem2_on,
     },
+    // task 3866: パス 1 の生値 4 トークン先読み (値はビット一致)。既定 on。
+    GatePtx {
+        env: "DENNO_PF_GDN_C64_PRE2",
+        ptx: "kernels_gdn_pre2.ptx",
+        entries: &["dno_gdn_pre2"],
+        path_env: "DENNO_PF_GDN_C64_PRE2_PTX",
+        on: crate::cuda::gdn::gdn_pre2_on,
+    },
+    // task 3866: 出力 gated RMS norm の合体読み版。既定 on。
+    GatePtx {
+        env: "DENNO_PF_GDN_NORM2",
+        ptx: "kernels_gdn_norm2.ptx",
+        entries: &["dno_gdn_norm2"],
+        path_env: "DENNO_PF_GDN_NORM2_PTX",
+        on: crate::cuda::gdn::gdn_norm2_on,
+    },
     // 3636: 小さい nt (turn2 の 19 トークン) の hc mix down (Q8_0) を k 分割し、
     // 部分和を s 昇順で足す (決定論)。既定 on (lab t3636b)。
     GatePtx {
@@ -615,24 +631,6 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 //   - `DENNO_CUDA_FAST_INIT` (起動時の構築を 1 回にするだけ)
 #[cfg(feature = "cuda")]
 pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
-    // task 3866: prefill GDN の出力 gated RMS norm の合体読み版。PTX が無い /
-    // entry が無いときは旧 `dno_gdn_pf_norm128` へ落ちる。
-    GatePtx {
-        env: "DENNO_PF_GDN_NORM2",
-        ptx: "kernels_gdn_norm2.ptx",
-        entries: &["dno_gdn_norm2"],
-        path_env: "DENNO_PF_GDN_NORM2_PTX",
-        on: crate::cuda::gdn::gdn_norm2_on,
-    },
-    // task 3866: prefill GDN のパス 1 の生値 4 トークン先読み版。PTX が無い /
-    // entry が無いときは `dno_gdn_c64_pre` へ落ちる。
-    GatePtx {
-        env: "DENNO_PF_GDN_C64_PRE2",
-        ptx: "kernels_gdn_pre2.ptx",
-        entries: &["dno_gdn_pre2"],
-        path_env: "DENNO_PF_GDN_C64_PRE2_PTX",
-        on: crate::cuda::gdn::gdn_pre2_on,
-    },
     // 1602: decode の KV ミラーを bf16 で持つ。PTX が無いと f32 の第 3 版へ。
     GatePtx {
         env: "DENNO_CUDA_KV_BF16",
@@ -747,18 +745,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_CUDA_KV_Q8_KEEP_F32",
         parse: crate::cuda::kv_q8::parse_gate,
-    },
-    // task 3866: prefill GDN のパス 1 の生値 4 トークン先読み版 (既定 off)。
-    // PTX が無い / entry が無いときは `dno_gdn_c64_pre` へ落ちる。
-    OffGate {
-        env: "DENNO_PF_GDN_C64_PRE2",
-        parse: crate::cuda::gdn::gdn_pre2_from_value,
-    },
-    // task 3866: prefill GDN の出力 gated RMS norm の合体読み版 (既定 off)。
-    // PTX が無い / entry が無いときは旧 `dno_gdn_pf_norm128` へ落ちる。
-    OffGate {
-        env: "DENNO_PF_GDN_NORM2",
-        parse: crate::cuda::gdn::gdn_norm2_from_value,
     },
     OffGate {
         env: "DENNO_CUDA_FUSED_QKV_POST",

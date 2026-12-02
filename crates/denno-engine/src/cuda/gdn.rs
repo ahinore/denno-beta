@@ -4399,8 +4399,14 @@ fn gdn_pf_c64_kernels(chunk: usize) -> Option<&'static GdnPfC64Kernels> {
 // PTX: `bash build_ptx.sh gdn_norm2` (lab は `PTX=gdn_norm2` で再生成する)。
 pub const PF_GDN_NORM2_ENV: &str = "DENNO_PF_GDN_NORM2";
 
-/// [`PF_GDN_NORM2_ENV`] の既定 (**off**。lab で A/B してから決める)。
-pub const DEFAULT_GDN_NORM2: bool = false;
+/// [`PF_GDN_NORM2_ENV`] の既定 (**task 3866 から on**)。
+///
+/// lab t3866c (depth8k、load 2.58、SHA 9174b9ba) の `[gdn-pf-kprof]` c64_norm は
+/// 14,018 トークンで 102.6 / 102.4 -> 14.3 ms (252 呼び出し、-86%)。`ssm` busy は
+/// 973.9 / 977.8 -> 886.4 ms (-9.0% / -9.3%)、n2p2 (pre2 と同時) では 841.2 ms
+/// (-13.6% / -14.0%)。decode 9.9 -> 9.6 ms/tok、c2000_cold 1.87/1.72 -> 1.70、
+/// errors 0、text は全 COND sane。md5 は丸め (和の木) で変わる。
+pub const DEFAULT_GDN_NORM2: bool = true;
 
 /// [`PF_GDN_NORM2_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
 pub(crate) fn gdn_norm2_from_value(v: Option<&str>) -> bool {
@@ -4523,8 +4529,14 @@ fn gdn_norm2_fn() -> Option<CUfunction> {
 // PTX: `bash build_ptx.sh gdn_pre2` (lab は `PTX=gdn_pre2` で再生成する)。
 pub const PF_GDN_PRE2_ENV: &str = "DENNO_PF_GDN_C64_PRE2";
 
-/// [`PF_GDN_PRE2_ENV`] の既定 (**off**。lab で A/B してから決める)。
-pub const DEFAULT_GDN_PRE2: bool = false;
+/// [`PF_GDN_PRE2_ENV`] の既定 (**task 3866 から on**)。
+///
+/// lab t3866c (depth8k、load 2.58、SHA 9174b9ba) の `[gdn-pf-kprof]` c64_pre は
+/// 14,018 トークンで 94.1 / 94.6 -> 47.6 ms (252 呼び出し、-49%)。`ssm` busy は
+/// 973.9 / 977.8 -> 930.4 ms (-4.5%)、norm2 と同時 (n2p2) では 841.2 ms
+/// (-13.6% / -14.0%)。値は**ビット一致** (md5 不変: c2000_cold 71b0e7cf /
+/// c8000_cold 37078bf1 が base と同じ)、decode 9.9 -> 9.6、errors 0。
+pub const DEFAULT_GDN_PRE2: bool = true;
 
 /// [`PF_GDN_PRE2_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
 pub(crate) fn gdn_pre2_from_value(v: Option<&str>) -> bool {

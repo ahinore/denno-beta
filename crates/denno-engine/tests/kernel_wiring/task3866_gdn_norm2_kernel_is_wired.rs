@@ -57,7 +57,7 @@ fn task3866_gdn_norm2_kernel_is_wired() {
     );
     for s in [
         "pub const PF_GDN_NORM2_ENV: &str = \"DENNO_PF_GDN_NORM2\";",
-        "pub const DEFAULT_GDN_NORM2: bool = false;",
+        "pub const DEFAULT_GDN_NORM2: bool = true;",
         "fn gdn_norm2_on() -> bool {",
         "fn gdn_norm2_fn() -> Option<CUfunction> {",
         "const GDN_NORM2_THREADS: usize = 256;",
@@ -192,7 +192,7 @@ fn task3866_gdn_pre2_kernel_is_wired() {
     );
     for s in [
         "pub const PF_GDN_PRE2_ENV: &str = \"DENNO_PF_GDN_C64_PRE2\";",
-        "pub const DEFAULT_GDN_PRE2: bool = false;",
+        "pub const DEFAULT_GDN_PRE2: bool = true;",
         "fn gdn_pre2_on() -> bool {",
         "fn gdn_pre2_fn() -> Option<CUfunction> {",
         "join(\"kernels_gdn_pre2.ptx\")",
