@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 738 names.
+Total: 742 names.
 
 ## PF (239)
 
@@ -282,7 +282,7 @@ Total: 738 names.
 | `DENNO_PF_WORK_SLIM_UD` | `crates/denno-engine/src/model/pf_pool.rs` | - |
 | `DENNO_PF_XFER_DBG` | `crates/denno-engine/src/model/q4ledger.rs` | off |
 
-## EXPERT (69)
+## EXPERT (73)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -328,6 +328,10 @@ Total: 738 names.
 | `DENNO_EXPERT_PF_CHECK_LAYERS` | `crates/denno-engine/src/model/exp_pf.rs` | 3 |
 | `DENNO_EXPERT_PF_CHECK_ROWS` | `crates/denno-engine/src/model/exp_pf.rs` | 8 |
 | `DENNO_EXPERT_PIN_H2D` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_EXPERT_POP_FALLBACK` | `crates/denno-engine/src/model/pop_init.rs` | - |
+| `DENNO_EXPERT_POP_FILE` | `crates/denno-engine/src/model/pop_init.rs` | - |
+| `DENNO_EXPERT_POP_INIT` | `crates/denno-cli/src/serve_metrics.rs` | - |
+| `DENNO_EXPERT_POP_SAVE` | `crates/denno-engine/src/model/pop_init.rs` | - |
 | `DENNO_EXPERT_PREFETCH` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
 | `DENNO_EXPERT_RAM_ADAPT` | `crates/denno-engine/src/model/expert_ram.rs` | - |
 | `DENNO_EXPERT_RAM_DBG` | `crates/denno-engine/src/model/expert_ram.rs` | - |

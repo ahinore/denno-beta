@@ -939,6 +939,25 @@ pub fn set_identity(
     n_expert: usize,
 ) -> Option<PathBuf> {
     let path = configure(dir, expert_bytes);
+    // task 3857: `DENNO_EXPERT_POP_INIT` は記録先 (`DENNO_EXPERT_STATS_DIR` 等) が
+    // 無くても decode / prefill の選択を数える。数えたものをリクエスト終端で
+    // 人気順の表として書き ([`crate::model::pop_init::maybe_save`])、次回の起動で
+    // VRAM に積む。記録先があるときは従来どおり exp_stats の保存が主で、
+    // pop の表も同じ走行から書く。
+    if crate::model::pop_init::enabled() {
+        crate::model::pop_init::set_model_path(dir, expert_bytes);
+        ENABLED.store(true, Ordering::Relaxed);
+        if path.is_none() {
+            // 保存の材料 (回数) を据える。中身は 0 で、この走行の選択だけを数える。
+            install_prior(&Counts::zeros_with_fingerprint(
+                dir,
+                expert_bytes,
+                fingerprint,
+                n_layer as u32,
+                n_expert as u32,
+            ));
+        }
+    }
     if let Ok(mut s) = state().lock() {
         s.dir = dir.to_string();
         s.expert_bytes = expert_bytes;
@@ -992,7 +1011,12 @@ pub fn prior_counts() -> Option<Counts> {
 /// 書けたら `prior` を新しい値に置き換え、セッションを 0 に戻す
 /// (次の保存で二重に足さない)。戻り値は 1 行のログ (書かなかったら `None`)。
 pub fn save_now() -> Option<String> {
-    let path = stats_path()?;
+    // task 3857: 人気順の表は記録先 (`stats_path`) が無くても書く。
+    let pop_line = crate::model::pop_init::maybe_save();
+    let path = match stats_path() {
+        Some(p) => p,
+        None => return pop_line,
+    };
     // 新しい回数が無ければ書き直さない (idle で 20 秒ごとに同じ内容を書かない)。
     if !dirty() {
         return None;
