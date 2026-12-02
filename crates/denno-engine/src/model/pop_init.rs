@@ -18,7 +18,9 @@
 //! 1. 起動時、`(層, expert)` の人気順 (降順) の表を読む。表は
 //!    - 明示のサイドカー (`DENNO_EXPERT_POP_FILE`)、
 //!    - 無ければ**同梱の表** ([`BUILTIN`]、48 層 x 512 expert のときだけ使う)、
-//!    - 形が合わなければ**決定的な一様のフォールバック** ([`Profile::uniform`])。
+//!    - それも形が合わなければ**何もしない** (fail closed。起動時の挙動を変えない)。
+//!      `DENNO_EXPERT_POP_FALLBACK=uniform` を明示したときだけ一様に積む
+//!      ([`Profile::uniform`])。一様は「積んだ割合」しか当たらないので既定 off。
 //! 2. 予算 (`DENNO_EXPERT_VRAM_MB` から予備と dense 重みを引いたぶん) まで、
 //!    **層を交互に**人気順で積む (層ごとの本数を揃える。1 層に偏ると層の
 //!    ヒット率の最小値が壊れる)。
@@ -62,6 +64,12 @@ pub const ENV_ON: &str = "DENNO_EXPERT_POP_INIT";
 pub const ENV_FILE: &str = "DENNO_EXPERT_POP_FILE";
 /// 走行中の選択をサイドカーへ書くか (既定 on。`0` で書かない)。
 pub const ENV_SAVE: &str = "DENNO_EXPERT_POP_SAVE";
+/// 表が無いときの一様のフォールバック (`uniform` / `1` で使う。既定 off)。
+///
+/// 一様に選んだ本を VRAM に積んでも、そのリクエストが使う割合は「積んだ割合」
+/// 程度にしかならない (実測の初回ヒット率 0.82 より低い)。既定は **何もしない**
+/// (fail closed)。形の合う同梱の表が無いモデルでは、起動時の挙動を変えない。
+pub const ENV_FALLBACK: &str = "DENNO_EXPERT_POP_FALLBACK";
 
 /// ファイルの識別子。
 pub const MAGIC: &[u8; 8] = b"DNNOPOP1";
@@ -91,6 +99,20 @@ pub fn save_from(v: Option<&str>) -> bool {
     denno_telemetry::env_parse::bool_or(v, true)
 }
 
+/// 一様のフォールバックを使うかの解釈 (純関数、既定 off)。
+pub fn fallback_from(v: Option<&str>) -> bool {
+    match v.map(str::trim).map(|s| s.to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "uniform" | "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+/// 一様のフォールバックを使うか (プロセスで 1 回だけ env を読む)。
+pub fn fallback_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| fallback_from(std::env::var(ENV_FALLBACK).ok().as_deref()))
+}
+
 /// サイドカーへ書くか (プロセスで 1 回だけ env を読む)。
 pub fn save_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -102,10 +124,12 @@ pub fn save_enabled() -> bool {
 pub enum Source {
     /// 明示パスか、前回の走行が書いたサイドカー。
     Sidecar,
-    /// 同梱の表。
+    /// 同梱の表 (外部のプロファイルが無いときの決定的な既定)。
     Builtin,
-    /// 決定的な一様のフォールバック (形が合わないとき)。
+    /// 決定的な一様のフォールバック (`DENNO_EXPERT_POP_FALLBACK` を明示したときだけ)。
     Uniform,
+    /// 表が無い (何もしない。fail closed)。
+    None,
 }
 
 impl Source {
@@ -115,6 +139,7 @@ impl Source {
             Source::Sidecar => "sidecar",
             Source::Builtin => "builtin",
             Source::Uniform => "uniform",
+            Source::None => "none",
         }
     }
 }
@@ -400,8 +425,9 @@ pub fn model_path() -> Option<PathBuf> {
 
 /// 起動時に使う表を決める。
 ///
-/// サイドカー (前回の走行が書いたもの) → 同梱の表 → 一様、の順。形が合わない
-/// 表は捨てる (fail closed)。`note` に捨てた理由を積む。
+/// サイドカー (前回の走行が書いたもの) → 同梱の表 → (明示があれば) 一様 →
+/// 何もしない、の順。形が合わない表は捨てる (fail closed)。`note` に捨てた
+/// 理由を積む。`Source::None` は「積む本が無い」= 起動時の挙動を変えない。
 pub fn startup_profile(
     path: Option<&Path>,
     n_layer: usize,
@@ -421,15 +447,14 @@ pub fn startup_profile(
         }
     }
     match decode(BUILTIN) {
-        Ok(prof) if prof.matches(n_layer, n_expert) => (prof, Source::Builtin),
-        Ok(_) => {
-            note.push(format!("同梱の表の形が違う (このモデルは {n_layer}x{n_expert})"));
-            (Profile::uniform(n_layer, n_expert), Source::Uniform)
-        }
-        Err(e) => {
-            note.push(format!("同梱の表が読めない: {e}"));
-            (Profile::uniform(n_layer, n_expert), Source::Uniform)
-        }
+        Ok(prof) if prof.matches(n_layer, n_expert) => return (prof, Source::Builtin),
+        Ok(_) => note.push(format!("同梱の表の形が違う (このモデルは {n_layer}x{n_expert})")),
+        Err(e) => note.push(format!("同梱の表が読めない: {e}")),
+    }
+    if fallback_enabled() {
+        (Profile::uniform(n_layer, n_expert), Source::Uniform)
+    } else {
+        (Profile::empty(n_layer, n_expert), Source::None)
     }
 }
 
@@ -515,6 +540,10 @@ mod tests {
         assert!(!enabled_from(Some("0")));
         assert!(save_from(None));
         assert!(!save_from(Some("0")));
+        assert!(!fallback_from(None));
+        assert!(!fallback_from(Some("0")));
+        assert!(fallback_from(Some("uniform")));
+        assert!(fallback_from(Some("1")));
     }
 
     #[test]
@@ -618,11 +647,12 @@ mod tests {
         assert_eq!(src2, Source::Sidecar);
         assert_eq!(p2, side);
 
-        // 形の違うモデル → 一様
+        // 形の違うモデル → 何もしない (fail closed)
         let mut note = Vec::new();
         let (p3, src3) = startup_profile(Some(&path), 4, 8, &mut note);
-        assert_eq!(src3, Source::Uniform);
+        assert_eq!(src3, Source::None);
         assert!(p3.matches(4, 8));
+        assert!(p3.is_empty());
         assert!(note.iter().any(|s| s.contains("形が違う")));
 
         let _ = std::fs::remove_dir_all(&dir);
