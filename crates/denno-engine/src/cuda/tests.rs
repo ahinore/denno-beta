@@ -203,6 +203,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// task 3876: `DENNO_PF_ATTN_KVCOAL` は既定 off。
+    #[test]
+    fn pf_attn_kvcoal_gate_truth_table() {
+        assert!(!pf_attn_kvcoal_from_value(None), "未設定は既定 off");
+        for v in ["", "0", "off", "false", "no", "2"] {
+            assert!(!pf_attn_kvcoal_from_value(Some(v)), "raw={v:?}");
+        }
+        for v in ["1", "on", "true", " ON ", " TRUE ", "yes"] {
+            assert!(pf_attn_kvcoal_from_value(Some(v)), "raw={v:?}");
+        }
+    }
+
     /// task 307: `DENNO_SH_BEGIN_CACHE` も明示的な真値だけ on。
     #[test]
     fn sh_begin_cache_gate_truth_table() {

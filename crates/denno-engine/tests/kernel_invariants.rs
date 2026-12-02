@@ -12316,3 +12316,94 @@ fn task3876_pf_attn_v5_matches_v4_on_cpu() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// task 3876: prefill attention v6 (`kernels_attn_pf6.cu` = v4 の K/V 連結読み)
+// ---------------------------------------------------------------------------
+
+const ATTN_PF6_SRC: &str = include_str!("../kernels/kernels_attn_pf6.cu");
+
+/// v6 が v4 と同じタイル・同じ smem で、K/V のタイル読みだけ連結になっていること。
+///
+/// ncu (lab t3876c、`dno_attention_prefill4`) は L2 ヒット 93.2% / DRAM 4.2% /
+/// L1/TEX 49.1% で、全セクタの 71% が過剰だった。原因は 1 warp が 4 キー行 x
+/// 8 チャンクに散る読み方。v6 は 1 warp = 1 キー行 (32 lane x 16 B) にする。
+#[test]
+fn task3876_pf_attn_v6_coalesces_kv_tiles() {
+    let d = defines(ATTN_PF6_SRC);
+    let bq = eval_define("A6_BQ", &d);
+    let bk = eval_define("A6_BK", &d);
+    let qd = eval_define("A6_QD", &d);
+    let pd = eval_define("A6_PD", &d);
+    let thr = eval_define("A6_THREADS", &d);
+    let smem = eval_define("A6_SMEM_BYTES", &d);
+    assert_eq!(bq, 64, "A6_BQ が v4 と違う (行数は変えない)");
+    assert_eq!(bk, 32, "A6_BK が v4 と違う");
+    assert_eq!(thr, 256, "A6_THREADS が v4 と違う");
+    assert_eq!(qd, 264, "A6_QD が 264 でない");
+    assert_eq!(pd, 40, "A6_PD が 40 でない");
+    let expect = bq * qd * 2
+        + bk * qd * 2
+        + bk * qd * 2
+        + bq * pd * 2
+        + bq * bk * 4
+        + 2 * bq * 4
+        + 8 * 16 * 16 * 4;
+    assert_eq!(expect, smem, "A6_SMEM_BYTES の見積りが違う");
+    // 連結読み: 1 warp = 1 キー行、16 B (uint4) x 32 lane、8 warp x 4 回。
+    assert!(
+        ATTN_PF6_SRC.contains("const int jl = (tid >> 5) + pass * 8;"),
+        "キーの割り当てが 1 warp = 1 行になっていない"
+    );
+    assert!(
+        ATTN_PF6_SRC.contains("const int dd = (tid & 31) * 8;"),
+        "1 warp が 32 lane x 8 bf16 = 512 B を覆っていない"
+    );
+    assert!(
+        ATTN_PF6_SRC.contains("*reinterpret_cast<uint4 *>(kd) = *reinterpret_cast<const uint4 *>(ksrc);")
+            && ATTN_PF6_SRC.contains(
+                "*reinterpret_cast<uint4 *>(vd) = *reinterpret_cast<const uint4 *>(vsrc);"
+            ),
+        "16 バイトの連結ロードになっていない"
+    );
+    assert!(
+        !ATTN_PF6_SRC.contains("(tid & 7) * 32"),
+        "v4 の散った読み (1 スレッド 32 要素飛び) が残っている"
+    );
+    // 数値の芯は v4 と同じ。
+    assert!(
+        ATTN_PF6_SRC.contains("exp2f((s_sm[idx] - m0_sm[r]) * A6_LOG2E)")
+            && ATTN_PF6_SRC.contains("m0_sm[tid] = (mx > -INFINITY) ? mx : 0.0f;")
+            && ATTN_PF6_SRC.contains("wmma::mma_sync(acc[t], af, bf, acc[t]);"),
+        "数値の芯が v4 と違う"
+    );
+    assert_eq!(rust_const("ATTN_PF6_SMEM_BYTES"), smem, "cuda と不一致");
+    assert_eq!(rust_const("ATTN_PF6_BQ"), bq, "cuda の ATTN_PF6_BQ が不一致");
+    assert_eq!(rust_const("ATTN_PF6_THREADS"), thr, "cuda の ATTN_PF6_THREADS が不一致");
+    assert_eq!(rust_const("ATTN_PF6_DH"), 256, "ATTN_PF6_DH が 256 でない");
+    assert!(
+        BUILD_PTX_SH.contains("attn_pf6)     echo \"kernels_attn_pf6.cu|nofmad|compute_90\""),
+        "build_ptx.sh の attn_pf6 が compute_90 でない"
+    );
+    let targets = build_ptx_targets_all_text();
+    assert!(targets.contains("attn_pf6"), "targets_all に attn_pf6 が無い");
+    assert!(
+        cuda_rs().contains("b\"dno_attention_prefill6\\0\""),
+        "cuda が dno_attention_prefill6 を読んでいない"
+    );
+    // 引数は v4 と同じ 12 個。
+    let sig = ATTN_PF6_SRC
+        .find("extern \"C\" __global__ void dno_attention_prefill6(")
+        .expect("入口 dno_attention_prefill6 が無い");
+    let head = &ATTN_PF6_SRC[sig..];
+    let head = &head[..head.find(')').expect("引数リストが閉じない")];
+    let code: String = head
+        .lines()
+        .map(|l| match l.find("//") {
+            Some(i) => &l[..i],
+            None => l,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(code.matches(',').count(), 11, "引数の数が v4 と違う");
+}

@@ -5293,7 +5293,14 @@ pub fn pf_full_out(
             } else {
                 None
             };
-            let v5f = if v4kv.is_some() && dh == ATTN_PF5_DH && nt >= ATTN_PF5_BQ {
+            // task 3876: v6 (K/V タイルの連結読み) は v4 と同じ行数・同じ smem なので
+            // att の行数を丸めない。v5 (80 行) のときだけ BQ 倍数へ丸める。
+            let v6f = if v4kv.is_some() && dh == ATTN_PF6_DH {
+                pf_attn_pf6_kernels()
+            } else {
+                None
+            };
+            let v5f = if v6f.is_none() && v4kv.is_some() && dh == ATTN_PF5_DH && nt >= ATTN_PF5_BQ {
                 pf_attn_pf5_kernels()
             } else {
                 None
@@ -5369,7 +5376,17 @@ pub fn pf_full_out(
                     &mut scale_c as *mut _ as *mut c_void,
                 ];
                 let v4f = if v4kv.is_some() { pf_attn_pf4_kernels() } else { None };
-                if let Some(f5) = v5f {
+                if let Some(f6) = v6f {
+                    unsafe {
+                        ctx.launch_async(
+                            f6.attn,
+                            (heads as u32, nt.div_ceil(ATTN_PF6_BQ) as u32, 1),
+                            (ATTN_PF6_THREADS as u32, 1, 1),
+                            ATTN_PF6_SMEM_BYTES as u32,
+                            &mut args,
+                        )?;
+                    }
+                } else if let Some(f5) = v5f {
                     unsafe {
                         ctx.launch_async(
                             f5.attn,

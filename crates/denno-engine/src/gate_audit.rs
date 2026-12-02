@@ -817,6 +817,11 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_ATTN_BQ80",
         parse: crate::cuda::pf_attn_bq80_from_value,
     },
+    // task 3876: prefill attention v6 (K/V タイルの連結読み)。既定 off。
+    OffGate {
+        env: "DENNO_PF_ATTN_KVCOAL",
+        parse: crate::cuda::pf_attn_kvcoal_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

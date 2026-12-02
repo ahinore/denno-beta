@@ -3410,6 +3410,152 @@ pub(crate) fn pf_attn_pf5_kernels() -> Option<&'static PfAttnV5> {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 3876: prefill attention v6 (K/V タイルの連結読み, `DENNO_PF_ATTN_KVCOAL`)
+// ---------------------------------------------------------------------------
+// v4 は K/V のタイルを「1 スレッドが 32 要素飛びに 8 バイトを 8 回」読むので、
+// 1 warp が 4 キー行 x 8 チャンクに散り、128 B セクタの 1/4 しか使えない。
+// ncu (lab t3876c) は全セクタの 71% が過剰と出した。v6 は 1 warp = 1 キー行
+// (32 lane x 16 B = 512 B) の連結読みにする。値も smem の並びも v4 と同一。
+
+/// v6 カーネルの静的共有メモリ (v4 と同じ 89,600 B)。
+pub(crate) const ATTN_PF6_SMEM_BYTES: usize = 89_600;
+
+/// v6 カーネルが前提にする head 次元。
+pub(crate) const ATTN_PF6_DH: usize = 256;
+
+/// v6 カーネルが 1 ブロックで扱うクエリ行数 (v4 と同じ 64)。
+pub(crate) const ATTN_PF6_BQ: usize = 64;
+
+/// v6 カーネルのスレッド数。
+pub(crate) const ATTN_PF6_THREADS: usize = 256;
+
+
+/// `DENNO_PF_ATTN_KVCOAL` の解釈 (純関数)。未設定は **off**。
+pub(crate) fn pf_attn_kvcoal_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+#[cfg(test)]
+static PF_ATTN_KVCOAL_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+/// prefill の attention で K/V タイルを連結に読むか (**既定 off**)。
+pub(crate) fn pf_attn_kvcoal_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_ATTN_KVCOAL_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_attn_kvcoal_from_value(std::env::var("DENNO_PF_ATTN_KVCOAL").ok().as_deref())
+    })
+}
+
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_pf_attn_kvcoal_for_test(v: Option<bool>) {
+    PF_ATTN_KVCOAL_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+fn pf_attn_pf6_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_ATTN6_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_attn_pf6.ptx"),
+    }
+}
+
+
+/// v6 の入口 (attention 本体だけ。K/V の bf16 ミラーは v4 のものを使う)。
+pub(crate) struct PfAttnV6 {
+    pub(crate) attn: CUfunction,
+}
+
+
+unsafe impl Send for PfAttnV6 {}
+
+unsafe impl Sync for PfAttnV6 {}
+
+
+/// v6 カーネルのハンドル (ゲート off / PTX 無し / opt-in 失敗は `None`)。
+pub(crate) fn pf_attn_pf6_kernels() -> Option<&'static PfAttnV6> {
+    static K: OnceLock<Option<PfAttnV6>> = OnceLock::new();
+    K.get_or_init(|| {
+        if !pf_attn_kvcoal_on() {
+            return None;
+        }
+        let path = pf_attn_pf6_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[pf-attn6] PTX が無い ({}) : {e} → v4 へ", path.display());
+                return None;
+            }
+        };
+        image.push(0);
+        let ctx = shared_ctx()?;
+        let _ = ctx;
+        let l = lib().ok()?;
+        unsafe {
+            let mut module: CUmodule = std::ptr::null_mut();
+            if (l.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[pf-attn6] PTX を読めない → v4 へ");
+                return None;
+            }
+            let mut attn: CUfunction = std::ptr::null_mut();
+            if (l.module_get_function)(
+                &mut attn,
+                module,
+                b"dno_attention_prefill6\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[pf-attn6] 入口 dno_attention_prefill6 が無い → v4 へ");
+                return None;
+            }
+            let ok = match l.func_set_attribute {
+                Some(fn_attr) => {
+                    (fn_attr)(
+                        attn,
+                        CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        ATTN_PF6_SMEM_BYTES as c_int,
+                    ) == 0
+                }
+                None => false,
+            };
+            if !ok {
+                eprintln!("[pf-attn6] 動的 smem の opt-in に失敗 → v4 へ");
+                return None;
+            }
+            eprintln!(
+                "[pf-attn6] K/V タイルを連結で読む prefill attention を使う (smem {} B)",
+                ATTN_PF6_SMEM_BYTES
+            );
+            Some(PfAttnV6 { attn })
+        }
+    })
+    .as_ref()
+}
+
+
 /// v4 用の bf16 K/V ミラー (1 本を層ごとに使い回す)。
 pub(crate) struct PfAttnV4Kv {
     k: Option<DevBuffer>,
