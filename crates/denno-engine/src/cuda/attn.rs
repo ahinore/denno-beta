@@ -3262,6 +3262,154 @@ pub(crate) fn pf_attn_pf4_kernels() -> Option<&'static PfAttnV4> {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 3876: prefill attention v5 (1 ブロック 80 行, `DENNO_PF_ATTN_BQ80`)
+// ---------------------------------------------------------------------------
+// v4 は 1 ブロック 64 行で、K/V のタイルを 64 行ぶんしか使わない。K/V の読みは
+// 行数に反比例するので、80 行にすると同じ計算に対する読みが 64/80 = -20% になる
+// (14k で 1 層 219 -> 176 ブロック)。値は v4 とビット一致 (行ごとの計算は同じ)。
+// 端数行はホストが att を BQ 倍数まで確保して吸収する (後段は M=nt 行しか読まない)。
+
+/// v5 カーネルの静的共有メモリ (`kernels_attn_pf5.cu` の A5_SMEM_BYTES と一致)。
+pub(crate) const ATTN_PF5_SMEM_BYTES: usize = 93_312;
+
+/// v5 カーネルが前提にする head 次元。
+pub(crate) const ATTN_PF5_DH: usize = 256;
+
+/// v5 カーネルが 1 ブロックで扱うクエリ行数 (ホストの grid y の分母)。
+pub(crate) const ATTN_PF5_BQ: usize = 80;
+
+/// v5 カーネルのスレッド数 (`A5_THREADS`)。
+pub(crate) const ATTN_PF5_THREADS: usize = 320;
+
+
+/// `DENNO_PF_ATTN_BQ80` の解釈 (純関数)。未設定は **off** (lab の A/B で採否を決める)。
+pub(crate) fn pf_attn_bq80_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+#[cfg(test)]
+static PF_ATTN_BQ80_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+/// prefill の attention を 80 行ブロックで回すか (**既定 off**)。
+pub(crate) fn pf_attn_bq80_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_ATTN_BQ80_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_attn_bq80_from_value(std::env::var("DENNO_PF_ATTN_BQ80").ok().as_deref())
+    })
+}
+
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_pf_attn_bq80_for_test(v: Option<bool>) {
+    PF_ATTN_BQ80_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+fn pf_attn_pf5_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_ATTN5_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_attn_pf5.ptx"),
+    }
+}
+
+
+/// v5 の入口 (attention 本体だけ。K/V の bf16 ミラーは v4 のものを使う)。
+pub(crate) struct PfAttnV5 {
+    pub(crate) attn: CUfunction,
+}
+
+
+unsafe impl Send for PfAttnV5 {}
+
+unsafe impl Sync for PfAttnV5 {}
+
+
+/// v5 カーネルのハンドル (ゲート off / PTX 無し / opt-in 失敗は `None`)。
+///
+/// `None` のとき呼び出し側は v4 へ落ちる (fail closed)。
+pub(crate) fn pf_attn_pf5_kernels() -> Option<&'static PfAttnV5> {
+    static K: OnceLock<Option<PfAttnV5>> = OnceLock::new();
+    K.get_or_init(|| {
+        if !pf_attn_bq80_on() {
+            return None;
+        }
+        let path = pf_attn_pf5_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[pf-attn5] PTX が無い ({}) : {e} → v4 へ", path.display());
+                return None;
+            }
+        };
+        image.push(0);
+        let ctx = shared_ctx()?;
+        let _ = ctx;
+        let l = lib().ok()?;
+        unsafe {
+            let mut module: CUmodule = std::ptr::null_mut();
+            if (l.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[pf-attn5] PTX を読めない → v4 へ");
+                return None;
+            }
+            let mut attn: CUfunction = std::ptr::null_mut();
+            if (l.module_get_function)(
+                &mut attn,
+                module,
+                b"dno_attention_prefill5\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[pf-attn5] 入口 dno_attention_prefill5 が無い → v4 へ");
+                return None;
+            }
+            let ok = match l.func_set_attribute {
+                Some(fn_attr) => {
+                    (fn_attr)(
+                        attn,
+                        CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        ATTN_PF5_SMEM_BYTES as c_int,
+                    ) == 0
+                }
+                None => false,
+            };
+            if !ok {
+                eprintln!("[pf-attn5] 動的 smem の opt-in に失敗 → v4 へ");
+                return None;
+            }
+            eprintln!(
+                "[pf-attn5] 80 行ブロックの prefill attention を使う (smem {} B)",
+                ATTN_PF5_SMEM_BYTES
+            );
+            Some(PfAttnV5 { attn })
+        }
+    })
+    .as_ref()
+}
+
+
 /// v4 用の bf16 K/V ミラー (1 本を層ごとに使い回す)。
 pub(crate) struct PfAttnV4Kv {
     k: Option<DevBuffer>,

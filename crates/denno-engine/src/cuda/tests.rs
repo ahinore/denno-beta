@@ -183,6 +183,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// task 3876: `DENNO_PF_ATTN_BQ80` は既定 off (lab の A/B で採否を決める)。
+    #[test]
+    fn pf_attn_bq80_gate_truth_table() {
+        assert!(!pf_attn_bq80_from_value(None), "未設定は既定 off");
+        for v in ["", "0", "off", "false", "no", "2"] {
+            assert!(!pf_attn_bq80_from_value(Some(v)), "raw={v:?}");
+        }
+        for v in ["1", "on", "true", " ON ", " TRUE ", "yes"] {
+            assert!(pf_attn_bq80_from_value(Some(v)), "raw={v:?}");
+        }
+    }
+
+    /// task 3876: v5 の 80 行ブロックは att の作業域を BQ 倍数へ丸める。
+    #[test]
+    fn pf_attn_bq80_att_rows_round_up() {
+        for (n, want) in [(80usize, 80usize), (81, 160), (14018, 14080), (1, 80)] {
+            assert_eq!(n.div_ceil(ATTN_PF5_BQ) * ATTN_PF5_BQ, want, "n={n}");
+        }
+    }
+
     /// task 307: `DENNO_SH_BEGIN_CACHE` も明示的な真値だけ on。
     #[test]
     fn sh_begin_cache_gate_truth_table() {

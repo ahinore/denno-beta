@@ -104,6 +104,7 @@ targets_all=(
     attn_dec4
     pf_ple
     attn_pf4
+    attn_pf5
     mix_dn8
     attn_dec5
     sh_gu
@@ -285,6 +286,9 @@ spec() {
         # 読みを 1 回で 2 倍の行に使う)。演算・丸め順は v3 と同一なので
         # -fmad=false も v3 と同じ。
         attn_pf4)     echo "kernels_attn_pf4.cu|nofmad|compute_90" ;;
+        # task 3876: prefill attention v5 (v4 のクエリタイルを 80 行へ広げ、K/V の
+        # 読みを 64/80 = -20% にする)。演算・丸め順は v4 と同一なので -fmad=false。
+        attn_pf5)     echo "kernels_attn_pf5.cu|nofmad|compute_90" ;;
         # task 184: decode の GEMV をベクタロード + 複数アキュムレータ +
         # 次ブロック先読みで回す第 5 版 (Q8_0 / Q4_K)。dequant の演算列は
         # v3 / v4 と同じにするため -fmad=false。

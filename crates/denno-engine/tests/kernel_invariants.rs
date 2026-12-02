@@ -12092,3 +12092,227 @@ fn t3861_int8_expert_gemm_is_wired() {
         "PTX の差し替え env が無い"
     );
 }
+
+// ---------------------------------------------------------------------------
+// task 3876: prefill attention v5 (`kernels_attn_pf5.cu` = v4 の 80 行ブロック)
+// ---------------------------------------------------------------------------
+
+const ATTN_PF5_SRC: &str = include_str!("../kernels/kernels_attn_pf5.cu");
+
+/// v5 が v4 と同じタイル・同じ丸めで、1 ブロックの行数だけ 64 -> 80 にしたこと。
+///
+/// K/V の読みは行数に反比例するので、行数を増やすほど 1 行あたりの読みが減る。
+/// 上限は動的 smem (99 KB) で、v5 は v4 の端数用 staging (stg) を捨てて 80 行を
+/// 収める (端数行はホストが att を BQ 倍数まで確保して吸収する)。
+#[test]
+fn task3876_pf_attn_v5_is_v4_with_80_rows() {
+    let d = defines(ATTN_PF5_SRC);
+    let bq = eval_define("A5_BQ", &d);
+    let bk = eval_define("A5_BK", &d);
+    let qd = eval_define("A5_QD", &d);
+    let pd = eval_define("A5_PD", &d);
+    let thr = eval_define("A5_THREADS", &d);
+    let smem = eval_define("A5_SMEM_BYTES", &d);
+    assert_eq!(bq, 80, "A5_BQ が 80 でない (v4 の 64 から増えないと読みが減らない)");
+    assert_eq!(bk, 32, "A5_BK が v4 と違う (キータイルを変えると丸め順が変わる)");
+    assert_eq!(qd, 264, "A5_QD が 264 でない (256 + 8 の詰め物)");
+    assert_eq!(pd, 40, "A5_PD が 40 でない (32 + 8 の詰め物)");
+    assert_eq!(thr, 320, "A5_THREADS が 320 でない (10 warp = 5 行タイル x 2 半身)");
+    // v4 の stg (8 warp x 16x16 f32 = 8 KiB) は無い。
+    let expect = bq * qd * 2 + bk * qd * 2 + bk * qd * 2 + bq * pd * 2 + bq * bk * 4 + 2 * bq * 4;
+    assert_eq!(expect, smem, "A5_SMEM_BYTES の見積りが違う");
+    assert!(
+        expect < 99 * 1024,
+        "動的 smem {expect} B が実機の opt-in 上限 (99KB) を超える"
+    );
+    assert!(
+        !ATTN_PF5_SRC.contains("float *stg") && !ATTN_PF5_SRC.contains("stg + warp"),
+        "v5 に端数用の staging (stg) が残っている (att の BQ 倍数確保で置き換える)"
+    );
+    // ホスト側の定数と一致すること。
+    assert_eq!(rust_const("ATTN_PF5_SMEM_BYTES"), smem, "cuda と不一致");
+    assert_eq!(rust_const("ATTN_PF5_BQ"), bq, "cuda の ATTN_PF5_BQ が不一致");
+    assert_eq!(rust_const("ATTN_PF5_THREADS"), thr, "cuda の ATTN_PF5_THREADS が不一致");
+    assert_eq!(rust_const("ATTN_PF5_DH"), 256, "ATTN_PF5_DH が 256 でない");
+    // 数値の芯は v4 と同じ形であること (ここが崩れたらビット一致しない)。
+    assert!(
+        ATTN_PF5_SRC.contains("const __nv_bfloat16 *__restrict__ kc,")
+            && ATTN_PF5_SRC.contains("const __nv_bfloat16 *__restrict__ vc,"),
+        "K/V の引数が bf16 でない"
+    );
+    assert!(
+        ATTN_PF5_SRC.contains("const __nv_bfloat16 *ksrc = kc + (size_t)j * kv_dim + kh_off + dd;")
+            && ATTN_PF5_SRC.contains("*reinterpret_cast<const uint2 *>(ksrc + 4 * blk);"),
+        "K のタイル読みが 8 バイトのコピーでない"
+    );
+    assert!(
+        ATTN_PF5_SRC.contains(
+            "wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;"
+        ) && ATTN_PF5_SRC.contains("wmma::mma_sync(acc[t], af, bf, acc[t]);"),
+        "v4 と同じ mma の形でない"
+    );
+    assert!(
+        ATTN_PF5_SRC.contains("exp2f((s_sm[idx] - m0_sm[r]) * A5_LOG2E)")
+            && ATTN_PF5_SRC.contains("m0_sm[tid] = (mx > -INFINITY) ? mx : 0.0f;"),
+        "行最大と exp2 の扱いが v4 と違う"
+    );
+    assert!(
+        ATTN_PF5_SRC.contains("const float inv = (l > 0.0f) ? 1.0f / l : 0.0f;"),
+        "1/l の掛け方が v4 と違う"
+    );
+    // スレッド数 320 に対して、K/V タイルの読み手は 256 本だけ (残りは待つ)。
+    assert!(
+        ATTN_PF5_SRC.contains("if (tid < A5_BK * 8) {"),
+        "K/V タイルの読み手を 32 キー x 8 に絞っていない (80 行 x 4 スレッドと衝突する)"
+    );
+    // build_ptx.sh: compute_90 で targets_all に入っていること。
+    assert!(
+        BUILD_PTX_SH.contains("attn_pf5)     echo \"kernels_attn_pf5.cu|nofmad|compute_90\""),
+        "build_ptx.sh の attn_pf5 が compute_90 でない"
+    );
+    let targets = build_ptx_targets_all_text();
+    assert!(
+        targets.contains("attn_pf5"),
+        "build_ptx.sh の targets_all に attn_pf5 が無い: {targets}"
+    );
+    // 入口名と引数 (12 個) の一致。
+    assert!(
+        cuda_rs().contains("b\"dno_attention_prefill5\\0\""),
+        "cuda が dno_attention_prefill5 を読んでいない"
+    );
+    let sig = ATTN_PF5_SRC
+        .find("extern \"C\" __global__ void dno_attention_prefill5(")
+        .expect("入口 dno_attention_prefill5 が無い");
+    let head = &ATTN_PF5_SRC[sig..];
+    let head = &head[..head.find(')').expect("引数リストが閉じない")];
+    let code: String = head
+        .lines()
+        .map(|l| match l.find("//") {
+            Some(i) => &l[..i],
+            None => l,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(code.matches(',').count(), 11, "引数の数が v4 と違う");
+}
+
+/// task 3876: v5 の 80 行ブロックが v4 (64 行) と**同じ値**を出すことを CPU で
+/// 模擬して固定する。
+///
+/// 行 i のキー範囲は causal (`j <= pos0 + i`) で決まり、ブロックの行数は
+/// `jend = min(t_total, pos0 + i0 + BQ)` にしか効かない。BQ が増えたときに
+/// 増えるのは**全キーが -inf になる後ろのタイル**だけで、そこは p = exp2(-inf)
+/// = 0、PV への寄与も 0 なので値は変わらない (0 の符号だけが変わり得るが、
+/// `==` では同じ)。ここでは 32 キー固定・タイル昇順・m0 は最初のタイルの行最大、
+/// という v4 / v5 共通の手順をそのまま書き、BQ=64 と BQ=80 の出力を比較する。
+#[test]
+fn task3876_pf_attn_v5_matches_v4_on_cpu() {
+    fn bf16(x: f32) -> f32 {
+        let u = x.to_bits();
+        let lsb = (u >> 16) & 1;
+        let v = u.wrapping_add(0x7fff + lsb);
+        f32::from_bits(v & 0xffff_0000)
+    }
+    struct Sm(u64);
+    impl Sm {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn gauss(&mut self) -> f32 {
+            let mut s = 0.0f32;
+            for _ in 0..12 {
+                s += ((self.next_u64() >> 32) as f32 / u32::MAX as f32) - 0.5;
+            }
+            s
+        }
+    }
+    const BK: usize = 32;
+    // 1 ブロック (bq 行) の attention を v4 / v5 と同じ手順で回す。
+    #[allow(clippy::too_many_arguments)]
+    fn block(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        n: usize,
+        pos0: usize,
+        t_total: usize,
+        dh: usize,
+        bq: usize,
+        i0: usize,
+        scale: f32,
+    ) -> Vec<(usize, Vec<f32>)> {
+        let jend = t_total.min(pos0 + i0 + bq);
+        let mut rows: Vec<(usize, Vec<f32>)> = Vec::new();
+        let mut l = vec![0f32; bq];
+        let mut acc = vec![vec![0f32; dh]; bq];
+        let mut m0 = vec![f32::NEG_INFINITY; bq];
+        let mut j0 = 0usize;
+        while j0 < jend {
+            for r in 0..bq {
+                let i = i0 + r;
+                let mut s = [f32::NEG_INFINITY; BK];
+                for (key, sv) in s.iter_mut().enumerate() {
+                    let j = j0 + key;
+                    if i < n && j < t_total && j <= pos0 + i {
+                        let mut a = 0f64;
+                        for d in 0..dh {
+                            a += (bf16(q[i * dh + d]) as f64) * (bf16(k[j * dh + d]) as f64);
+                        }
+                        *sv = a as f32 * scale;
+                    }
+                }
+                if j0 == 0 {
+                    let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    m0[r] = if mx > f32::NEG_INFINITY { mx } else { 0.0 };
+                }
+                for key in 0..BK {
+                    let p = bf16(((s[key] - m0[r]) * std::f32::consts::LOG2_E).exp2());
+                    l[r] += p;
+                    let j = j0 + key;
+                    for d in 0..dh {
+                        let vv = if j < t_total { bf16(v[j * dh + d]) } else { 0.0 };
+                        acc[r][d] += p * vv;
+                    }
+                }
+            }
+            j0 += BK;
+        }
+        for r in 0..bq {
+            let inv = if l[r] > 0.0 { 1.0 / l[r] } else { 0.0 };
+            for d in 0..dh {
+                acc[r][d] *= inv;
+            }
+            rows.push((i0 + r, std::mem::take(&mut acc[r])));
+        }
+        rows
+    }
+    let (dh, t_total, n) = (8usize, 200usize, 200usize);
+    let mut rng = Sm(3876);
+    let q: Vec<f32> = (0..n * dh).map(|_| rng.gauss()).collect();
+    let k: Vec<f32> = (0..t_total * dh).map(|_| rng.gauss()).collect();
+    let v: Vec<f32> = (0..t_total * dh).map(|_| rng.gauss()).collect();
+    let scale = 1.0f32 / (dh as f32).sqrt();
+    for &pos0 in &[0usize, 57, 128] {
+        let mut got64: Vec<(usize, Vec<f32>)> = Vec::new();
+        for b in 0..n.div_ceil(64) {
+            got64.extend(block(&q, &k, &v, n, pos0, t_total, dh, 64, b * 64, scale));
+        }
+        let mut got80: Vec<(usize, Vec<f32>)> = Vec::new();
+        for b in 0..n.div_ceil(80) {
+            got80.extend(block(&q, &k, &v, n, pos0, t_total, dh, 80, b * 80, scale));
+        }
+        // 端数行 (i >= n) は書かれるが読まれないので比較しない。
+        let got64: Vec<_> = got64.into_iter().filter(|r| r.0 < n).collect();
+        let got80: Vec<_> = got80.into_iter().filter(|r| r.0 < n).collect();
+        assert_eq!(got64.len(), n, "v4 の刻みが全行を覆っていない");
+        assert_eq!(got80.len(), n, "v5 の刻みが全行を覆っていない");
+        for (a, b) in got64.iter().zip(got80.iter()) {
+            assert_eq!(a.0, b.0, "行の並びが違う");
+            assert_eq!(a.1, b.1, "行 {} の値が v4 と v5 で違う (pos0={pos0})", a.0);
+        }
+    }
+}
