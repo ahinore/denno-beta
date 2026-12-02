@@ -2579,7 +2579,7 @@ pub(crate) fn pf_mix_fuse_max_from_value(v: Option<&str>) -> usize {
 }
 
 /// 融合カーネルのスレッド数 (kernels_mix_fuse.cu の FUSE_THREADS と一致)。
-pub(crate) const PF_MIX_FUSE_THREADS: usize = 512;
+pub(crate) const PF_MIX_FUSE_THREADS: usize = 1024;
 
 /// 1 トークンあたりのブロック数 (grid の y 次元)。
 ///

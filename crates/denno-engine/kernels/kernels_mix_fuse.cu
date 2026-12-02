@@ -29,59 +29,60 @@
 //   nvcc -ptx -arch=compute_75 -O3 -fmad=false kernels_mix_fuse.cu -o kernels_mix_fuse.ptx
 //
 // 起動形 (cuda/mix.rs の pf_mix_fuse):
-//   grid = (nt, P) / block = (512, 1, 1)
+//   grid = (nt, P) / block = (1024, 1, 1)
 //   動的 smem: down = hc*e*4 B (実形 40.0 KiB) / up = (lr + hc*ceil(e/P))*4 B (6.4 KiB)
 #include <cuda_fp16.h>
 
 // 1 ブロックのスレッド数 (cuda/mix.rs の PF_MIX_FUSE_THREADS と一致させる)。
-#define FUSE_THREADS 512
+#define FUSE_THREADS 1024
 // norm は既存カーネル (256 スレッド) と同じ縮約木にするため 256 本だけ使う。
 #define FUSE_NORM_THREADS 256
 // norm の 1 スレッドあたりの要素数上限 (kernels_pf_elem.cu の PFE_MAX_PER と同じ)。
 #define FUSE_NORM_MAX_PER 16
 
-// f16 -> f32 (kernels_mix_sk.cu の dno_sk_f16 と同一。NaN だけ式で作る)。
+// f16 -> f32。NaN / inf の特別扱い (kernels_mix_sk.cu の dno_sk_f16) は落とす:
+// ここで読むのは重みのスケール (実モデルでは有限) だけで、分岐を残すと
+// コンパイラが 4 ブロックぶんのロードをまとめられず、L2 レイテンシが
+// そのまま積み上がる (lab t3811b: 435 KB/ブロックが 125 us = 3.5 GB/s)。
 __device__ __forceinline__ float dno_fuse_f16(const unsigned char* b)
 {
     const unsigned int h = (unsigned int)b[0] | ((unsigned int)b[1] << 8);
-    if ((h & 0x7c00u) == 0x7c00u) {
-        const unsigned int sign = (h & 0x8000u) << 16;
-        return __int_as_float(sign | 0x7f800000u | ((h & 0x3ffu) << 13));
-    }
     return __half2float(__ushort_as_half((unsigned short)h));
 }
 
 // Q8_0 の 1 行 (k = nb*32) と xs (k 要素) の内積。1 レーン = 1 要素。
 //
 // 4 本のアキュムレータで 4 ブロックを同時に走らせる: 1 ブロックずつ直列に
-// 撃つと L2 のレイテンシ (約 250 cycle) がそのまま積み上がる (t3811a で実測
-// 1.33 ms/呼び出し)。4 本に分けると 1 反復に独立な 4 ロードが並ぶ。
+// 撃つと L2 のレイテンシ (約 250 cycle) がそのまま積み上がる (lab t3811a で
+// 1.33 ms/呼び出し)。4 ブロックぶんのロード (スケール 4 + 量子 4 + 共有 4) を
+// **先に全部出してから** 4 本の FMA を撃つ (ロードが独立に並ぶ)。
 // 和の順は b, b+1, b+2, b+3 の 4 本 → 最後に (a0+a1)+(a2+a3) (決定論)。
 __device__ __forceinline__ float dno_fuse_dot_q8(
     const unsigned char* __restrict__ wr, const float* __restrict__ xs, int nb, int lane)
 {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     const int nb4 = nb & ~3;
-    int b = 0;
-    for (; b < nb4; b += 4) {
-        const unsigned char* p0 = wr + (size_t)b * 34u;
-        const unsigned char* p1 = p0 + 34;
-        const unsigned char* p2 = p1 + 34;
-        const unsigned char* p3 = p2 + 34;
-        const float d0 = dno_fuse_f16(p0);
-        const float d1 = dno_fuse_f16(p1);
-        const float d2 = dno_fuse_f16(p2);
-        const float d3 = dno_fuse_f16(p3);
-        const int q0 = (int)(signed char)p0[2 + lane];
-        const int q1 = (int)(signed char)p1[2 + lane];
-        const int q2 = (int)(signed char)p2[2 + lane];
-        const int q3 = (int)(signed char)p3[2 + lane];
-        a0 = __fmaf_rn((float)q0 * d0, xs[((b + 0) << 5) + lane], a0);
-        a1 = __fmaf_rn((float)q1 * d1, xs[((b + 1) << 5) + lane], a1);
-        a2 = __fmaf_rn((float)q2 * d2, xs[((b + 2) << 5) + lane], a2);
-        a3 = __fmaf_rn((float)q3 * d3, xs[((b + 3) << 5) + lane], a3);
+    for (int b = 0; b < nb4; b += 4) {
+        const unsigned char* p = wr + (size_t)b * 34u;
+        // ロードを全部先に出す (依存を作らない)。
+        const unsigned short h0 = *(const unsigned short*)(p);
+        const unsigned short h1 = *(const unsigned short*)(p + 34);
+        const unsigned short h2 = *(const unsigned short*)(p + 68);
+        const unsigned short h3 = *(const unsigned short*)(p + 102);
+        const int q0 = (int)(signed char)p[2 + lane];
+        const int q1 = (int)(signed char)p[36 + lane];
+        const int q2 = (int)(signed char)p[70 + lane];
+        const int q3 = (int)(signed char)p[104 + lane];
+        const float x0 = xs[((b + 0) << 5) + lane];
+        const float x1 = xs[((b + 1) << 5) + lane];
+        const float x2 = xs[((b + 2) << 5) + lane];
+        const float x3 = xs[((b + 3) << 5) + lane];
+        a0 = __fmaf_rn((float)q0 * __half2float(__ushort_as_half(h0)), x0, a0);
+        a1 = __fmaf_rn((float)q1 * __half2float(__ushort_as_half(h1)), x1, a1);
+        a2 = __fmaf_rn((float)q2 * __half2float(__ushort_as_half(h2)), x2, a2);
+        a3 = __fmaf_rn((float)q3 * __half2float(__ushort_as_half(h3)), x3, a3);
     }
-    for (; b < nb; ++b) {
+    for (int b = nb4; b < nb; ++b) {
         const unsigned char* p = wr + (size_t)b * 34u;
         a0 = __fmaf_rn((float)(int)(signed char)p[2 + lane] * dno_fuse_f16(p),
                        xs[(b << 5) + lane], a0);
