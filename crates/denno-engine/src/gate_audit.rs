@@ -307,6 +307,25 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_SH_GU_PTX",
         on: crate::cuda::sh_prebind_on,
     },
+    // task 3720 / 3800: decode MoE の融合 (gate+up+silu を 1 起動)。既定 on に
+    // した (lab t3800a/t3800b: experts 段の層内 GPU 時間 44.6 -> 43.6 us、silu の
+    // 起動 3.2 -> 0.4 us、short decode -0.6%、md5 SAME)。PTX が欠けると
+    // 静かに従来の 5 起動経路へ戻る (遅い) ので台帳に載せる。段 2 (down+和) は
+    // 既定 off のまま `DENNO_DEC_FUSE_MOE=2` で選ぶ。
+    GatePtx {
+        env: "DENNO_DEC_FUSE_MOE",
+        ptx: "kernels_moe_fuse.ptx",
+        entries: &[
+            "dno_moe_fuse_gu_iq2s",
+            "dno_moe_fuse_gu_iq3xxs",
+            "dno_moe_fuse_gu_iq3s",
+            "dno_moe_fuse_gu_iq4xs",
+            "dno_moe_fuse_gu_iq4nl",
+            "dno_moe_fuse_gu_q2_0",
+        ],
+        path_env: "DENNO_DEC_FUSE_MOE_PTX",
+        on: || crate::model::exp_iq::fuse_moe_mode() > 0,
+    },
     GatePtx {
         env: "DENNO_GDN_SCAN2",
         ptx: "kernels_gdn_scan2.ptx",
@@ -634,27 +653,6 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_MCOL_PTX",
         on: crate::cuda::dec_mt_mcol_on,
     },
-    // 3720: decode MoE の融合 (gate+up+silu / down+和)。無いと従来の 5 起動へ。
-    GatePtx {
-        env: "DENNO_DEC_FUSE_MOE",
-        ptx: "kernels_moe_fuse.ptx",
-        entries: &[
-            "dno_moe_fuse_gu_iq2s",
-            "dno_moe_fuse_gu_iq3xxs",
-            "dno_moe_fuse_gu_iq3s",
-            "dno_moe_fuse_gu_iq4xs",
-            "dno_moe_fuse_gu_iq4nl",
-            "dno_moe_fuse_gu_q2_0",
-            "dno_moe_fuse_dc_iq2s",
-            "dno_moe_fuse_dc_iq3xxs",
-            "dno_moe_fuse_dc_iq3s",
-            "dno_moe_fuse_dc_iq4xs",
-            "dno_moe_fuse_dc_iq4nl",
-            "dno_moe_fuse_dc_q2_0",
-        ],
-        path_env: "DENNO_DEC_FUSE_MOE_PTX",
-        on: || crate::model::exp_iq::fuse_moe_mode() > 0,
-    },
     // 3025: 多トークン検証の MoE 段。無いと単行経路へ。
     GatePtx {
         env: "DENNO_CUDA_DEC_MT_EXP",
@@ -765,11 +763,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_CUDA_DEC_MT_ATTN",
         parse: crate::cuda::dec_mt_attn_from_value,
-    },
-    // task 3720: decode MoE の融合 (`kernels_moe_fuse.ptx`)。既定 off。
-    OffGate {
-        env: "DENNO_DEC_FUSE_MOE",
-        parse: crate::model::exp_iq::fuse_moe_from_value,
     },
     // task 3025: 多トークン検証の MoE 段を多列 expert カーネルで回す
     // (1 行の演算列は pf と同一)。既定 off。
@@ -995,6 +988,29 @@ mod tests {
         assert_eq!(g.entries, &["dno_dec_sh_gateup_silu"]);
         assert!((g.on)(), "DENNO_DEC_SH_PREBIND が既定 on でない");
         assert!(check_gate(g).is_none(), "{:?}", check_gate(g));
+    }
+
+    /// task 3800: decode MoE の融合 (既定 on) が台帳に載っていること。
+    ///
+    /// 台帳から消すと、`kernels_moe_fuse.ptx` が欠けた木で WARN が出ないまま
+    /// experts 段が従来の 5 起動経路 (遅い) に戻る。ここで 1 行に固定する。
+    #[test]
+    fn dec_fuse_moe_is_listed() {
+        let rows: Vec<&GatePtx> = DEFAULT_ON_GATES
+            .iter()
+            .filter(|g| g.env == "DENNO_DEC_FUSE_MOE")
+            .collect();
+        assert_eq!(rows.len(), 1, "DENNO_DEC_FUSE_MOE の行が台帳に無い/重複");
+        let g = rows[0];
+        assert_eq!(g.ptx, "kernels_moe_fuse.ptx");
+        assert!(g.entries.iter().all(|e| e.starts_with("dno_moe_fuse_gu_")));
+        assert_eq!(g.path_env, "DENNO_DEC_FUSE_MOE_PTX");
+        assert!((g.on)(), "DENNO_DEC_FUSE_MOE が既定 on でない");
+        assert!(check_gate(g).is_none(), "{:?}", check_gate(g));
+        // 既定 off の台帳とは交差しない。
+        assert!(!DEFAULT_OFF_GATES
+            .iter()
+            .any(|o| o.env == "DENNO_DEC_FUSE_MOE"));
     }
 
     /// すべてのゲート関数が「未設定 = 既定 on」を返すこと。

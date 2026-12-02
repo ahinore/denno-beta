@@ -247,37 +247,38 @@ pub const IQ_LD2_SUFFIX: &str = "";
 
 /// 融合ゲートの env 名。値は 0 / 1 / 2 の段階。
 ///
-/// - `0` (既定): 従来経路 (gate+up 融合 1 発 → silu → down → 和)。
-/// - `1`: gate と up と silu を **1 起動**に畳む (`kernels_moe_fuse.cu` の
+/// - `0`: 従来経路 (gate+up 融合 1 発 → silu → down → 和)。
+/// - `1` (**既定**): gate と up と silu を **1 起動**に畳む (`kernels_moe_fuse.cu` の
 ///   `dno_moe_fuse_gu_<ty>`)。gate/up の出力を global へ書いて silu が読み直す
-///   往復と、silu の起動 1 本/層が消える。
+///   往復と、silu の起動 1 本/層が消える (task 3800 で既定 on、lab t3800a/t3800b)。
 /// - `2`: さらに down と重み付き和を **1 起動**に畳む (`dno_moe_fuse_dc_<ty>`。
 ///   split-K の last-block 縮約)。和の起動 1 本/層と h の D2H 待ちが減る。
+///   こちらは lab t3720 で +1.0% だったので既定 off。
 ///
 /// どちらも 1 行の積和と和の順序は従来と同一なので、ミスの無い層の出力は
 /// **ビット一致**する (md5 SAME が期待値)。
 pub const FUSE_MOE_ENV: &str = "DENNO_DEC_FUSE_MOE";
 
-/// [`FUSE_MOE_ENV`] の真偽版 (純関数・既定 off)。`gate_audit` の既定 off 台帳が
-/// `fn(Option<&str>) -> bool` を要求するので、明示的な真値だけを受ける形を
-/// ここに置く (段 2 も on とみなす)。
+/// [`FUSE_MOE_ENV`] の真偽版 (**既定 on**、task 3800)。明示的な偽値だけが切る。
+/// `gate_audit` の既定 on 台帳が `fn(Option<&str>) -> bool` を要求するので、
+/// 明示的な偽値だけを受ける形をここに置く (段 2 も on とみなす)。
 pub fn fuse_moe_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes" | "2") => true,
-        _ => false,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => true,
     }
 }
 
-/// [`FUSE_MOE_ENV`] の解釈 (純関数)。既定 off。
+/// [`FUSE_MOE_ENV`] の解釈 (純関数)。**既定 1**。
 ///
-/// `1` / `on` / `true` / `yes` は 1、`2` は 2、それ以外 (未設定・`0`・`off`・
-/// 知らない値) は 0。**知らない値は従来経路**へ倒す (打ち間違いで別の経路に
-/// 入らないように)。
+/// `2` は 2、明示的な偽値 (`0` / `off` / `false` / `no`) は 0、それ以外
+/// (未設定・`1` / `on` / `true` / `yes`・知らない値) は 1。既定 on なので、
+/// 打ち間違いも従来経路ではなく**既定の融合経路**のままにする。
 pub fn fuse_moe_mode_from_value(v: Option<&str>) -> u8 {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("2") => 2,
-        _ if fuse_moe_from_value(v) => 1,
-        _ => 0,
+        Some("0" | "off" | "false" | "no") => 0,
+        _ => 1,
     }
 }
 
@@ -1981,23 +1982,28 @@ mod tests {
     }
 
 
-    /// task 3720: `DENNO_DEC_FUSE_MOE` は 0 / 1 / 2 の段階。未設定と知らない値は
-    /// 従来経路 (0) に倒す。
+    /// task 3720 / 3800: `DENNO_DEC_FUSE_MOE` は 0 / 1 / 2 の段階。**既定 1**
+    /// (task 3800 で on)。明示的な偽値だけが 0 にし、知らない値は既定のまま。
     #[test]
     fn fuse_moe_gate_values() {
         use super::fuse_moe_mode_from_value as f;
-        assert_eq!(f(None), 0, "未設定は従来経路");
-        assert_eq!(f(Some("")), 0);
+        assert_eq!(f(None), 1, "未設定は既定 (融合 1)");
+        assert_eq!(f(Some("")), 1);
         assert_eq!(f(Some("0")), 0);
         assert_eq!(f(Some("off")), 0);
         assert_eq!(f(Some("no")), 0);
+        assert_eq!(f(Some("false")), 0);
         assert_eq!(f(Some("1")), 1);
         assert_eq!(f(Some(" on ")), 1);
         assert_eq!(f(Some("true")), 1);
         assert_eq!(f(Some("yes")), 1);
         assert_eq!(f(Some("2")), 2);
-        assert_eq!(f(Some("3")), 0, "知らない値は従来経路");
-        assert_eq!(f(Some("on2")), 0);
+        assert_eq!(f(Some("3")), 1, "知らない値は既定 (1) のまま");
+        assert_eq!(f(Some("on2")), 1);
+        // 真偽版も既定 on。
+        assert!(super::fuse_moe_from_value(None));
+        assert!(!super::fuse_moe_from_value(Some("off")));
+        assert!(super::fuse_moe_from_value(Some("2")));
     }
 
     /// task 3720: 融合カーネルのエントリ名は 6 スロットぶんあり、gu と dc で

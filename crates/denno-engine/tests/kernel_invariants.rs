@@ -8726,11 +8726,14 @@ fn task213_gate_envs_are_real() {
     let qwen_src = qwen4exp_src();
     let exp_pf_src = include_str!("../src/model/exp_pf.rs");
     let batch_src = include_str!("../src/model/expert_batch.rs");
+    // task 3800: decode MoE の融合の env は `model/exp_iq.rs` が持つ。
+    let exp_iq_src = include_str!("../src/model/exp_iq.rs");
     for (env, ptx, _) in &rows {
         let found = cuda_rs().contains(&format!("\"{env}\""))
             || qwen_src.contains(&format!("\"{env}\""))
             || exp_pf_src.contains(&format!("\"{env}\""))
-            || batch_src.contains(&format!("\"{env}\""));
+            || batch_src.contains(&format!("\"{env}\""))
+            || exp_iq_src.contains(&format!("\"{env}\""));
         assert!(found, "{env} ({ptx}) がソースのどこにも無い");
     }
 }
@@ -12009,11 +12012,13 @@ fn task3720_moe_fuse_kernel_matches_host_launch() {
 
     // (4) PTX の生成手順。
     let sh = std::fs::read_to_string(dir.join("build_ptx.sh")).expect("build_ptx.sh が読めない");
-    let targets = sh
-        .lines()
-        .find(|l| l.starts_with("targets_all=("))
-        .expect("targets_all が無い");
-    assert!(targets.contains("moe_fuse"), "targets_all に moe_fuse が無い");
+    // task 3704 が targets_all を 1 行 1 項目に整形したので、1 行前提でなく
+    // targets_all=( から閉じ括弧までを切り出して項目を見る (task 3800)。
+    let tstart = sh.find("targets_all=(").expect("targets_all が無い");
+    let tbody = &sh[tstart + "targets_all=(".len()..];
+    let tend = tbody.find(')').expect("targets_all=( が閉じていない");
+    let items: Vec<&str> = tbody[..tend].split_whitespace().collect();
+    assert!(items.contains(&"moe_fuse"), "targets_all に moe_fuse が無い");
     assert!(
         sh.contains("moe_fuse)     echo \"kernels_moe_fuse.cu|fmad\""),
         "spec() に moe_fuse が無い / fmad でない"
