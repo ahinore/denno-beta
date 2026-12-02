@@ -1,15 +1,16 @@
 // task 3811/3836: turn2 prefill の hc mix (norm -> down -> lo -> up -> mixed -> inject)
-// を **2 起動**に畳むカーネル。小さい nt 専用。
+// を **3 起動**に畳むカーネル。小さい nt 専用。
 //
 // なぜ: lab t3786b の `[q4ledger-pf]` は mix 段 29.7 ms / 96 呼び出し = 310 us/呼び出し
 // (gpu 21.7 ms = 226 us/呼び出し、exposed 8.1 ms)。鎖は 1 呼び出し 8 発行で、
 // 段間の完了待ちと起動が壁の 1/3 を占める。
 //
 // 鎖のどの段も**トークンごとに独立** (norm は行ごと、down / lo / up / mixed /
-// inject は行ごとの内積)。段の境目だけカーネル境界で待つ 2 起動にする:
+// inject は行ごとの内積)。段の境目だけカーネル境界で待つ 3 起動にする:
 //
-//   dno_mix_fuse_down: norm + down + lo (+ inject)   grid = (行スライス, ceil(nt/tt))
-//   dno_mix_fuse_up  : up + mixed                    grid = (PB, nt/TT)
+//   dno_mix_fuse_norm: grouped RMS norm (dno_pf_rmsgroup_p と同一)  grid = (nt*hc)
+//   dno_mix_fuse_down: down + lo (+ inject)   grid = (行スライス, ceil(nt/tt))
+//   dno_mix_fuse_up  : up + mixed             grid = (PB, nt/TT)
 //
 // トークンの束ね方 (lab t3811a/b/c の実測から):
 //   - 1 ブロック 1 トークンだと SM を nt 枚しか使えず、重み 7 MB/トークンの読みが
@@ -18,14 +19,15 @@
 //     435 KB まで下がる (t3811c)。ただし重みは**トークンごとに読み直す**。
 //   - task 3836: down も **1 ブロックが tt トークンをまとめて持ち**、xn を k タイル
 //     (`ktile` 要素) に切って共有メモリへ載せる。重みは 1 ブロック 1 回の読みで
-//     tt トークンぶん使い回せる。norm の二乗和は k 全体が要るので先に inv だけ
-//     出し、xn の書き出しは k タイルごとに行う (丸めは dno_pf_rmsgroup_p と同一)。
+//     tt トークンぶん使い回せる。norm を down のブロックに持たせると行スライス数
+//     (46 本) だけ二乗和をやり直すことになり、1 呼び出し 195 us まで悪化した
+//     (lab t3836a)。norm は独立の 1 起動に戻し、down は xn を読むだけにする。
 //   - up は入力 (lo) が lr=320 と小さいので 16 トークンを共有メモリに載せる。
 //
 // 数値: 丸め順が鎖と変わる (決定論的)。
-//   - norm は `dno_pf_rmsgroup_p` (既定 on の `DENNO_PF_MIX_NORMP`) と同一の
-//     縮約木・同一の書き出し式なので **xn はビット一致**。
-//   - down / up の内積はブロック昇順の 1 本のアキュムレータ (タイルをまたぐと
+//   - norm は `dno_pf_rmsgroup_p` (既定 on の `DENNO_PF_MIX_NORMP`) の**写し**なので
+//     xn はビット一致。
+//   - down / up の内積はブロック昇順の 1 本のアキュムレータ (k タイルをまたぐと
 //     タイル和を順に足す)。
 //   - lo / mixed の sigmoid は `__expf` (既存の `dno_pf_mixed_fs` と同じ f32 近似)。
 //
@@ -34,6 +36,7 @@
 //   nvcc -ptx -arch=compute_75 -O3 -fmad=false kernels_mix_fuse.cu -o kernels_mix_fuse.ptx
 //
 // 起動形 (cuda/mix.rs の pf_mix_fuse):
+//   norm: grid = (nt*hc, 1, 1) / block = (256, 1, 1) / smem 0
 //   down: grid = (pa, ceil(nt/down_tt)) / block = (512, 1, 1) /
 //         動的 smem = down_tt * ktile * 4 B (tt=8, ktile=512 で 16 KiB)
 //   up  : grid = (PB, ceil(nt/TT)) / block = (1024, 1, 1) /
@@ -43,15 +46,15 @@
 // up 段の 1 ブロックのスレッド数 (cuda/mix.rs の PF_MIX_FUSE_THREADS と一致)。
 #define FUSE_THREADS 1024
 // down 段の 1 ブロックのスレッド数 (cuda/mix.rs の PF_MIX_FUSE_DOWN_THREADS)。
-// dacc / iacc / wv で 48 本のレジスタ配列を持つので 1024 では 64 reg/thread を
+// dacc / iacc / wv で 16 本ずつレジスタ配列を持つので 1024 では 64 reg/thread を
 // 超えて起動できなくなる (推定)。512 なら余裕がある。
 #define FUSE_DOWN_THREADS 512
 // down 段が 1 ブロックで同時に持つトークン数の上限 (cuda/mix.rs の
 // PF_MIX_FUSE_TOK_MAX)。
 #define FUSE_TOK_MAX 16
-// norm は既存カーネル (256 スレッド) と同じ縮約木にするため 256 本だけ使う。
+// norm のスレッド数 (kernels_pf_elem.cu の PFE_THREADS と同じ。縮約木を揃える)。
 #define FUSE_NORM_THREADS 256
-// norm の 1 スレッドあたりの要素数上限 (kernels_pf_elem.cu の PFE_MAX_PER と同じ)。
+// norm の 1 スレッドあたりの要素数上限 (PFE_MAX_PER と同じ)。
 #define FUSE_NORM_MAX_PER 16
 // up の 1 ブロックが同時に持つトークン数 (cuda/mix.rs の PF_MIX_FUSE_TOK_TILE)。
 #define FUSE_TOK_TILE 16
@@ -79,12 +82,68 @@ __device__ __forceinline__ float dno_fuse_wsum(float v)
 }
 
 // ---------------------------------------------------------------------------
-// 第 1 段: grouped RMS norm + down (Q8_0) + lo (silu) + inject
+// 第 0 段: grouped RMS norm (kernels_pf_elem.cu の dno_pf_rmsgroup_p の写し)
 // ---------------------------------------------------------------------------
-// 引数 (17 本): res [nt][hc*e] / gamma [hc][e] / wd [lr][rbd] Q8_0 /
-//               wi (inject の重み) / xn [nt][hc*e] (p == 0 のブロックだけ書く) /
+// 引数 (7 本): x [rows][e] / gamma [hc][e] / out [rows][e] / rows, e, hc, eps
+// 1 ブロック = 1 行 (t*hc + s)。二乗和は「各スレッドが自分の列を添字昇順 →
+// warp 木 → warp の 8 本を番号順」で、値も書き出し式も dno_pf_rmsgroup_p と
+// 完全に同じ (xn がビット一致する)。中身を変えるときは向こうも直すこと。
+extern "C" __global__ void dno_mix_fuse_norm(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    float* __restrict__ out,
+    int rows, int e, int hc, float eps)
+{
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int nt = (int)blockDim.x;
+    const int tid = (int)threadIdx.x;
+    const float* src = x + (size_t)row * (size_t)e;
+    float* dst = out + (size_t)row * (size_t)e;
+    const float* g = gamma + (size_t)(row % hc) * (size_t)e;
+
+    const int nper = (e + nt - 1) / nt;
+    float v[FUSE_NORM_MAX_PER];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < FUSE_NORM_MAX_PER; ++k) {
+        const int i = tid + k * nt;
+        v[k] = 0.0f;
+        if (k < nper && i < e) {
+            const float x0 = src[i];
+            v[k] = x0;
+            ss = __fadd_rn(ss, __fmul_rn(x0, x0));
+        }
+    }
+    ss = dno_fuse_wsum(ss);
+    __shared__ float s_part[32];
+    const int nwarp = (nt + 31) >> 5;
+    if ((tid & 31) == 0) s_part[tid >> 5] = ss;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float t = s_part[0];
+        for (int w = 1; w < nwarp; ++w) t = __fadd_rn(t, s_part[w]);
+        t = __fdiv_rn(t, (float)e);
+        s_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(t, eps)));
+    }
+    __syncthreads();
+    const float inv = s_inv;
+#pragma unroll
+    for (int k = 0; k < FUSE_NORM_MAX_PER; ++k) {
+        const int i = tid + k * nt;
+        if (k < nper && i < e) {
+            dst[i] = __fmul_rn(__fmul_rn(v[k], inv), g[i]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 第 1 段: down (Q8_0) + lo (silu) + inject
+// ---------------------------------------------------------------------------
+// 引数 (14 本): xn [nt][hc*e] / wd [lr][rbd] Q8_0 / wi (inject の重み) /
 //               lo [nt][lr] / part [npart][nt][hc] (inject の部分和) /
-//               nt, hc, e, lr, rbd, wi_bf16, eps, tt, ktile, npart
+//               nt, hc, e, lr, rbd, wi_bf16, tt, ktile, npart
 //
 // `wi` は wi_bf16 = 0 なら f32、1 なら BF16 (鎖が `DENNO_PF_INJ_F32_BF16` で
 // f32 を BF16 に丸めたものと同じバイト列)。BF16 は上位 16 bit の複製で戻す。
@@ -93,14 +152,12 @@ __device__ __forceinline__ float dno_fuse_wsum(float v)
 // tt トークン。k は ktile 要素ずつ共有メモリに載せ、重み (1 行 1 ブロック
 // 34 B) を tt トークンで使い回す。
 extern "C" __global__ void dno_mix_fuse_down(
-    const float* __restrict__ res,
-    const float* __restrict__ gamma,
+    const float* __restrict__ xn,
     const unsigned char* __restrict__ wd,
     const float* __restrict__ wi,
-    float* __restrict__ xn,
     float* __restrict__ lo,
     float* __restrict__ part,
-    int nt, int hc, int e, int lr, int rbd, int wi_bf16, float eps,
+    int nt, int hc, int e, int lr, int rbd, int wi_bf16,
     int tt, int ktile, int npart)
 {
     extern __shared__ float smem[];
@@ -119,42 +176,6 @@ extern "C" __global__ void dno_mix_fuse_down(
     const int nrow = r1 - r0;
     float* s_x = smem;  // [tt][ktile]
 
-    __shared__ float s_inv[FUSE_TOK_MAX][8];
-    __shared__ float s_part[FUSE_NORM_THREADS >> 5];
-
-    // --- 1. grouped RMS norm: 二乗和は k 全体が要るので先に inv だけ出す ---
-    // 書き出し (xn / s_x) は k タイルごとに後段で行う。式は dno_pf_rmsgroup_p と
-    // 同一 (`o = (v * inv) * gamma`) なので xn はビット一致。
-    const int nper = (e + FUSE_NORM_THREADS - 1) / FUSE_NORM_THREADS;
-    for (int tl = 0; tl < tn; ++tl) {
-        const float* res_t = res + (size_t)(t0 + tl) * (size_t)kx;
-        for (int s = 0; s < hc; ++s) {
-            if (tid < FUSE_NORM_THREADS) {
-                float ss = 0.0f;
-                const float* src = res_t + (size_t)s * (size_t)e;
-#pragma unroll
-                for (int k = 0; k < FUSE_NORM_MAX_PER; ++k) {
-                    const int i = tid + k * FUSE_NORM_THREADS;
-                    if (k < nper && i < e) {
-                        const float x0 = src[i];
-                        ss = __fadd_rn(ss, __fmul_rn(x0, x0));
-                    }
-                }
-                ss = dno_fuse_wsum(ss);
-                if (lane == 0) s_part[warp] = ss;
-            }
-            __syncthreads();
-            if (tid == 0) {
-                float t = s_part[0];
-                for (int w = 1; w < (FUSE_NORM_THREADS >> 5); ++w) t = __fadd_rn(t, s_part[w]);
-                t = __fdiv_rn(t, (float)e);
-                s_inv[tl][s] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(t, eps)));
-            }
-            __syncthreads();
-        }
-    }
-
-    // --- 2. k タイルごとに xn を作り、down の内積と inject の部分和を進める ---
     float dacc[FUSE_TOK_MAX];
     float iacc[FUSE_TOK_MAX];
 #pragma unroll
@@ -170,14 +191,11 @@ extern "C" __global__ void dno_mix_fuse_down(
 
     for (int b0 = 0; b0 < kx; b0 += ktile) {
         const int kn = min(ktile, kx - b0);
+        // xn の k タイルを共有メモリへ (tt トークンぶん)。
         for (int i = tid; i < tn * kn; i += FUSE_DOWN_THREADS) {
             const int tl = i / kn;
             const int kk = b0 + (i - tl * kn);
-            const int s = kk / e;
-            const float v = res[(size_t)(t0 + tl) * (size_t)kx + (size_t)kk];
-            const float o = __fmul_rn(__fmul_rn(v, s_inv[tl][s]), gamma[(size_t)kk]);
-            s_x[i] = o;
-            if (p == 0) xn[(size_t)(t0 + tl) * (size_t)kx + (size_t)kk] = o;
+            s_x[i] = xn[(size_t)(t0 + tl) * (size_t)kx + (size_t)kk];
         }
         __syncthreads();
         if (warp < nrow) {
@@ -241,7 +259,7 @@ extern "C" __global__ void dno_mix_fuse_down(
         __syncthreads();
     }
 
-    // --- 3. lo (silu) と inject の部分和を書き出す ---
+    // --- lo (silu) と inject の部分和を書き出す ---
     if (lane == 0) {
         if (warp < nrow) {
             const int r = r0 + warp;
@@ -269,7 +287,7 @@ extern "C" __global__ void dno_mix_fuse_down(
 // 第 2 段: up (Q8_0) + mixed
 // ---------------------------------------------------------------------------
 // 引数 (13 本): wu [hc*e][rbu] Q8_0 / xn [nt][hc*e] / lo [nt][lr] /
-//               gate [nt][hc*e] / mixed [nt][e] / part [PA][nt][hc] / inj [nt][hc] /
+//               gate [nt][hc*e] / mixed [nt][e] / part [npart][nt][hc] / inj [nt][hc] /
 //               nt, hc, e, lr, rbu, tok_tile, npart (down 段の inject の分割数)
 //
 // 1 ブロック = d のスライス (ceil(e/PB) 個) × トークン TT 個。

@@ -2585,6 +2585,10 @@ pub(crate) fn pf_mix_fuse_max_from_value(v: Option<&str>) -> usize {
 /// 融合カーネルのスレッド数 (kernels_mix_fuse.cu の FUSE_THREADS と一致)。
 pub(crate) const PF_MIX_FUSE_THREADS: usize = 1024;
 
+/// norm 段のスレッド数 (kernels_mix_fuse.cu の FUSE_NORM_THREADS と一致)。
+/// `dno_pf_rmsgroup_p` と同じ 256 で、縮約木を揃える。
+pub(crate) const PF_MIX_FUSE_NORM_THREADS: usize = 256;
+
 /// down 段のスレッド数 (kernels_mix_fuse.cu の FUSE_DOWN_THREADS と一致)。
 ///
 /// down は 1 ブロックが tt トークン × 行スライスを持ち、`dacc` / `iacc` / `wv` で
@@ -2751,10 +2755,11 @@ fn pf_mix_fuse_part(want: usize) -> Option<CUdeviceptr> {
     })
 }
 
-/// `kernels_mix_fuse.cu` の関数一式 (down 段と up 段の 2 本)。
+/// `kernels_mix_fuse.cu` の関数一式 (norm / down / up の 3 本)。
 pub(crate) struct MixFuseKernels {
     #[allow(dead_code)]
     module: CUmodule,
+    norm: CUfunction,
     down: CUfunction,
     up: CUfunction,
 }
@@ -2793,8 +2798,12 @@ fn mix_fuse_kernels() -> Option<&'static MixFuseKernels> {
                 tracing::info!("[mix-fuse] cuModuleLoadData 失敗 → 従来の鎖へ");
                 return None;
             }
-            let mut fns: [CUfunction; 2] = [std::ptr::null_mut(); 2];
-            let names: [&[u8]; 2] = [b"dno_mix_fuse_down\0", b"dno_mix_fuse_up\0"];
+            let mut fns: [CUfunction; 3] = [std::ptr::null_mut(); 3];
+            let names: [&[u8]; 3] = [
+                b"dno_mix_fuse_norm\0",
+                b"dno_mix_fuse_down\0",
+                b"dno_mix_fuse_up\0",
+            ];
             for (i, name) in names.iter().enumerate() {
                 if (lib.module_get_function)(&mut fns[i], module, name.as_ptr() as *const c_char)
                     != CUDA_SUCCESS
@@ -2806,12 +2815,14 @@ fn mix_fuse_kernels() -> Option<&'static MixFuseKernels> {
                     return None;
                 }
             }
-            log_kernel_attr(lib, fns[0], "dno_mix_fuse_down");
-            log_kernel_attr(lib, fns[1], "dno_mix_fuse_up");
+            log_kernel_attr(lib, fns[0], "dno_mix_fuse_norm");
+            log_kernel_attr(lib, fns[1], "dno_mix_fuse_down");
+            log_kernel_attr(lib, fns[2], "dno_mix_fuse_up");
             Some(MixFuseKernels {
                 module,
-                down: fns[0],
-                up: fns[1],
+                norm: fns[0],
+                down: fns[1],
+                up: fns[2],
             })
         }
     })
@@ -2950,23 +2961,43 @@ pub(crate) fn pf_mix_fuse(
         let Some(ppart) = pf_mix_fuse_part(npart * nt * hc * 4) else {
             return Err("inject の部分和バッファを確保できない".into());
         };
-        // 第 1 段: norm + down + lo + inject の部分和。
+        // 第 0 段: grouped RMS norm (`dno_pf_rmsgroup_p` の写し)。xn を書く。
         {
-            let (mut pres, mut pg, mut pwd, mut pwi) = (res.ptr(), pnorm, pd, pi);
-            let (mut pxn, mut plo, mut ppart2) = (xn.ptr(), lo.ptr(), ppart);
+            let (mut pres, mut pg, mut pxn) = (res.ptr(), pnorm, xn.ptr());
+            let mut rows_c = (nt * hc) as c_int;
+            let mut e_c = e as c_int;
+            let mut hc_c = hc as c_int;
+            let mut eps_c = eps;
+            let mut args = [
+                &mut pres as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pxn as *mut _ as *mut c_void,
+                &mut rows_c as *mut _ as *mut c_void,
+                &mut e_c as *mut _ as *mut c_void,
+                &mut hc_c as *mut _ as *mut c_void,
+                &mut eps_c as *mut _ as *mut c_void,
+            ];
+            let grid = ((nt * hc) as u32, 1, 1);
+            let nthreads = (PF_MIX_FUSE_NORM_THREADS as u32, 1, 1);
+            unsafe {
+                ctx.launch_async(fns.norm, grid, nthreads, 0, &mut args)
+                    .map_err(|e| format!("mix_fuse norm launch: {e:#}"))?;
+            }
+        }
+        // 第 1 段: down + lo + inject の部分和。
+        {
+            let (mut pxn, mut pwd, mut pwi) = (xn.ptr(), pd, pi);
+            let (mut plo, mut ppart2) = (lo.ptr(), ppart);
             let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
                 (nt as c_int, hc as c_int, e as c_int, lr as c_int);
             let mut rbd_c = rbd as c_int;
             let mut wib_c = wi_bf16;
-            let mut eps_c = eps;
             let (mut tt_c, mut kt_c, mut np_c) =
                 (down_tt as c_int, ktile as c_int, npart as c_int);
             let mut args = [
-                &mut pres as *mut _ as *mut c_void,
-                &mut pg as *mut _ as *mut c_void,
+                &mut pxn as *mut _ as *mut c_void,
                 &mut pwd as *mut _ as *mut c_void,
                 &mut pwi as *mut _ as *mut c_void,
-                &mut pxn as *mut _ as *mut c_void,
                 &mut plo as *mut _ as *mut c_void,
                 &mut ppart2 as *mut _ as *mut c_void,
                 &mut nt_c as *mut _ as *mut c_void,
@@ -2975,7 +3006,6 @@ pub(crate) fn pf_mix_fuse(
                 &mut lr_c as *mut _ as *mut c_void,
                 &mut rbd_c as *mut _ as *mut c_void,
                 &mut wib_c as *mut _ as *mut c_void,
-                &mut eps_c as *mut _ as *mut c_void,
                 &mut tt_c as *mut _ as *mut c_void,
                 &mut kt_c as *mut _ as *mut c_void,
                 &mut np_c as *mut _ as *mut c_void,
