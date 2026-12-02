@@ -82,6 +82,28 @@ prefill を省いた先頭トークン数、`cache_creation_input_tokens` は新
 トークン数 (`input_tokens = cache_read + cache_creation`)。SSE では
 `message_start.message.usage` に同じ 3 値が入る。
 
+## トークン使用量の会計 (全 API スタイル共通)
+
+同じ生成をどのスタイルで受けても、報告するトークン数は次の規則を満たす
+(回帰テスト `crates/denno-server/tests/usage_counts_3829.rs` が固定):
+
+- OpenAI の `usage` は `total_tokens = prompt_tokens + completion_tokens`。
+  Anthropic / Ollama は total フィールドを持たない。
+- `completion_tokens` / `output_tokens` / `eval_count` は **モデルが生成した
+  トークン数**。EOS と stop 列のトークンも 1 回だけ数える。EOS / stop 列の
+  文字列は本文に出ないため、本文のトークン数とはその分だけ違い得る
+  (二重計上はしない)。
+- Anthropic の `cache_read_input_tokens` は prefix 再利用長で、必ず
+  `input_tokens` 以下。`cache_read_input_tokens + cache_creation_input_tokens =
+  input_tokens`。OpenAI / Ollama の usage にキャッシュ内訳のフィールドは無い
+  (再利用はメトリクス `denno_kv_cache_read_tokens_total` 側で見る)。
+- 同じリクエストの最終ストリーム usage は非ストリーム usage と一致する。
+  OpenAI は `stream_options.include_usage: true` の最終 usage chunk、
+  Anthropic は `message_start` と `message_delta` のマージ、Ollama は最終
+  NDJSON 行が対応する。
+- クライアントが途中で切断したリクエストは完了扱いにせず、最終 usage を
+  報告しない (切断後に usage chunk を作らない)。
+
 ## POST /v1/messages/count_tokens
 
 P805: Anthropic 互換のトークン数見積り。生成と同じ正規化 (system / tools /
