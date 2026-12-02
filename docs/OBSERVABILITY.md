@@ -169,6 +169,13 @@ JSON にする。既定は `text`。値は `text` / `json` の 2 つだけ
 - 環境変数での切り替えは無い。`--log-format` が唯一の入口。
 - ログのフィルタは `RUST_LOG` (未設定時は `info`)。`denno serve` は
   非同期ロガー (`NonBlockingStdout`) を使う。
+- **本文の記録は debug を明示したときだけ**: `RUST_LOG=debug` を設定すると、
+  scheduler が受け取ったプロンプトと生成テキストの先頭 4096 byte を
+  target `denno_prompt` の debug 行として出す
+  (`crates/denno-server/src/scheduler.rs`、整形は `logging::debug_preview`)。
+  既定の `info` では `tracing::enabled!(DEBUG)` が false になり、文字列も組まない。
+  この行には利用者の入力が載るため、診断時だけ明示的に有効にする。
+  資格情報ヘッダ (`Authorization` / `x-api-key`) の値は debug でも出さない。
 
 `text` (既定) は 1 リクエストにつき 2 行:
 

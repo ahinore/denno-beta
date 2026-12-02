@@ -42,8 +42,9 @@ pub use lifecycle::{
     DRAIN_TIMEOUT_SECS_ENV, MAX_DRAIN_TIMEOUT_SECS,
 };
 pub use logging::{
-    access_log_json, access_log_line, init_serve_logging, is_sensitive_query_name,
-    redact_path_and_query, redact_query, sanitize_log_field, set_access_log_json,
+    access_log_json, access_log_line, debug_preview, init_serve_logging,
+    is_sensitive_query_name, redact_path_and_query, redact_query, sanitize_log_field,
+    set_access_log_json,
     NonBlockingStdout,
 };
 pub use scheduler::{

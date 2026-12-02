@@ -257,6 +257,10 @@ denno は「単一テナントのローカル推論サーバ」を想定する�
   `client_secret`, `authorization`, `auth`, `password`。大小文字無視)。
   名前・順序・区切りは保つ。
 - ヘッダ (`x-api-key` / `authorization`) とボディ (プロンプト) はログに書かない。
+  例外は `RUST_LOG=debug` を **明示した** ときだけで、プロンプトと生成テキストの
+  先頭 4096 byte が target `denno_prompt` の debug 行に載る
+  (`logging::debug_preview` が制御文字を可視化して 1 行に保つ)。
+  ヘッダの値は debug でも書かない。既定の `info` では本文を一切記録しない。
 - `latency_ms` と `duration_ms` は同値で、どちらも常に有限の f64 (NaN / inf は
   0.0 に丸める)。
 - `request_id` は §3.2 の無害化版。

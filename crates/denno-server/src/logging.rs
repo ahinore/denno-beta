@@ -325,6 +325,27 @@ pub fn sanitize_log_field(input: &str) -> String {
     out
 }
 
+/// task 3834: デバッグ記録用の本文プレビュー。
+///
+/// 既定のログレベル (info) では呼ばれない。`RUST_LOG=debug` を明示したときだけ
+/// プロンプト / 生成テキストの先頭を 1 行で残すための整形で、制御文字は
+/// [`sanitize_log_field`] で可視化し、長すぎる本文は切る (ログ膨張の防止)。
+/// 通常の識別子は 1 文字も変えない。
+pub fn debug_preview(input: &str) -> String {
+    const LIMIT: usize = 4096;
+    let truncated = if input.len() > LIMIT {
+        // char 境界を割らない位置まで戻す (UTF-8 を壊さない)。
+        let mut end = LIMIT;
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…(truncated {} bytes)", &input[..end], input.len() - end)
+    } else {
+        input.to_string()
+    };
+    sanitize_log_field(&truncated)
+}
+
 /// 1 リクエストぶんの JSON アクセスログ行 (`--log-format json`)。
 /// `log_requests` ミドルウェアが応答後に 1 行だけ出す。
 ///

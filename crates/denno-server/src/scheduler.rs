@@ -949,6 +949,24 @@ fn release_run(engine: &Arc<Mutex<Engine>>, run: &mut Run) {
     }
 }
 
+/// task 3834: debug 記録用に system + messages を 1 本の文字列へまとめる。
+/// (ログには [`crate::logging::debug_preview`] を通してから載せる)
+fn prompt_text_for_debug(system: Option<&str>, messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    if let Some(sys) = system {
+        out.push_str("system: ");
+        out.push_str(sys);
+        out.push('\n');
+    }
+    for m in messages {
+        out.push_str(&m.role);
+        out.push_str(": ");
+        out.push_str(&m.content);
+        out.push('\n');
+    }
+    out
+}
+
 /// ジョブから実行状態を作る (begin_chat まで。KV には触れない)。
 fn build_run(engine: &Arc<Mutex<Engine>>, job: Job, submitted: Instant, limits: Limits) -> Run {
     let (system, messages, params, tools, constraint, enable_thinking, raw_prompt, respond, events, raw, logprobs) = match job {
@@ -963,6 +981,19 @@ fn build_run(engine: &Arc<Mutex<Engine>>, job: Job, submitted: Instant, limits: 
         }
     };
     let (sess, error) = {
+        // task 3834: 本文 (プロンプト) は **debug レベルを明示したときだけ** 記録する。
+        // 既定の info では `tracing::enabled!` が false になり、文字列も組まない。
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let body = match raw_prompt.as_deref() {
+                Some(p) => p.to_string(),
+                None => prompt_text_for_debug(system.as_deref(), &messages),
+            };
+            tracing::debug!(
+                target: "denno_prompt",
+                "prompt: {}",
+                crate::logging::debug_preview(&body)
+            );
+        }
         let g = crate::lock_recover(engine);
         // P837: `raw_prompt` があれば chat template を通さない (completion 経路)
         let built = match raw_prompt.as_deref() {
@@ -1372,6 +1403,14 @@ fn finish_run(mut run: Run, send_timeout: Duration) {
     let Run { sess, respond, events, raw, mut asm, .. } = run;
     let Some(sess) = sess else { return };
     let out = sess.into_output();
+    // task 3834: 生成テキストも debug を明示したときだけ記録する (既定では出さない)。
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        tracing::debug!(
+            target: "denno_prompt",
+            "output: {}",
+            crate::logging::debug_preview(&out.text)
+        );
+    }
     // P877: 完走サンプルを 1 回だけ記録する (全 API・stream/非stream 共通)。
     // TTFT = 受付 → prefill 完了、TPOT = prefill 完了 → 完了 の平均トークン間隔。
     if out.output_tokens > 0 {
