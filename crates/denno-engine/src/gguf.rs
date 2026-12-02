@@ -579,6 +579,13 @@ impl GgufFile {
         }
         let n = usize::try_from(ne)
             .map_err(|_| GgufError(format!("{name}: 要素数 {ne} が usize を超える")))?;
+        // 2026-12-03 (task 3874): 次元に 0 を含むヘッダは parse 時に 1 要素へ
+        // 丸めて受理される (task 1979 の互換)。その dims のままデ量子化へ渡すと
+        // `dequant_row` の「出力長とブロック列長の一致」検査でパニックする。
+        // 要素数 0 は有効なモデルに現れないので、ここで Err に落とす。
+        if n == 0 {
+            return err(format!("{name}: 要素数が 0 (次元に 0 を含む)"));
+        }
         let bs = t.ty.blck_size();
         if n % bs != 0 {
             return err(format!("{name}: 要素数 {n} がブロックサイズ {bs} の倍数でない"));

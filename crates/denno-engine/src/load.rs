@@ -80,6 +80,58 @@ fn is_plain_file_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// safetensors ヘッダ JSON のトップレベルでテンソル名が重複していないか。
+///
+/// serde_json は重複キーを後勝ちで黙って畳むため、`SafeTensors::deserialize`
+/// だけでは「同名テンソルを 2 回宣言した」ヘッダを検出できない (task 3874)。
+/// ここではヘッダを自前で 1 回走査し、最初に見つかった重複名を返す。
+/// ヘッダ長・UTF-8・JSON 自体が壊れている場合は `None` を返し、
+/// `SafeTensors::deserialize` のエラーに委ねる。
+fn duplicate_tensor_name_in_header(buf: &[u8]) -> Option<String> {
+    /// トップレベル object のキーを集め、最初の重複名を記録する。
+    struct Keys {
+        duplicate: Option<String>,
+    }
+
+    impl<'de> serde::Deserialize<'de> for Keys {
+        fn deserialize<D>(d: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = Keys;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("safetensors ヘッダの object")
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<Keys, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut duplicate = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        // __metadata__ はテンソルではないので重複を許す。
+                        if key != "__metadata__" && !seen.insert(key.clone()) && duplicate.is_none()
+                        {
+                            duplicate = Some(key);
+                        }
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                    Ok(Keys { duplicate })
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+
+    let len = u64::from_le_bytes(buf.get(..8)?.try_into().ok()?);
+    let len = usize::try_from(len).ok()?;
+    let end = 8usize.checked_add(len)?;
+    let header = std::str::from_utf8(buf.get(8..end)?).ok()?;
+    serde_json::from_str::<Keys>(header).ok()?.duplicate
+}
+
 /// safetensors の重みストア。単一 `model.safetensors` と、HF 形式の分割
 /// checkpoint (`model.safetensors.index.json` の weight_map が指す shard 群)の
 /// 両方を透過的に扱う。
@@ -150,6 +202,11 @@ impl WeightStore {
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("重みファイルを開けません: {}", path.display()))?;
             let mmap = unsafe { memmap2::Mmap::map(&file)? };
+            // 2026-12-03 (task 3874): 同名テンソルを 2 回宣言したヘッダは破損。
+            // serde_json の後勝ちで黙って畳まれる前に弾く。
+            if let Some(name) = duplicate_tensor_name_in_header(&mmap) {
+                bail!("{} のヘッダでテンソル名が重複: {:?}", path.display(), name);
+            }
             let st = unsafe {
                 // mmap は self._mmaps に保持され、ストア生存中はマップされ続ける
                 std::mem::transmute::<SafeTensors<'_>, SafeTensors<'static>>(
