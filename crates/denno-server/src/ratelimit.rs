@@ -93,9 +93,14 @@ impl RateLimitConfig {
     }
 
     /// 文字列 (env の中身) から解決する。テストが env を触らずに使える。
+    ///
+    /// task 3799: 読めない値は `denno_telemetry::env_parse` の規則に委ねる
+    /// (env 名ごとに 1 回だけ stderr に警告を出し、その値は「未設定」として
+    /// 既定へ落とす)。以前はここだけ黙って無効化していた。
     pub fn parse(rpm: Option<&str>, burst: Option<&str>) -> Self {
-        let rpm = rpm.and_then(parse_u32).unwrap_or(0);
-        let burst = burst.and_then(parse_u32);
+        let rpm = denno_telemetry::env_parse::parse_num_opt::<u32>(RATE_LIMIT_RPM_ENV, rpm)
+            .unwrap_or(0);
+        let burst = denno_telemetry::env_parse::parse_num_opt::<u32>(RATE_LIMIT_BURST_ENV, burst);
         Self::new(rpm, burst)
     }
 
@@ -113,15 +118,6 @@ impl RateLimitConfig {
     /// 1 秒あたりに回復するトークン数。
     pub fn per_second(&self) -> f64 {
         self.rpm as f64 / 60.0
-    }
-}
-
-fn parse_u32(s: &str) -> Option<u32> {
-    let t = s.trim();
-    if t.is_empty() {
-        None
-    } else {
-        t.parse::<u32>().ok()
     }
 }
 

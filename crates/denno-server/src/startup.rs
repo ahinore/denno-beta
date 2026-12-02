@@ -111,6 +111,9 @@ pub struct StartupSummary<'a> {
     pub queue_depth: usize,
     /// 実効のリクエスト期限 (秒)。0 = 無効。
     pub request_timeout_secs: u64,
+    /// task 3799: 実効の停止時 drain 上限 (`DENNO_DRAIN_TIMEOUT_SECS` >
+    /// `DENNO_DRAIN_TIMEOUT_MS` > 既定 10 s)。起動時に見えるようにする。
+    pub drain_timeout: std::time::Duration,
     pub cors: CorsSummary,
     /// 実効のリクエストボディ上限 (byte)。
     pub max_body_bytes: usize,
@@ -132,6 +135,16 @@ fn timeout_label(secs: u64) -> String {
         "off".to_string()
     } else {
         format!("{secs}s")
+    }
+}
+
+/// task 3799: drain 上限の表示。秒で割り切れる場合は整数秒、そうでなければ ms。
+fn drain_label(d: std::time::Duration) -> String {
+    let ms = d.as_millis();
+    if ms % 1000 == 0 {
+        timeout_label((ms / 1000) as u64)
+    } else {
+        format!("{ms}ms")
     }
 }
 
@@ -172,6 +185,7 @@ pub fn format_startup_summary(s: &StartupSummary<'_>) -> String {
         s.queue_depth,
         timeout_label(s.request_timeout_secs)
     ));
+    out.push_str(&format!("  drain:       {}\n", drain_label(s.drain_timeout)));
     match s.rate_limit {
         RateLimitSummary::Disabled => out.push_str("  rate limit:  disabled\n"),
         RateLimitSummary::Enabled { rpm, burst } => out.push_str(&format!(
@@ -212,6 +226,7 @@ mod tests {
             metrics_enabled: true,
             queue_depth: 32,
             request_timeout_secs: 0,
+            drain_timeout: std::time::Duration::from_secs(10),
             cors: CorsSummary::LoopbackOnly,
             max_body_bytes: 16 * 1024 * 1024,
             rate_limit: RateLimitSummary::Disabled,

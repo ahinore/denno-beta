@@ -153,23 +153,19 @@ pub fn drain_timeout() -> Duration {
 ///
 /// 空白は無視し、負数・小数・空文字は「未設定」と同じ扱い。上限は
 /// [`MAX_DRAIN_TIMEOUT_SECS`] 秒。0 は明示的な「待たない」として保持する。
+/// 読めない値は env 名付きの警告を 1 回だけ stderr に出す (黙って既定に
+/// 落ちない。task 3799)。
 pub fn resolve_drain_timeout(secs: Option<&str>, ms: Option<&str>) -> Duration {
-    if let Some(s) = secs.and_then(parse_u64) {
+    // task 3799: 読めない値は tree 共通の env 解釈 (`env_parse`) に委ねる。
+    // 以前はここだけ黙って「未設定」に落としていた (env 名も出なかった)。
+    if let Some(s) = denno_telemetry::env_parse::parse_num_opt::<u64>(DRAIN_TIMEOUT_SECS_ENV, secs)
+    {
         return Duration::from_secs(s.min(MAX_DRAIN_TIMEOUT_SECS));
     }
-    if let Some(v) = ms.and_then(parse_u64) {
+    if let Some(v) = denno_telemetry::env_parse::parse_num_opt::<u64>(DRAIN_TIMEOUT_MS_ENV, ms) {
         return Duration::from_millis(v.min(MAX_DRAIN_TIMEOUT_SECS * 1_000));
     }
     Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS)
-}
-
-/// 空白を除いて非負整数として読む。解析できなければ None。
-fn parse_u64(raw: &str) -> Option<u64> {
-    let t = raw.trim();
-    if t.is_empty() {
-        return None;
-    }
-    t.parse::<u64>().ok()
 }
 
 /// task 1006: 1 回のポーリング後の drain 判定。純関数なので、
