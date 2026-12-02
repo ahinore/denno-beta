@@ -4508,6 +4508,130 @@ fn gdn_norm2_fn() -> Option<CUfunction> {
     F.get_or_init(gdn_norm2_load).as_ref().map(|k| k.norm2)
 }
 
+// ---------------------------------------------------------------------------
+// task 3866: パス 1 (conv + silu + L2 正規化) の**生値 4 トークン先読み**版
+// (`DENNO_PF_GDN_C64_PRE2`)
+// ---------------------------------------------------------------------------
+//
+// lab t3816b の nsys: `dno_gdn_c64_pre` は 324 起動 / 118.7 ms / 1 起動 366 us。
+// 1 呼び出しの読み書きは 176 MB なので 480 GB/s (到達は 1,683 GB/s)。conv の窓が
+// トークン方向に逐次で、素のカーネルは 1 反復 = 2 ロード + 4 FMA + 2 ストアを
+// C 回 (C は実行時) 回すためロードが 1 本ずつしか出ない。
+// 先読み版は**生値だけ**を 4 トークン先までまとめて読む。conv の逐次列と 4 項の
+// 和は 1 命令も変えないので **値はビット一致**する (丸めも変わらない)。
+//
+// PTX: `bash build_ptx.sh gdn_pre2` (lab は `PTX=gdn_pre2` で再生成する)。
+pub const PF_GDN_PRE2_ENV: &str = "DENNO_PF_GDN_C64_PRE2";
+
+/// [`PF_GDN_PRE2_ENV`] の既定 (**off**。lab で A/B してから決める)。
+pub const DEFAULT_GDN_PRE2: bool = false;
+
+/// [`PF_GDN_PRE2_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
+pub(crate) fn gdn_pre2_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_PRE2,
+        Some(s) if s.is_empty() => DEFAULT_GDN_PRE2,
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+    }
+}
+
+#[cfg(test)]
+static GDN_PRE2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用にゲートを固定する (`None` で env に戻す)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pre2_for_test(v: Option<bool>) {
+    GDN_PRE2_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// 先読み版のパス 1 を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pre2_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_PRE2_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pre2_from_value(std::env::var(PF_GDN_PRE2_ENV).ok().as_deref()))
+}
+
+fn gdn_pre2_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_GDN_C64_PRE2_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gdn_pre2.ptx"),
+    }
+}
+
+/// 先読み版のパス 1 のモジュール (PTX を落とさないため保持する)。
+struct GdnPre2Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    pre2: CUfunction,
+}
+
+unsafe impl Send for GdnPre2Kernels {}
+unsafe impl Sync for GdnPre2Kernels {}
+
+/// 先読み版のパス 1 を掴む。失敗 (PTX が無い / 古い) は None を焼き付ける。
+fn gdn_pre2_load() -> Option<GdnPre2Kernels> {
+    let tag = "[gdn-pre2]";
+    let path = gdn_pre2_ptx_path();
+    let mut image = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "{tag} PTX が読めない ({}) : {e} → 旧 pre へ",
+                path.display()
+            );
+            return None;
+        }
+    };
+    image.push(0);
+    let lib = lib().ok()?;
+    let mut module: CUmodule = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            eprintln!("{tag} cuModuleLoadData 失敗 → 旧 pre へ");
+            return None;
+        }
+    }
+    let mut f_pre2: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_pre2,
+            module,
+            b"dno_gdn_pre2\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            eprintln!("{tag} PTX に dno_gdn_pre2 が無い → 旧 pre へ");
+            return None;
+        }
+    }
+    log_kernel_attr(lib, f_pre2, "dno_gdn_pre2");
+    Some(GdnPre2Kernels {
+        module,
+        pre2: f_pre2,
+    })
+}
+
+/// 先読み版のパス 1 (1 回だけ読む)。
+fn gdn_pre2_fn() -> Option<CUfunction> {
+    static F: OnceLock<Option<GdnPre2Kernels>> = OnceLock::new();
+    F.get_or_init(gdn_pre2_load).as_ref().map(|k| k.pre2)
+}
+
 /// 3 パス版を撃つ (pre -> wy -> scan -> norm)。
 ///
 /// `nchunks = ceil(n / chunk)`。作業域は 9 本 (qn/kn/vn/lam/rlm/b/w/u/g) を
@@ -4580,9 +4704,13 @@ fn gdn_pf_c64_launch(
             &mut qsi as *mut _ as *mut c_void,
         ];
         gdn_pf_kprof::begin(gdn_pf_kprof::C64_PRE);
+        // task 3866: 生値の 4 トークン先読み版 (`DENNO_PF_GDN_C64_PRE2`)。
+        // 引数・grid・smem は旧カーネルと同一で、値もビット一致する。
+        let pre2 = if gdn_pre2_on() { gdn_pre2_fn() } else { None };
         unsafe {
+            let f = pre2.unwrap_or(fns.f_c64_pre);
             ctx.launch_async(
-                fns.f_c64_pre,
+                f,
                 ((nk + nv) as u32, nchunks as u32, 1),
                 (GDN_C64_PRE_THREADS as u32, 1, 1),
                 c64_pre_smem_bytes(chunk) as u32,

@@ -115,6 +115,7 @@ targets_all=(
     mix_sk
     mix_fuse
     gdn_norm2
+    gdn_pre2
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
@@ -413,6 +414,9 @@ spec() {
         # (float4 の連続読み) にした版。丸めの木だけが違う (決定論)。fmaf は
         # 使わず 1 要素の式順を旧カーネルと同じにしているので fmad で作る。
         gdn_norm2)    echo "kernels_gdn_norm2.cu|fmad|compute_90" ;;
+        # task 3866: パス 1 の生値 4 トークン先読み版。conv の演算順は変えない
+        # (値はビット一致) ので fmad のままでよい。
+        gdn_pre2)     echo "kernels_gdn_pre2.cu|fmad|compute_90" ;;
         # task 218: 残差の平均の記録 (加算) とステアリング (引き算 / 射影)。
         # 加算は要素ごとに t 昇順、適用は h - alpha*v / h - alpha*(h.vhat)*vhat で、
         # ホスト側の実装と同じ演算列にするため -fmad=false (明示 __*_rn のみ)。

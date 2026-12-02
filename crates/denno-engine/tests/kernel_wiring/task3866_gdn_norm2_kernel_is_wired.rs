@@ -133,3 +133,82 @@ fn task3866_gdn_norm2_kernel_is_wired() {
         "和の木の差が相対 {worst:.3e} (丸めの桁を超えている)"
     );
 }
+
+/// task 3866: パス 1 の生値 4 トークン先読み版 (`kernels_gdn_pre2.cu`) の配線。
+///
+/// 値は旧 `dno_gdn_c64_pre` と**ビット一致**する契約 (読む順だけを変える)。
+/// ここでは (1) 先読みの形、(2) conv の演算順が元のままであること、
+/// (3) ホストのゲート・ローダ・起動・フォールバック、(4) build_ptx.sh を固定する。
+#[test]
+fn task3866_gdn_pre2_kernel_is_wired() {
+    let cuda = cuda_rs();
+    let src = include_str!("../../kernels/kernels_gdn_pre2.cu");
+    let old = include_str!("../../kernels/kernels_gdn_pf_c64.cu");
+
+    // ---- (1) 先読みの形 ----
+    assert!(src.contains("dno_gdn_pre2("), "entry が .cu に無い");
+    assert_eq!(cu_kernel_nargs(src, "dno_gdn_pre2"), 23, "pre2 の引数");
+    for s in [
+        "#define C64_PRE_THREADS 128",
+        "#define C64_DK 128",
+        "for (; tt + 4 <= len; tt += 4) {",
+        "for (; tv + 4 <= len; tv += 4) {",
+        "const float xq3 = qkv[row + 3 * d1 + chq];",
+        "const float xk3 = qkv[row + 3 * d1 + chk];",
+        "const float xv3 = qkv[row + 3 * d1 + chv];",
+        // 端数は元の 1 トークンループで埋める (C の倍数でない len でも同じ値)。
+        "for (; tt < C; ++tt) {",
+        "for (; tv < C; ++tv) {",
+    ] {
+        assert!(src.contains(s), ".cu に {s:?} が無い");
+    }
+
+    // ---- (2) conv の演算順が元のカーネルと同一 ----
+    // 4 項の和と窓の送りは 1 命令も変えない (値のビット一致の根拠)。
+    for s in [
+        "const float aq = wq[0] * wq0 + wq[1] * wq1 + wq[2] * wq2 + wq[3] * xq0;",
+        "const float ak = wk[0] * wk0 + wk[1] * wk1 + wk[2] * wk2 + wk[3] * xk0;",
+        "wq0 = wq1; wq1 = wq2; wq2 = xq0;",
+        "wk0 = wk1; wk1 = wk2; wk2 = xk0;",
+        "const float acc = wv[0] * w0 + wv[1] * w1 + wv[2] * w2 + wv[3] * xv0;",
+        "w0 = w1; w1 = w2; w2 = xv0;",
+    ] {
+        assert!(src.contains(s), ".cu に {s:?} が無い (演算順が変わった)");
+        // 同じ式が元のカーネルにも (先読みの添字 0 を外した形で) 在ること。
+        let base = s.replace("xq0", "xq").replace("xk0", "xk").replace("xv0", "xv");
+        assert!(
+            old.contains(&base),
+            "{base:?} が元のカーネルに無い (写し間違いの疑い)"
+        );
+    }
+    // 本体の式 (q/k の 1 トークンぶん) が元と 1 行も違わないこと。
+    let one = "const float aq = wq[0] * wq0 + wq[1] * wq1 + wq[2] * wq2 + wq[3] * xq;";
+    assert!(old.contains(one), "元のカーネルの 1 トークン式が見つからない");
+
+    // ---- (3) ホスト側 ----
+    assert!(
+        cuda.contains("b\"dno_gdn_pre2\\0\""),
+        "cuda/ が dno_gdn_pre2 を名前で引いていない"
+    );
+    for s in [
+        "pub const PF_GDN_PRE2_ENV: &str = \"DENNO_PF_GDN_C64_PRE2\";",
+        "pub const DEFAULT_GDN_PRE2: bool = false;",
+        "fn gdn_pre2_on() -> bool {",
+        "fn gdn_pre2_fn() -> Option<CUfunction> {",
+        "join(\"kernels_gdn_pre2.ptx\")",
+        "let pre2 = if gdn_pre2_on() { gdn_pre2_fn() } else { None };",
+        "let f = pre2.unwrap_or(fns.f_c64_pre);",
+    ] {
+        assert!(cuda.contains(s), "cuda/ に {s:?} が無い");
+    }
+
+    // ---- (4) build_ptx.sh ----
+    assert!(
+        BUILD_PTX_SH.contains("gdn_pre2)     echo \"kernels_gdn_pre2.cu|fmad|compute_90\" ;;"),
+        "build_ptx.sh に gdn_pre2 の target が無い"
+    );
+    assert!(
+        build_ptx_targets_all_text().contains("gdn_norm2 gdn_pre2"),
+        "targets_all の末尾に gdn_pre2 を足していない"
+    );
+}
