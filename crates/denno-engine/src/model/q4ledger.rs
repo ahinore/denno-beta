@@ -709,8 +709,15 @@ pub const SUB_PF_ITPLE: usize = 45;
 /// task 553: `iter_top` のうち残差の退避域からの復帰 (`pf_res_park_load` の起動と
 /// H2D の待ち。層 0 の `pf_upload_res` も含む)。
 pub const SUB_PF_ITRES: usize = 46;
+/// task 3786: mix の D2H のうち**GPU の完了待ち** (カーネルの終わりを待つ時間)。
+///
+/// `mixd2h` (task 254) は「待ち + 写し」をまとめて積んでいたので、96 本の
+/// 194 KB コピーが 292 us/本かかる理由が読めなかった。待ちと写しを割る。
+pub const SUB_MIXWAIT: usize = 47;
+/// task 3786: mix の D2H のうち**写しそのもの** (転送 + ホスト側の受け渡し)。
+pub const SUB_MIXCOPY: usize = 48;
 /// 副区間の数。
-pub const SUB_N: usize = 47;
+pub const SUB_N: usize = 49;
 /// 副区間の名前 ([`SUB_NORM`] の順)。
 pub const SUB_NAMES: [&str; SUB_N] = [
     "norm",
@@ -760,6 +767,8 @@ pub const SUB_NAMES: [&str; SUB_N] = [
     "kv_push",
     "iter_ple",
     "iter_res",
+    "mixwait",
+    "mixcopy",
 ];
 
 /// 親 × 副区間の壁時計 (ns)。
@@ -1397,7 +1406,12 @@ mod tests {
         assert_eq!(SUB_NAMES[SUB_PF_ITRES], "iter_res");
         assert_eq!(SUB_PF_ITPLE, 45);
         assert_eq!(SUB_PF_ITRES, 46);
-        assert_eq!(SUB_N, SUB_PF_ITRES + 1);
+        // task 3786: mix の D2H を待ちと写しに割る 2 つを末尾に足した。
+        assert_eq!(SUB_NAMES[SUB_MIXWAIT], "mixwait");
+        assert_eq!(SUB_NAMES[SUB_MIXCOPY], "mixcopy");
+        assert_eq!(SUB_MIXWAIT, 47);
+        assert_eq!(SUB_MIXCOPY, 48);
+        assert_eq!(SUB_N, SUB_MIXCOPY + 1);
         assert_eq!(SUB_NAMES[SUB_PF_ITTOP], "iter_top", "既存の添字が動いた");
         assert_eq!(SUB_NAMES[SUB_PF_KVPUSH], "kv_push", "既存の添字が動いた");
         assert_eq!(SUB_NAMES.len(), SUB_N, "名前の本数が SUB_N と違う");

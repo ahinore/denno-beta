@@ -1764,6 +1764,14 @@ pub(crate) fn gemm_try(
         n,
         pf_tc_min_m(),
     );
+    // task 3786: 直前の mix の出力がデバイスに残っていれば、そのポインタを
+    // そのまま GEMM の入力にする (H2D 1 本を消す。バイト列は同じ)。
+    // 分割 (nt > tile) のときは部分ごとにポインタが変わるので使わない。
+    let x_dev = if crate::cuda::pf_mix_d2h_on() && nt <= tile {
+        crate::cuda::pf_mixed_dev_in_ptr(x.as_ptr(), nt, k)
+    } else {
+        None
+    };
     if nt > tile {
         let mut t0 = 0usize;
         while t0 < nt {
@@ -1806,7 +1814,7 @@ pub(crate) fn gemm_try(
             return skip(SKIP_NO_WEIGHT);
         }
     };
-    match ctx.moe_gemm_dev(ty, &w.buf, x, nt, k, n, out) {
+    match ctx.moe_gemm_dev_x(ty, &w.buf, x, x_dev, nt, k, n, out) {
         Ok(true) => true,
         Ok(false) => skip(SKIP_KERNEL),
         Err(e) => {

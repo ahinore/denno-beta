@@ -38,6 +38,8 @@
         cuda::pf_dev_in_set_for_test(2);
         cuda::pf_mix_keep_set_for_test(1);
         cuda::pf_mix_keep_ssm_set_for_test(1);
+        // task 3786: 短い nt の keep は別のゲートなので、ここでは切っておく。
+        cuda::pf_mix_d2h_set_for_test(1);
         // 両方 off: どちらも D2H する。
         assert!(!Qwen4Exp::pf_mix_keep_layer(true, 128, Some(LayerKind::FullAttn)));
         assert!(!Qwen4Exp::pf_mix_keep_layer(true, 128, Some(LayerKind::Ssm)));
@@ -74,6 +76,38 @@
         cuda::pf_dev_in_set_for_test(1);
         assert!(!Qwen4Exp::pf_mix_keep_layer(true, 128, Some(LayerKind::Ssm)));
         cuda::pf_dev_in_set_for_test(0);
+        cuda::pf_mix_keep_ssm_set_for_test(0);
+        cuda::pf_mix_d2h_set_for_test(0);
+    }
+
+    /// task 3786: `DENNO_PF_MIX_D2H` は「短い nt でもデバイス側の消費者が読める
+    /// 層」だけ keep にする (8 トークン未満・dev-in off は従来どおり D2H)。
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn pf3786_mix_d2h_keeps_small_nt_for_device_consumers() {
+        use crate::cuda;
+        cuda::pf_dev_in_set_for_test(2);
+        cuda::pf_mix_keep_set_for_test(1);
+        cuda::pf_mix_keep_ssm_set_for_test(1);
+        set_pf_gdn_chain_for_test(Some(false));
+        cuda::pf_mix_d2h_set_for_test(2);
+        // ssm: 連鎖に乗らなくても射影がデバイスを読めるので keep。
+        assert!(Qwen4Exp::pf_mix_keep_layer(true, 19, Some(LayerKind::Ssm)));
+        // full: 短いチャンクのデバイス連鎖 (`DENNO_PF_SMALL_DEV`) が既定 on。
+        assert!(Qwen4Exp::pf_mix_keep_layer(true, 19, Some(LayerKind::FullAttn)));
+        // 8 トークン未満は従来どおり D2H。
+        assert!(!Qwen4Exp::pf_mix_keep_layer(true, 7, Some(LayerKind::Ssm)));
+        assert!(!Qwen4Exp::pf_mix_keep_layer(true, 7, Some(LayerKind::FullAttn)));
+        // 平坦でない・層種別なし・dev-in off は keep しない。
+        assert!(!Qwen4Exp::pf_mix_keep_layer(false, 19, Some(LayerKind::Ssm)));
+        assert!(!Qwen4Exp::pf_mix_keep_layer(true, 19, None));
+        cuda::pf_dev_in_set_for_test(1);
+        assert!(!Qwen4Exp::pf_mix_keep_layer(true, 19, Some(LayerKind::Ssm)));
+        cuda::pf_dev_in_set_for_test(0);
+        cuda::pf_mix_d2h_set_for_test(1);
+        assert!(!Qwen4Exp::pf_mix_keep_layer(true, 19, Some(LayerKind::Ssm)));
+        cuda::pf_mix_d2h_set_for_test(0);
+        set_pf_gdn_chain_for_test(None);
         cuda::pf_mix_keep_ssm_set_for_test(0);
     }
 

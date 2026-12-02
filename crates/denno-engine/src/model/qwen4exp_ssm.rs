@@ -745,6 +745,24 @@ impl SsmLayer {
         Ok(outs.chunks_exact(e).map(|c| c.to_vec()).collect())
     }
 
+    /// task 3786: デバイス入力で回そうとした射影が使えなかったときに、ホストの
+    /// `mixed` をデバイス正本から埋め直す (古いバイト列で計算しないため)。
+    ///
+    /// 降ろせなければ**要求を落とす** (黙って古い値で計算しない)。
+    #[cfg(feature = "cuda")]
+    fn restore_mixed_for_host(flat: &[f32], nt: usize, e: usize) -> Result<()> {
+        if !crate::cuda::pf_mixed_restore_host(flat.as_ptr() as *mut f32, nt, e) {
+            bail!("SsmLayer::forward_batch_flat: mixed の復元 (D2H) に失敗 → 要求を落とす");
+        }
+        Ok(())
+    }
+
+    /// task 3786: cuda feature 無しではデバイス入力が無いので何もしない。
+    #[cfg(not(feature = "cuda"))]
+    fn restore_mixed_for_host(_flat: &[f32], _nt: usize, _e: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// task 200: [`Self::forward_batch`] の平坦版。入力 `flat` (`nt` 行 ×
     /// `n_embd`) をそのまま使い、出力も平坦な 1 本で返す (トークンごとの
     /// `Vec<f32>` を作らない)。数値は [`Self::forward_batch`] とビット一致する。
@@ -804,16 +822,24 @@ impl SsmLayer {
         // task 317: 直前の mix を D2H していない (`DENNO_PF_MIXKEEP_SSM`) のに
         // 連鎖に乗らなかったときは、ホスト経路の前にデバイスから埋め直す
         // (連鎖の入口で落ちた場合は状態も進んでいない)。埋め直せなければ落とす。
+        // task 3786: 直前の mix を D2H していないとき、射影 (qkv / beta) が
+        // デバイスの `mixed` をそのまま読めるならホストへ降ろさない
+        // (`DENNO_PF_MIX_D2H`)。194 KB の D2H と、同じ 194 KB の H2D が消える。
+        // 射影が GPU 経路に乗らない層では下で 1 回だけ降ろして従来経路で計算する。
+        #[allow(unused_mut)]
+        let mut devx = false;
         #[cfg(feature = "cuda")]
         {
             let h = flat.as_ptr() as *mut f32;
-            if crate::cuda::pf_mixed_dev_only(h as *const f32, nt, e)
-                && !crate::cuda::pf_mixed_restore_host(h, nt, e)
-            {
-                bail!(
-                    "SsmLayer::forward_batch_flat: mixed の復元 (D2H) に失敗 (li={}) → 要求を落とす",
-                    self.il
-                );
+            if crate::cuda::pf_mixed_dev_only(h as *const f32, nt, e) {
+                devx = crate::cuda::pf_mix_d2h_on()
+                    && crate::cuda::pf_mixed_dev_in_ptr(h as *const f32, nt, e).is_some();
+                if !devx && !crate::cuda::pf_mixed_restore_host(h, nt, e) {
+                    bail!(
+                        "SsmLayer::forward_batch_flat: mixed の復元 (D2H) に失敗 (li={}) → 要求を落とす",
+                        self.il
+                    );
+                }
             }
         }
 
@@ -823,8 +849,22 @@ impl SsmLayer {
         let mut z = vec![0f32; nt * vd];
         {
             let _s = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_PF_QKV);
-            self.qkv_gate
-                .gemv_batch_split(flat, nt, &mut [&mut qkv[..], &mut z[..]])?;
+            // task 3786: デバイス入力で回せたら H2D をしない。落ちたらホストを
+            // 埋め直して従来経路でやり直す (値は同じ)。
+            let dev_ok = if devx {
+                self.qkv_gate
+                    .gemv_batch_split_devx(flat, nt, &mut [&mut qkv[..], &mut z[..]])?
+            } else {
+                false
+            };
+            if !dev_ok {
+                if devx {
+                    devx = false;
+                    Self::restore_mixed_for_host(flat, nt, e)?;
+                }
+                self.qkv_gate
+                    .gemv_batch_split(flat, nt, &mut [&mut qkv[..], &mut z[..]])?;
+            }
         }
         crate::model::qwen4exp::q4prof::mark(
             t,
@@ -839,8 +879,19 @@ impl SsmLayer {
         let mut alpha = vec![0f32; nt * nh];
         {
             let _s = crate::model::q4ledger::sub(crate::model::q4ledger::SUB_PF_GATE);
-            self.beta_alpha
-                .gemv_batch_split(flat, nt, &mut [&mut beta_raw[..], &mut alpha[..]])?;
+            let dev_ok = if devx {
+                self.beta_alpha
+                    .gemv_batch_split_devx(flat, nt, &mut [&mut beta_raw[..], &mut alpha[..]])?
+            } else {
+                false
+            };
+            if !dev_ok {
+                if devx {
+                    Self::restore_mixed_for_host(flat, nt, e)?;
+                }
+                self.beta_alpha
+                    .gemv_batch_split(flat, nt, &mut [&mut beta_raw[..], &mut alpha[..]])?;
+            }
         }
         crate::model::qwen4exp::q4prof::mark(
             t,
