@@ -202,10 +202,7 @@ fn assert_oa_error(status: StatusCode, v: &Value, case: &str) {
 fn assert_anth_error(status: StatusCode, v: &Value, case: &str) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: body = {v}");
     assert_eq!(v["type"], "error", "{case}: {v}");
-    assert_eq!(
-        v["error"]["type"], "invalid_request_error",
-        "{case}: {v}"
-    );
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{case}: {v}");
     assert!(
         v["error"]["message"]
             .as_str()
@@ -320,7 +317,10 @@ async fn invalid_tool_definitions_are_rejected_openai() {
 #[tokio::test]
 async fn invalid_tool_definitions_are_rejected_anthropic() {
     let cases: Vec<(&str, Value)> = vec![
-        ("空名", json!([{"name": "", "input_schema": {"type": "object"}}])),
+        (
+            "空名",
+            json!([{"name": "", "input_schema": {"type": "object"}}]),
+        ),
         (
             "空白名",
             json!([{"name": "   ", "input_schema": {"type": "object"}}]),
@@ -407,16 +407,16 @@ async fn malformed_assistant_tool_arguments_rejected_openai() {
         ("配列", json!([1, 2])),
     ];
     for (case, args) in cases {
-        let body = oa_body(json!([user_msg("t0"), oa_assistant_call("get_weather", args)]));
+        let body = oa_body(json!([
+            user_msg("t0"),
+            oa_assistant_call("get_weather", args)
+        ]));
         let (status, v) = post_json(&app(), "/v1/chat/completions", &body).await;
         assert_oa_error(status, &v, &format!("OpenAI 履歴引数 {case}"));
     }
 
     // 空名・不正 type も 400。
-    let body = oa_body(json!([
-        user_msg("t0"),
-        oa_assistant_call("", json!("{}"))
-    ]));
+    let body = oa_body(json!([user_msg("t0"), oa_assistant_call("", json!("{}"))]));
     let (status, v) = post_json(&app(), "/v1/chat/completions", &body).await;
     assert_oa_error(status, &v, "OpenAI 履歴 空名");
 
@@ -590,7 +590,10 @@ async fn oversized_tool_arguments_do_not_panic() {
     // 約 300 KiB のネスト JSON を assistant 履歴の引数に載せる。
     let blob = "x".repeat(300 * 1024);
     let big = json!({"city": "Tokyo", "blob": blob});
-    let body = oa_body(json!([user_msg("t0"), oa_assistant_call("get_weather", json!(big.to_string()))]));
+    let body = oa_body(json!([
+        user_msg("t0"),
+        oa_assistant_call("get_weather", json!(big.to_string()))
+    ]));
     let (status, v) = post_json(&app(), "/v1/chat/completions", &body).await;
     assert_eq!(status, StatusCode::OK, "OpenAI oversized: {v}");
 
@@ -651,7 +654,11 @@ fn anth_stream_calls(text: &str) -> Calls {
         } else if let Some(data) = line.strip_prefix("data: ") {
             let v: Value = serde_json::from_str(data).expect("SSE data JSON");
             let name = pending.take().expect("data without event");
-            assert_eq!(name, v["type"].as_str().unwrap_or_default(), "event != type: {data}");
+            assert_eq!(
+                name,
+                v["type"].as_str().unwrap_or_default(),
+                "event != type: {data}"
+            );
             match name.as_str() {
                 "content_block_start" => {
                     let idx = v["index"].as_u64().expect("index") as usize;
@@ -660,7 +667,10 @@ fn anth_stream_calls(text: &str) -> Calls {
                     }
                     if v["content_block"]["type"] == "tool_use" {
                         blocks[idx] = Some((
-                            v["content_block"]["name"].as_str().expect("name").to_string(),
+                            v["content_block"]["name"]
+                                .as_str()
+                                .expect("name")
+                                .to_string(),
                             String::new(),
                         ));
                     }
@@ -781,12 +791,22 @@ async fn stream_and_nonstream_tool_calls_agree() {
     let mut body = oa_body(json!([user_msg("t0")]));
     body["tools"] = oa_tools();
     body["stream"] = json!(false);
-    let (s_ns, v_ns) = post_json(&app_with(block_script("get_weather")), "/v1/chat/completions", &body).await;
+    let (s_ns, v_ns) = post_json(
+        &app_with(block_script("get_weather")),
+        "/v1/chat/completions",
+        &body,
+    )
+    .await;
     assert_eq!(s_ns, StatusCode::OK, "OpenAI ns: {v_ns}");
     let ns = oa_nonstream_calls(&v_ns);
 
     body["stream"] = json!(true);
-    let (s_st, text_st) = post(&app_with(block_script("get_weather")), "/v1/chat/completions", &body).await;
+    let (s_st, text_st) = post(
+        &app_with(block_script("get_weather")),
+        "/v1/chat/completions",
+        &body,
+    )
+    .await;
     assert_eq!(s_st, StatusCode::OK, "OpenAI stream: {text_st}");
     let st = oa_stream_calls(&text_st);
     assert_eq!(ns.calls, st.calls, "OpenAI stream/ns の tool_calls 不一致");
@@ -798,12 +818,22 @@ async fn stream_and_nonstream_tool_calls_agree() {
     let mut body = anth_body(json!([user_msg("t0")]));
     body["tools"] = anth_tools();
     body["stream"] = json!(false);
-    let (s_ns, v_ns) = post_json(&app_with(block_script("get_weather")), "/v1/messages", &body).await;
+    let (s_ns, v_ns) = post_json(
+        &app_with(block_script("get_weather")),
+        "/v1/messages",
+        &body,
+    )
+    .await;
     assert_eq!(s_ns, StatusCode::OK, "Anthropic ns: {v_ns}");
     let ns = anth_nonstream_calls(&v_ns);
 
     body["stream"] = json!(true);
-    let (s_st, text_st) = post(&app_with(block_script("get_weather")), "/v1/messages", &body).await;
+    let (s_st, text_st) = post(
+        &app_with(block_script("get_weather")),
+        "/v1/messages",
+        &body,
+    )
+    .await;
     assert_eq!(s_st, StatusCode::OK, "Anthropic stream: {text_st}");
     let st = anth_stream_calls(&text_st);
     assert_eq!(ns.calls, st.calls, "Anthropic stream/ns の tool_use 不一致");
