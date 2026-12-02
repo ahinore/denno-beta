@@ -1,31 +1,36 @@
 // task 3811: turn2 prefill の hc mix (norm -> down -> lo -> up -> mixed -> inject)
-// を **1 起動**に畳むカーネル。小さい nt 専用 (1 ブロック = 1 トークン)。
+// を **2 起動**に畳むカーネル。小さい nt 専用。
 //
-// なぜ: lab t3786b の `[q4ledger-pf]` は mix 段 34.3 ms / 96 呼び出し =
-// 357 us/呼び出しで、内訳は launch 2.65 ms (768 発行) + **カーネル完了待ち
-// 26.8 ms**。nt=19 では down の grid が 20 ブロック、inject が 1 ブロックで、
-// 8 発の依存カーネルがどれも SM を埋めない = レイテンシ律速。
+// なぜ: lab t3786b の `[q4ledger-pf]` は mix 段 29.7 ms / 96 呼び出し = 310 us/呼び出し
+// (gpu 21.7 ms = 226 us/呼び出し、exposed 8.1 ms)。鎖は 1 呼び出し 8 発行で、
+// 段間の完了待ちと起動が壁の 1/3 を占める。
 //
-// 鎖のどの段も**トークンごとに独立**なので (norm は行ごと、down / lo / up /
-// mixed / inject は行ごとの内積)、トークン間の同期は要らない。よって
-// 1 ブロック = 1 トークンで全段を回せば、段間の grid 同期なしに 1 発で閉じる。
+// 鎖のどの段も**トークンごとに独立** (norm は行ごと、down / lo / up / mixed /
+// inject は行ごとの内積) だが、トークン 1 個を 1 ブロックにすると SM を 19 枚
+// しか使えず、重み 6.6 MB/トークンの読みがレイテンシ律速になる (lab t3811a:
+// 1 ブロック = 1 トークン版は 1.33 ms/呼び出し = 鎖の 6 倍遅い)。よって
+// **1 トークンあたり P ブロック**に割り、段の境目だけカーネル境界で待つ:
+//
+//   dno_mix_fuse_down: norm + down + lo (行を P 分割)   grid = (nt, P)
+//   dno_mix_fuse_up  : up + mixed + inject (d を P 分割) grid = (nt, P)
+//
+// 重みはトークンごとに読むので鎖の nt 倍になる (nt=19 で 66 MB/呼び出し)。
+// ただし 152 ブロックに散るので 1 SM あたり 435 KB で済む。
 //
 // 数値: 丸め順が鎖と変わる (決定論的)。
 //   - norm は `dno_pf_rmsgroup_p` (既定 on の `DENNO_PF_MIX_NORMP`) と同一の
 //     縮約木・同一の書き出し式なので **xn はビット一致**。
-//   - down / up は「1 レーン = 1 要素、k ブロック昇順 → warp 木」で、既存の
-//     k 分割 GEMM (`dno_mix_sk_q8_0`) の「部分和を s 昇順」とは順が違う。
+//   - down / up の内積は 4 本のアキュムレータ (b, b+1, b+2, b+3) に分けて足す
+//     (鎖の k 分割 GEMM の「部分和を s 昇順」とは順が違う)。
 //   - lo / mixed の sigmoid は `__expf` (既存の `dno_pf_mixed_fs` と同じ f32 近似)。
-//     lo 側は鎖が `dno_pf_expf` (fp64 でビット一致を再現する版) なので 1-2 ULP 動く。
-//     重みの量子化誤差 (Q8_0 で相対 1e-2 台) より 5 桁小さい。
 //
-// PTX へのコンパイル (lab に PTX=fuse を頼む):
+// PTX へのコンパイル (lab に PTX=mix_fuse を頼む):
 //
-//   nvcc -ptx -arch=compute_75 -O3 kernels_mix_fuse.cu -o kernels_mix_fuse.ptx
+//   nvcc -ptx -arch=compute_75 -O3 -fmad=false kernels_mix_fuse.cu -o kernels_mix_fuse.ptx
 //
 // 起動形 (cuda/mix.rs の pf_mix_fuse):
-//   grid = (nt, 1, 1) / block = (512, 1, 1) / 動的 smem = (hc*e + lr) * 4 B
-//   (実形 e=2,560 / hc=4 / lr=320 で 42.2 KiB)
+//   grid = (nt, P) / block = (512, 1, 1)
+//   動的 smem: down = hc*e*4 B (実形 40.0 KiB) / up = (lr + hc*ceil(e/P))*4 B (6.4 KiB)
 #include <cuda_fp16.h>
 
 // 1 ブロックのスレッド数 (cuda/mix.rs の PF_MIX_FUSE_THREADS と一致させる)。
@@ -46,46 +51,76 @@ __device__ __forceinline__ float dno_fuse_f16(const unsigned char* b)
     return __half2float(__ushort_as_half((unsigned short)h));
 }
 
-// 引数 (17 本):
-//   res    [nt][hc*e] f32      入力の残差 (pf_upload_res が入れたもの)
-//   gamma  [hc][e]    f32      grouped RMS norm の重み
-//   wd     [lr][rbd]  Q8_0     down の重み (k = hc*e, n = lr)
-//   wu     [hc*e][rbu] Q8_0    up の重み (k = lr, n = hc*e)
-//   wi     [hc][hc*e] f32      inject の重み (k = hc*e, n = hc)
-//   xn     [nt][hc*e] f32      出力: norm の結果 (鎖と同じバイト列)
-//   lo     [nt][lr]   f32      出力: silu 後の中間 (鎖と同じバイト列)
-//   gate   [nt][hc*e] f32      出力: up の結果
-//   mixed  [nt][e]    f32      出力: 結合後 (鎖と同じ意味)
-//   inj    [nt][hc]   f32      出力: inject (1/hc 済み)
-extern "C" __global__ void dno_mix_fuse_small(
+// Q8_0 の 1 行 (k = nb*32) と xs (k 要素) の内積。1 レーン = 1 要素。
+//
+// 4 本のアキュムレータで 4 ブロックを同時に走らせる: 1 ブロックずつ直列に
+// 撃つと L2 のレイテンシ (約 250 cycle) がそのまま積み上がる (t3811a で実測
+// 1.33 ms/呼び出し)。4 本に分けると 1 反復に独立な 4 ロードが並ぶ。
+// 和の順は b, b+1, b+2, b+3 の 4 本 → 最後に (a0+a1)+(a2+a3) (決定論)。
+__device__ __forceinline__ float dno_fuse_dot_q8(
+    const unsigned char* __restrict__ wr, const float* __restrict__ xs, int nb, int lane)
+{
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const int nb4 = nb & ~3;
+    int b = 0;
+    for (; b < nb4; b += 4) {
+        const unsigned char* p0 = wr + (size_t)b * 34u;
+        const unsigned char* p1 = p0 + 34;
+        const unsigned char* p2 = p1 + 34;
+        const unsigned char* p3 = p2 + 34;
+        const float d0 = dno_fuse_f16(p0);
+        const float d1 = dno_fuse_f16(p1);
+        const float d2 = dno_fuse_f16(p2);
+        const float d3 = dno_fuse_f16(p3);
+        const int q0 = (int)(signed char)p0[2 + lane];
+        const int q1 = (int)(signed char)p1[2 + lane];
+        const int q2 = (int)(signed char)p2[2 + lane];
+        const int q3 = (int)(signed char)p3[2 + lane];
+        a0 = __fmaf_rn((float)q0 * d0, xs[((b + 0) << 5) + lane], a0);
+        a1 = __fmaf_rn((float)q1 * d1, xs[((b + 1) << 5) + lane], a1);
+        a2 = __fmaf_rn((float)q2 * d2, xs[((b + 2) << 5) + lane], a2);
+        a3 = __fmaf_rn((float)q3 * d3, xs[((b + 3) << 5) + lane], a3);
+    }
+    for (; b < nb; ++b) {
+        const unsigned char* p = wr + (size_t)b * 34u;
+        a0 = __fmaf_rn((float)(int)(signed char)p[2 + lane] * dno_fuse_f16(p),
+                       xs[(b << 5) + lane], a0);
+    }
+    float acc = __fadd_rn(__fadd_rn(a0, a1), __fadd_rn(a2, a3));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
+    }
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// 第 1 段: grouped RMS norm + down (Q8_0) + lo (silu)
+// ---------------------------------------------------------------------------
+// 引数 (11 本): res [nt][hc*e] / gamma [hc][e] / wd [lr][rbd] Q8_0 /
+//               xn [nt][hc*e] (p == 0 のブロックだけ書く) / lo [nt][lr] /
+//               nt, hc, e, lr, rbd, eps
+extern "C" __global__ void dno_mix_fuse_down(
     const float* __restrict__ res,
     const float* __restrict__ gamma,
     const unsigned char* __restrict__ wd,
-    const unsigned char* __restrict__ wu,
-    const float* __restrict__ wi,
     float* __restrict__ xn,
     float* __restrict__ lo,
-    float* __restrict__ gate,
-    float* __restrict__ mixed,
-    float* __restrict__ inj,
-    int nt, int hc, int e, int lr, int rbd, int rbu, float eps)
+    int nt, int hc, int e, int lr, int rbd, float eps)
 {
     extern __shared__ float smem[];
     const int t = blockIdx.x;
+    const int p = blockIdx.y;
     if (t >= nt) return;
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarp = FUSE_THREADS >> 5;
     const int kx = hc * e;
-    float* s_x = smem;             // [kx]
-    float* s_lo = smem + kx;       // [lr]
+    float* s_x = smem;  // [kx]
     const float inv_hc = 1.0f / (float)hc;
     const float* res_t = res + (size_t)t * (size_t)kx;
     float* xn_t = xn + (size_t)t * (size_t)kx;
-    float* gate_t = gate + (size_t)t * (size_t)kx;
-    float* mixed_t = mixed + (size_t)t * (size_t)e;
-    float* inj_t = inj + (size_t)t * (size_t)hc;
     float* lo_t = lo + (size_t)t * (size_t)lr;
 
     // --- 1. grouped RMS norm (dno_pf_rmsgroup_p と同じ順) ---
@@ -131,7 +166,7 @@ extern "C" __global__ void dno_mix_fuse_small(
                     if (k < nper && i < e) {
                         const float o = __fmul_rn(__fmul_rn(v[k], inv), g[i]);
                         s_x[s * e + i] = o;
-                        xn_t[s * e + i] = o;
+                        if (p == 0) xn_t[s * e + i] = o;
                     }
                 }
             }
@@ -139,78 +174,111 @@ extern "C" __global__ void dno_mix_fuse_small(
         }
     }
 
-    // --- 2. down (Q8_0): lo[r] = sum_k wd[r][k] * xn[k] ---
-    {
-        const int nb = kx >> 5;
-        for (int r = warp; r < lr; r += nwarp) {
-            const unsigned char* wr = wd + (size_t)r * (size_t)rbd;
-            float acc = 0.0f;
-            for (int b = 0; b < nb; ++b) {
-                const unsigned char* p = wr + (size_t)b * 34u;
-                const float d = dno_fuse_f16(p);
-                const int qv = (int)(signed char)p[2 + lane];
-                acc = __fmaf_rn((float)qv * d, s_x[(b << 5) + lane], acc);
+    // --- 2. down (Q8_0) の担当行 + 3. lo (silu) ---
+    // 行は p 番目のスライス (ceil(lr/P) 行ずつ)。1 ワープ = 1 行。
+    const int nb = kx >> 5;
+    const int per = (lr + gridDim.y - 1) / gridDim.y;
+    const int r0 = p * per;
+    const int r1 = min(lr, r0 + per);
+    for (int r = r0 + warp; r < r1; r += nwarp) {
+        const float acc = dno_fuse_dot_q8(wd + (size_t)r * (size_t)rbd, s_x, nb, lane);
+        if (lane == 0) {
+            const float v0 = __fmul_rn(acc, inv_hc);
+            lo_t[r] = __fmul_rn(v0, __fdividef(1.0f, __fadd_rn(1.0f, __expf(-v0))));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 第 2 段: up (Q8_0) + mixed + inject
+// ---------------------------------------------------------------------------
+// 引数 (13 本): wu [hc*e][rbu] Q8_0 / wi (inject の重み) / xn [nt][hc*e] /
+//               lo [nt][lr] / gate [nt][hc*e] / mixed [nt][e] / inj [nt][hc] /
+//               nt, hc, e, lr, rbu, wi_bf16
+//
+// `wi` は wi_bf16 = 0 なら f32、1 なら BF16 (鎖が `DENNO_PF_INJ_F32_BF16` で
+// f32 を BF16 に丸めたものと同じバイト列)。BF16 は上位 16 bit の複製で戻す。
+extern "C" __global__ void dno_mix_fuse_up(
+    const unsigned char* __restrict__ wu,
+    const float* __restrict__ wi,
+    const float* __restrict__ xn,
+    const float* __restrict__ lo,
+    float* __restrict__ gate,
+    float* __restrict__ mixed,
+    float* __restrict__ inj,
+    int nt, int hc, int e, int lr, int rbu, int wi_bf16)
+{
+    extern __shared__ float smem[];
+    const int t = blockIdx.x;
+    const int p = blockIdx.y;
+    if (t >= nt) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = FUSE_THREADS >> 5;
+    const int kx = hc * e;
+    const float inv_hc = 1.0f / (float)hc;
+    const int per = (e + gridDim.y - 1) / gridDim.y;  // このブロックの d 数
+    const int d0 = p * per;
+    const int d1 = min(e, d0 + per);
+    const int nd = d1 - d0;
+    float* s_lo = smem;             // [lr]
+    float* s_gate = smem + lr;      // [hc][per]
+    const float* xn_t = xn + (size_t)t * (size_t)kx;
+    float* gate_t = gate + (size_t)t * (size_t)kx;
+    float* mixed_t = mixed + (size_t)t * (size_t)e;
+
+    // lo を共有メモリへ (全ブロックが同じ 320 値を読む)。
+    for (int i = tid; i < lr; i += FUSE_THREADS) s_lo[i] = lo[(size_t)t * (size_t)lr + i];
+    __syncthreads();
+
+    // --- 4. up: gate[s*e + d] = sum_k wu[s*e+d][k] * lo[k] (1 ワープ = 1 行) ---
+    const int nbu = lr >> 5;
+    for (int s = 0; s < hc; ++s) {
+        for (int j = warp; j < nd; j += nwarp) {
+            const int r = s * e + d0 + j;
+            const float acc = dno_fuse_dot_q8(wu + (size_t)r * (size_t)rbu, s_lo, nbu, lane);
+            if (lane == 0) {
+                s_gate[s * per + j] = acc;
+                gate_t[r] = acc;
             }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
-            }
-            if (lane == 0) s_lo[r] = acc;
         }
     }
     __syncthreads();
 
-    // --- 3. lo apply: lo = silu(lo * (1/hc)) ---
-    for (int i = tid; i < lr; i += FUSE_THREADS) {
-        const float v0 = __fmul_rn(s_lo[i], inv_hc);
-        s_lo[i] = __fmul_rn(v0, __fdividef(1.0f, __fadd_rn(1.0f, __expf(-v0))));
-    }
-    __syncthreads();
-    for (int i = tid; i < lr; i += FUSE_THREADS) lo_t[i] = s_lo[i];
-
-    // --- 4. up (Q8_0): gate[r] = sum_k wu[r][k] * lo[k] ---
-    {
-        const int nb = lr >> 5;
-        for (int r = warp; r < kx; r += nwarp) {
-            const unsigned char* wr = wu + (size_t)r * (size_t)rbu;
-            float acc = 0.0f;
-            for (int b = 0; b < nb; ++b) {
-                const unsigned char* p = wr + (size_t)b * 34u;
-                const float d = dno_fuse_f16(p);
-                const int qv = (int)(signed char)p[2 + lane];
-                acc = __fmaf_rn((float)qv * d, s_lo[(b << 5) + lane], acc);
-            }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
-            }
-            if (lane == 0) gate_t[r] = acc;
+    // --- 6. mixed: out[d] = (sum_s xn[s][d] * sigmoid(gate[s][d])) * (1/hc) ---
+    for (int j = tid; j < nd; j += FUSE_THREADS) {
+        const int d = d0 + j;
+        float acc = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            const float g = s_gate[s * per + j];
+            const float sig = __fdividef(1.0f, __fadd_rn(1.0f, __expf(-g)));
+            const float xv = xn_t[(size_t)s * (size_t)e + (size_t)d];
+            acc = (s == 0) ? __fmul_rn(xv, sig) : __fadd_rn(acc, __fmul_rn(xv, sig));
         }
+        mixed_t[d] = __fmul_rn(acc, inv_hc);
     }
-    __syncthreads();
 
-    // --- 5. inject (f32 重み): inj[s] = (sum_k wi[s][k] * xn[k]) * (1/hc) ---
-    if (warp < hc) {
+    // --- 5. inject: inj[s] = (sum_k wi[s][k] * xn[k]) * (1/hc) ---
+    // 安いので p == 0 のブロックだけが撃つ (hc <= 8 行)。
+    if (p == 0 && warp < hc) {
+        const unsigned char* wb =
+            (const unsigned char*)wi + (size_t)warp * (size_t)kx * (size_t)(wi_bf16 ? 2 : 4);
         const float* wr = wi + (size_t)warp * (size_t)kx;
         float acc = 0.0f;
-        for (int k = lane; k < kx; k += 32) acc = __fmaf_rn(wr[k], s_x[k], acc);
+        if (wi_bf16) {
+            const unsigned short* wh = (const unsigned short*)wb;
+            for (int k = lane; k < kx; k += 32) {
+                const float wv = __uint_as_float((unsigned int)wh[k] << 16);
+                acc = __fmaf_rn(wv, xn_t[k], acc);
+            }
+        } else {
+            for (int k = lane; k < kx; k += 32) acc = __fmaf_rn(wr[k], xn_t[k], acc);
+        }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
         }
-        if (lane == 0) inj_t[warp] = __fmul_rn(acc, inv_hc);
-    }
-
-    // --- 6. mixed: out[d] = (sum_s xn[s][d] * sigmoid(gate[s][d])) * (1/hc) ---
-    for (int d = tid; d < e; d += FUSE_THREADS) {
-        float acc = 0.0f;
-        for (int s = 0; s < hc; ++s) {
-            const size_t i = (size_t)s * (size_t)e + (size_t)d;
-            const float g = gate_t[i];
-            const float sig = __fdividef(1.0f, __fadd_rn(1.0f, __expf(-g)));
-            const float xv = s_x[i];
-            acc = (s == 0) ? __fmul_rn(xv, sig) : __fadd_rn(acc, __fmul_rn(xv, sig));
-        }
-        mixed_t[d] = __fmul_rn(acc, inv_hc);
+        if (lane == 0) inj[(size_t)t * (size_t)hc + warp] = __fmul_rn(acc, inv_hc);
     }
 }

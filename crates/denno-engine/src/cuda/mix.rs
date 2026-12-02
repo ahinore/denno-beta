@@ -2538,13 +2538,15 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
 // なのに**依存カーネルの完了待ちが 26.8 ms**。nt=19 では down の grid が 20
 // ブロック、inject が 1 ブロックで、どの段も SM を埋めない (レイテンシ律速)。
 //
-// 鎖のどの段もトークンごとに独立なので、1 ブロック = 1 トークンで全段を回せば
-// 段間の同期なしに 1 起動で閉じる。カーネルは
-// `kernels/kernels_mix_fuse.cu` の `dno_mix_fuse_small`。
+// 鎖のどの段もトークンごとに独立だが、トークン 1 個を 1 ブロックにすると SM を
+// nt 枚しか使えず、重み 6.6 MB/トークンの読みがレイテンシ律速になる (lab t3811a
+// で 1.33 ms/呼び出し = 鎖の 6 倍遅い)。よって 1 トークンあたり 8 ブロックに割り、
+// 段の境目だけカーネル境界で待つ 2 起動にする。カーネルは
+// `kernels/kernels_mix_fuse.cu` の `dno_mix_fuse_down` / `dno_mix_fuse_up`。
 //
 // 形の条件 (満たさないときは従来の鎖へ静かに落ちる):
 //   - down / up が Q8_0 (ブロック長 32)
-//   - inject が f32 重み (n = hc <= 8)
+//   - inject が f32 / BF16 重み (n = hc <= 8)
 //   - e と lr が 32 の倍数、動的 smem が 48 KiB 以下
 //   - nt <= `DENNO_PF_MIX_FUSE_MAX` (既定 64)
 //
@@ -2578,6 +2580,13 @@ pub(crate) fn pf_mix_fuse_max_from_value(v: Option<&str>) -> usize {
 
 /// 融合カーネルのスレッド数 (kernels_mix_fuse.cu の FUSE_THREADS と一致)。
 pub(crate) const PF_MIX_FUSE_THREADS: usize = 512;
+
+/// 1 トークンあたりのブロック数 (grid の y 次元)。
+///
+/// トークン 1 個を 1 ブロックにすると SM を nt 枚しか使えず、重み 6.6 MB/トークンの
+/// 読みがレイテンシ律速になる (lab t3811a: 1 ブロック版は 1.33 ms/呼び出し)。
+/// 8 にすると nt=19 で 152 ブロック = 実機の SM 数にほぼ 1 波で載る。
+pub(crate) const PF_MIX_FUSE_BLOCKS: usize = 8;
 
 /// 融合カーネルが要求してよい動的 smem の上限 (opt-in しない既定の 48 KiB)。
 pub(crate) const PF_MIX_FUSE_SMEM_MAX: usize = 48 * 1024;
@@ -2618,11 +2627,12 @@ pub(crate) fn pf_mix_fuse_max_tok() -> usize {
 /// 融合カーネルを撃った回数 (発火の証拠)。
 pub(crate) static PF_MIX_FUSE_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// `kernels_mix_fuse.cu` の関数一式。
+/// `kernels_mix_fuse.cu` の関数一式 (down 段と up 段の 2 本)。
 pub(crate) struct MixFuseKernels {
     #[allow(dead_code)]
     module: CUmodule,
-    fuse: CUfunction,
+    down: CUfunction,
+    up: CUfunction,
 }
 
 unsafe impl Send for MixFuseKernels {}
@@ -2659,25 +2669,33 @@ fn mix_fuse_kernels() -> Option<&'static MixFuseKernels> {
                 tracing::info!("[mix-fuse] cuModuleLoadData 失敗 → 従来の鎖へ");
                 return None;
             }
-            let mut fuse: CUfunction = std::ptr::null_mut();
-            if (lib.module_get_function)(
-                &mut fuse,
-                module,
-                b"dno_mix_fuse_small\0".as_ptr() as *const c_char,
-            ) != CUDA_SUCCESS
-            {
-                tracing::info!("[mix-fuse] PTX に dno_mix_fuse_small が無い → 従来の鎖へ");
-                return None;
+            let mut fns: [CUfunction; 2] = [std::ptr::null_mut(); 2];
+            let names: [&[u8]; 2] = [b"dno_mix_fuse_down\0", b"dno_mix_fuse_up\0"];
+            for (i, name) in names.iter().enumerate() {
+                if (lib.module_get_function)(&mut fns[i], module, name.as_ptr() as *const c_char)
+                    != CUDA_SUCCESS
+                {
+                    tracing::info!(
+                        "[mix-fuse] PTX に {} が無い → 従来の鎖へ",
+                        String::from_utf8_lossy(&name[..name.len() - 1])
+                    );
+                    return None;
+                }
             }
-            log_kernel_attr(lib, fuse, "dno_mix_fuse_small");
-            Some(MixFuseKernels { module, fuse })
+            log_kernel_attr(lib, fns[0], "dno_mix_fuse_down");
+            log_kernel_attr(lib, fns[1], "dno_mix_fuse_up");
+            Some(MixFuseKernels {
+                module,
+                down: fns[0],
+                up: fns[1],
+            })
         }
     })
     .as_ref()
 }
 
-/// task 3811: 小さい nt の mix 1 段を 1 起動で回す。`true` なら完了している
-/// (mixed / inj / xn / lo / gate はデバイスに載っている)。
+/// task 3811: 小さい nt の mix 1 段を 2 起動 (down 段 / up 段) で回す。
+/// `true` なら完了している (mixed / inj / xn / lo / gate はデバイスに載っている)。
 ///
 /// `false` は「形が合わない / PTX が無い / 作業域が無い」で、呼び出し側は
 /// 従来の鎖へ落ちる (値は同じ)。
@@ -2710,9 +2728,6 @@ pub(crate) fn pf_mix_fuse(
     if inject.k != kx || inject.n != hc {
         return false;
     }
-    if (kx + lr) * 4 > PF_MIX_FUSE_SMEM_MAX {
-        return false;
-    }
     let Some(ctx) = shared_ctx() else {
         return false;
     };
@@ -2722,22 +2737,38 @@ pub(crate) fn pf_mix_fuse(
     let Some(fns) = mix_fuse_kernels() else {
         return false;
     };
-    let Some((pd, pd_k)) = pf_weight(down, true) else {
+    // 重みの常駐モードは鎖と同じ規則で決める (`pf_weight` は同じ uid を別モードで
+    // 要求されると Err を返し、鎖が静かに落ちる)。
+    let want_bf16 = mix_bf16_enabled() && gemm_bf16_mt_fn(ctx).is_some();
+    let Some((pd, pd_k)) = pf_weight(down, want_bf16) else {
         return false;
     };
-    let Some((pu, pu_k)) = pf_weight(up, true) else {
+    let Some((pu, pu_k)) = pf_weight(up, want_bf16) else {
         return false;
     };
-    // inject は f32 のまま撃つ (n = hc <= 8 の 40 KB 級。BF16 版に切り替えると
-    // 鎖とレジストリが二重になるので、融合側は常に f32)。
-    let Some((pi, pi_k)) = pf_weight(inject, false) else {
+    // inject は鎖と同じモードで常駐させる (既定は f32 を BF16 に丸めた版)。
+    let Some((pi, pi_k)) = pf_weight(inject, want_bf16) else {
         return false;
     };
     let (PfWKind::Quant(T::Q8_0, _, rbd, 32), PfWKind::Quant(T::Q8_0, _, rbu, 32)) = (pd_k, pu_k)
     else {
         return false;
     };
-    if pi_k != PfWKind::F32 {
+    let wi_bf16 = match pi_k {
+        PfWKind::F32 => 0,
+        PfWKind::Bf16 => 1,
+        _ => return false,
+    };
+    // 1 トークンあたりのブロック数。重みを nt 回読むので増やしすぎない
+    // (nt=19 / P=8 で 152 ブロック = 実機の SM 数にほぼ 1 波で載る)。
+    let pblk = PF_MIX_FUSE_BLOCKS.min(lr).min(e);
+    if pblk == 0 {
+        return false;
+    }
+    let per_d = e.div_ceil(pblk);
+    let smem_down = kx * 4;
+    let smem_up = (lr + hc * per_d) * 4;
+    if smem_down > PF_MIX_FUSE_SMEM_MAX || smem_up > PF_MIX_FUSE_SMEM_MAX {
         return false;
     }
     let r = PF_DEV.with(|cell| -> Result<(), String> {
@@ -2767,50 +2798,62 @@ pub(crate) fn pf_mix_fuse(
                 gamma.ptr()
             }
         };
-        let (mut pres, mut pxn, mut plo, mut pgate, mut pmixed, mut pinj, mut pg) = (
-            res.ptr(),
-            xn.ptr(),
-            lo.ptr(),
-            gate.ptr(),
-            mixed.ptr(),
-            inj.ptr(),
-            pnorm,
-        );
-        let (mut pwd, mut pwu, mut pwi) = (pd, pu, pi);
-        let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
-            (nt as c_int, hc as c_int, e as c_int, lr as c_int);
-        let (mut rbd_c, mut rbu_c) = (rbd as c_int, rbu as c_int);
-        let mut eps_c = eps;
-        let mut args = [
-            &mut pres as *mut _ as *mut c_void,
-            &mut pg as *mut _ as *mut c_void,
-            &mut pwd as *mut _ as *mut c_void,
-            &mut pwu as *mut _ as *mut c_void,
-            &mut pwi as *mut _ as *mut c_void,
-            &mut pxn as *mut _ as *mut c_void,
-            &mut plo as *mut _ as *mut c_void,
-            &mut pgate as *mut _ as *mut c_void,
-            &mut pmixed as *mut _ as *mut c_void,
-            &mut pinj as *mut _ as *mut c_void,
-            &mut nt_c as *mut _ as *mut c_void,
-            &mut hc_c as *mut _ as *mut c_void,
-            &mut e_c as *mut _ as *mut c_void,
-            &mut lr_c as *mut _ as *mut c_void,
-            &mut rbd_c as *mut _ as *mut c_void,
-            &mut rbu_c as *mut _ as *mut c_void,
-            &mut eps_c as *mut _ as *mut c_void,
-        ];
-        let grid = (nt as u32, 1, 1);
-        let shmem = ((kx + lr) * 4) as u32;
-        unsafe {
-            ctx.launch_async(
-                fns.fuse,
-                grid,
-                (PF_MIX_FUSE_THREADS as u32, 1, 1),
-                shmem,
-                &mut args,
-            )
-            .map_err(|e| format!("mix_fuse launch: {e:#}"))?;
+        let grid = (nt as u32, pblk as u32, 1);
+        let threads = (PF_MIX_FUSE_THREADS as u32, 1, 1);
+        // 第 1 段: norm + down + lo。
+        {
+            let (mut pres, mut pg, mut pwd) = (res.ptr(), pnorm, pd);
+            let (mut pxn, mut plo) = (xn.ptr(), lo.ptr());
+            let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
+                (nt as c_int, hc as c_int, e as c_int, lr as c_int);
+            let mut rbd_c = rbd as c_int;
+            let mut eps_c = eps;
+            let mut args = [
+                &mut pres as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pwd as *mut _ as *mut c_void,
+                &mut pxn as *mut _ as *mut c_void,
+                &mut plo as *mut _ as *mut c_void,
+                &mut nt_c as *mut _ as *mut c_void,
+                &mut hc_c as *mut _ as *mut c_void,
+                &mut e_c as *mut _ as *mut c_void,
+                &mut lr_c as *mut _ as *mut c_void,
+                &mut rbd_c as *mut _ as *mut c_void,
+                &mut eps_c as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                ctx.launch_async(fns.down, grid, threads, smem_down as u32, &mut args)
+                    .map_err(|e| format!("mix_fuse down launch: {e:#}"))?;
+            }
+        }
+        // 第 2 段: up + mixed + inject (同じストリームなので第 1 段の後)。
+        {
+            let (mut pwu, mut pwi) = (pu, pi);
+            let (mut pxn, mut plo, mut pgate, mut pmixed, mut pinj) =
+                (xn.ptr(), lo.ptr(), gate.ptr(), mixed.ptr(), inj.ptr());
+            let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
+                (nt as c_int, hc as c_int, e as c_int, lr as c_int);
+            let mut rbu_c = rbu as c_int;
+            let mut wib_c = wi_bf16;
+            let mut args = [
+                &mut pwu as *mut _ as *mut c_void,
+                &mut pwi as *mut _ as *mut c_void,
+                &mut pxn as *mut _ as *mut c_void,
+                &mut plo as *mut _ as *mut c_void,
+                &mut pgate as *mut _ as *mut c_void,
+                &mut pmixed as *mut _ as *mut c_void,
+                &mut pinj as *mut _ as *mut c_void,
+                &mut nt_c as *mut _ as *mut c_void,
+                &mut hc_c as *mut _ as *mut c_void,
+                &mut e_c as *mut _ as *mut c_void,
+                &mut lr_c as *mut _ as *mut c_void,
+                &mut rbu_c as *mut _ as *mut c_void,
+                &mut wib_c as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                ctx.launch_async(fns.up, grid, threads, smem_up as u32, &mut args)
+                    .map_err(|e| format!("mix_fuse up launch: {e:#}"))?;
+            }
         }
         Ok(())
     });

@@ -20,10 +20,16 @@ fn t3811_mix_fuse_is_wired() {
         "build_ptx.sh の mix_fuse が kernels_mix_fuse.cu を -fmad=false で作らない"
     );
     let cu = include_str!("../../kernels/kernels_mix_fuse.cu");
-    assert!(
-        cu.contains("__global__ void dno_mix_fuse_small("),
-        "kernels_mix_fuse.cu に dno_mix_fuse_small が無い"
-    );
+    for entry in ["dno_mix_fuse_down", "dno_mix_fuse_up"] {
+        assert!(
+            cu.contains(&format!("__global__ void {entry}(")),
+            "kernels_mix_fuse.cu に {entry} が無い"
+        );
+        assert!(
+            cuda_rs().contains(&format!("b\"{entry}\\0\"")),
+            "ローダが {entry} を引いていない"
+        );
+    }
 
     // ホスト: ゲート → 形の条件 → 1 起動。落ちたら従来の鎖。
     assert!(
@@ -32,15 +38,14 @@ fn t3811_mix_fuse_is_wired() {
         "pf_mix が融合経路をゲート付きで呼んでいない"
     );
     assert!(
-        cuda_rs().contains("b\"dno_mix_fuse_small\\0\".as_ptr() as *const c_char")
-            && cuda_rs().contains("kernels_mix_fuse.ptx"),
-        "融合カーネルのローダ (PTX と entry) が無い"
+        cuda_rs().contains("kernels_mix_fuse.ptx"),
+        "融合カーネルの PTX の置き場所が無い"
     );
     for cond in [
         "if down.ty != T::Q8_0 || up.ty != T::Q8_0 {",
         "if inject.k != kx || inject.n != hc {",
-        "if (kx + lr) * 4 > PF_MIX_FUSE_SMEM_MAX {",
-        "if pi_k != PfWKind::F32 {",
+        "if smem_down > PF_MIX_FUSE_SMEM_MAX || smem_up > PF_MIX_FUSE_SMEM_MAX {",
+        "let wi_bf16 = match pi_k {",
     ] {
         assert!(cuda_rs().contains(cond), "形の条件 {cond} が無い");
     }
