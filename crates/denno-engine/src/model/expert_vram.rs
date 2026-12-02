@@ -697,8 +697,22 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
         self.make_room_inner(Some(key), bytes)
     }
 
+    /// `used + pinned + bytes > cap` か。足し算が溢れるなら「確実に超える」。
+    fn over_cap(&self, bytes: usize) -> bool {
+        self.used_bytes
+            .checked_add(self.pinned_bytes)
+            .and_then(|s| s.checked_add(bytes))
+            .map_or(true, |s| s > self.cap_bytes)
+    }
+
     fn make_room_inner(&mut self, key: Option<&K>, bytes: usize) -> Result<Vec<(K, V)>, LruError> {
-        if bytes + self.pinned_bytes > self.cap_bytes {
+        // task 3964: `bytes + pinned` の加算が usize を溢れる要求は必ず TooBig。
+        // 溢れを小さい要求と誤認すると、追い出さずに Ok を返して容量を超える。
+        if self
+            .pinned_bytes
+            .checked_add(bytes)
+            .map_or(true, |s| s > self.cap_bytes)
+        {
             self.stats.oversize += 1;
             return Err(LruError::TooBig {
                 bytes,
@@ -713,8 +727,7 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
                 cand_freq = self.freq.estimate(h);
             }
         }
-        if self.policy == CachePolicy::TinyLfu && self.used_bytes + self.pinned_bytes + bytes > self.cap_bytes
-        {
+        if self.policy == CachePolicy::TinyLfu && self.over_cap(bytes) {
             if let Some(victim) = self.victim() {
                 let victim_freq = self.freq_of(&victim);
                 if cand_freq < victim_freq {
@@ -727,7 +740,7 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
             }
         }
         let mut evicted = Vec::new();
-        while self.used_bytes + self.pinned_bytes + bytes > self.cap_bytes {
+        while self.over_cap(bytes) {
             let Some(victim) = self.victim() else {
                 // entries が空なら used_bytes == 0 なので、ここには来ない
                 // (`bytes + pinned <= cap` が前提)。
@@ -750,7 +763,12 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
     /// `bytes + pinned > cap` は [`LruError::TooBig`] (このときは 1 本も追い出さない
     /// うえで `pinned_bytes` も増やさない)。
     pub fn reserve_pinned(&mut self, bytes: usize) -> Result<Vec<(K, V)>, LruError> {
-        if bytes + self.pinned_bytes > self.cap_bytes {
+        // task 3964: 予約の加算が溢れる要求も TooBig (溢れを小さい要求と誤認しない)。
+        if self
+            .pinned_bytes
+            .checked_add(bytes)
+            .map_or(true, |s| s > self.cap_bytes)
+        {
             self.stats.pinned_oversize += 1;
             return Err(LruError::TooBig {
                 bytes,
@@ -758,7 +776,7 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
             });
         }
         let mut evicted = Vec::new();
-        while self.used_bytes + self.pinned_bytes + bytes > self.cap_bytes {
+        while self.over_cap(bytes) {
             let Some(victim) = self.victim() else {
                 break;
             };
@@ -886,7 +904,13 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
                 }
             }
             self.rng = state;
-            return best.map(|(k, _, _)| k);
+            // task 3964: 母集団 (ring) は insert でしか組み直さないので、大量に
+            // remove した直後は消えた鍵だらけになる。抽選が全部外れて `None` を
+            // 返すと `make_room` が 1 本も追い出さずに容量を超えるため、
+            // その場合は全件走査へ落ちて必ず常駐している 1 本を返す。
+            if let Some((k, _, _)) = best {
+                return Some(k);
+            }
         }
         let mut best: Option<(K, u8, u64)> = None;
         for (k, s) in self.entries.iter() {
