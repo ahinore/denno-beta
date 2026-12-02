@@ -56,7 +56,7 @@ use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -974,6 +974,7 @@ fn ndjson_response(
 pub async fn chat(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Extension(limits): Extension<crate::RequestLimits>,
     body: axum::body::Bytes,
 ) -> Result<Response, OllamaError> {
     check_auth(&state, &headers).map_err(OllamaError::from)?;
@@ -981,6 +982,16 @@ pub async fn chat(
     let started = Instant::now();
     let req: ChatRequest = serde_json::from_slice(&body)
         .map_err(|e| OllamaError::invalid(crate::json_body_error_message(&e)))?;
+    // task 3844: 配列長の異常値は組み立てより前に 400 で弾く。
+    limits
+        .check_items("messages", req.messages.len())
+        .map_err(OllamaError::invalid)?;
+    limits
+        .check_items("tools", crate::item_count(&req.tools))
+        .map_err(OllamaError::invalid)?;
+    limits
+        .check_items("options.stop", crate::item_count(&req.options.stop))
+        .map_err(OllamaError::invalid)?;
 
     check_model(&state, &req.model)?;
     if req.messages.is_empty() {
@@ -1072,6 +1083,7 @@ pub async fn chat(
 pub async fn generate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Extension(limits): Extension<crate::RequestLimits>,
     body: axum::body::Bytes,
 ) -> Result<Response, OllamaError> {
     check_auth(&state, &headers).map_err(OllamaError::from)?;
@@ -1079,6 +1091,13 @@ pub async fn generate(
     let started = Instant::now();
     let req: GenerateRequest = serde_json::from_slice(&body)
         .map_err(|e| OllamaError::invalid(crate::json_body_error_message(&e)))?;
+    // task 3844: `stop` / `context` の要素数を先に制限する。
+    limits
+        .check_items("options.stop", crate::item_count(&req.options.stop))
+        .map_err(OllamaError::invalid)?;
+    limits
+        .check_items("context", req.context.as_ref().map_or(0, |c| c.len()))
+        .map_err(OllamaError::invalid)?;
 
     check_model(&state, &req.model)?;
     let prompt = req.prompt.unwrap_or_default();

@@ -107,6 +107,32 @@ fn assert_json_413(status: StatusCode, ct: &str, text: &str, limit: usize) {
     );
 }
 
+/// task 3844: 413 は呼ばれた API 形式の封筒で返る。
+fn assert_413_for(uri: &str, status: StatusCode, ct: &str, text: &str, limit: usize) {
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}: body = {text}");
+    assert!(
+        ct.to_ascii_lowercase().starts_with("application/json"),
+        "{uri}: content-type = {ct:?} (JSON 封筒でない): {text}"
+    );
+    let v: Value = serde_json::from_str(text).expect("413 のボディが JSON でない");
+    let msg = if uri.starts_with("/api/") {
+        assert!(v["error"].is_string(), "{uri}: Ollama 封筒でない: {v}");
+        v["error"].as_str().unwrap_or("").to_string()
+    } else if uri == "/v1/messages" || uri.starts_with("/v1/messages/") {
+        assert_eq!(v["type"], "error", "{uri}: Anthropic 封筒でない: {v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{uri}: {v}");
+        v["error"]["message"].as_str().unwrap_or("").to_string()
+    } else {
+        assert!(v["error"].is_object(), "{uri}: OpenAI 封筒でない: {v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{uri}: {v}");
+        v["error"]["message"].as_str().unwrap_or("").to_string()
+    };
+    assert!(
+        msg.contains(&limit.to_string()),
+        "{uri}: メッセージに上限 ({limit}) が無い: {msg}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 上限内
 // ---------------------------------------------------------------------------
@@ -193,7 +219,7 @@ async fn over_limit_is_json_413_on_all_chat_routes() {
             .body(Body::from(body))
             .unwrap();
         let (status, ct, text, _) = send(&app, req).await;
-        assert_json_413(status, &ct, &text, limit);
+        assert_413_for(uri, status, &ct, &text, limit);
     }
 }
 

@@ -233,15 +233,19 @@ async fn exact_limit_ok_and_plus_one_413_on_all_protocols() {
             assert_error_headers(&reply, route.uri());
             let v: Value = serde_json::from_slice(&reply.body)
                 .unwrap_or_else(|e| panic!("{route:?}: 413 のボディが JSON でない ({e})"));
-            assert_eq!(
-                v["error"]["type"], "invalid_request_error",
-                "{route:?}: error.type が違う: {v}"
-            );
+            // task 3844: 封筒は呼ばれた API 形式に一致する。
+            let msg = if route.uri().starts_with("/api/") {
+                assert!(v["error"].is_string(), "{route:?}: Ollama 封筒でない: {v}");
+                v["error"].as_str().unwrap_or("").to_string()
+            } else {
+                assert_eq!(
+                    v["error"]["type"], "invalid_request_error",
+                    "{route:?}: error.type が違う: {v}"
+                );
+                v["error"]["message"].as_str().unwrap_or("").to_string()
+            };
             assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains(&limit.to_string()),
+                msg.contains(&limit.to_string()),
                 "{route:?}: メッセージに上限 ({limit}) が無い: {v}"
             );
         }

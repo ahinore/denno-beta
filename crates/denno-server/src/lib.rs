@@ -339,6 +339,9 @@ pub struct ServeConfig {
     /// task 946: HTTP リクエストボディの上限 (MiB)。None = `DENNO_MAX_BODY_MB`
     /// → 既定 16 MiB。超過は 413 + JSON 封筒。
     pub max_body_mb: Option<u64>,
+    /// task 3844: `messages` / `tools` / `stop` など配列フィールドの要素数上限。
+    /// None = `DENNO_MAX_REQUEST_ITEMS` → 既定 4096。超過は 400 + JSON 封筒。
+    pub max_request_items: Option<usize>,
 }
 
 // ---------- Anthropic 形式エラー ----------
@@ -865,18 +868,80 @@ pub fn resolve_max_body_bytes(cli_mb: Option<u64>) -> usize {
     (resolve_max_body_mb(cli_mb) as usize).saturating_mul(1024 * 1024)
 }
 
+// ---------- task 3844: リクエスト構造上限 (配列長) ----------
+
+/// 1 リクエスト中の配列要素数 (`messages` / `tools` / `stop`) の上限 env 名。
+pub const MAX_REQUEST_ITEMS_ENV: &str = "DENNO_MAX_REQUEST_ITEMS";
+
+/// 配列要素数の既定上限。4096 件は実運用の会話・ツール定義より十分大きく、
+/// 100k 件のような異常値を本文サイズ上限 (16 MiB) より手前で弾ける。
+pub const DEFAULT_MAX_REQUEST_ITEMS: usize = 4096;
+
+/// 配列要素数の絶対上限 (設定ミスで無制限にしないためのクランプ)。
+pub const MAX_REQUEST_ITEMS_LIMIT: usize = 1_000_000;
+
+/// task 3844: 実効の配列要素数上限。優先順は CLI > env > 既定 4096。
+/// 0 は 1 に、[`MAX_REQUEST_ITEMS_LIMIT`] を超える値はそこに丸める。
+pub fn resolve_max_request_items(cli: Option<usize>) -> usize {
+    cli.or_else(|| env_u64(MAX_REQUEST_ITEMS_ENV).map(|n| n as usize))
+        .unwrap_or(DEFAULT_MAX_REQUEST_ITEMS)
+        .clamp(1, MAX_REQUEST_ITEMS_LIMIT)
+}
+
+/// task 3844: リクエストの構造上限。ルーターが `Extension` として各ハンドラへ
+/// 渡す。`max_items` は `messages` / `tools` / `stop` など配列フィールドの
+/// 要素数上限で、超過は各 API 形式の 400 (`invalid_request_error`) になる。
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLimits {
+    pub max_items: usize,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self { max_items: DEFAULT_MAX_REQUEST_ITEMS }
+    }
+}
+
+impl RequestLimits {
+    /// `field` の要素数 `len` が上限内かを確かめる。超過時は 400 用の説明を返す。
+    pub fn check_items(&self, field: &str, len: usize) -> Result<(), String> {
+        if len > self.max_items {
+            Err(format!(
+                "{field}: too many items ({len} > limit {})",
+                self.max_items
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// task 3844: `tools` が配列ならその要素数、それ以外 (未指定・オブジェクト) は 0。
+/// Ollama の `tools` は型を検証せず受理するため、配列のときだけ数える。
+pub fn item_count(v: &Option<serde_json::Value>) -> usize {
+    match v {
+        Some(serde_json::Value::Array(a)) => a.len(),
+        _ => 0,
+    }
+}
+
 /// task 946: 413 の JSON 封筒 (他のエラーと同じ `{"type":"error", ...}` 形)。
 pub fn payload_too_large_response(max_body_bytes: usize) -> Response {
-    let body = json!({
-        "type": "error",
-        "error": {
-            "type": "invalid_request_error",
-            "message": format!(
-                "request body too large: the configured limit is {max_body_bytes} bytes"
-            )
-        }
-    });
-    (StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response()
+    payload_too_large_response_for("/v1/messages", max_body_bytes)
+}
+
+/// task 3844: 呼ばれた API 形式 (Anthropic / OpenAI / Ollama) に合わせた 413。
+/// 以前は全経路が Anthropic 形式だったため、OpenAI / Ollama クライアントには
+/// 封筒の形が違っていた。
+pub fn payload_too_large_response_for(path: &str, max_body_bytes: usize) -> Response {
+    protocol_error_response(
+        protocol_for_path(path),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request_error",
+        &format!("request body too large: the configured limit is {max_body_bytes} bytes"),
+        None,
+        None,
+    )
 }
 
 /// task 946: `Content-Length` が上限を超える要求を早期に 413 にし、
@@ -889,6 +954,7 @@ async fn body_limit_middleware(
     next: axum::middleware::Next,
     max_body_bytes: usize,
 ) -> Response {
+    let path = req.uri().path().to_string();
     let declared = req
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
@@ -896,7 +962,7 @@ async fn body_limit_middleware(
         .and_then(|s| s.trim().parse::<u64>().ok());
     if let Some(n) = declared {
         if n > max_body_bytes as u64 {
-            return payload_too_large_response(max_body_bytes);
+            return payload_too_large_response_for(&path, max_body_bytes);
         }
     }
     let resp = next.run(req).await;
@@ -909,7 +975,7 @@ async fn body_limit_middleware(
             .map(|ct| ct.to_ascii_lowercase().starts_with("application/json"))
             .unwrap_or(false);
         if !is_json {
-            return payload_too_large_response(max_body_bytes);
+            return payload_too_large_response_for(&path, max_body_bytes);
         }
     }
     resp
@@ -1820,6 +1886,44 @@ pub fn router_with_request_timeouts(
     max_body_bytes: usize,
     timeouts: RequestTimeouts,
 ) -> Router {
+    router_with_request_timeouts_and_limits(
+        state,
+        cors,
+        limiter,
+        max_body_bytes,
+        timeouts,
+        RequestLimits { max_items: resolve_max_request_items(None) },
+    )
+}
+
+/// task 3844: ボディ上限・期限・構造上限をすべて明示してルーターを組む。
+pub fn router_with_limits(
+    state: Arc<AppState>,
+    cors: CorsConfig,
+    limiter: ratelimit::RateLimiter,
+    max_body_bytes: usize,
+    limits: RequestLimits,
+) -> Router {
+    router_with_request_timeouts_and_limits(
+        state,
+        cors,
+        limiter,
+        max_body_bytes,
+        RequestTimeouts::disabled(),
+        limits,
+    )
+}
+
+/// task 3844: [`router_with_request_timeouts`] + 構造上限。既存の呼び出し元は
+/// 既定値 (CLI/env 未指定 = 4096) のまま [`router_with_request_timeouts`] を使う。
+pub fn router_with_request_timeouts_and_limits(
+    state: Arc<AppState>,
+    cors: CorsConfig,
+    limiter: ratelimit::RateLimiter,
+    max_body_bytes: usize,
+    timeouts: RequestTimeouts,
+    limits: RequestLimits,
+) -> Router {
     let cors = Arc::new(cors);
     let limiter = Arc::new(limiter);
     let mut router = Router::new()
@@ -1864,6 +1968,10 @@ pub fn router_with_request_timeouts(
         // 下の log_requests / CORS の層がこの 2 つにも掛かる。
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed);
+
+    // task 3844: 構造上限は最も内側の層で `Extension` として渡す
+    // (ハンドラは配列を読む直前に `RequestLimits::check_items` で判定する)。
+    router = router.layer(axum::extract::Extension(limits));
 
     // task 1076: リクエスト期限。層はルートに最も近い位置 (最初の `.layer()`)。
     // 後から足す `.layer()` ほど外側なので、ハンドラ期限 → ボディ期限の順に
@@ -1913,13 +2021,14 @@ async fn body_read_timeout_middleware(
     max_body_bytes: usize,
 ) -> Response {
     let proto = protocol_for_path(req.uri().path());
+    let path = req.uri().path().to_string();
     let (parts, body) = req.into_parts();
     let collected = match tokio::time::timeout(limit, axum::body::to_bytes(body, max_body_bytes))
         .await
     {
         Ok(Ok(bytes)) => bytes,
         // ボディが上限超過 (chunked で Content-Length が無い場合)。
-        Ok(Err(_)) => return payload_too_large_response(max_body_bytes),
+        Ok(Err(_)) => return payload_too_large_response_for(&path, max_body_bytes),
         Err(_) => {
             return protocol_error_response(
                 proto,
@@ -2872,11 +2981,24 @@ pub async fn run(cfg: ServeConfig) -> Result<()> {
         anyhow::bail!("--max-body-mb must be >= 1");
     }
     let max_body_bytes = resolve_max_body_bytes(cfg.max_body_mb);
+    // task 3844: 配列要素数の上限を解決する (CLI > env > 既定 4096)。
+    if cfg.max_request_items == Some(0) {
+        anyhow::bail!("--max-request-items must be >= 1");
+    }
+    let request_limits = RequestLimits {
+        max_items: resolve_max_request_items(cfg.max_request_items),
+    };
     let rate_limiter = ratelimit::RateLimiter::from_env();
     let rate_limit_summary = RateLimitSummary::from_config(&rate_limiter.config());
     let cors_summary = CorsSummary::from_config(&cors);
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let app = router_with_body_limit(state.clone(), cors, rate_limiter, max_body_bytes);
+    let app = router_with_limits(
+        state.clone(),
+        cors,
+        rate_limiter,
+        max_body_bytes,
+        request_limits,
+    );
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("listening on http://{}", addr);
     // task 971: 解決済みの設定を 1 つの起動サマリにまとめて出す。値 (API キー)
@@ -3291,6 +3413,7 @@ fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat,
 async fn messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    axum::extract::Extension(limits): axum::extract::Extension<RequestLimits>,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     check_auth(&state, &headers)?;
@@ -3303,17 +3426,28 @@ async fn messages(
     // 戻るため、生成が終わった時点の壁時計になっていなかった (`requests 0`)。
     // 実際の計上は scheduler の Run (prefill 開始 → セッション完了) が
     // `request_begin` / `request_end` で行う — ここでは二重計上しない。
-    let resp = messages_inner(state, body).await;
+    let resp = messages_inner(state, limits, body).await;
     resp
 }
 
 /// s148: [`messages`] の本体 (リクエスト壁時計の計測を外したもの)。
 async fn messages_inner(
     state: Arc<AppState>,
+    limits: RequestLimits,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let req: MessagesRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid_request(json_body_error_message(&e)))?;
+    // task 3844: 配列長の異常値を、会話の組み立て (O(n)) より前に 400 で弾く。
+    limits
+        .check_items("messages", req.messages.len())
+        .map_err(ApiError::invalid_request)?;
+    limits
+        .check_items("tools", req.tools.as_ref().map_or(0, |t| t.len()))
+        .map_err(ApiError::invalid_request)?;
+    limits
+        .check_items("stop_sequences", req.stop_sequences.len())
+        .map_err(ApiError::invalid_request)?;
     let PreparedChat {
         system,
         messages: chat_messages,
@@ -3408,6 +3542,7 @@ async fn messages_inner(
 async fn count_tokens(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    axum::extract::Extension(limits): axum::extract::Extension<RequestLimits>,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
@@ -3418,6 +3553,16 @@ async fn count_tokens(
     reject_if_draining(&state)?;
     let req: MessagesRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid_request(json_body_error_message(&e)))?;
+    // task 3844: 生成経路と同じ構造上限を数える経路にも掛ける。
+    limits
+        .check_items("messages", req.messages.len())
+        .map_err(ApiError::invalid_request)?;
+    limits
+        .check_items("tools", req.tools.as_ref().map_or(0, |t| t.len()))
+        .map_err(ApiError::invalid_request)?;
+    limits
+        .check_items("stop_sequences", req.stop_sequences.len())
+        .map_err(ApiError::invalid_request)?;
     let prepared = prepare_chat(&state, &req)?;
     let engine = state.engine.clone();
     let n = tokio::task::spawn_blocking(move || -> Result<usize, ApiError> {

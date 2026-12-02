@@ -568,8 +568,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// 4xx/404 応答がその API スタイルのエラー封筒になっていること。
 ///
-/// 413 だけは経路に依らず `{"type":"error","error":{...}}` の共通封筒
-/// (`payload_too_large_response`) なので別扱い。
+/// task 3844: 413 も呼ばれた API の封筒 (`payload_too_large_response_for`)。
 fn assert_error_envelope(ep: Endpoint, case: Case, status: u16, v: &Value) {
     assert!(
         v.is_object(),
@@ -578,13 +577,35 @@ fn assert_error_envelope(ep: Endpoint, case: Case, status: u16, v: &Value) {
         case.label()
     );
     if status == 413 {
-        assert_eq!(v["type"], "error", "{} {}: {v}", ep.label(), case.label());
-        assert!(
-            v["error"]["type"].is_string() && v["error"]["message"].is_string(),
-            "{} {}: 413 封筒が不正: {v}",
-            ep.label(),
-            case.label()
-        );
+        match ep.style() {
+            Style::Anthropic => {
+                assert_eq!(v["type"], "error", "{} {}: {v}", ep.label(), case.label());
+                assert!(
+                    v["error"]["type"].is_string() && v["error"]["message"].is_string(),
+                    "{} {}: 413 封筒が不正: {v}",
+                    ep.label(),
+                    case.label()
+                );
+            }
+            Style::OpenAi => {
+                assert!(
+                    v["error"].is_object()
+                        && v["error"]["type"] == "invalid_request_error"
+                        && v["error"]["message"].is_string(),
+                    "{} {}: 413 封筒が不正: {v}",
+                    ep.label(),
+                    case.label()
+                );
+            }
+            Style::Ollama => {
+                assert!(
+                    v["error"].as_str().is_some_and(|m| !m.is_empty()),
+                    "{} {}: 413 封筒が不正: {v}",
+                    ep.label(),
+                    case.label()
+                );
+            }
+        }
         return;
     }
     match ep.style() {

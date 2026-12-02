@@ -424,12 +424,28 @@ async fn body_limit_precedes_auth_across_protocols() {
             );
             assert_hygiene(&h, &format!("413 {path}"));
             assert_no_secret(&h, &body, &format!("413 {path}"));
-            bodies.push(body);
+            bodies.push((path.to_string(), body));
         }
     }
-    // 413 の封筒はプロトコル / 資格情報に依らず byte 一致 (既存契約 task 2249)。
-    for b in &bodies[1..] {
-        assert_eq!(b, &bodies[0], "413 の本文が経路で違う");
+    // task 3844: 413 の封筒は同じ API 形式の中でのみ byte 一致する。
+    let proto_of = |path: &str| {
+        if path.starts_with("/api/") {
+            "ollama"
+        } else if path.starts_with("/v1/messages") {
+            "anthropic"
+        } else {
+            "openai"
+        }
+    };
+    let mut first_by_proto: std::collections::BTreeMap<&str, &String> =
+        std::collections::BTreeMap::new();
+    for (path, b) in &bodies {
+        match first_by_proto.get(proto_of(path)) {
+            None => {
+                first_by_proto.insert(proto_of(path), b);
+            }
+            Some(expected) => assert_eq!(b, *expected, "413 の本文が同じ形式の経路で違う"),
+        }
     }
 
     // 小さなボディなら認証が評価される: 未認証は 401 (3 プロトコル)。

@@ -172,6 +172,8 @@ denno は「単一テナントのローカル推論サーバ」を想定する�
 |---|---|---|
 | `--max-body-mb <MB>` | 16 | ボディ上限 (MiB)。CLI は 1 以上のみ受理 |
 | `DENNO_MAX_BODY_MB` | 16 | 同上 (env) |
+| `--max-request-items <N>` | 4096 | `messages` / `tools` / `stop` など配列フィールドの要素数上限。超過は 400 |
+| `DENNO_MAX_REQUEST_ITEMS` | 4096 | 同上 (env) |
 
 `resolve_max_body_mb` が CLI > env > 16 を解決し、`clamp(1, MAX_BODY_MB_LIMIT)`
 (上限 4096 MiB) する。2 段で効く。

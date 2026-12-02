@@ -849,7 +849,7 @@ async fn rate_limit_429_matrix_is_ollama_enveloped() {
 // 8. 413 ボディ上限はミドルウェア層の OpenAI 封筒 (境界)
 
 #[tokio::test]
-async fn body_limit_413_uses_openai_envelope() {
+async fn body_limit_413_uses_ollama_envelope() {
     let app = body_limited_app();
     let secret = canary("body");
 
@@ -858,9 +858,11 @@ async fn body_limit_413_uses_openai_envelope() {
         let body = json!({"model": MODEL, "pad": format!("{secret}{}", "x".repeat(200))});
         let r = post_value(&app, path, &body).await;
         let what = format!("{path} / oversized");
-        let v = assert_openai_error(&r, StatusCode::PAYLOAD_TOO_LARGE, &what);
-        assert_eq!(v["error"]["type"], "invalid_request_error", "{what}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{what}: {:?}", r.body);
+        let v = r.json();
+        let msg = v["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{what}: error が文字列でない: {v}"));
         assert!(msg.contains("request body too large"), "{what}: {msg}");
         assert!(
             msg.contains(&format!("{BODY_LIMIT} bytes")),

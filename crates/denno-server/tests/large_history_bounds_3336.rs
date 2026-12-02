@@ -372,15 +372,16 @@ async fn history_length_growth_stays_within_latency_budget() {
         for turns in [TURNS, 5_000] {
             let bytes = to_bytes(&proto.history_body(turns));
             assert_within_body_limit(&bytes, &format!("{proto:?} {turns}-turn"));
-            let reply = post(
-                &app,
-                proto,
-                bytes,
-                &format!("{proto:?} {turns}-turn"),
-                LATENCY_HISTORY,
-            )
-            .await;
-            proto.assert_context_overflow(&reply, &format!("{proto:?} {turns}-turn"), 64);
+            let label = format!("{proto:?} {turns}-turn");
+            let reply = post(&app, proto, bytes, &label, LATENCY_HISTORY).await;
+            if turns > denno_server::DEFAULT_MAX_REQUEST_ITEMS {
+                // task 3844: 配列上限 (4096) を超える履歴は 400 (invalid_request_error)。
+                assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{label}: {}", reply.text());
+                let msg = proto.error_message(&reply, &label);
+                assert!(msg.contains("too many items"), "{label}: {msg}");
+            } else {
+                proto.assert_context_overflow(&reply, &label, 64);
+            }
         }
     }
 }

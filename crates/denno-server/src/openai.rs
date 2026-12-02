@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{FromRequestParts, Path, State};
+use axum::extract::{Extension, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -1292,12 +1292,23 @@ fn completion_message(text: &str, calls: &[ExtractedToolCall]) -> Value {
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Extension(limits): Extension<crate::RequestLimits>,
     body: axum::body::Bytes,
 ) -> Result<Response, OaError> {
     check_auth(&state, &headers).map_err(OaError::from)?;
     // P817: drain 中は新規の生成要求を受けない (/v1/messages と同じ 503)。
     crate::reject_if_draining(&state).map_err(OaError::from)?;
     let req: ChatCompletionRequest = serde_json::from_slice(&body).map_err(oa_body_error)?;
+    // task 3844: 配列長の異常値は組み立てより前に 400 (param 付き) で弾く。
+    limits
+        .check_items("messages", req.messages.len())
+        .map_err(|m| OaError::invalid(m).with_param("messages"))?;
+    limits
+        .check_items("tools", req.tools.as_ref().map_or(0, |t| t.len()))
+        .map_err(|m| OaError::invalid(m).with_param("tools"))?;
+    limits
+        .check_items("stop", req.stop.len())
+        .map_err(|m| OaError::invalid(m).with_param("stop"))?;
 
     // model: /v1/messages と同じ規則 (不一致は 400/404 系。OpenAI は 404 ではなく
     // 400 invalid_request_error を返す実装が多いが、既存の分類を尊重する)
@@ -2084,6 +2095,7 @@ fn completion_chunk(
 pub async fn completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Extension(limits): Extension<crate::RequestLimits>,
     body: axum::body::Bytes,
 ) -> Result<Response, OaError> {
     check_auth(&state, &headers).map_err(OaError::from)?;
@@ -2091,6 +2103,15 @@ pub async fn completions(
     // task 1501: chat 経路と同じ本文エラーマッパを使う (`stream_options` などの
     // 型違いに `error.param` を付ける)。
     let req: CompletionRequest = serde_json::from_slice(&body).map_err(oa_body_error)?;
+    // task 3844: `prompt` の配列 (batch) と `stop` の要素数を先に制限する。
+    if let Value::Array(a) = &req.prompt {
+        limits
+            .check_items("prompt", a.len())
+            .map_err(|m| OaError::invalid(m).with_param("prompt"))?;
+    }
+    limits
+        .check_items("stop", req.stop.len())
+        .map_err(|m| OaError::invalid(m).with_param("stop"))?;
 
     // task 901: `/v1/chat/completions` と同じく登録別名を受ける。
     if !req.model.trim().is_empty() && !model_matches(&state, &req.model) {

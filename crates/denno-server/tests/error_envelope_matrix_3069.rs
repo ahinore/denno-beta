@@ -171,8 +171,6 @@ enum Shape {
     OpenAi,
     /// Ollama: `{"error":"..."}`。
     Ollama,
-    /// 共通ミドルウェアの 413: 経路に依らず Anthropic 形。
-    SharedAnthropic,
     /// 415 は発生しない (200 の通常応答)。
     Success,
 }
@@ -235,10 +233,10 @@ fn expectation(code: Code, proto: Proto) -> Expect {
             kind: "invalid_request_error",
             code: Some("method_not_allowed"),
         },
-        // 共通ミドルウェアの 413: 経路に依らず Anthropic 形。
+        // task 3844: 413 も呼ばれた API 形式の封筒。
         Code::PayloadTooLarge => Expect {
             status: StatusCode::PAYLOAD_TOO_LARGE,
-            shape: Shape::SharedAnthropic,
+            shape: native,
             kind: "invalid_request_error",
             code: None,
         },
@@ -473,18 +471,6 @@ fn assert_shape(v: &Value, shape: Shape, kind: &str, code: Option<&str>, label: 
                 "{label}: error が非空文字列でない: {v}"
             );
         }
-        Shape::SharedAnthropic => {
-            assert_eq!(v["type"], "error", "{label}: {v}");
-            let err = v["error"]
-                .as_object()
-                .unwrap_or_else(|| panic!("{label}: error がオブジェクトでない: {v}"));
-            assert_eq!(err.len(), 2, "{label}: 413 のキー集合: {v}");
-            assert_eq!(v["error"]["type"], "invalid_request_error", "{label}: {v}");
-            assert!(
-                v["error"]["message"].as_str().is_some_and(|m| !m.is_empty()),
-                "{label}: message が空: {v}"
-            );
-        }
         Shape::Success => unreachable!("Success は assert_shape で扱わない"),
     }
 }
@@ -556,12 +542,11 @@ async fn error_envelope_matrix_covers_all_codes_and_protocols() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. 413 は経路をまたいで本文が一致する (共通ミドルウェアの証拠)
+// 2. 413 は呼ばれた API 形式の封筒 (task 3844)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn payload_413_envelope_is_identical_across_protocols() {
-    let mut bodies: Vec<(Proto, String)> = Vec::new();
+async fn payload_413_envelope_follows_each_protocol() {
     for proto in PROTOCOLS {
         let r = run(proto, Code::PayloadTooLarge).await;
         assert_cell(proto, Code::PayloadTooLarge, &r);
@@ -570,14 +555,12 @@ async fn payload_413_envelope_is_identical_across_protocols() {
             "{proto:?}: 413 の message に実効上限が無い: {}",
             r.text
         );
-        bodies.push((proto, r.text));
-    }
-    let (first_proto, first) = &bodies[0];
-    for (proto, text) in &bodies[1..] {
-        assert_eq!(
-            first, text,
-            "413 の本文が {first_proto:?} と {proto:?} で一致しない"
-        );
+        let v: Value = serde_json::from_str(&r.text).unwrap();
+        match proto {
+            Proto::Anthropic => assert_eq!(v["type"], "error", "{proto:?}: {v}"),
+            Proto::OpenAi => assert!(v["error"].is_object(), "{proto:?}: {v}"),
+            Proto::Ollama => assert!(v["error"].is_string(), "{proto:?}: {v}"),
+        }
     }
 }
 

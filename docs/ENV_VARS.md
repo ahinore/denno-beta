@@ -85,6 +85,7 @@ resolved key with its source.
 | `DENNO_API_KEYS` | unset (no auth) | `denno serve`: comma-separated accepted API keys. Empty/unset means the API is open. Values are trimmed, de-duplicated, and never logged. |
 | `DENNO_CORS_ORIGIN` | loopback only | `denno serve`: `*` allows any origin; otherwise a comma-separated origin allowlist. Unset permits loopback (`localhost`, `127.0.0.1`, `[::1]`) on any port only. |
 | `DENNO_MAX_BODY_MB` | `16` | `denno serve`: maximum request body size in MiB. Clamped to `1..=4096`. |
+| `DENNO_MAX_REQUEST_ITEMS` | `4096` | `denno serve`: maximum element count of `messages` / `tools` / `stop` arrays per request. Clamped to `1..=1000000`; CLI flag wins. |
 | `DENNO_RATE_LIMIT_RPM` | `0` (disabled) | `denno serve`: allowed requests per minute across inference endpoints. `0` or unset disables limiting; a value that is not a `u32` disables limiting and warns once with the variable name. |
 | `DENNO_RATE_LIMIT_BURST` | `rpm / 60` (min `1`) | `denno serve`: token-bucket burst capacity. |
 | `DENNO_MAX_QUEUE_DEPTH` | `32` | `denno serve`: maximum queued requests. Clamped to `1..=65536`; CLI flag wins. |
