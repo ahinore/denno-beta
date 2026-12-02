@@ -14,6 +14,17 @@ pub struct DennoTokenizer {
     /// P2396: decoder / pre_tokenizer に ByteLevel を持つか。piece_bytes の
     /// 判定に使う (非 byte-level の語彙では "é" 等を UTF-8 のまま返す)。
     byte_level: bool,
+    /// task 3789: 本文 (user / system / tool の content) を特殊トークンとして
+    /// 解釈しないための「special added token を持たない」トークナイザ。
+    /// added_tokens に special=true が 1 個も無ければ None (保護不要)。
+    /// 本文中の `<|im_end|>` 等が special id に一致すると、ユーザーがアシスタント
+    /// ターンを閉じたり system を偽装できるため、本文だけこのトークナイザで
+    /// 符号化する (テンプレート由来の特殊トークンは従来どおり special id)。
+    plain: Option<Tokenizer>,
+    /// task 3789: special=true の added token 文字列 (長い順)。本文にこれらが
+    /// 現れたときだけ保護経路 (プレースホルダ描画 + 分割トークン化) に入る。
+    /// 通常の本文 (特殊文字列を含まない) は従来経路とビット同一。
+    special_strings: Vec<String>,
 }
 
 /// tokenizer.json の decoder / pre_tokenizer 配下に `"type": "ByteLevel"` が
@@ -34,6 +45,52 @@ fn json_is_byte_level(v: &serde_json::Value) -> bool {
     ["decoder", "pre_tokenizer"]
         .iter()
         .any(|k| v.get(*k).map(has).unwrap_or(false))
+}
+
+/// task 3789: tokenizer.json から「special=true の added token を除いた」
+/// トークナイザと、その special token 文字列 (長い順) を作る。
+///
+/// 本文 (user / system / tool の content) を素の `encode` に通すと、本文中の
+/// `<|im_end|>` 等が added token (special) に一致して special id 1 個になり、
+/// アシスタントターンの閉鎖や system の偽装ができる。本文だけこの「special を
+/// 持たない」トークナイザで符号化すれば、同じ文字列が通常の語彙の id 列になる。
+///
+/// special=true が 1 個も無ければ `(空, None)` を返す (保護不要 = 従来経路)。
+fn build_plain_tokenizer(json: &serde_json::Value) -> (Vec<String>, Option<Tokenizer>) {
+    let Some(added) = json.get("added_tokens").and_then(|v| v.as_array()) else {
+        return (Vec::new(), None);
+    };
+    let mut specials: Vec<String> = Vec::new();
+    let mut kept: Vec<serde_json::Value> = Vec::new();
+    for t in added {
+        let special = t.get("special").and_then(|b| b.as_bool()).unwrap_or(false);
+        if special {
+            if let Some(c) = t.get("content").and_then(|c| c.as_str()) {
+                if !c.is_empty() {
+                    specials.push(c.to_string());
+                }
+            }
+        } else {
+            kept.push(t.clone());
+        }
+    }
+    if specials.is_empty() {
+        return (specials, None);
+    }
+    // 長い文字列から照合する (短い接頭辞が長い特殊トークンの一部に誤一致しないため)。
+    specials.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    specials.dedup();
+    let mut filtered = json.clone();
+    filtered["added_tokens"] = serde_json::Value::Array(kept);
+    let plain = serde_json::to_vec(&filtered)
+        .ok()
+        .and_then(|b| Tokenizer::from_bytes(&b).ok());
+    (specials, plain)
+}
+
+/// task 3789: `haystack` に special 文字列のどれかが含まれるか。
+fn contains_special(haystack: &str, specials: &[String]) -> bool {
+    specials.iter().any(|s| haystack.contains(s.as_str()))
 }
 
 impl DennoTokenizer {
@@ -66,6 +123,7 @@ impl DennoTokenizer {
             )
         })?;
         let template = cfg["chat_template"].as_str().map(|s| s.to_string());
+        let (special_strings, plain) = build_plain_tokenizer(&tok_json);
 
         Ok(Self {
             tok,
@@ -74,6 +132,8 @@ impl DennoTokenizer {
             eos_token: cfg["eos_token"].as_str().map(|s| s.to_string()),
             pad_token: cfg["pad_token"].as_str().map(|s| s.to_string()),
             byte_level: json_is_byte_level(&tok_json),
+            plain,
+            special_strings,
         })
     }
 
@@ -82,9 +142,9 @@ impl DennoTokenizer {
     pub fn from_json_str(tok_json: &str, chat_template: Option<String>) -> Result<Self> {
         let tok = Tokenizer::from_bytes(tok_json.as_bytes())
             .map_err(|e| anyhow::anyhow!("tokenizer JSON のパースに失敗: {}", e))?;
-        let byte_level = serde_json::from_str::<serde_json::Value>(tok_json)
-            .map(|v| json_is_byte_level(&v))
-            .unwrap_or(false);
+        let parsed = serde_json::from_str::<serde_json::Value>(tok_json).unwrap_or_default();
+        let byte_level = json_is_byte_level(&parsed);
+        let (special_strings, plain) = build_plain_tokenizer(&parsed);
         Ok(Self {
             tok,
             template: chat_template,
@@ -92,6 +152,8 @@ impl DennoTokenizer {
             eos_token: None,
             pad_token: None,
             byte_level,
+            plain,
+            special_strings,
         })
     }
 
@@ -276,6 +338,150 @@ impl DennoTokenizer {
                     anyhow::anyhow!("chat template が無く base 描画が不可能")
                 }
             })
+    }
+
+    /// task 3789: chat prompt を、本文の制御トークン文字列を **通常テキストとして**
+    /// トークン化する。`apply_chat_template` の文字列をそのまま [`encode`] すると、
+    /// user / system / tool の content に含まれる `<|im_end|>` 等が special added
+    /// token に一致し、ユーザーがアシスタントターンを閉じたり system を偽装できる。
+    ///
+    /// 本文に special 文字列が 1 つも無いときは `encode(apply_chat_template(..))` と
+    /// ビット同一 (通常経路は完全不変)。含むときだけ、各本文を一意なマーカーで
+    /// 囲んで描画し、マーカーの外 (テンプレート由来) は従来どおり special を照合、
+    /// マーカーの内 (本文) は special を持たない [`plain`] トークナイザで符号化する。
+    /// これにより本文の制御文字列は通常の語彙 id 列になり、special id は
+    /// テンプレート自身が付ける個数だけになる。
+    pub fn apply_chat_template_tokens(
+        &self,
+        system: Option<&str>,
+        messages: &[ChatMessage],
+        tools: Option<&serde_json::Value>,
+        enable_thinking: Option<bool>,
+    ) -> Result<Vec<u32>> {
+        if messages.is_empty() {
+            bail!("messages が空です");
+        }
+        // 通常描画 (fallback / strict の分岐も apply_chat_template と同一)。
+        let rendered = self.apply_chat_template(system, messages, tools, enable_thinking)?;
+        // 本文に special 文字列が無ければ従来経路とビット同一。
+        let mut needs = system.map(|s| contains_special(s, &self.special_strings)).unwrap_or(false);
+        if !needs {
+            needs = messages
+                .iter()
+                .any(|m| contains_special(&m.content, &self.special_strings));
+        }
+        if !needs {
+            return self.encode(&rendered);
+        }
+        // 保護が必要なのに「special を持たない」トークナイザを組めていない場合は
+        // fail-closed (黙って素の encode に落ちて leak するより Err にする)。
+        let Some(plain) = &self.plain else {
+            bail!("本文の制御トークン保護トークナイザを構築できません");
+        };
+
+        // 保護対象の本文だけを一意なマーカーで囲む (マーカーは本文・テンプレートに
+        // 現れない私用領域の文字列。衝突したら nonce を進める)。
+        let n_msgs = messages.len();
+        let mut nonce = 0u32;
+        let (starts, ends, sys_wrapped, msg_wrapped) = loop {
+            let base = format!("\u{E000}DENNO3789{nonce}\u{E001}");
+            let collision = system.map(|s| s.contains(&base)).unwrap_or(false)
+                || messages.iter().any(|m| m.content.contains(&base))
+                || self.template.as_deref().map(|t| t.contains(&base)).unwrap_or(false);
+            if !collision {
+                let mut starts = Vec::with_capacity(n_msgs + 1);
+                let mut ends = Vec::with_capacity(n_msgs + 1);
+                for i in 0..=n_msgs {
+                    starts.push(format!("{base}S{i}\u{E002}"));
+                    ends.push(format!("{base}E{i}\u{E002}"));
+                }
+                let sys_wrapped = system
+                    .map(|s| contains_special(s, &self.special_strings))
+                    .unwrap_or(false);
+                let msg_wrapped: Vec<bool> = messages
+                    .iter()
+                    .map(|m| contains_special(&m.content, &self.special_strings))
+                    .collect();
+                break (starts, ends, sys_wrapped, msg_wrapped);
+            }
+            nonce += 1;
+            if nonce > 10_000 {
+                bail!("本文マーカーの衝突を解消できません");
+            }
+        };
+
+        let wrapped_system = match system {
+            Some(s) if sys_wrapped => Some(format!("{}{}{}", starts[0], s, ends[0])),
+            other => other.map(|s| s.to_string()),
+        };
+        let wrapped_messages: Vec<ChatMessage> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| ChatMessage {
+                role: m.role.clone(),
+                content: if msg_wrapped[i] {
+                    format!("{}{}{}", starts[i + 1], m.content, ends[i + 1])
+                } else {
+                    m.content.clone()
+                },
+            })
+            .collect();
+
+        // マーカー付きで同じテンプレートを描画する (fallback も同じ規則で作る)。
+        let marked = match self.render_chat_template(
+            wrapped_system.as_deref(),
+            &wrapped_messages,
+            tools,
+            true,
+            enable_thinking,
+        ) {
+            Some(s) => s,
+            None => fallback_template(wrapped_system.as_deref(), &wrapped_messages),
+        };
+
+        // マーカーの外 = テンプレート断片 (special を通常照合)、
+        // マーカーの内 = 本文 (plain で符号化) に分割して連結する。
+        let mut ids: Vec<u32> = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            // pos 以降で最も早い開始マーカーを探す。
+            let mut best: Option<(usize, usize)> = None;
+            for i in 0..starts.len() {
+                if !(i == 0 && !sys_wrapped) && !(i > 0 && !msg_wrapped[i - 1]) {
+                    if let Some(f) = marked[pos..].find(starts[i].as_str()) {
+                        let at = pos + f;
+                        if best.map(|(b, _)| at < b).unwrap_or(true) {
+                            best = Some((at, i));
+                        }
+                    }
+                }
+            }
+            match best {
+                None => {
+                    if pos < marked.len() {
+                        ids.extend(self.encode(&marked[pos..])?);
+                    }
+                    break;
+                }
+                Some((at, i)) => {
+                    if at > pos {
+                        ids.extend(self.encode(&marked[pos..at])?);
+                    }
+                    let region_start = at + starts[i].len();
+                    let Some(fe) = marked[region_start..].find(ends[i].as_str()) else {
+                        bail!("本文マーカーが閉じていません");
+                    };
+                    let region_end = region_start + fe;
+                    let region = &marked[region_start..region_end];
+                    let enc = plain
+                        .encode(region, false)
+                        .map_err(|e| anyhow::anyhow!("encode失敗: {}", e))?;
+                    ids.extend_from_slice(enc.get_ids());
+                    pos = region_end + ends[i].len();
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// chat template 描画の実体。`add_gen_prompt` はテンプレートの
