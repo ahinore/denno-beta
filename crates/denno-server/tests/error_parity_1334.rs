@@ -293,14 +293,13 @@ async fn unauthorized_envelope_parity() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. 413: ボディ上限超過の封筒 (プロトコル非依存の共通ミドルウェア)
+// 2. 413: ボディ上限超過の封筒 (task 3844: 呼ばれた API 形式)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn payload_too_large_envelope_is_identical_across_protocols() {
+async fn payload_too_large_envelope_follows_each_protocol() {
     let app = app_with_body_limit(state(None), BODY_LIMIT);
 
-    let mut envelopes: Vec<(Proto, Value)> = Vec::new();
     for proto in PROTOCOLS {
         let (status, headers, text) = send(&app, post_bytes(proto.uri(), proto.oversized_body())).await;
         assert_eq!(
@@ -311,24 +310,23 @@ async fn payload_too_large_envelope_is_identical_across_protocols() {
         );
         assert_common("413", proto, status, &headers);
         let v = parse_json(proto, &text);
-        assert_eq!(v["type"], "error", "{:?}: {v}", proto);
-        assert_eq!(v["error"]["type"], "invalid_request_error", "{:?}: {v}", proto);
-        let msg = v["error"]["message"].as_str().unwrap_or("");
+        let msg = match proto {
+            Proto::Anthropic => {
+                assert_eq!(v["type"], "error", "{:?}: {v}", proto);
+                assert_eq!(v["error"]["type"], "invalid_request_error", "{:?}: {v}", proto);
+                v["error"]["message"].as_str().unwrap_or("").to_string()
+            }
+            Proto::OpenAi => {
+                assert!(v["error"].is_object(), "{:?}: {v}", proto);
+                assert_eq!(v["error"]["type"], "invalid_request_error", "{:?}: {v}", proto);
+                v["error"]["message"].as_str().unwrap_or("").to_string()
+            }
+            Proto::Ollama => v["error"].as_str().unwrap_or("").to_string(),
+        };
         assert!(
             msg.contains(&BODY_LIMIT.to_string()),
             "{:?}: メッセージに上限値が無い: {msg}",
             proto
-        );
-        envelopes.push((proto, v));
-    }
-
-    // 3 経路で封筒そのものが一致する (共通ミドルウェアの証拠)。
-    let (first_proto, first) = &envelopes[0];
-    for (proto, v) in &envelopes[1..] {
-        assert_eq!(
-            first, v,
-            "413 封筒が {:?} と {:?} で異なる",
-            first_proto, proto
         );
     }
 }

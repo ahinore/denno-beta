@@ -8,8 +8,8 @@
 //! - ボディ長 == 上限は受理 (200)、上限 + 1 は 413
 //! - `Content-Length` 付き (早期判定) と無し (`DefaultBodyLimit` が読み込み中に
 //!   打ち切る経路) の 413 本文が byte 一致する
-//! - 413 本文は全経路で byte 一致し、キーは `type` / `error.type` /
-//!   `error.message` のみ (プロトコル固有の追加キーを持たない)
+//! - 413 本文は **同じ API 形式の中** で byte 一致する (Anthropic / OpenAI /
+//!   Ollama で封筒の形は異なる。task 3844 で形式別になった)
 //! - 413 にも `x-content-type-options: nosniff` / `cache-control: no-store` /
 //!   `content-type: application/json` (charset 無し) が付く
 //! - 許可オリジンの `Origin` 付き要求では 413 にも CORS ヘッダが付く
@@ -219,36 +219,75 @@ fn assert_json_413(reply: &Reply, limit: usize, route: &str) {
     );
     let v: Value = serde_json::from_slice(&reply.body)
         .unwrap_or_else(|e| panic!("{route}: 413 のボディが JSON でない ({e})"));
-    // 封筒はプロトコル固有のキーを持たない (全経路で同じ形)。
-    let top: Vec<&str> = v
-        .as_object()
-        .unwrap_or_else(|| panic!("{route}: 413 がオブジェクトでない: {v}"))
-        .keys()
-        .map(String::as_str)
-        .collect();
-    let mut top_sorted = top.clone();
-    top_sorted.sort_unstable();
-    assert_eq!(
-        top_sorted,
-        ["error", "type"],
-        "{route}: 封筒のキー集合が違う: {v}"
-    );
-    assert_eq!(v["type"], "error", "{route}: 封筒の形が違う: {v}");
-    let err = v["error"]
-        .as_object()
-        .unwrap_or_else(|| panic!("{route}: error がオブジェクトでない: {v}"));
-    let mut err_keys: Vec<&str> = err.keys().map(String::as_str).collect();
-    err_keys.sort_unstable();
-    assert_eq!(
-        err_keys,
-        ["message", "type"],
-        "{route}: error のキー集合が違う: {v}"
-    );
-    assert_eq!(
-        v["error"]["type"], "invalid_request_error",
-        "{route}: error.type が違う: {v}"
-    );
-    let msg = v["error"]["message"].as_str().unwrap_or("");
+    // task 3844: 封筒は呼ばれた API 形式に一致する。
+    let msg = if route.starts_with("/api/") {
+        let top: Vec<&str> = v
+            .as_object()
+            .unwrap_or_else(|| panic!("{route}: 413 がオブジェクトでない: {v}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(top, ["error"], "{route}: Ollama 封筒のキー集合が違う: {v}");
+        v["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{route}: error が文字列でない: {v}"))
+            .to_string()
+    } else if route.starts_with("/v1/messages") {
+        let top: Vec<&str> = v
+            .as_object()
+            .unwrap_or_else(|| panic!("{route}: 413 がオブジェクトでない: {v}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut top_sorted = top.clone();
+        top_sorted.sort_unstable();
+        assert_eq!(
+            top_sorted,
+            ["error", "type"],
+            "{route}: Anthropic 封筒のキー集合が違う: {v}"
+        );
+        assert_eq!(v["type"], "error", "{route}: 封筒の形が違う: {v}");
+        let err = v["error"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{route}: error がオブジェクトでない: {v}"));
+        let mut err_keys: Vec<&str> = err.keys().map(String::as_str).collect();
+        err_keys.sort_unstable();
+        assert_eq!(
+            err_keys,
+            ["message", "type"],
+            "{route}: Anthropic error のキー集合が違う: {v}"
+        );
+        assert_eq!(
+            v["error"]["type"], "invalid_request_error",
+            "{route}: error.type が違う: {v}"
+        );
+        v["error"]["message"].as_str().unwrap_or("").to_string()
+    } else {
+        let top: Vec<&str> = v
+            .as_object()
+            .unwrap_or_else(|| panic!("{route}: 413 がオブジェクトでない: {v}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(top, ["error"], "{route}: OpenAI 封筒のキー集合が違う: {v}");
+        let err = v["error"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{route}: error がオブジェクトでない: {v}"));
+        let mut err_keys: Vec<&str> = err.keys().map(String::as_str).collect();
+        err_keys.sort_unstable();
+        assert_eq!(
+            err_keys,
+            ["code", "message", "param", "type"],
+            "{route}: OpenAI error のキー集合が違う: {v}"
+        );
+        assert_eq!(
+            v["error"]["type"], "invalid_request_error",
+            "{route}: error.type が違う: {v}"
+        );
+        assert!(v["error"]["code"].is_null(), "{route}: code が null でない: {v}");
+        assert!(v["error"]["param"].is_null(), "{route}: param が null でない: {v}");
+        v["error"]["message"].as_str().unwrap_or("").to_string()
+    };
     assert!(
         msg.contains(&limit.to_string()),
         "{route}: メッセージに実効上限 ({limit}) が無い: {msg}"
@@ -310,12 +349,23 @@ async fn exact_cap_is_accepted_and_cap_plus_one_is_413_on_all_protocols() {
 // 封筒の経路横断一致
 // ---------------------------------------------------------------------------
 
-/// 早期判定 (Content-Length) の 413 本文が全経路で byte 一致し、
-/// 読み込み中打ち切り (Content-Length 無し) の 413 とも byte 一致する。
+/// task 3844: 413 の本文は **同じ API 形式の中** で byte 一致し、早期判定
+/// (Content-Length) と読み込み中打ち切り (Content-Length 無し) でも一致する。
+/// 形式をまたぐと封筒の形が変わる (Anthropic / OpenAI / Ollama)。
 #[tokio::test]
-async fn payload_413_body_is_byte_identical_across_protocols_and_paths() {
+async fn payload_413_body_is_byte_identical_within_each_protocol() {
     let limit = 8192;
     let app = app_with_body_limit(limit);
+
+    fn proto(uri: &str) -> &'static str {
+        if uri.starts_with("/api/") {
+            "ollama"
+        } else if uri.starts_with("/v1/messages") {
+            "anthropic"
+        } else {
+            "openai"
+        }
+    }
 
     let mut early: Vec<(&'static str, Vec<u8>)> = Vec::new();
     for route in ROUTES {
@@ -325,25 +375,33 @@ async fn payload_413_body_is_byte_identical_across_protocols_and_paths() {
         assert_json_413(&reply, limit, route.uri());
         early.push((route.uri(), reply.body));
     }
-    let (first_uri, first_body) = &early[0];
-    for (uri, body) in &early[1..] {
+    for (uri, body) in &early {
+        let (first_uri, first_body) = early
+            .iter()
+            .find(|(u, _)| proto(u) == proto(uri))
+            .expect("same-protocol reference");
         assert_eq!(
             body,
             first_body,
-            "{uri}: 413 本文が {first_uri} と byte 一致しない: {}",
+            "{uri}: 413 本文が同じ形式の {first_uri} と byte 一致しない: {}",
             String::from_utf8_lossy(body)
         );
     }
 
-    // 経路ごとに大きく異なるボディ (チャンク読み込み中の打ち切り) でも同じ本文。
+    // 経路ごとに大きく異なるボディ (チャンク読み込み中の打ち切り) でも、
+    // 同じ経路の早期判定と同じ本文。
     for route in ROUTES {
         let big = route.body_with_pad(256 * 1024);
         assert!(big.len() > limit, "{route:?}");
         let reply = send(&app, post(route.uri(), big, None, None)).await;
         assert_json_413(&reply, limit, route.uri());
+        let (_, expected) = early
+            .iter()
+            .find(|(u, _)| *u == route.uri())
+            .expect("route reference");
         assert_eq!(
             &reply.body,
-            first_body,
+            expected,
             "{route:?}: Content-Length 無しの 413 本文が早期判定と一致しない: {}",
             reply.text()
         );
@@ -357,18 +415,28 @@ async fn declared_length_over_cap_is_413_with_same_envelope() {
     let limit = 4096;
     let app = app_with_body_limit(limit);
 
-    let mut reference: Option<Vec<u8>> = None;
+    let mut reference: std::collections::BTreeMap<&'static str, Vec<u8>> =
+        std::collections::BTreeMap::new();
     for route in ROUTES {
         let small = route.body_with_pad(0);
         assert!(small.len() < limit, "{route:?}");
         let reply = send(&app, post(route.uri(), small, Some(limit + 1), None)).await;
         assert_json_413(&reply, limit, route.uri());
-        match &reference {
-            None => reference = Some(reply.body),
+        let proto = if route.uri().starts_with("/api/") {
+            "ollama"
+        } else if route.uri().starts_with("/v1/messages") {
+            "anthropic"
+        } else {
+            "openai"
+        };
+        match reference.get(proto) {
+            None => {
+                reference.insert(proto, reply.body);
+            }
             Some(expected) => assert_eq!(
                 &reply.body,
                 expected,
-                "{route:?}: 宣言長超過の 413 本文が他経路と違う: {}",
+                "{route:?}: 宣言長超過の 413 本文が同じ形式の他経路と違う: {}",
                 reply.text()
             ),
         }

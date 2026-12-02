@@ -225,6 +225,7 @@ before the listener binds.
 | `--log-format <text\|json>` | `text` | Access-log format; any other value is a usage error |
 | `--cors-origin <ORIGINS>` | loopback only | `*` or a comma-separated origin allowlist |
 | `--max-body-mb <MB>` | `16` | Request body limit in MiB; clap requires `>= 1` |
+| `--max-request-items <N>` | `4096` | Per-field array limit (`messages` / `tools` / `stop`); overflow returns 400 |
 
 `--max-tokens` note: the flag is accepted (clap default `256`) but the server
 does not use it. Requests that omit `max_tokens` get `DEFAULT_MAX_TOKENS`
@@ -314,10 +315,23 @@ Oversized requests get `413` with a JSON envelope:
 {"type":"error","error":{"type":"invalid_request_error","message":"request body too large: the configured limit is N bytes"}}
 ```
 
-The message contains only the configured byte limit, not the request content.
-Set the proxy's `client_max_body_size` at or above this value.
+The envelope follows the API style that was called (Anthropic for
+`/v1/messages`, OpenAI for the other `/v1/*` routes, `{"error":"..."}` for
+`/api/*`). The message contains only the configured byte limit, not the request
+content. Set the proxy's `client_max_body_size` at or above this value.
 
-### 3.5 Rate limit
+### 3.5 Request array limits
+
+Resolution order: `--max-request-items` > `DENNO_MAX_REQUEST_ITEMS` > `4096`.
+The value is clamped to `1..=1000000`. It caps the element count of array
+fields (`messages`, `tools`, `stop` / `stop_sequences`, Ollama `context`) per
+request; an over-limit request is rejected with `400` and a JSON error body in
+the style of the API that was called, before the conversation is assembled.
+`messages` / `tools` / `stop` lists of 10k+ entries are therefore rejected even
+when the body fits the size limit. JSON nested deeper than serde_json's
+recursion limit (128 levels) is likewise a `400`, never a stack overflow.
+
+### 3.6 Rate limit
 
 Rate limiting is opt-in and controlled only by environment variables (there is
 no CLI flag). Both are read once at startup.
@@ -345,7 +359,7 @@ Plan client retries around `Retry-After`; do not retry immediately.
 
 `denno serve-flash` has no rate limiter. Enforce it at the proxy.
 
-### 3.6 Queue depth and request timeout
+### 3.7 Queue depth and request timeout
 
 Queue depth:
 
@@ -372,7 +386,7 @@ Request timeout:
 Set an explicit timeout when clients can request long generations. Otherwise a
 single long request occupies the only worker and the rest wait in the queue.
 
-### 3.7 Graceful shutdown (`SIGTERM` / `SIGINT`)
+### 3.8 Graceful shutdown (`SIGTERM` / `SIGINT`)
 
 Shutdown does not terminate the process immediately:
 
@@ -399,7 +413,7 @@ to the same limit — `DENNO_DRAIN_TIMEOUT_SECS` wins over
 `DENNO_DRAIN_TIMEOUT_MS`, default `10 s`. Both binaries call the same resolver
 (`denno_server::resolve_drain_timeout`), so the two servers cannot drift.
 
-### 3.8 Probes, metrics, tracing, and access logs
+### 3.9 Probes, metrics, tracing, and access logs
 
 | Route | Auth | Semantics |
 |---|---|---|
@@ -474,7 +488,7 @@ switch for the format. Logging is asynchronous and bounded: under backpressure
 lines are dropped and a single `denno-logger: N log line(s) dropped` line is
 emitted. Use `denno_http_requests_total` when exact counts matter.
 
-### 3.9 Telemetry WebSocket
+### 3.10 Telemetry WebSocket
 
 `GET /v1/telemetry/ws` is a WebSocket stream for `denno-view`. It is
 unauthenticated. When `DENNO_TELEMETRY` is unset or `0` in the dense server,

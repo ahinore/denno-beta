@@ -65,7 +65,7 @@ Notable flags per subcommand:
 
 | Subcommand | Flags that change behaviour |
 |---|---|
-| `serve` | `--host`, `--port`, `--name`, `--api-key`, `--api-keys`, `--quant`, `--prefix-cache-tokens`, `--max-queue-depth`, `--request-timeout-secs`, `--repetition-penalty`, `--temperature-cap`, `--log-format`, `--cors-origin`, `--max-body-mb` (`--max-tokens` is accepted but not passed to the server; its effective default is 1024) |
+| `serve` | `--host`, `--port`, `--name`, `--api-key`, `--api-keys`, `--quant`, `--prefix-cache-tokens`, `--max-queue-depth`, `--request-timeout-secs`, `--repetition-penalty`, `--temperature-cap`, `--log-format`, `--cors-origin`, `--max-body-mb`, `--max-request-items` (`--max-tokens` is accepted but not passed to the server; its effective default is 1024) |
 | `serve-flash` | `--dir`, `--host`, `--port`, `--max-ctx`, `--name`, `--max-tokens`, `--kv-slots`, `--mtp-path`, `--steer-recipe`, `--vram-budget`, `--config`, `--print-config` |
 | `chat` | `--url`, `--api` (`anthropic` or `openai`), `--system`, `--max-tokens`, `--temperature`, `--model`, `--api-key`, `--timeout` |
 | `bench` | `--url`, `--api`, `--pp`, `--tg`, `--depths`, `--rounds`, `--json`, `--no-flush`, `--compare`, `--fail-on-regress-pct`, `--compare-json` |
@@ -173,6 +173,7 @@ The activation/architecture families are gated (`DENNO_TELEMETRY_ACT`,
 | API key auth | yes | no | `--api-key`, `--api-keys`, `DENNO_API_KEYS` |
 | CORS | configurable | always `*` | `--cors-origin`, `DENNO_CORS_ORIGIN` (`serve` only) |
 | Request body limit | yes | no | `--max-body-mb`, `DENNO_MAX_BODY_MB` (default 16 MiB) |
+| Request array limit | yes | no | `--max-request-items`, `DENNO_MAX_REQUEST_ITEMS` (default 4096 items) |
 | Queue-depth overload | yes | no | `--max-queue-depth`, `DENNO_MAX_QUEUE_DEPTH` (default 32) |
 | Per-request wall clock | yes | no | `--request-timeout-secs`, `DENNO_REQUEST_TIMEOUT_SECS` (default off) |
 | Token-bucket rate limit | yes | no | `DENNO_RATE_LIMIT_RPM`, `DENNO_RATE_LIMIT_BURST` (default off) |

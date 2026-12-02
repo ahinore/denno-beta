@@ -77,6 +77,7 @@ against either.
 | `serve` | `--log-format` | `text` | `text` or one-JSON-line-per-request `json` |
 | `serve` | `--cors-origin` | loopback only | `*` or comma-separated allowed origins |
 | `serve` | `--max-body-mb` | `16` | Request body limit (MiB); overflow returns 413 |
+| `serve` | `--max-request-items` | `4096` | Array-field element limit (`messages` / `tools` / `stop`); overflow returns 400 |
 | `serve-flash` | `--dir` | `DENNO_FLASH_DIR` | Split-GGUF directory |
 | `serve-flash` | `--host` / `--port` | `127.0.0.1` / `8098` | Bind address and port |
 | `serve-flash` | `--max-ctx` | `4096` | KV/GDN context capacity |
@@ -256,6 +257,7 @@ invalid-value policy) is in `ENV_VARS.md`.
 | `DENNO_API_KEYS` | unset | Comma-separated accepted API keys (`serve`); union with `--api-key`/`--api-keys` |
 | `DENNO_CORS_ORIGIN` | loopback only | `*` or comma-separated origins (`serve`) |
 | `DENNO_MAX_BODY_MB` | `16` | Request body limit in MiB (`serve`) |
+| `DENNO_MAX_REQUEST_ITEMS` | `4096` | Array-field element limit (`serve`) |
 | `DENNO_MAX_QUEUE_DEPTH` | `32` | Queue depth before overload responses (`serve`) |
 | `DENNO_REQUEST_TIMEOUT_SECS` | `0` (off) | Per-request wall-clock limit (`serve`) |
 | `DENNO_PREFIX_CACHE_MAX_TOKENS` | context length | Prefix-cache token budget (`serve`) |

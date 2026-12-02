@@ -169,12 +169,25 @@ fn assert_json_413(status: StatusCode, ct: &str, text: &str, limit: usize, route
     let v: Value = serde_json::from_str(text).unwrap_or_else(|e| {
         panic!("{route}: 413 のボディが JSON でない ({e}): {text}")
     });
-    assert_eq!(v["type"], "error", "{route}: 封筒の形が違う: {v}");
-    assert_eq!(
-        v["error"]["type"], "invalid_request_error",
-        "{route}: error.type が違う: {v}"
-    );
-    let msg = v["error"]["message"].as_str().unwrap_or("");
+    // task 3844: 封筒は呼ばれた API 形式に一致する。
+    let msg = if route.starts_with("/api/") {
+        assert!(v["error"].is_string(), "{route}: Ollama 封筒でない: {v}");
+        v["error"].as_str().unwrap_or("").to_string()
+    } else if route.starts_with("/v1/messages") {
+        assert_eq!(v["type"], "error", "{route}: 封筒の形が違う: {v}");
+        assert_eq!(
+            v["error"]["type"], "invalid_request_error",
+            "{route}: error.type が違う: {v}"
+        );
+        v["error"]["message"].as_str().unwrap_or("").to_string()
+    } else {
+        assert!(v["error"].is_object(), "{route}: OpenAI 封筒でない: {v}");
+        assert_eq!(
+            v["error"]["type"], "invalid_request_error",
+            "{route}: error.type が違う: {v}"
+        );
+        v["error"]["message"].as_str().unwrap_or("").to_string()
+    };
     assert!(
         msg.contains(&limit.to_string()),
         "{route}: メッセージに上限 ({limit}) が無い: {msg}"

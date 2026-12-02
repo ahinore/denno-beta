@@ -686,7 +686,8 @@ async fn oversized_declared_body_is_rejected_before_flush() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{bytes:?}");
     assert_admin_headers(&headers, "oversized delete");
     let v = json_of(&bytes);
-    assert_eq!(v["type"], "error", "413 の封筒: {v}");
+    // task 3844: `/v1/cache` は OpenAI 系の封筒。
+    assert!(v["error"].is_object(), "413 の封筒: {v}");
     assert_eq!(v["error"]["type"], "invalid_request_error", "413: {v}");
 
     // 副作用なし: エントリもカウンタも残っている。

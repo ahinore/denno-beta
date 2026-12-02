@@ -714,21 +714,24 @@ async fn error_envelopes_follow_the_route_protocol() {
         );
     }
 
-    // 413 は共通ミドルウェアの Anthropic 封筒で 3 経路一致 (task 1334 の契約)。
+    // task 3844: 413 は呼ばれた API 形式の封筒。
     let app = app_small_body();
     let oversized = json!({
         "model": "denno-test",
         "messages": [{"role": "user", "content": "x".repeat(256)}],
     });
-    let mut envelopes = Vec::new();
     for uri in ["/v1/messages", "/v1/chat/completions", "/api/chat"] {
         let (s, _, b) = send(&app, post_json(uri, &oversized)).await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
-        envelopes.push(json_of(&b));
+        let v = json_of(&b);
+        if uri.starts_with("/api/") {
+            assert!(v["error"].is_string(), "{uri}: {v}");
+        } else if uri.starts_with("/v1/messages") {
+            assert_eq!(v["type"], "error", "{uri}: {v}");
+        } else {
+            assert!(v["error"].is_object(), "{uri}: {v}");
+        }
     }
-    assert_eq!(envelopes[0], envelopes[1], "413 封筒が経路で違う");
-    assert_eq!(envelopes[0], envelopes[2], "413 封筒が経路で違う");
-    assert_eq!(envelopes[0]["type"], "error");
 }
 
 // ---------------------------------------------------------------------------

@@ -329,7 +329,7 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '413':
-          $ref: '#/components/responses/PayloadTooLarge'
+          $ref: '#/components/responses/PayloadTooLargeOpenAI'
   /v1/completions:
     post:
       tags: [openai]
@@ -367,7 +367,7 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '413':
-          $ref: '#/components/responses/PayloadTooLarge'
+          $ref: '#/components/responses/PayloadTooLargeOpenAI'
   /v1/cache/stats:
     get:
       tags: [ops]
@@ -497,7 +497,7 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '413':
-          $ref: '#/components/responses/PayloadTooLarge'
+          $ref: '#/components/responses/PayloadTooLargeOllama'
   /api/generate:
     post:
       tags: [ollama]
@@ -537,7 +537,7 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '413':
-          $ref: '#/components/responses/PayloadTooLarge'
+          $ref: '#/components/responses/PayloadTooLargeOllama'
   /api/show:
     post:
       tags: [ollama]
@@ -573,7 +573,7 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '413':
-          $ref: '#/components/responses/PayloadTooLarge'
+          $ref: '#/components/responses/PayloadTooLargeOllama'
   /api/ps:
     get:
       tags: [ollama]
@@ -2021,8 +2021,20 @@ components:
           schema:
             $ref: '#/components/schemas/OpenAIError'
     PayloadTooLarge:
-      description: Request body exceeds the configured limit (default 16 MiB); the body is a protocol-agnostic envelope with the same shape as `AnthropicError`.
+      description: Request body exceeds the configured limit (default 16 MiB); the body uses the called API's error envelope. Anthropic routes return `AnthropicError`.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/AnthropicError'
+    PayloadTooLargeOpenAI:
+      description: Request body exceeds the configured limit (default 16 MiB) on an OpenAI route; the body is an `OpenAIError`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIError'
+    PayloadTooLargeOllama:
+      description: Request body exceeds the configured limit (default 16 MiB) on an Ollama route; the body is an `OllamaError`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OllamaError'

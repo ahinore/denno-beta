@@ -552,17 +552,19 @@ fn assert_ok_json(proto: Proto, reply: &Reply, label: &str) {
     }
 }
 
-/// 巨大だが妥当な入力の実挙動 (2026-11 時点、決定的):
-/// - stop 配列 20_000 件 / 長い stop 1 本: 受理 (200)
+/// 巨大だが妥当な入力の実挙動 (2026-12 時点、決定的):
+/// - stop 配列 20_000 件: task 3844 の配列上限 (4096) で 400
+/// - stop 配列 4_000 件: 受理 (200)
 /// - messages 4_000 件: ダミーモデルの context 64 を超えるので 400
 ///   (本文デコードは成功し、意味検証で弾かれる)
-/// どちらも panic せず 1 秒以内・封筒が壊れないことを要求する。
+/// どれも panic せず 1 秒以内・封筒が壊れないことを要求する。
 #[tokio::test]
 async fn huge_arrays_within_body_limit_are_handled_within_latency_budget() {
     let app = app();
 
-    // 巨大 stop 配列 (20_000 件) と 巨大 messages 配列 (4_000 件)。
+    // 上限超過の stop 配列 (20_000 件) と 上限内の stop 配列 (4_000 件)。
     let stops: Vec<String> = (0..20_000).map(|i| format!("s{i}")).collect();
+    let ok_stops: Vec<String> = (0..4_000).map(|i| format!("s{i}")).collect();
     let messages: Vec<Value> = (0..4_000)
         .map(|i| {
             json!({
@@ -573,7 +575,7 @@ async fn huge_arrays_within_body_limit_are_handled_within_latency_budget() {
         .collect();
 
     for proto in PROTOCOLS {
-        // stop 配列
+        // 上限超過の stop 配列は 400 (task 3844)。
         let mut stop_body = proto.valid_body();
         match proto {
             Proto::Anthropic => stop_body["stop_sequences"] = json!(stops),
@@ -583,7 +585,26 @@ async fn huge_arrays_within_body_limit_are_handled_within_latency_budget() {
         let bytes = to_bytes(&stop_body);
         assert!(bytes.len() < BODY_LIMIT, "{proto:?}: stop body が上限超");
         let reply = post(&app, proto, bytes, &format!("{proto:?} huge-stop")).await;
-        assert_ok_json(proto, &reply, &format!("{proto:?} huge-stop"));
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{proto:?}: 20000 stop は配列上限で 400: {}",
+            reply.text()
+        );
+        let msg = proto.assert_error_envelope(&reply, &format!("{proto:?} huge-stop"));
+        assert!(msg.contains("too many items"), "{proto:?}: {msg}");
+
+        // 上限内の stop 配列は受理。
+        let mut ok_body = proto.valid_body();
+        match proto {
+            Proto::Anthropic => ok_body["stop_sequences"] = json!(ok_stops),
+            Proto::OpenAi => ok_body["stop"] = json!(ok_stops),
+            Proto::Ollama => ok_body["options"]["stop"] = json!(ok_stops),
+        }
+        let bytes = to_bytes(&ok_body);
+        assert!(bytes.len() < BODY_LIMIT, "{proto:?}: ok stop body が上限超");
+        let reply = post(&app, proto, bytes, &format!("{proto:?} ok-stop")).await;
+        assert_ok_json(proto, &reply, &format!("{proto:?} ok-stop"));
 
         // messages 配列 (4_000 件) は本文デコードに成功し、context 超過の
         // 400 としてプロトコル形の封筒で返る。

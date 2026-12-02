@@ -340,6 +340,11 @@ enum Commands {
         /// 上限 4096 を超える値は 4096 に丸める
         #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
         max_body_mb: Option<u64>,
+        /// task 3844: `messages` / `tools` / `stop` など配列フィールドの
+        /// 要素数上限。超過は 400 + JSON エラー封筒。未指定時は
+        /// DENNO_MAX_REQUEST_ITEMS、それも無ければ 4096。
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        max_request_items: Option<u64>,
     },
     /// task 921: GGUF のヘッダだけを読み、アーキ情報 / 量子型ヒストグラム /
     /// VRAM 見積りを表示する (重みは読まない)。
@@ -1486,7 +1491,7 @@ fn main() -> Result<()> {
             };
             println!("{}", out);
         }
-        Commands::Serve { repo, host, port, name, api_key, api_keys, max_tokens: _max_tokens, seed, prefix_cache_tokens, quant, max_queue_depth, request_timeout_secs, repetition_penalty, temperature_cap, log_format: _log_format, cors_origin, max_body_mb } => {
+        Commands::Serve { repo, host, port, name, api_key, api_keys, max_tokens: _max_tokens, seed, prefix_cache_tokens, quant, max_queue_depth, request_timeout_secs, repetition_penalty, temperature_cap, log_format: _log_format, cors_origin, max_body_mb, max_request_items } => {
             // task 3769: フラグの検証はモデルの有無より先に行う。以前は
             // 未キャッシュの repo だと `--quant bogus` でも「not cached」だけが
             // 出て、どのフラグが悪いのか分からなかった。
@@ -1530,6 +1535,7 @@ fn main() -> Result<()> {
                 temperature_cap,
                 cors_origin,
                 max_body_mb,
+                max_request_items: max_request_items.map(|n| n as usize),
             }))?;
         }
     }

@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 744 names.
+Total: 745 names.
 
 ## PF (240)
 
@@ -775,6 +775,16 @@ Total: 744 names.
 | `DENNO_GEMM_IQ_Z_R` | `crates/denno-engine/src/model/moe_expert.rs` | - |
 | `DENNO_GEMM_IQ_Z_TG` | `crates/denno-engine/src/model/moe_expert.rs` | - |
 
+## MAX (5)
+
+| Variable | Read in | Default |
+| --- | --- | --- |
+| `DENNO_MAX_BODY_MB` | `(const only)` | - |
+| `DENNO_MAX_PROMPT_TOKENS` | `crates/denno-engine/src/engine.rs` | - |
+| `DENNO_MAX_QUEUE_DEPTH` | `(const only)` | - |
+| `DENNO_MAX_REQUEST_ITEMS` | `(const only)` | - |
+| `DENNO_MAX_SYSTEM` | `crates/denno-cli/src/serve_flash.rs` | - |
+
 ## PREFILL (5)
 
 | Variable | Read in | Default |
@@ -821,15 +831,6 @@ Total: 744 names.
 | `DENNO_DECODE_CHAIN2_EXP` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
 | `DENNO_DECODE_CHAIN2_MIX` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
 | `DENNO_DECODE_DBG` | `crates/denno-engine/src/cuda/mod.rs` | off |
-
-## MAX (4)
-
-| Variable | Read in | Default |
-| --- | --- | --- |
-| `DENNO_MAX_BODY_MB` | `(const only)` | - |
-| `DENNO_MAX_PROMPT_TOKENS` | `crates/denno-engine/src/engine.rs` | - |
-| `DENNO_MAX_QUEUE_DEPTH` | `(const only)` | - |
-| `DENNO_MAX_SYSTEM` | `crates/denno-cli/src/serve_flash.rs` | - |
 
 ## MODEL (4)
 
