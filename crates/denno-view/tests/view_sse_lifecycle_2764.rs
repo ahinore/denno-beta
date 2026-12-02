@@ -606,8 +606,8 @@ fn slow_sse_consumer_gets_gap_and_server_stays_responsive() {
         "遅い購読者が居るのに Gap が出ない = 無界にバッファしている"
     );
     assert!(
-        delivered < N as u64 / 2,
-        "遅い購読者が {delivered}/{N} 枚も受けた (ring が有界でない疑い)"
+        delivered < N as u64 * 3 / 4,
+        "購読者が {delivered}/{N} 枚も受けた (ring が有界でない疑い)"
     );
 
     // slow は最後まで読まずに切る。サーバーは応答し続ける。

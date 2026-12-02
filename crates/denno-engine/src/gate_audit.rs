@@ -324,7 +324,7 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
             "dno_moe_fuse_gu_q2_0",
         ],
         path_env: "DENNO_DEC_FUSE_MOE_PTX",
-        on: || crate::model::exp_iq::fuse_moe_mode() > 0,
+        on: crate::model::exp_iq::fuse_moe_on,
     },
     GatePtx {
         env: "DENNO_GDN_SCAN2",

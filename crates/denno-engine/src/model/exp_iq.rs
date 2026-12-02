@@ -288,6 +288,11 @@ pub fn fuse_moe_mode() -> u8 {
     *M.get_or_init(|| fuse_moe_mode_from_value(std::env::var(FUSE_MOE_ENV).ok().as_deref()))
 }
 
+/// `gate_audit` 台帳用の真偽ラッパー (`DENNO_DEC_FUSE_MOE` が 0 以外で on)。
+pub fn fuse_moe_on() -> bool {
+    fuse_moe_mode() > 0
+}
+
 // ---------------------------------------------------------------------------
 // task 356: expert 段の寄与 D2H を専用ストリームへ (`DENNO_DEC_EXP_D2H_STREAM`)
 // ---------------------------------------------------------------------------
