@@ -4661,7 +4661,13 @@ pub fn plan_experts_from_stats(
     use crate::model::expert_vram::ExpertShape;
     use std::time::{Duration, Instant};
 
-    let path = exp_stats::stats_path()?;
+    // task 3857: `DENNO_EXPERT_POP_INIT` は exp_stats の記録先が無くても起動プランを
+    // 回す (同梱 / サイドカーの人気順の表で VRAM を埋める)。
+    let pop = crate::model::pop_init::enabled();
+    let path = exp_stats::stats_path();
+    if path.is_none() && !pop {
+        return None;
+    }
     let t0 = Instant::now();
     let f = match GgufFile::open_split(parts) {
         Ok(f) => f,
@@ -4727,32 +4733,61 @@ pub fn plan_experts_from_stats(
             p.n_expert as u32,
         )
     };
-    let counts = match exp_stats::load_file(&path, dir_name, total_bytes, fingerprint) {
-        Ok(c) => c,
-        Err(e) => {
-            // 記録は使わないが、このセッションの回数は保存したいので履歴を据える。
-            exp_stats::install_prior(&zeros(dir_name));
-            return Some(format!("[exp-plan] off: {e}{return_line}"));
-        }
-    };
-    if counts.n_layer as usize != p.n_layer || counts.n_expert as usize != p.n_expert {
-        exp_stats::install_prior(&zeros(dir_name));
-        return Some(format!(
-            "[exp-plan] off: 記録の形が違う ({}x{} / 今回 {}x{}){return_line}",
-            counts.n_layer, counts.n_expert, p.n_layer, p.n_expert
-        ));
-    }
-    exp_stats::install_prior(&counts);
     // task 798: `DENNO_START_WARM_EXPERTS` は起動時の **page cache warm** の本数上限。
     // RAM tier / VRAM には積まない (UD 級で 12 GB を RAM に写すと page cache を
     // 追い出して decode が +63% になった — lab t798b)。プラン自体は切らない。
     let warm_cap = exp_stats::warm_experts_cap();
-    let plan = exp_stats::preload_order(&counts);
-    if plan.is_empty() {
-        return Some(format!(
-            "[exp-plan] off: 記録が空 (回数 0) (warm_experts={warm_cap:?}){return_line}"
-        ));
-    }
+    // task 3857: pop の表から積むときは `pop_src` に (出どころ, 積む候補数) を残す。
+    let mut pop_src: Option<(crate::model::pop_init::Source, usize)> = None;
+    let (counts, plan) = match path.as_ref() {
+        Some(path) => {
+            let counts = match exp_stats::load_file(path, dir_name, total_bytes, fingerprint) {
+                Ok(c) => c,
+                Err(e) => {
+                    // 記録は使わないが、このセッションの回数は保存したいので履歴を据える。
+                    exp_stats::install_prior(&zeros(dir_name));
+                    return Some(format!("[exp-plan] off: {e}{return_line}"));
+                }
+            };
+            if counts.n_layer as usize != p.n_layer || counts.n_expert as usize != p.n_expert {
+                exp_stats::install_prior(&zeros(dir_name));
+                return Some(format!(
+                    "[exp-plan] off: 記録の形が違う ({}x{} / 今回 {}x{}){return_line}",
+                    counts.n_layer, counts.n_expert, p.n_layer, p.n_expert
+                ));
+            }
+            exp_stats::install_prior(&counts);
+            let plan = exp_stats::preload_order(&counts);
+            if plan.is_empty() {
+                return Some(format!(
+                    "[exp-plan] off: 記録が空 (回数 0) (warm_experts={warm_cap:?}){return_line}"
+                ));
+            }
+            (counts, plan)
+        }
+        None => {
+            // task 3857: 人気順の表 (サイドカー → 同梱 → 一様) で VRAM を埋める。
+            // 記録は空に据える: この走行の選択だけを数え、終端で表を書き直す。
+            let sidecar = crate::model::pop_init::model_path();
+            let mut note: Vec<String> = Vec::new();
+            let (prof, src) =
+                crate::model::pop_init::startup_profile(sidecar.as_deref(), p.n_layer, p.n_expert, &mut note);
+            let counts = zeros(dir_name);
+            exp_stats::install_prior(&counts);
+            let plan = prof.plan_ascending();
+            if plan.is_empty() {
+                return Some(format!(
+                    "[exp-plan] off: 人気順の表が空 (pop={}){return_line}",
+                    src.as_str()
+                ));
+            }
+            if !note.is_empty() {
+                eprintln!("[exp-pop] {}", note.join("; "));
+            }
+            pop_src = Some((src, plan.len()));
+            (counts, plan)
+        }
+    };
     let n_plan = plan.len();
 
     // 層ごとの読み口 (mmap のスライスだけ。ページは触らない)。
@@ -4866,7 +4901,11 @@ pub fn plan_experts_from_stats(
     // 最初のリクエストと disk を取り合う。t268a の `pre` は VRAM 段だけで 50 秒
     // かかり (その間ずっと busy 待ち)、RAM tier の構築が最初のリクエストの後に
     // なって tier が 1 度も効かなかった。UD は **RAM tier に全部を寄せる**。
-    let ud_class = ram_on && total_bytes > crate::model::expert_ram::mem_available().unwrap_or(u64::MAX);
+    // task 3857: pop の表で積むときは UD 級でも VRAM に載せる (それが目的)。
+    // RAM tier は作らない (multi-GB の pinned を確保すると page cache を追い出す。
+    // task 3841 の教訓)。
+    let ud_class =
+        !pop && ram_on && total_bytes > crate::model::expert_ram::mem_available().unwrap_or(u64::MAX);
     let vram_on = vram_on && !ud_class;
 
     let mut loaded = 0usize;
@@ -4994,7 +5033,9 @@ pub fn plan_experts_from_stats(
     let mut ram_bytes = 0u64;
     let mut cov_ram = 0u64;
     let mut ram_msg = String::new();
-    if ram_on && remain > 0 && crate::model::expert_ram::fill_enabled() {
+    if pop && ram_on {
+        ram_msg = " ram=off (pop)".to_string();
+    } else if ram_on && remain > 0 && crate::model::expert_ram::fill_enabled() {
         match expert_ram_build(&f, &layers) {
             Ok(Some(set)) => {
                 let cap = set.slots(ExpertMatrix::Gate);
@@ -5047,10 +5088,14 @@ pub fn plan_experts_from_stats(
         promoted: 0,
         dropped: 0,
     });
+    let pop_msg = match pop_src {
+        Some((src, n)) => format!(" pop={} candidates={n}", src.as_str()),
+        None => String::new(),
+    };
     Some(format!(
         "[exp-plan] planned={n_plan} uses={total_uses} vram={loaded} experts {}MiB (cover {:.3}){ram_msg} \
          total cover {cover_total:.3} rest=mmap in {secs:.2}s paused={paused_ms:.0}ms \
-         warm_cap={warm_cap:?} warm_mb={:?} stop={stop:?}{return_line}",
+         warm_cap={warm_cap:?} warm_mb={:?}{pop_msg} stop={stop:?}{return_line}",
         vram_bytes >> 20,
         frac(cov_vram),
         exp_stats::warm_mb_bytes().map(|b| b >> 20)

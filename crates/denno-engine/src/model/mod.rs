@@ -35,6 +35,7 @@ pub mod pf_budget;
 pub mod pf_host;
 pub mod pf_m1;
 pub mod pf_pool;
+pub mod pop_init;
 pub mod prekprof;
 pub mod q4ledger;
 pub mod qwen35;
