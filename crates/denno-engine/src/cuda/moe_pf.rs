@@ -3501,19 +3501,24 @@ fn pf_up_run(
 
 /// task 481: 分割 DMA の 2 枚のバウンスと、それぞれを前回読んだ DMA の完了。
 pub(crate) struct PfUpSplit {
-    /// 2 枚の pinned (write-combined にしない = L3 に載る)。
-    stage: [Option<PinMem>; 2],
+    /// 輪のバウンス (write-combined にしない = L3 に載る)。
+    ///
+    /// task 3941: 枚数は `DENNO_PF_UP_RING` (既定 2 = task 481 と同じ)。
+    /// 合計バイトは `exp_pf::up_ring_bytes` が 64 MiB で頭打ちにする。
+    stage: Vec<PinMem>,
     /// 各バウンスを前回読んだ DMA の完了イベント (作った時点で非 null)。
-    ev: [CUevent; 2],
+    ev: Vec<CUevent>,
     /// そのバウンスを**一度でも** DMA の転送元に使ったか。
     ///
     /// バウンスは依頼 (グループ) をまたいで使い回すので、「この依頼の中で
     /// 2 個前か」ではなく「過去に使ったか」で待つ。ここを依頼内の番号で
     /// 判定すると、前の依頼の最後の DMA がまだ読んでいるバウンスを次の依頼が
     /// 上書きして**重みが壊れる** (lab t481a で実際に壊れた)。
-    used: [bool; 2],
+    used: Vec<bool>,
     /// 1 枚の大きさ (バイト)。
     chunk: usize,
+    /// 輪の深さ (= `stage.len()`)。
+    depth: usize,
 }
 
 
@@ -3521,7 +3526,7 @@ impl Drop for PfUpSplit {
     fn drop(&mut self) {
         if let Ok(l) = lib() {
             if let Some(f) = l.event_destroy {
-                for e in self.ev {
+                for &e in self.ev.iter() {
                     if !e.is_null() {
                         unsafe {
                             let _ = f(e);
@@ -3550,6 +3555,10 @@ fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result
         exp_pf::split_wide_bytes(),
         job.parts.iter().any(|p| p.1.src.is_some()),
     );
+    // task 3941: 輪の深さ (`DENNO_PF_UP_RING`、既定 2 = task 481 と同じ)。
+    // 合計バイトは 64 MiB で頭打ちにするので、深くするときは塊を縮める。
+    let depth = exp_pf::up_ring_depth().max(1);
+    let chunk = exp_pf::ring_chunk(depth, chunk);
     if chunk == 0 {
         bail!("分割の大きさが 0 (分割 DMA)");
     }
@@ -3567,10 +3576,8 @@ fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result
         let need_new = match slot.as_ref() {
             Some(s) => {
                 s.chunk != chunk
-                    || s.stage[0]
-                        .as_ref()
-                        .map(|b| b.bytes < chunk)
-                        .unwrap_or(true)
+                    || s.depth != depth
+                    || s.stage.first().map(|b| b.bytes < chunk).unwrap_or(true)
             }
             None => true,
         };
@@ -3579,7 +3586,7 @@ fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result
             // task 538: 塊の大きさがグループごとに変わりうる (広い塊は
             // ディスク読みを含むグループだけ) ので、落とす前に前の DMA を待つ。
             if let Some(old) = slot.as_ref() {
-                for b in 0..2 {
+                for b in 0..old.depth {
                     if old.used[b] {
                         unsafe {
                             check(
@@ -3591,21 +3598,24 @@ fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result
                 }
             }
             *slot = None;
-            let a = PinMem::alloc_flags(chunk, false)?;
-            let b = PinMem::alloc_flags(chunk, false)?;
-            let mut ev: [CUevent; 2] = [std::ptr::null_mut(); 2];
-            for e in ev.iter_mut() {
+            let mut stage: Vec<PinMem> = Vec::with_capacity(depth);
+            for _ in 0..depth {
+                stage.push(PinMem::alloc_flags(chunk, false)?);
+            }
+            let mut ev: Vec<CUevent> = Vec::with_capacity(depth);
+            for _ in 0..depth {
                 let mut x: CUevent = std::ptr::null_mut();
                 if unsafe { create(&mut x, CU_EVENT_DISABLE_TIMING) } != CUDA_SUCCESS {
                     bail!("cuEventCreate (分割 DMA)");
                 }
-                *e = x;
+                ev.push(x);
             }
             *slot = Some(Box::new(PfUpSplit {
-                stage: [Some(a), Some(b)],
+                stage,
                 ev,
-                used: [false; 2],
+                used: vec![false; depth],
                 chunk,
+                depth,
             }));
         }
         let s = slot.as_mut().expect("直前に作った");
@@ -3614,18 +3624,22 @@ fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result
         let mut i = 0usize;
         while off < job.need {
             let n = chunk.min(job.need - off);
-            let b = i % 2;
+            let b = exp_pf::ring_index(i, s.depth);
             // このバウンスを前回読んだ DMA が終わるまで上書きしない
             // (依頼をまたいでも待つ。`used` はグループで戻さない)。
             if s.used[b] {
+                let t_bw = std::time::Instant::now();
                 unsafe {
                     check(
                         esync(s.ev[b]),
                         "cuEventSynchronize (分割 DMA の再利用)",
                     )?;
                 }
+                // task 3941: この待ちは copy_s / enq_s / slotwait_s のどれにも
+                // 入らないので、輪を深くした効果が読めるよう別に数える。
+                exp_pf::note_up_bounce_wait(t_bw.elapsed().as_nanos() as u64);
             }
-            let ptr = s.stage[b].as_ref().expect("確保済み").ptr as usize;
+            let ptr = s.stage[b].ptr as usize;
             let t_copy = std::time::Instant::now();
             pf_copy_into_pin_at(ptr, &job.parts, off, n, job.pread);
             *copy_ns = copy_ns.saturating_add(t_copy.elapsed().as_nanos() as u64);

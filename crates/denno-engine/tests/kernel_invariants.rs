@@ -9775,6 +9775,52 @@ fn t538_staging_disk_inflight_is_counted() {
     assert!(EXP_PF_SRC.contains("SPLIT_WIDE_KB_ENV"));
 }
 
+/// task 3941: 分割 DMA のバウンスが「深さを env から取る輪」になっていること
+/// (静的検査)。2 枚固定の配列に戻したら落ちる。
+///
+/// 見るもの: (1) `PfUpSplit` が Vec の輪を持つ、(2) `pf_up_run_split` が
+/// `up_ring_depth` / `ring_chunk` / `ring_index` を通す、(3) バウンスの再利用
+/// 待ちを数えている (`bw_s` の台帳)、(4) 深さの上限と予算が exp_pf にある。
+#[test]
+fn t3941_up_ring_is_depth_driven_and_bounded() {
+    let src = cuda_rs();
+    // 2 枚固定の配列はもう無い (深さは Vec の長さ)。
+    assert!(
+        !src.contains("stage: [Option<PinMem>; 2]"),
+        "バウンスが 2 枚固定に戻っている"
+    );
+    let body = fn_body(src, "fn pf_up_run_split(");
+    for k in [
+        "exp_pf::up_ring_depth()",
+        "exp_pf::ring_chunk(depth, chunk)",
+        "exp_pf::ring_index(i, s.depth)",
+        "exp_pf::note_up_bounce_wait(",
+    ] {
+        assert!(body.contains(k), "pf_up_run_split に {k} が無い");
+    }
+    // 深さは struct に持たせ、作り直しの判定にも入れる。
+    let st = fn_body(src, "pub(crate) struct PfUpSplit {");
+    assert!(st.contains("depth: usize"), "PfUpSplit に深さが無い");
+    assert!(src.contains("s.depth != depth"), "深さが変わっても作り直さない");
+    // 予算と上限は exp_pf 側の 1 箇所で決める。
+    assert_eq!(denno_engine::model::exp_pf::MAX_UP_RING, 4);
+    assert_eq!(denno_engine::model::exp_pf::UP_RING_BUDGET, 64 << 20);
+    assert!(
+        denno_engine::model::exp_pf::up_ring_bytes(
+            denno_engine::model::exp_pf::MAX_UP_RING,
+            denno_engine::model::exp_pf::ring_chunk(
+                denno_engine::model::exp_pf::MAX_UP_RING,
+                64 << 20
+            ),
+        ) <= denno_engine::model::exp_pf::UP_RING_BUDGET,
+        "上限の深さでも予算に収まらない"
+    );
+    // 台帳に欄がある (発火の証拠を読むため)。
+    assert!(EXP_PF_SRC.contains("up_ring={}"), "台帳に up_ring が無い");
+    assert!(EXP_PF_SRC.contains("bw_s={:.2}"), "台帳に bw_s が無い");
+    assert!(EXP_PF_SRC.contains("UP_RING_ENV"));
+}
+
 /// task 637: 広い塊の既定 (16 MiB) が上げスレッド 3 本でも L3 (96 MB) に
 /// 収まること (静的検査)。
 ///
