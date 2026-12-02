@@ -29,7 +29,12 @@ fn t486_early_route_small_window_is_wired() {
         denno_engine::model::exp_pf::er_small_from_value(None),
         "未設定が既定 on になっていない"
     );
-    for v in ["0", "off", "false", "no", ""] {
+    // 空文字は「未設定」と同じ (共有規則: task 3949)。既定 on へ落ちる。
+    assert!(
+        denno_engine::model::exp_pf::er_small_from_value(Some("")),
+        "空文字が既定 on でない"
+    );
+    for v in ["0", "off", "false", "no"] {
         assert!(
             !denno_engine::model::exp_pf::er_small_from_value(Some(v)),
             "{v:?} を on と読んだ"

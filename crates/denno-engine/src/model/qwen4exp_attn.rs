@@ -572,8 +572,9 @@ pub const DEFAULT_PF_KV_BULK: bool = true;
 /// [`PF_KV_BULK_ENV`] の解釈 (未設定・空は [`DEFAULT_PF_KV_BULK`])。
 pub(crate) fn pf_kv_bulk_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => DEFAULT_PF_KV_BULK,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) if matches!(s, "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s, "0" | "off" | "false" | "no") => false,
+        _ => DEFAULT_PF_KV_BULK,
     }
 }
 
@@ -618,8 +619,9 @@ pub const DEFAULT_PF_KV_NORESIZE: bool = true;
 /// [`PF_KV_NORESIZE_ENV`] の解釈 (未設定・空は既定、明示的な偽値だけ off)。
 pub fn pf_kv_noresize_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => DEFAULT_PF_KV_NORESIZE,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) if matches!(s, "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s, "0" | "off" | "false" | "no") => false,
+        _ => DEFAULT_PF_KV_NORESIZE,
     }
 }
 
@@ -649,8 +651,9 @@ pub const DEFAULT_PF_KV_PUSH_PAR: bool = true;
 /// [`PF_KV_PUSH_PAR_ENV`] の解釈 (未設定・空は既定、明示的な偽値だけ off)。
 pub fn pf_kv_push_par_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => DEFAULT_PF_KV_PUSH_PAR,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) if matches!(s, "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s, "0" | "off" | "false" | "no") => false,
+        _ => DEFAULT_PF_KV_PUSH_PAR,
     }
 }
 
@@ -725,8 +728,9 @@ pub const DEFAULT_PF_KV_RESERVE: bool = true;
 /// [`PF_KV_RESERVE_ENV`] の解釈 (未設定・空は既定、明示的な真値だけ on)。
 pub fn pf_kv_reserve_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => DEFAULT_PF_KV_RESERVE,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) if matches!(s, "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s, "0" | "off" | "false" | "no") => false,
+        _ => DEFAULT_PF_KV_RESERVE,
     }
 }
 
@@ -745,8 +749,9 @@ pub const DEFAULT_PF_KV_HPAGE: bool = false;
 /// [`PF_KV_HPAGE_ENV`] の解釈 (未設定・空は既定、明示的な真値だけ on)。
 pub fn pf_kv_hpage_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => DEFAULT_PF_KV_HPAGE,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) if matches!(s, "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s, "0" | "off" | "false" | "no") => false,
+        _ => DEFAULT_PF_KV_HPAGE,
     }
 }
 
