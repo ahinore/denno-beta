@@ -728,12 +728,17 @@ pub fn save_atomic(path: &Path, c: &Counts) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(".tmp.{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    {
+    let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
         // 電源断で「長さ 0 のファイル」を残さない (rename の前後に落ちた場合の保険)。
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    if let Err(e) = write {
+        // task 3909: 書き込み途中で失敗しても一時ファイルを残さない。
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),

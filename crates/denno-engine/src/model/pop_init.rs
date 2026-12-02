@@ -393,15 +393,40 @@ pub fn load(path: &Path) -> Result<Profile, String> {
 }
 
 /// 原子的に書く (`一時ファイル → rename`)。親が無ければ作る。
+///
+/// task 3909: 使用回数側 ([`crate::model::exp_stats::save_atomic`]) と同じ
+/// 「プロセス固有の一時名 + sync + 失敗時の後始末」に揃える。固定名
+/// (`path.tmp`) だと 2 プロセスが同じ保存先へ書いたとき一時ファイルを取り合い、
+/// 片方の rename が他方の書きかけを公開してしまう。失敗時に一時ファイルを
+/// 残さないので、同じディレクトリに余計な `.tmp` も溜まらない。
 pub fn save_atomic(path: &Path, p: &Profile) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
         }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, encode(p))?;
-    std::fs::rename(&tmp, path)
+    let bytes = encode(p);
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        // 電源断で「長さ 0 のファイル」を残さない (rename 前後の保険)。
+        f.sync_all()
+    })();
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
