@@ -2353,7 +2353,12 @@ fn sigterm_saves_stats_before_exit() {
         .expect("保存先が無い")
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .find(|p| p.extension().map(|x| x == "bin").unwrap_or(false))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("dnnoexps-") && n.ends_with(".bin"))
+                .unwrap_or(false)
+        })
         .expect("保存ファイルが無い");
     let c = denno_engine::model::exp_stats::load_file(&path, "sigterm", 3_072_000, 0)
         .expect("保存ファイルが読める");
