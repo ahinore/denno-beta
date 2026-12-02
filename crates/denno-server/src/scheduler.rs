@@ -1450,10 +1450,16 @@ fn send_error(run: &mut Run, e: anyhow::Error, send_timeout: Duration) {
     // 同じ規則で決める。旧実装は常に `api_error` を書いていたため、スロット枯渇
     // (非ストリームでは 429 `rate_limit_error`) でも SSE だけ `api_error` になり、
     // 同じ失敗がプロトコル内で別種別として見えていた。
-    let kind = e
-        .downcast_ref::<AdmitFailure>()
-        .map(|f| f.kind().error_type())
-        .unwrap_or("api_error");
+    // task 3774: エンジンの `invalid_request_error` (プロンプト長超過など) は
+    // 非ストリームでは 400 `invalid_request_error` になる。SSE の error イベントも
+    // 同じ分類に揃える (旧実装は常に `api_error` で、同じ失敗が別種別に見えた)。
+    let kind = if let Some(f) = e.downcast_ref::<AdmitFailure>() {
+        f.kind().error_type()
+    } else if detail.contains("invalid_request_error") {
+        "invalid_request_error"
+    } else {
+        "api_error"
+    };
     // task 3151: エンジン原文に改行が混ざってもログ行を割らない (ログ注入防止)。
     tracing::error!("chat failed: {}", crate::logging::sanitize_log_field(&detail));
     // s151 (B12): 失敗で終わるリクエストも壁時計を 1 本だけ閉じる

@@ -950,6 +950,57 @@ pub fn resolve_max_tokens(
         .min(MAX_TOKENS_CLAMP)
 }
 
+/// task 3774: Anthropic の `max_tokens` / `max_completion_tokens` の型違い・
+/// 負値を、フィールド名を含む 400 にする。素の `Option<usize>` だと serde の
+/// "expected usize" になり、どのフィールドが悪いかクライアントに分からない。
+fn de_token_count<'de, D>(d: D, field: &'static str) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                usize::try_from(u)
+                    .map(Some)
+                    .map_err(|_| D::Error::custom(format!("{field}: out of range")))
+            } else if let Some(i) = n.as_i64() {
+                if i < 0 {
+                    Err(D::Error::custom(format!(
+                        "{field}: invalid value: integer `{i}`, must be >= 0"
+                    )))
+                } else {
+                    Ok(Some(i as usize))
+                }
+            } else {
+                // serde_json は u64 を超える整数リテラルも f64 として渡すため、
+                // 「浮動小数点」と「範囲外」を同じ文言で説明する。
+                Err(D::Error::custom(format!(
+                    "{field}: expected usize (floating point or out-of-range value)"
+                )))
+            }
+        }
+        Some(_) => Err(D::Error::custom(format!(
+            "{field}: invalid type: <redacted>, expected a non-negative integer"
+        ))),
+    }
+}
+
+fn de_max_tokens<'de, D>(d: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_token_count(d, "max_tokens")
+}
+
+fn de_max_completion_tokens<'de, D>(d: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_token_count(d, "max_completion_tokens")
+}
+
 /// `POST /v1/messages` (Anthropic Messages API) のリクエスト本文。
 #[derive(Deserialize)]
 pub struct MessagesRequest {
@@ -957,9 +1008,11 @@ pub struct MessagesRequest {
     /// 生成上限トークン数。未指定 (max_completion_tokens も未指定) の場合は
     /// 既定上限 `DEFAULT_MAX_TOKENS` を適用する。明示指定は尊重される
     /// (コンテキスト超過分のクランプは engine の既存挙動)。
+    #[serde(default, deserialize_with = "de_max_tokens")]
     pub max_tokens: Option<usize>,
     /// OpenAI chat completions 互換の別名 (max_tokens 未指定時のみ使用。
     /// 両方指定された場合は max_tokens を優先)。
+    #[serde(default, deserialize_with = "de_max_completion_tokens")]
     pub max_completion_tokens: Option<usize>,
     pub messages: Vec<InMessage>,
     pub system: Option<serde_json::Value>,

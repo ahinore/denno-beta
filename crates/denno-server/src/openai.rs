@@ -1748,8 +1748,15 @@ async fn stream_response(
                     }
                 }
                 RawEvent::Error(msg) => {
+                    // task 3774: リクエスト不正 (プロンプト長超過など) は
+                    // 非ストリームの 400 `invalid_request_error` と同じ分類にする。
+                    let ty = if msg.contains("invalid_request_error") {
+                        "invalid_request_error"
+                    } else {
+                        "server_error"
+                    };
                     let err = json!({
-                        "error": {"message": msg, "type": "server_error", "param": Value::Null, "code": Value::Null}
+                        "error": {"message": msg, "type": ty, "param": Value::Null, "code": Value::Null}
                     });
                     let _ = tx.send(Ok(sse_data(&err))).await;
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
@@ -2214,8 +2221,15 @@ async fn completion_stream_response(
                 // P869: /v1/completions は logprobs を要求しない (常に None)。
                 RawEvent::Logprob(_) => {}
                 RawEvent::Error(msg) => {
+                    // task 3774: リクエスト不正 (プロンプト長超過など) は
+                    // 非ストリームの 400 `invalid_request_error` と同じ分類にする。
+                    let ty = if msg.contains("invalid_request_error") {
+                        "invalid_request_error"
+                    } else {
+                        "server_error"
+                    };
                     let err = json!({
-                        "error": {"message": msg, "type": "server_error", "param": Value::Null, "code": Value::Null}
+                        "error": {"message": msg, "type": ty, "param": Value::Null, "code": Value::Null}
                     });
                     let _ = tx.send(Ok(sse_data(&err))).await;
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
