@@ -1231,8 +1231,9 @@ pub fn pin_grow_target(need: usize, slot_cap: usize) -> usize {
 /// [`PIN_GROW_ENV`] の解釈。未設定は [`DEFAULT_PIN_GROW`]。
 pub fn pin_grow_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => DEFAULT_PIN_GROW,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) if matches!(s, "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s, "0" | "off" | "false" | "no") => false,
+        _ => DEFAULT_PIN_GROW,
     }
 }
 
@@ -1336,8 +1337,12 @@ pub fn pf_from_value(iq_on: bool, v: Option<&str>) -> bool {
         return false;
     }
     match v.map(str::trim) {
-        None | Some("") => DEFAULT_ON,
-        Some(s) => crate::model::expert_vram::flag_on(Some(s)) || !matches!(s, "0" | "off" | "false"),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_ON,
+        },
+        None => DEFAULT_ON,
     }
 }
 
@@ -1373,8 +1378,12 @@ pub fn k_from_value(iq_on: bool, v: Option<&str>) -> bool {
         return false;
     }
     match v.map(str::trim) {
-        None | Some("") => DEFAULT_K_ON,
-        Some(s) => crate::model::expert_vram::flag_on(Some(s)) || !matches!(s, "0" | "off" | "false"),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_K_ON,
+        },
+        None => DEFAULT_K_ON,
     }
 }
 
@@ -1490,8 +1499,12 @@ pub fn stream_from_value(pf_on: bool, v: Option<&str>) -> bool {
         return false;
     }
     match v.map(str::trim) {
-        None | Some("") => DEFAULT_STREAM_ON,
-        Some(s) => !matches!(s, "0" | "off" | "false"),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_STREAM_ON,
+        },
+        None => DEFAULT_STREAM_ON,
     }
 }
 
@@ -1565,8 +1578,12 @@ pub fn stream_ut_from_value(pf_on: bool, v: Option<&str>) -> bool {
         return false;
     }
     match v.map(str::trim) {
-        None | Some("") => DEFAULT_STREAM_UT,
-        Some(s) => !matches!(s, "0" | "off" | "false"),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_STREAM_UT,
+        },
+        None => DEFAULT_STREAM_UT,
     }
 }
 
@@ -1622,8 +1639,12 @@ pub fn stream_wc_from_value(pf_on: bool, v: Option<&str>) -> bool {
         return false;
     }
     match v.map(str::trim) {
-        None | Some("") => DEFAULT_STREAM_WC,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_STREAM_WC,
+        },
+        None => DEFAULT_STREAM_WC,
     }
 }
 
@@ -1649,8 +1670,12 @@ pub fn stream_wc_for_from(v: Option<&str>, pf_on: bool, is_k: bool) -> bool {
         return false;
     }
     match v.map(str::trim) {
-        None | Some("") => !is_k,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => !is_k,
+        },
+        None => !is_k,
     }
 }
 
@@ -2560,12 +2585,13 @@ pub const DEFAULT_PREAD_POOL_PER_UP: bool = true;
 
 /// [`PREAD_POOL_PER_UP_ENV`] の解釈 (純関数)。未設定は既定 (on)、`0` 系だけ off。
 pub fn pread_pool_per_up_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim).filter(|s| !s.is_empty()) {
+    match v.map(str::trim) {
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_PREAD_POOL_PER_UP,
+        },
         None => DEFAULT_PREAD_POOL_PER_UP,
-        Some(s) => matches!(
-            s.to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
     }
 }
 
@@ -3063,14 +3089,16 @@ pub const NC_ENV: &str = "DENNO_PF_NC";
 /// 計器なので採否の判断が済んだら既定 off に戻す。
 pub const DEFAULT_NC: bool = false;
 
-/// [`NC_ENV`] の解釈 (純関数)。未設定・空は既定 (on)、`0` 系だけ偽。
+/// [`NC_ENV`] の解釈 (純関数)。未設定・空・解析不能は既定 (off)、
+/// `1` 系だけ真、`0` 系は偽。
 pub fn nc_from_value(v: Option<&str>) -> bool {
     match v.map(str::trim) {
-        None | Some("") => DEFAULT_NC,
-        Some(s) => !matches!(
-            s.to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        ),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_NC,
+        },
+        None => DEFAULT_NC,
     }
 }
 
@@ -3164,12 +3192,13 @@ pub const DEFAULT_ODB: bool = true;
 
 /// [`ODB_ENV`] の解釈 (純関数)。明示的な真値だけ on。
 pub fn odb_from_value(v: Option<&str>) -> bool {
-    match v.map(str::trim).filter(|s| !s.is_empty()) {
+    match v.map(str::trim) {
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => DEFAULT_ODB,
+        },
         None => DEFAULT_ODB,
-        Some(s) => matches!(
-            s.to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
     }
 }
 
@@ -5048,10 +5077,14 @@ pub const ER_EARLY_EXIT_ENV: &str = "DENNO_PF_ER_EARLY_EXIT";
 
 /// [`ER_EARLY_EXIT_ENV`] の解釈 (純関数)。既定 on、明示的な偽値だけ off。
 pub fn er_early_exit_from_value(v: Option<&str>) -> bool {
-    !matches!(
-        v.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref(),
-        Some("0") | Some("off") | Some("false") | Some("no") | Some("")
-    )
+    match v.map(str::trim) {
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => true,
+        },
+        None => true,
+    }
 }
 
 /// [`ER_EARLY_EXIT_ENV`] をプロセスで 1 回だけ読む。
@@ -5094,10 +5127,14 @@ pub const ER_SMALL_ENV: &str = "DENNO_PF_ER_SMALL";
 
 /// [`ER_SMALL_ENV`] の解釈 (純関数)。既定 on、明示的な偽値だけ off。
 pub fn er_small_from_value(v: Option<&str>) -> bool {
-    !matches!(
-        v.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref(),
-        Some("0") | Some("off") | Some("false") | Some("no") | Some("")
-    )
+    match v.map(str::trim) {
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => true,
+        },
+        None => true,
+    }
 }
 
 /// [`ER_SMALL_ENV`] をプロセスで 1 回だけ読む。
@@ -5204,8 +5241,9 @@ pub const DEFAULT_ER_PAGE_HIT: bool = true;
 /// [`ER_PAGE_HIT_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
 pub fn er_page_hit_from_value(v: Option<&str>) -> bool {
     match v.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref() {
-        None | Some("") => DEFAULT_ER_PAGE_HIT,
-        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+        Some(s) if matches!(s, "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s, "0" | "off" | "false" | "no") => false,
+        _ => DEFAULT_ER_PAGE_HIT,
     }
 }
 
