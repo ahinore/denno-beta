@@ -2666,7 +2666,7 @@ fn gemm_iq_zm_pick(
     r1: usize,
 ) -> Option<unsafe fn(&[u8], usize, usize, usize, &[f32], usize, *mut f32, usize)> {
     type K = unsafe fn(&[u8], usize, usize, usize, &[f32], usize, *mut f32, usize);
-    if m == 0 || m > 8 || rows == 0 || (r1 - r0) % rows != 0 {
+    if !gemm_iq_z_supported() || m == 0 || m > 8 || rows == 0 || (r1 - r0) % rows != 0 {
         return None;
     }
     macro_rules! pick {
@@ -5539,7 +5539,7 @@ fn gemm_rows_disp(
             let kind = iq_kind(ty).unwrap();
             // task 3711: 小さい m (1..=8) は専用カーネル (タイル配列を持たない) へ。
             // 値は `gemm_iq_z` とビット一致 (累積順と横加算の木が同じ)。
-            if m <= 8 && crate::model::pf_m1::cpu2_on() {
+            if m <= 8 && crate::model::pf_m1::cpu2_on() && gemm_iq_z_supported() {
                 if let Some(k) = gemm_iq_zm_pick(
                     kind,
                     crate::model::pf_m1::cpu2_rows(),
@@ -13580,10 +13580,16 @@ mod tests {
         crate::model::pf_m1::set_cpu2_for_test(Some(true));
         gemm_rows(ty, rb, &blocks, n_in, 0, n_out, &x, 1, out.as_mut_ptr(), n_out, true);
         crate::model::pf_m1::set_cpu2_for_test(None);
+        let expected = if gemm_iq_z_supported() {
+            before + 1
+        } else {
+            before
+        };
         assert_eq!(
             crate::model::pf_m1::m1_fired(),
-            before + 1,
-            "ゲート on なのに m=1 経路が発火していない"
+            expected,
+            "ゲート on 時の m=1 経路発火回数が CPU 機能と一致しない (avx512={})",
+            gemm_iq_z_supported()
         );
     }
 
