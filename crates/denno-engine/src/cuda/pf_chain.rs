@@ -5285,7 +5285,31 @@ pub fn pf_full_out(
         };
         PF2_DEV.with(|cell| -> Result<()> {
             let mut d = cell.borrow_mut();
-            pf2_ensure(&mut d.att, nt * qd * 4)?;
+            // task 3876: 80 行ブロック (v5) を使うときは、端数行の書き出しを
+            // 吸収するため att を BQ 倍数の行数まで確保する (後段は M=nt 行しか
+            // 読まない)。K/V の bf16 ミラーは v4 と同じものを使う。
+            let v4kv = if dh == ATTN_PF4_DH && qd == heads * dh && nt >= ATTN_PF4_BQ {
+                pf_attn_v4_kv_prepare(kptr, vptr, pos0, nt, t_total, kv_dim)
+            } else {
+                None
+            };
+            // task 3876: v6 (K/V タイルの連結読み) は v4 と同じ行数・同じ smem なので
+            // att の行数を丸めない。v5 (80 行) のときだけ BQ 倍数へ丸める。
+            let v6f = if v4kv.is_some() && dh == ATTN_PF6_DH {
+                pf_attn_pf6_kernels()
+            } else {
+                None
+            };
+            let v5f = if v6f.is_none() && v4kv.is_some() && dh == ATTN_PF5_DH && nt >= ATTN_PF5_BQ {
+                pf_attn_pf5_kernels()
+            } else {
+                None
+            };
+            let att_rows = match v5f {
+                Some(_) => nt.div_ceil(ATTN_PF5_BQ) * ATTN_PF5_BQ,
+                None => nt,
+            };
+            pf2_ensure(&mut d.att, att_rows * qd * 4)?;
             pf2_ensure(&mut d.o, nt * e * 4)?;
             // task 183: 融合 qkv 経路では gate が `d.qkv` の中にあるので、qg は
             // 要らない (q は norm+rope 済みの詰めたバッファ)。
@@ -5322,11 +5346,8 @@ pub fn pf_full_out(
                     (qb.ptr(), kptr, vptr, attb.ptr());
                 // task 465: K/V を bf16 にした v4 が撃てるなら最優先。撃てなければ
                 // v3 -> v2 -> 従来へ fail closed (値はどれも同じ丸め順)。
-                let v4kv = if dh == ATTN_PF4_DH && qd == heads * dh && nt >= ATTN_PF4_BQ {
-                    pf_attn_v4_kv_prepare(kptr, vptr, pos0, nt, t_total, kv_dim)
-                } else {
-                    None
-                };
+                // task 3876: v4kv は作業域の確保より前に用意してある (att の行数を
+                // 80 の倍数に丸めるため)。ここではその結果だけ使う。
                 if let Some((kb, vb)) = v4kv {
                     kp = kb;
                     vp = vb;
@@ -5355,7 +5376,27 @@ pub fn pf_full_out(
                     &mut scale_c as *mut _ as *mut c_void,
                 ];
                 let v4f = if v4kv.is_some() { pf_attn_pf4_kernels() } else { None };
-                if let Some(fns) = v4f {
+                if let Some(fns) = v6f {
+                    unsafe {
+                        ctx.launch_async(
+                            fns.attn6,
+                            (heads as u32, nt.div_ceil(ATTN_PF6_BQ) as u32, 1),
+                            (ATTN_PF6_THREADS as u32, 1, 1),
+                            ATTN_PF6_SMEM_BYTES as u32,
+                            &mut args,
+                        )?;
+                    }
+                } else if let Some(fns) = v5f {
+                    unsafe {
+                        ctx.launch_async(
+                            fns.attn5,
+                            (heads as u32, nt.div_ceil(ATTN_PF5_BQ) as u32, 1),
+                            (ATTN_PF5_THREADS as u32, 1, 1),
+                            ATTN_PF5_SMEM_BYTES as u32,
+                            &mut args,
+                        )?;
+                    }
+                } else if let Some(fns) = v4f {
                     unsafe {
                         ctx.launch_async(
                             fns.attn,

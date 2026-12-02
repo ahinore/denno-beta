@@ -168,8 +168,10 @@ fn task407_gdn_pf_wy6_kernel_is_wired() {
         BUILD_PTX_SH.contains("gdn_pf_wy6p) echo \"kernels_gdn_pf_wy6p.cu|nofmad|compute_90\" ;;"),
         "build_ptx.sh に wy6p の target が無い"
     );
+    // task 407: 末尾は wy6 / wy6p (自分の分を足すときは必ず末尾に足す)。
+    // task 3876: attn_pf5 / attn_pf6 を末尾に足した。
     assert!(
-        build_ptx_targets_all_text().contains("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk mix_fuse"),
+        build_ptx_targets_all_text().trim_end().ends_with("gdn_pf_wy6p gdn_pf_wy7 gdn_pf_wy7q mix_dn7 mix_up4 attn_dec2 pf_elem attn_dec4 pf_ple attn_pf4 mix_dn8 attn_dec5 sh_gu gdn_scan3 qkv_post attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk mix_fuse gdn_norm2 gdn_pre2 attn_pf5 attn_pf6"),
         "targets_all の末尾に足していない (他ブランチと衝突する)"
     );
     // kprof: 未完了の段を捨てない (捨てると段の合計が小さく出る)。
