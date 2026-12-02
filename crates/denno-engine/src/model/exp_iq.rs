@@ -242,6 +242,53 @@ pub fn iq_ld2_from_value(v: Option<&str>) -> bool {
 pub const IQ_LD2_SUFFIX: &str = "";
 
 // ---------------------------------------------------------------------------
+// task 3720: decode MoE の融合 (`DENNO_DEC_FUSE_MOE`)
+// ---------------------------------------------------------------------------
+
+/// 融合ゲートの env 名。値は 0 / 1 / 2 の段階。
+///
+/// - `0`: 従来経路 (gate+up 融合 1 発 → silu → down → 和)。
+/// - `1` (**既定**): gate と up と silu を **1 起動**に畳む (`kernels_moe_fuse.cu` の
+///   `dno_moe_fuse_gu_<ty>`)。gate/up の出力を global へ書いて silu が読み直す
+///   往復と、silu の起動 1 本/層が消える (task 3800 で既定 on、lab t3800a/t3800b)。
+/// - `2`: さらに down と重み付き和を **1 起動**に畳む (`dno_moe_fuse_dc_<ty>`。
+///   split-K の last-block 縮約)。和の起動 1 本/層と h の D2H 待ちが減る。
+///   こちらは lab t3720 で +1.0% だったので既定 off。
+///
+/// どちらも 1 行の積和と和の順序は従来と同一なので、ミスの無い層の出力は
+/// **ビット一致**する (md5 SAME が期待値)。
+pub const FUSE_MOE_ENV: &str = "DENNO_DEC_FUSE_MOE";
+
+/// [`FUSE_MOE_ENV`] の真偽版 (**既定 on**、task 3800)。明示的な偽値だけが切る。
+/// `gate_audit` の既定 on 台帳が `fn(Option<&str>) -> bool` を要求するので、
+/// 明示的な偽値だけを受ける形をここに置く (段 2 も on とみなす)。
+pub fn fuse_moe_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        _ => true,
+    }
+}
+
+/// [`FUSE_MOE_ENV`] の解釈 (純関数)。**既定 1**。
+///
+/// `2` は 2、明示的な偽値 (`0` / `off` / `false` / `no`) は 0、それ以外
+/// (未設定・`1` / `on` / `true` / `yes`・知らない値) は 1。既定 on なので、
+/// 打ち間違いも従来経路ではなく**既定の融合経路**のままにする。
+pub fn fuse_moe_mode_from_value(v: Option<&str>) -> u8 {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("2") => 2,
+        Some("0" | "off" | "false" | "no") => 0,
+        _ => 1,
+    }
+}
+
+/// プロセスで 1 回だけ読む [`FUSE_MOE_ENV`]。
+pub fn fuse_moe_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| fuse_moe_mode_from_value(std::env::var(FUSE_MOE_ENV).ok().as_deref()))
+}
+
+// ---------------------------------------------------------------------------
 // task 356: expert 段の寄与 D2H を専用ストリームへ (`DENNO_DEC_EXP_D2H_STREAM`)
 // ---------------------------------------------------------------------------
 //
@@ -651,6 +698,35 @@ pub fn kernel_name(slot: usize) -> Option<&'static str> {
 
 /// silu カーネルの名前。
 pub const SILU_KERNEL: &str = "dno_exp_silu_mul";
+
+/// task 3720: 融合カーネル (`kernels_moe_fuse.cu`) のエントリ名。
+///
+/// `gate + up + silu` を 1 発で回す版と、`down + 重み付き和` を 1 発で回す版。
+/// どちらもスロット順 ([`slot`]) で引く。
+pub fn fuse_gu_kernel_name(slot: usize) -> Option<&'static str> {
+    Some(match slot {
+        0 => "dno_moe_fuse_gu_iq2s",
+        1 => "dno_moe_fuse_gu_iq3xxs",
+        2 => "dno_moe_fuse_gu_iq3s",
+        3 => "dno_moe_fuse_gu_iq4xs",
+        4 => "dno_moe_fuse_gu_iq4nl",
+        5 => "dno_moe_fuse_gu_q2_0",
+        _ => return None,
+    })
+}
+
+/// task 3720: 融合 `down + 和` のエントリ名 (スロット順)。
+pub fn fuse_dc_kernel_name(slot: usize) -> Option<&'static str> {
+    Some(match slot {
+        0 => "dno_moe_fuse_dc_iq2s",
+        1 => "dno_moe_fuse_dc_iq3xxs",
+        2 => "dno_moe_fuse_dc_iq3s",
+        3 => "dno_moe_fuse_dc_iq4xs",
+        4 => "dno_moe_fuse_dc_iq4nl",
+        5 => "dno_moe_fuse_dc_q2_0",
+        _ => return None,
+    })
+}
 
 /// 1 行あたりのバイト数。ブロックサイズで割り切れない k は `None`。
 ///
@@ -1905,6 +1981,45 @@ mod tests {
         assert_ne!(l3.to_bits(), l4.to_bits(), "IQ3_S: grid16 を読んでいない");
     }
 
+
+    /// task 3720 / 3800: `DENNO_DEC_FUSE_MOE` は 0 / 1 / 2 の段階。**既定 1**
+    /// (task 3800 で on)。明示的な偽値だけが 0 にし、知らない値は既定のまま。
+    #[test]
+    fn fuse_moe_gate_values() {
+        use super::fuse_moe_mode_from_value as f;
+        assert_eq!(f(None), 1, "未設定は既定 (融合 1)");
+        assert_eq!(f(Some("")), 1);
+        assert_eq!(f(Some("0")), 0);
+        assert_eq!(f(Some("off")), 0);
+        assert_eq!(f(Some("no")), 0);
+        assert_eq!(f(Some("false")), 0);
+        assert_eq!(f(Some("1")), 1);
+        assert_eq!(f(Some(" on ")), 1);
+        assert_eq!(f(Some("true")), 1);
+        assert_eq!(f(Some("yes")), 1);
+        assert_eq!(f(Some("2")), 2);
+        assert_eq!(f(Some("3")), 1, "知らない値は既定 (1) のまま");
+        assert_eq!(f(Some("on2")), 1);
+        // 真偽版も既定 on。
+        assert!(super::fuse_moe_from_value(None));
+        assert!(!super::fuse_moe_from_value(Some("off")));
+        assert!(super::fuse_moe_from_value(Some("2")));
+    }
+
+    /// task 3720: 融合カーネルのエントリ名は 6 スロットぶんあり、gu と dc で
+    /// 接尾辞だけが違う (取り違えの防止)。
+    #[test]
+    fn fuse_kernel_names_cover_all_slots() {
+        for i in 0..SLOTS {
+            let g = super::fuse_gu_kernel_name(i).expect("gu");
+            let d = super::fuse_dc_kernel_name(i).expect("dc");
+            assert!(g.starts_with("dno_moe_fuse_gu_"), "{g}");
+            assert!(d.starts_with("dno_moe_fuse_dc_"), "{d}");
+            assert_eq!(g.replace("_gu_", "_dc_"), d, "接尾辞だけが違う");
+        }
+        assert!(super::fuse_gu_kernel_name(SLOTS).is_none());
+        assert!(super::fuse_dc_kernel_name(SLOTS).is_none());
+    }
 
     /// task 940: ゲート `DENNO_CUDA_IQ3_LUT_OPT` は既定 off。明示的な真値だけ on。
     #[test]
