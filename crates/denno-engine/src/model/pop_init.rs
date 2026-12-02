@@ -80,8 +80,9 @@ pub const MAX_KEEP_PER_LAYER: usize = 320;
 /// 同梱の表 (48 層 x 512 expert、層ごとに上位 320 本)。
 pub const BUILTIN: &[u8] = include_bytes!("../../assets/pop_flash_next_48x512_v1.bin");
 
-/// 未設定時の既定。lab の結果で切り替える (勝ったら true)。
-pub const DEFAULT_ON: bool = false;
+/// 未設定時の既定。lab t3857b で短い decode と c2000 cold 直後の decode が
+/// 速くなったので on (根拠は module doc の「lab 実測」)。
+pub const DEFAULT_ON: bool = true;
 
 /// ゲートの解釈 (純関数)。
 pub fn enabled_from(v: Option<&str>) -> bool {
@@ -89,9 +90,18 @@ pub fn enabled_from(v: Option<&str>) -> bool {
 }
 
 /// ゲートが on か (プロセスで 1 回だけ env を読む)。
+///
+/// **テストでは既定 off** (env 未設定のとき)。合成モデルを組むテストが
+/// 起動プランや計数のグローバル状態を触らないようにする (expert_ram と同じ)。
+/// env を明示したときはテストでもその値に従う。
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_from(std::env::var(ENV_ON).ok().as_deref()))
+    *ON.get_or_init(|| {
+        if cfg!(test) && std::env::var(ENV_ON).is_err() {
+            return false;
+        }
+        enabled_from(std::env::var(ENV_ON).ok().as_deref())
+    })
 }
 
 /// サイドカーへ書くかの解釈 (純関数、既定 on)。
@@ -532,12 +542,13 @@ mod tests {
     }
 
     #[test]
-    fn gate_is_default_off_and_explicit_values_parse() {
-        assert!(!enabled_from(None));
-        assert!(!enabled_from(Some("")));
+    fn gate_defaults_on_and_explicit_values_parse() {
+        assert!(enabled_from(None));
+        assert!(enabled_from(Some("")));
         assert!(enabled_from(Some("1")));
         assert!(enabled_from(Some("on")));
         assert!(!enabled_from(Some("0")));
+        assert!(!enabled_from(Some("off")));
         assert!(save_from(None));
         assert!(!save_from(Some("0")));
         assert!(!fallback_from(None));
