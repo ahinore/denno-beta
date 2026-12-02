@@ -352,6 +352,7 @@ fn api_key_sources_are_merged_and_banner_hides_values() {
         metrics_enabled: false,
         queue_depth: 32,
         request_timeout_secs: 0,
+        drain_timeout: std::time::Duration::from_secs(10),
         cors: CorsSummary::LoopbackOnly,
         max_body_bytes: 16 * 1024 * 1024,
         rate_limit: RateLimitSummary::Disabled,

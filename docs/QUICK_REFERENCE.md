@@ -245,7 +245,9 @@ routes.
 ## Environment variables
 
 Resolution order for `serve-flash` is CLI flag > `DENNO_*` > `--config` file >
-built-in default. Empty or whitespace-only values count as unset.
+built-in default. Empty or whitespace-only values count as unset. `denno serve`
+uses the same order without a config file; the single documented rule (and the
+invalid-value policy) is in `ENV_VARS.md`.
 
 ### Serving and HTTP
 

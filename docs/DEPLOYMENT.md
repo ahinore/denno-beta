@@ -324,7 +324,7 @@ no CLI flag). Both are read once at startup.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DENNO_RATE_LIMIT_RPM` | unset = disabled | Allowed requests per minute; `0`, unset, or invalid disables limiting |
+| `DENNO_RATE_LIMIT_RPM` | unset = disabled | Allowed requests per minute; `0` or unset disables limiting, and a non-numeric value disables it with a one-line warning naming the variable |
 | `DENNO_RATE_LIMIT_BURST` | `max(1, rpm/60)` | Token-bucket capacity |
 
 Only inference endpoints consume tokens:
@@ -390,12 +390,14 @@ Drain timeout resolution:
 
 `0` means "do not wait". `/health` keeps answering `200` during drain; `/ready`
 returns `503`. Set the orchestrator's termination grace period above the drain
-timeout, otherwise the process is killed before the drain finishes.
+timeout, otherwise the process is killed before the drain finishes. The
+effective value is printed in the startup summary (`drain:       10s`).
 
 `denno serve-flash` follows the same signal flow: `GET` probes keep working,
 non-`GET` requests get `503` with `overloaded_error`, and generation is given up
-to `DENNO_DRAIN_TIMEOUT_MS` (default `10 s`). It does not read
-`DENNO_DRAIN_TIMEOUT_SECS`.
+to the same limit — `DENNO_DRAIN_TIMEOUT_SECS` wins over
+`DENNO_DRAIN_TIMEOUT_MS`, default `10 s`. Both binaries call the same resolver
+(`denno_server::resolve_drain_timeout`), so the two servers cannot drift.
 
 ### 3.8 Probes, metrics, tracing, and access logs
 
@@ -540,6 +542,10 @@ Resolution order for every key, highest first:
 3. config file (`--config`);
 4. built-in default.
 
+`denno serve` uses the same order without step 3 (it has no config file). The
+full rule, the invalid-value policy, and the intentional differences are
+documented once in `docs/ENV_VARS.md` ("Resolution order").
+
 Environment variables: `DENNO_FLASH_DIR`, `DENNO_FLASH_HOST`,
 `DENNO_FLASH_PORT`, `DENNO_FLASH_MAX_CTX`, `DENNO_FLASH_NAME`,
 `DENNO_FLASH_MAX_TOKENS`, `DENNO_MTP_PATH`, `DENNO_KV_SLOTS`,
@@ -613,7 +619,8 @@ different (vLLM-style) set from `denno serve`; see
 
 Shutdown: `SIGTERM`/`SIGINT` set draining, `POST` requests get `503` with
 `overloaded_error`, `GET` probes keep working, and generation waits up to
-`DENNO_DRAIN_TIMEOUT_MS` (default `10 s`).
+`DENNO_DRAIN_TIMEOUT_SECS` / `DENNO_DRAIN_TIMEOUT_MS` (default `10 s`, the same
+resolver as `denno serve`).
 
 ---
 

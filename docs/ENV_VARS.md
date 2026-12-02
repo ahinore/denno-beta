@@ -20,6 +20,50 @@ Scope notes:
 - The serving variables apply to the `denno serve-flash` path unless marked
   `denno serve`.
 
+## Resolution order (one rule, both servers)
+
+A setting that can come from more than one place is resolved with the same
+rule everywhere (`crates/denno-cli/src/config.rs` for `serve-flash`,
+`resolve_*` functions in `crates/denno-server/src/` for `denno serve`):
+
+1. explicit command-line flag (only when actually typed; clap defaults are not
+   treated as explicit);
+2. `DENNO_*` environment variable;
+3. config file (`--config`, `serve-flash` only);
+4. built-in default.
+
+An empty or whitespace-only environment variable counts as unset, so the next
+source wins. A value that cannot be parsed is **never applied silently**:
+
+- `serve-flash` config keys (the ten documented in `DEPLOYMENT.md` §4.2) stop
+  startup with an error that names the key and the source
+  (`env DENNO_FLASH_PORT` / `--max-port` style, plus the config file path and
+  line for `--config`);
+- `denno serve` numeric limits warn once on stderr with the variable name
+  (`DENNO: ignoring invalid value for DENNO_RATE_LIMIT_RPM: "abc" (using
+  default)`) and fall back to the next source / default;
+- boolean gates treat unknown spellings as unset (documented default applies).
+
+Intentional differences (not precedence bugs):
+
+- API keys are the **union** of `--api-key`, `--api-keys` and
+  `DENNO_API_KEYS`, not a precedence chain; the startup summary reports only
+  the count.
+- Out-of-range numeric values are clamped for both sources
+  (`DENNO_MAX_QUEUE_DEPTH` 0 -> 1, `DENNO_MAX_BODY_MB` 0 -> 1 MiB, caps as
+  listed below). `--max-body-mb 0` is rejected by clap before startup while
+  the env value is clamped, because the flag is the explicit path.
+- `denno serve` has no config file; `serve-flash` has no rate limit or drain
+  flags. Flags that do not exist on a server are not "ignored" — they are
+  usage errors.
+
+The effective values are printed at startup: `denno serve` logs the
+`denno-server startup` summary (bind, auth count, queue depth, request timeout,
+drain timeout, rate limit, CORS, body limit), and `serve-flash` logs
+`[flash] listening ...`, `[flash] kv-slots=...`, `[flash] max batch=...`,
+`[flash] metrics: ...`; `denno serve-flash --print-config` prints every
+resolved key with its source.
+
 ## Serving and security
 
 | Variable | Default | Meaning |
@@ -36,16 +80,16 @@ Scope notes:
 | `DENNO_STEER_RECIPE` | unset | Steering recipe name loaded at start. |
 | `DENNO_STEER_DIR` | `/work/serve8098/steer` (code default) | Directory holding steering `*.dns` snapshots. |
 | `DENNO_AUTO_CONFIG` | unset | `1`/`true`/`on`/`yes`/`auto` derives the VRAM/RAM budget from the machine. Invalid spellings are ignored as "off". |
-| `DENNO_KV_SLOTS` | `2` | KV cache slot count, `1..=8`. `0`, typos, or out-of-range fall back to `2`. CLI flag wins over the env. |
+| `DENNO_KV_SLOTS` | `2` | KV cache slot count, `1..=8`. `0` means unset (default `2`); a typo or an out-of-range value stops `serve-flash` startup with an error naming the variable. CLI flag wins over the env. |
 | `DENNO_MAX_CTX` | deprecated | **Deprecated.** Not read for context length; use `DENNO_FLASH_MAX_CTX`. The CLI `doctor` warns when it is set. |
 | `DENNO_API_KEYS` | unset (no auth) | `denno serve`: comma-separated accepted API keys. Empty/unset means the API is open. Values are trimmed, de-duplicated, and never logged. |
 | `DENNO_CORS_ORIGIN` | loopback only | `denno serve`: `*` allows any origin; otherwise a comma-separated origin allowlist. Unset permits loopback (`localhost`, `127.0.0.1`, `[::1]`) on any port only. |
 | `DENNO_MAX_BODY_MB` | `16` | `denno serve`: maximum request body size in MiB. Clamped to `1..=4096`. |
-| `DENNO_RATE_LIMIT_RPM` | `0` (disabled) | `denno serve`: allowed requests per minute across inference endpoints. `0`, unset, or invalid disables limiting. |
+| `DENNO_RATE_LIMIT_RPM` | `0` (disabled) | `denno serve`: allowed requests per minute across inference endpoints. `0` or unset disables limiting; a value that is not a `u32` disables limiting and warns once with the variable name. |
 | `DENNO_RATE_LIMIT_BURST` | `rpm / 60` (min `1`) | `denno serve`: token-bucket burst capacity. |
 | `DENNO_MAX_QUEUE_DEPTH` | `32` | `denno serve`: maximum queued requests. Clamped to `1..=65536`; CLI flag wins. |
 | `DENNO_REQUEST_TIMEOUT_SECS` | `0` (off) | `denno serve`: per-request timeout in seconds. `0` disables. Capped at `86400`. |
-| `DENNO_DRAIN_TIMEOUT_SECS` | `10` | `denno serve`: graceful-shutdown drain wait, in seconds. |
+| `DENNO_DRAIN_TIMEOUT_SECS` | `10` | `denno serve` and `serve-flash`: graceful-shutdown drain wait, in seconds. Wins over the ms variable; invalid values warn once and fall through to the ms variable. |
 | `DENNO_DRAIN_TIMEOUT_MS` | unset | Drain wait in milliseconds; lower priority than `DENNO_DRAIN_TIMEOUT_SECS`. Also honoured by `serve-flash` shutdown. |
 | `DENNO_MODEL_ALIASES` | unset | `denno serve`: comma-separated `alias` or `alias=target` entries. An `alias=target` entry is ignored unless `target` matches the running model. |
 | `DENNO_SERVER_METRICS` | enabled | `denno serve`: `0`/`false`/`no` stops Prometheus `/metrics` recording. The `/metrics` endpoint remains available. |

@@ -38,8 +38,8 @@ mod scheduler;
 mod stream_asm;
 pub use lifecycle::{
     drain_step, drain_timeout, resolve_drain_timeout, wait_for_idle, DrainStep, Lifecycle,
-    DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_DRAIN_TIMEOUT_SECS, DRAIN_POLL_MS, DRAIN_TIMEOUT_SECS_ENV,
-    MAX_DRAIN_TIMEOUT_SECS,
+    DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_DRAIN_TIMEOUT_SECS, DRAIN_POLL_MS, DRAIN_TIMEOUT_MS_ENV,
+    DRAIN_TIMEOUT_SECS_ENV, MAX_DRAIN_TIMEOUT_SECS,
 };
 pub use logging::{
     access_log_json, access_log_line, init_serve_logging, is_sensitive_query_name,
@@ -2895,6 +2895,7 @@ pub async fn run(cfg: ServeConfig) -> Result<()> {
             metrics_enabled: metrics::enabled(),
             queue_depth,
             request_timeout_secs,
+            drain_timeout: lifecycle::drain_timeout(),
             cors: cors_summary,
             max_body_bytes,
             rate_limit: rate_limit_summary,
