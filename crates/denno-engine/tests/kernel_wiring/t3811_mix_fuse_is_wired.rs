@@ -45,6 +45,8 @@ fn t3811_mix_fuse_is_wired() {
         "if down.ty != T::Q8_0 || up.ty != T::Q8_0 {",
         "if inject.k != kx || inject.n != hc {",
         "if smem_down > PF_MIX_FUSE_SMEM_MAX || smem_up > PF_MIX_FUSE_SMEM_MAX {",
+        "let pb = PF_MIX_FUSE_BLOCKS_UP.min(e);",
+        "let tt = PF_MIX_FUSE_TOK_TILE.min(nt);",
         "let wi_bf16 = match pi_k {",
     ] {
         assert!(cuda_rs().contains(cond), "形の条件 {cond} が無い");

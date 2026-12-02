@@ -2588,6 +2588,13 @@ pub(crate) const PF_MIX_FUSE_THREADS: usize = 1024;
 /// 8 にすると nt=19 で 152 ブロック = 実機の SM 数にほぼ 1 波で載る。
 pub(crate) const PF_MIX_FUSE_BLOCKS: usize = 8;
 
+/// up 段の 1 ブロックが持つ d の数 (grid の x 次元)。up は入力 lo が小さいので
+/// トークンを束ねられ、ブロックあたりの重みは ceil(kx/PB) 行で済む。
+pub(crate) const PF_MIX_FUSE_BLOCKS_UP: usize = 64;
+
+/// up 段が 1 ブロックで同時に持つトークン数 (kernels_mix_fuse.cu の FUSE_TOK_TILE)。
+pub(crate) const PF_MIX_FUSE_TOK_TILE: usize = 16;
+
 /// 融合カーネルが要求してよい動的 smem の上限 (opt-in しない既定の 48 KiB)。
 pub(crate) const PF_MIX_FUSE_SMEM_MAX: usize = 48 * 1024;
 
@@ -2722,6 +2729,10 @@ pub(crate) fn pf_mix_fuse(
     if down.ty != T::Q8_0 || up.ty != T::Q8_0 {
         return false;
     }
+    // up の 1 行 (k = lr) を 1 レーンが持つブロック数は FUSE_MAX_NB = 16 まで。
+    if lr > 32 * 16 {
+        return false;
+    }
     if down.k != kx || down.n != lr || up.k != lr || up.n != kx {
         return false;
     }
@@ -2759,15 +2770,17 @@ pub(crate) fn pf_mix_fuse(
         PfWKind::Bf16 => 1,
         _ => return false,
     };
-    // 1 トークンあたりのブロック数。重みを nt 回読むので増やしすぎない
-    // (nt=19 / P=8 で 152 ブロック = 実機の SM 数にほぼ 1 波で載る)。
-    let pblk = PF_MIX_FUSE_BLOCKS.min(lr).min(e);
-    if pblk == 0 {
+    // down 段の 1 トークンあたりのブロック数 (行を PA 分割)。
+    let pa = PF_MIX_FUSE_BLOCKS.min(lr).min(e);
+    // up 段は d を PB 分割し、トークンを TT 個まとめて重みを使い回す。
+    let pb = PF_MIX_FUSE_BLOCKS_UP.min(e);
+    let tt = PF_MIX_FUSE_TOK_TILE.min(nt);
+    if pa == 0 || pb == 0 || tt == 0 {
         return false;
     }
-    let per_d = e.div_ceil(pblk);
+    let per_d = e.div_ceil(pb);
     let smem_down = kx * 4;
-    let smem_up = (lr + hc * per_d) * 4;
+    let smem_up = (tt * lr + tt * hc * per_d) * 4;
     if smem_down > PF_MIX_FUSE_SMEM_MAX || smem_up > PF_MIX_FUSE_SMEM_MAX {
         return false;
     }
@@ -2798,58 +2811,60 @@ pub(crate) fn pf_mix_fuse(
                 gamma.ptr()
             }
         };
-        let grid = (nt as u32, pblk as u32, 1);
         let threads = (PF_MIX_FUSE_THREADS as u32, 1, 1);
-        // 第 1 段: norm + down + lo。
+        // 第 1 段: norm + down + lo + inject。
         {
-            let (mut pres, mut pg, mut pwd) = (res.ptr(), pnorm, pd);
-            let (mut pxn, mut plo) = (xn.ptr(), lo.ptr());
+            let (mut pres, mut pg, mut pwd, mut pwi) = (res.ptr(), pnorm, pd, pi);
+            let (mut pxn, mut plo, mut pinj) = (xn.ptr(), lo.ptr(), inj.ptr());
             let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
                 (nt as c_int, hc as c_int, e as c_int, lr as c_int);
             let mut rbd_c = rbd as c_int;
+            let mut wib_c = wi_bf16;
             let mut eps_c = eps;
             let mut args = [
                 &mut pres as *mut _ as *mut c_void,
                 &mut pg as *mut _ as *mut c_void,
                 &mut pwd as *mut _ as *mut c_void,
-                &mut pxn as *mut _ as *mut c_void,
-                &mut plo as *mut _ as *mut c_void,
-                &mut nt_c as *mut _ as *mut c_void,
-                &mut hc_c as *mut _ as *mut c_void,
-                &mut e_c as *mut _ as *mut c_void,
-                &mut lr_c as *mut _ as *mut c_void,
-                &mut rbd_c as *mut _ as *mut c_void,
-                &mut eps_c as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                ctx.launch_async(fns.down, grid, threads, smem_down as u32, &mut args)
-                    .map_err(|e| format!("mix_fuse down launch: {e:#}"))?;
-            }
-        }
-        // 第 2 段: up + mixed + inject (同じストリームなので第 1 段の後)。
-        {
-            let (mut pwu, mut pwi) = (pu, pi);
-            let (mut pxn, mut plo, mut pgate, mut pmixed, mut pinj) =
-                (xn.ptr(), lo.ptr(), gate.ptr(), mixed.ptr(), inj.ptr());
-            let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
-                (nt as c_int, hc as c_int, e as c_int, lr as c_int);
-            let mut rbu_c = rbu as c_int;
-            let mut wib_c = wi_bf16;
-            let mut args = [
-                &mut pwu as *mut _ as *mut c_void,
                 &mut pwi as *mut _ as *mut c_void,
                 &mut pxn as *mut _ as *mut c_void,
                 &mut plo as *mut _ as *mut c_void,
-                &mut pgate as *mut _ as *mut c_void,
-                &mut pmixed as *mut _ as *mut c_void,
                 &mut pinj as *mut _ as *mut c_void,
                 &mut nt_c as *mut _ as *mut c_void,
                 &mut hc_c as *mut _ as *mut c_void,
                 &mut e_c as *mut _ as *mut c_void,
                 &mut lr_c as *mut _ as *mut c_void,
-                &mut rbu_c as *mut _ as *mut c_void,
+                &mut rbd_c as *mut _ as *mut c_void,
                 &mut wib_c as *mut _ as *mut c_void,
+                &mut eps_c as *mut _ as *mut c_void,
             ];
+            let grid = (nt as u32, pa as u32, 1);
+            unsafe {
+                ctx.launch_async(fns.down, grid, threads, smem_down as u32, &mut args)
+                    .map_err(|e| format!("mix_fuse down launch: {e:#}"))?;
+            }
+        }
+        // 第 2 段: up + mixed (同じストリームなので第 1 段の後)。
+        {
+            let (mut pwu, mut pxn) = (pu, xn.ptr());
+            let (mut plo, mut pgate, mut pmixed) = (lo.ptr(), gate.ptr(), mixed.ptr());
+            let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
+                (nt as c_int, hc as c_int, e as c_int, lr as c_int);
+            let mut rbu_c = rbu as c_int;
+            let mut tt_c = tt as c_int;
+            let mut args = [
+                &mut pwu as *mut _ as *mut c_void,
+                &mut pxn as *mut _ as *mut c_void,
+                &mut plo as *mut _ as *mut c_void,
+                &mut pgate as *mut _ as *mut c_void,
+                &mut pmixed as *mut _ as *mut c_void,
+                &mut nt_c as *mut _ as *mut c_void,
+                &mut hc_c as *mut _ as *mut c_void,
+                &mut e_c as *mut _ as *mut c_void,
+                &mut lr_c as *mut _ as *mut c_void,
+                &mut rbu_c as *mut _ as *mut c_void,
+                &mut tt_c as *mut _ as *mut c_void,
+            ];
+            let grid = (pb as u32, nt.div_ceil(tt) as u32, 1);
             unsafe {
                 ctx.launch_async(fns.up, grid, threads, smem_up as u32, &mut args)
                     .map_err(|e| format!("mix_fuse up launch: {e:#}"))?;
