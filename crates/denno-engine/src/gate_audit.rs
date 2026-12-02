@@ -402,6 +402,22 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PTX",
         on: crate::cuda::gdn_pf_c64_smem2_on,
     },
+    // task 3866: パス 1 の生値 4 トークン先読み (値はビット一致)。既定 on。
+    GatePtx {
+        env: "DENNO_PF_GDN_C64_PRE2",
+        ptx: "kernels_gdn_pre2.ptx",
+        entries: &["dno_gdn_pre2"],
+        path_env: "DENNO_PF_GDN_C64_PRE2_PTX",
+        on: crate::cuda::gdn::gdn_pre2_on,
+    },
+    // task 3866: 出力 gated RMS norm の合体読み版。既定 on。
+    GatePtx {
+        env: "DENNO_PF_GDN_NORM2",
+        ptx: "kernels_gdn_norm2.ptx",
+        entries: &["dno_gdn_norm2"],
+        path_env: "DENNO_PF_GDN_NORM2_PTX",
+        on: crate::cuda::gdn::gdn_norm2_on,
+    },
     // 3636: 小さい nt (turn2 の 19 トークン) の hc mix down (Q8_0) を k 分割し、
     // 部分和を s 昇順で足す (決定論)。既定 on (lab t3636b)。
     GatePtx {

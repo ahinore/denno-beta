@@ -3864,6 +3864,9 @@ pub(crate) const GDN_C64_VBLOCKS: usize = 4;
 const GDN_C64_PRE_THREADS: usize = 128;
 const GDN_C64_WY_THREADS: usize = 256;
 const GDN_C64_SCAN_THREADS: usize = 256;
+/// task 3866: 合体読み版 norm の 1 ブロックのスレッド数 (1 ワープ = 1 組)。
+/// `kernels_gdn_norm2.cu` の `NORM2_THREADS` と一致させること。
+const GDN_NORM2_THREADS: usize = 256;
 
 /// パス 1 の動的共有メモリ (kernels_gdn_pf_c64.cu の宣言順と同じ)。
 /// パス 1 の動的共有メモリ (kernels_gdn_pf_c64.cu の宣言順と同じ)。
@@ -4383,6 +4386,285 @@ fn gdn_pf_c64_kernels(chunk: usize) -> Option<&'static GdnPfC64Kernels> {
     cell.get_or_init(|| gdn_c64_load(chunk)).as_ref()
 }
 
+// ---------------------------------------------------------------------------
+// task 3866: 出力 gated RMS norm の合体読み版 (`DENNO_PF_GDN_NORM2`)
+// ---------------------------------------------------------------------------
+//
+// 旧 `dno_gdn_pf_norm128` は 1 トークン 1 ヘッドを 4 スレッドで受け持ち、各
+// スレッドが 32 要素をスカラーで読むため、同じワープのロードが 32 B セクタに
+// 散っていた (lab t3816b の nsys: 1 起動 400 us / 151 MB = 377 GB/s)。
+// 新カーネルは 1 ワープ = 1 組で float4 を 1 本ずつ読む (512 B 連続)。
+// カーネルの中身と数値の説明は `kernels_gdn_norm2.cu` の先頭。
+//
+// PTX: `bash build_ptx.sh gdn_norm2` (lab は `PTX=gdn_norm2` で再生成する)。
+pub const PF_GDN_NORM2_ENV: &str = "DENNO_PF_GDN_NORM2";
+
+/// [`PF_GDN_NORM2_ENV`] の既定 (**task 3866 から on**)。
+///
+/// lab t3866c (depth8k、load 2.58、SHA 9174b9ba) の `[gdn-pf-kprof]` c64_norm は
+/// 14,018 トークンで 102.6 / 102.4 -> 14.3 ms (252 呼び出し、-86%)。`ssm` busy は
+/// 973.9 / 977.8 -> 886.4 ms (-9.0% / -9.3%)、n2p2 (pre2 と同時) では 841.2 ms
+/// (-13.6% / -14.0%)。decode 9.9 -> 9.6 ms/tok、c2000_cold 1.87/1.72 -> 1.70、
+/// errors 0、text は全 COND sane。md5 は丸め (和の木) で変わる。
+pub const DEFAULT_GDN_NORM2: bool = true;
+
+/// [`PF_GDN_NORM2_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
+pub(crate) fn gdn_norm2_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_NORM2,
+        Some(s) if s.is_empty() => DEFAULT_GDN_NORM2,
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+    }
+}
+
+#[cfg(test)]
+static GDN_NORM2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用にゲートを固定する (`None` で env に戻す)。
+#[cfg(test)]
+pub(crate) fn set_gdn_norm2_for_test(v: Option<bool>) {
+    GDN_NORM2_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// 合体読み版の norm を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_norm2_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_NORM2_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_norm2_from_value(std::env::var(PF_GDN_NORM2_ENV).ok().as_deref()))
+}
+
+fn gdn_norm2_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_GDN_NORM2_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gdn_norm2.ptx"),
+    }
+}
+
+/// 合体読み版の norm のモジュール (PTX を落とさないため保持する)。
+struct GdnNorm2Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    norm2: CUfunction,
+}
+
+unsafe impl Send for GdnNorm2Kernels {}
+unsafe impl Sync for GdnNorm2Kernels {}
+
+/// 合体読み版の norm を掴む。失敗 (PTX が無い / 古い) は None を焼き付ける。
+fn gdn_norm2_load() -> Option<GdnNorm2Kernels> {
+    let tag = "[gdn-norm2]";
+    let path = gdn_norm2_ptx_path();
+    let mut image = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "{tag} PTX が読めない ({}) : {e} → 旧 norm へ",
+                path.display()
+            );
+            return None;
+        }
+    };
+    image.push(0);
+    let lib = lib().ok()?;
+    let mut module: CUmodule = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            eprintln!("{tag} cuModuleLoadData 失敗 → 旧 norm へ");
+            return None;
+        }
+    }
+    let mut f_norm2: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_norm2,
+            module,
+            b"dno_gdn_norm2\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            eprintln!("{tag} PTX に dno_gdn_norm2 が無い → 旧 norm へ");
+            return None;
+        }
+    }
+    log_kernel_attr(lib, f_norm2, "dno_gdn_norm2");
+    Some(GdnNorm2Kernels {
+        module,
+        norm2: f_norm2,
+    })
+}
+
+/// 合体読み版の norm (1 回だけ読む)。
+fn gdn_norm2_fn() -> Option<CUfunction> {
+    static F: OnceLock<Option<GdnNorm2Kernels>> = OnceLock::new();
+    F.get_or_init(gdn_norm2_load).as_ref().map(|k| k.norm2)
+}
+
+// ---------------------------------------------------------------------------
+// task 3866: パス 1 (conv + silu + L2 正規化) の**生値 4 トークン先読み**版
+// (`DENNO_PF_GDN_C64_PRE2`)
+// ---------------------------------------------------------------------------
+//
+// lab t3816b の nsys: `dno_gdn_c64_pre` は 324 起動 / 118.7 ms / 1 起動 366 us。
+// 1 呼び出しの読み書きは 176 MB なので 480 GB/s (到達は 1,683 GB/s)。conv の窓が
+// トークン方向に逐次で、素のカーネルは 1 反復 = 2 ロード + 4 FMA + 2 ストアを
+// C 回 (C は実行時) 回すためロードが 1 本ずつしか出ない。
+// 先読み版は**生値だけ**を 4 トークン先までまとめて読む。conv の逐次列と 4 項の
+// 和は 1 命令も変えないので **値はビット一致**する (丸めも変わらない)。
+//
+// PTX: `bash build_ptx.sh gdn_pre2` (lab は `PTX=gdn_pre2` で再生成する)。
+pub const PF_GDN_PRE2_ENV: &str = "DENNO_PF_GDN_C64_PRE2";
+
+/// [`PF_GDN_PRE2_ENV`] の既定 (**task 3866 から on**)。
+///
+/// lab t3866c (depth8k、load 2.58、SHA 9174b9ba) の `[gdn-pf-kprof]` c64_pre は
+/// 14,018 トークンで 94.1 / 94.6 -> 47.6 ms (252 呼び出し、-49%)。`ssm` busy は
+/// 973.9 / 977.8 -> 930.4 ms (-4.5%)、norm2 と同時 (n2p2) では 841.2 ms
+/// (-13.6% / -14.0%)。値は**ビット一致** (md5 不変: c2000_cold 71b0e7cf /
+/// c8000_cold 37078bf1 が base と同じ)、decode 9.9 -> 9.6、errors 0。
+pub const DEFAULT_GDN_PRE2: bool = true;
+
+/// [`PF_GDN_PRE2_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
+pub(crate) fn gdn_pre2_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_PRE2,
+        Some(s) if s.is_empty() => DEFAULT_GDN_PRE2,
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+    }
+}
+
+#[cfg(test)]
+static GDN_PRE2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用にゲートを固定する (`None` で env に戻す)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pre2_for_test(v: Option<bool>) {
+    GDN_PRE2_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// 先読み版のパス 1 を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pre2_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_PRE2_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pre2_from_value(std::env::var(PF_GDN_PRE2_ENV).ok().as_deref()))
+}
+
+fn gdn_pre2_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_GDN_C64_PRE2_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gdn_pre2.ptx"),
+    }
+}
+
+/// 先読み版のパス 1 のモジュール (PTX を落とさないため保持する)。
+struct GdnPre2Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    pre2: CUfunction,
+}
+
+unsafe impl Send for GdnPre2Kernels {}
+unsafe impl Sync for GdnPre2Kernels {}
+
+/// 先読み版のパス 1 を掴む。失敗 (PTX が無い / 古い) は None を焼き付ける。
+fn gdn_pre2_load() -> Option<GdnPre2Kernels> {
+    let tag = "[gdn-pre2]";
+    let path = gdn_pre2_ptx_path();
+    let mut image = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "{tag} PTX が読めない ({}) : {e} → 旧 pre へ",
+                path.display()
+            );
+            return None;
+        }
+    };
+    image.push(0);
+    let lib = lib().ok()?;
+    let mut module: CUmodule = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            eprintln!("{tag} cuModuleLoadData 失敗 → 旧 pre へ");
+            return None;
+        }
+    }
+    let mut f_pre2: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_pre2,
+            module,
+            b"dno_gdn_pre2\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            eprintln!("{tag} PTX に dno_gdn_pre2 が無い → 旧 pre へ");
+            return None;
+        }
+    }
+    // 動的共有メモリの opt-in (旧 pre と同じ量)。これを忘れると 48 KiB を超える
+    // 起動が CUDA_ERROR_INVALID_VALUE で落ちる (lab t3866b で踏んだ)。
+    // C = 64 の量を上限として設定する (C = 32 はその内側)。
+    let bytes = c64_pre_smem_bytes(64);
+    let limit = attn_pf_dynamic_smem_limit();
+    if bytes > limit {
+        eprintln!("{tag} 動的 smem {bytes} B が上限 {limit} B を超える → 旧 pre へ");
+        return None;
+    }
+    match lib.func_set_attribute {
+        Some(fn_attr) => unsafe {
+            if (fn_attr)(f_pre2, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int) != 0 {
+                eprintln!("{tag} 動的 smem {bytes} B の opt-in に失敗 → 旧 pre へ");
+                return None;
+            }
+        },
+        None => {
+            eprintln!("{tag} func_set_attribute が無い → 旧 pre へ");
+            return None;
+        }
+    }
+    log_kernel_attr(lib, f_pre2, "dno_gdn_pre2");
+    Some(GdnPre2Kernels {
+        module,
+        pre2: f_pre2,
+    })
+}
+
+/// 先読み版のパス 1 (1 回だけ読む)。
+fn gdn_pre2_fn() -> Option<CUfunction> {
+    static F: OnceLock<Option<GdnPre2Kernels>> = OnceLock::new();
+    F.get_or_init(gdn_pre2_load).as_ref().map(|k| k.pre2)
+}
+
 /// 3 パス版を撃つ (pre -> wy -> scan -> norm)。
 ///
 /// `nchunks = ceil(n / chunk)`。作業域は 9 本 (qn/kn/vn/lam/rlm/b/w/u/g) を
@@ -4454,15 +4736,21 @@ fn gdn_pf_c64_launch(
             &mut epsi as *mut _ as *mut c_void,
             &mut qsi as *mut _ as *mut c_void,
         ];
+        gdn_pf_kprof::begin(gdn_pf_kprof::C64_PRE);
+        // task 3866: 生値の 4 トークン先読み版 (`DENNO_PF_GDN_C64_PRE2`)。
+        // 引数・grid・smem は旧カーネルと同一で、値もビット一致する。
+        let pre2 = if gdn_pre2_on() { gdn_pre2_fn() } else { None };
         unsafe {
+            let f = pre2.unwrap_or(fns.f_c64_pre);
             ctx.launch_async(
-                fns.f_c64_pre,
+                f,
                 ((nk + nv) as u32, nchunks as u32, 1),
                 (GDN_C64_PRE_THREADS as u32, 1, 1),
                 c64_pre_smem_bytes(chunk) as u32,
                 &mut args,
             )?;
         }
+        gdn_pf_kprof::end(gdn_pf_kprof::C64_PRE);
     }
     // ---- パス 2 ----
     {
@@ -4488,6 +4776,7 @@ fn gdn_pf_c64_launch(
             &mut ci as *mut _ as *mut c_void,
             &mut nc as *mut _ as *mut c_void,
         ];
+        gdn_pf_kprof::begin(gdn_pf_kprof::C64_WY);
         unsafe {
             ctx.launch_async(
                 fns.f_c64_wy,
@@ -4497,6 +4786,7 @@ fn gdn_pf_c64_launch(
                 &mut args,
             )?;
         }
+        gdn_pf_kprof::end(gdn_pf_kprof::C64_WY);
     }
     // ---- パス 3 ----
     {
@@ -4553,6 +4843,7 @@ fn gdn_pf_c64_launch(
                     );
                 }
             }
+            gdn_pf_kprof::begin(gdn_pf_kprof::C64_SCAN3);
             ctx.launch_async(
                 scan_fn,
                 (nv as u32, GDN_C64_VBLOCKS as u32, 1),
@@ -4560,6 +4851,7 @@ fn gdn_pf_c64_launch(
                 scan_smem as u32,
                 &mut args,
             )?;
+            gdn_pf_kprof::end(gdn_pf_kprof::C64_SCAN3);
         }
     }
     // ---- 出力の gated RMS norm (v2 と同じ) ----
@@ -4575,18 +4867,37 @@ fn gdn_pf_c64_launch(
             &mut nvi as *mut _ as *mut c_void,
             &mut epsi as *mut _ as *mut c_void,
         ];
-        let groups = n.saturating_mul(nv);
-        let per_block = GDN_PF2_NORM_THREADS / 4;
-        let grid = (groups.div_ceil(per_block)) as u32;
-        unsafe {
-            ctx.launch_async(
-                fns.norm,
-                (grid, 1, 1),
-                (GDN_PF2_NORM_THREADS as u32, 1, 1),
-                0,
-                &mut args,
-            )?;
+        gdn_pf_kprof::begin(gdn_pf_kprof::C64_NORM);
+        // task 3866: 合体読み版 (`DENNO_PF_GDN_NORM2`) が撃てればそちら。
+        // 1 ワープ = 1 組 (dv = 128 を float4 x 32 レーンで読む)。
+        let norm2 = if gdn_norm2_on() { gdn_norm2_fn() } else { None };
+        if let Some(f) = norm2 {
+            // 1 ブロック = GDN_NORM2_THREADS / 32 組。
+            let grid2 = (n.saturating_mul(nv)).div_ceil(GDN_NORM2_THREADS / 32) as u32;
+            unsafe {
+                ctx.launch_async(
+                    f,
+                    (grid2, 1, 1),
+                    (GDN_NORM2_THREADS as u32, 1, 1),
+                    0,
+                    &mut args,
+                )?;
+            }
+        } else {
+            let groups = n.saturating_mul(nv);
+            let per_block = GDN_PF2_NORM_THREADS / 4;
+            let grid = (groups.div_ceil(per_block)) as u32;
+            unsafe {
+                ctx.launch_async(
+                    fns.norm,
+                    (grid, 1, 1),
+                    (GDN_PF2_NORM_THREADS as u32, 1, 1),
+                    0,
+                    &mut args,
+                )?;
+            }
         }
+        gdn_pf_kprof::end(gdn_pf_kprof::C64_NORM);
     }
     Ok(())
 }
@@ -5992,9 +6303,27 @@ pub mod gdn_pf_kprof {
     pub const ST_D2H: usize = 6;
     /// task 225: beta/alpha 射影 (デバイス版)。
     pub const BA_GEMM: usize = 7;
-    pub const N: usize = 8;
+    /// task 3866: C64 の 3 パスを段ごとに割る (上の `SCAN` の内側)。
+    /// `SCAN` は 4 本の和なので、合計に足すときは二重計上しないこと。
+    pub const C64_PRE: usize = 8;
+    pub const C64_WY: usize = 9;
+    pub const C64_SCAN3: usize = 10;
+    /// task 3866: 出力の gated RMS norm (C64 連鎖の最後の 1 本)。
+    pub const C64_NORM: usize = 11;
+    pub const N: usize = 12;
     pub const NAMES: [&str; N] = [
-        "x_h2d", "qkv_gemm", "z_gemm", "scan", "out_gemm", "out_d2h", "st_d2h", "ba_gemm",
+        "x_h2d",
+        "qkv_gemm",
+        "z_gemm",
+        "scan",
+        "out_gemm",
+        "out_d2h",
+        "st_d2h",
+        "ba_gemm",
+        "c64_pre",
+        "c64_wy",
+        "c64_scan3",
+        "c64_norm",
     ];
 
     pub(crate) static NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];

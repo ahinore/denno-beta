@@ -57,7 +57,7 @@ mod dec_mt_mcol;
 pub(crate) mod dec_argmax;
 /// task 3025: 多トークン検証の expert 重複除去カーネル (`kernels_exp_mt.ptx`)。
 pub(crate) mod exp_mt;
-mod gdn;
+pub(crate) mod gdn;
 mod gemm;
 pub(crate) mod h2d;
 // task 1577: task 1372 の L2 persisting cache (br1372 から移植)。既定 off。
