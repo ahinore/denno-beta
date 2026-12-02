@@ -818,6 +818,49 @@ fn api_url(base: &str, path: &str, query: Option<&str>) -> String {
     }
 }
 
+/// task 3894: パスにドットセグメント (`%2e` を含む) が無いか。
+///
+/// WHATWG URL (`reqwest::Url`) は `.` / `..` だけでなく `%2e%2e` も
+/// ドットセグメントとして畳む。そのため `/api/v1/%2e%2e/secret` を素通しすると
+/// 上流へは `/secret` が届き、`/api` のマウント範囲の外へ抜けられる。生の
+/// セグメントをパーセントデコードし、`.` / `..` だけの断片 (デコード後に
+/// `/` `\` で割ったもの) が現れたら拒否する。`%2F` を含む通常のファイル名
+/// (`a%2Fb`) はそのまま通す。
+///
+/// raw の `\` も URL パーサでは区切りになるので拒否する。
+fn path_has_dot_segment(path: &str) -> bool {
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.contains('\\') {
+            return true;
+        }
+        let b = seg.as_bytes();
+        let mut decoded = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                let hi = (b[i + 1] as char).to_digit(16);
+                let lo = (b[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    decoded.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(b[i]);
+            i += 1;
+        }
+        for part in decoded.split(|c| *c == b'/' || *c == b'\\') {
+            if part == b"." || part == b".." {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `%xx` の並びが壊れていないか。ブラウザ (や素の HTTP クライアント) は
 /// `?x=%zz` のような不正なパーセント列をそのまま送ってくる。上流 URL に
 /// 載せると reqwest が組み立てに失敗し、502「upstream unreachable」という
@@ -982,6 +1025,11 @@ async fn api_proxy(
     let path = uri.path().strip_prefix("/api").unwrap_or(uri.path());
     // 壊れたパーセント列は上流へ流す前に 400 (内部 URL を本文に漏らさない)。
     if !valid_percent_encoding(path) || !valid_percent_encoding(uri.query().unwrap_or("")) {
+        return bad_request("invalid request target");
+    }
+    // task 3894: `.` / `..` (および `%2e` 形) は URL 正規化で畳まれ、`/api`
+    // のマウント範囲の外へ抜ける。上流 URL を組む前に 400 で断る。
+    if path_has_dot_segment(path) {
         return bad_request("invalid request target");
     }
     // task 3081: 本文は上限つきで読む (超過は 413、上流へは送らない)。
