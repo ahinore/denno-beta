@@ -4619,6 +4619,27 @@ fn gdn_pre2_load() -> Option<GdnPre2Kernels> {
             return None;
         }
     }
+    // 動的共有メモリの opt-in (旧 pre と同じ量)。これを忘れると 48 KiB を超える
+    // 起動が CUDA_ERROR_INVALID_VALUE で落ちる (lab t3866b で踏んだ)。
+    // C = 64 の量を上限として設定する (C = 32 はその内側)。
+    let bytes = c64_pre_smem_bytes(64);
+    let limit = attn_pf_dynamic_smem_limit();
+    if bytes > limit {
+        eprintln!("{tag} 動的 smem {bytes} B が上限 {limit} B を超える → 旧 pre へ");
+        return None;
+    }
+    match lib.func_set_attribute {
+        Some(fn_attr) => unsafe {
+            if (fn_attr)(f_pre2, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int) != 0 {
+                eprintln!("{tag} 動的 smem {bytes} B の opt-in に失敗 → 旧 pre へ");
+                return None;
+            }
+        },
+        None => {
+            eprintln!("{tag} func_set_attribute が無い → 旧 pre へ");
+            return None;
+        }
+    }
     log_kernel_attr(lib, f_pre2, "dno_gdn_pre2");
     Some(GdnPre2Kernels {
         module,

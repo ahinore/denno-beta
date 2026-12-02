@@ -615,6 +615,24 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 //   - `DENNO_CUDA_FAST_INIT` (起動時の構築を 1 回にするだけ)
 #[cfg(feature = "cuda")]
 pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
+    // task 3866: prefill GDN の出力 gated RMS norm の合体読み版。PTX が無い /
+    // entry が無いときは旧 `dno_gdn_pf_norm128` へ落ちる。
+    GatePtx {
+        env: "DENNO_PF_GDN_NORM2",
+        ptx: "kernels_gdn_norm2.ptx",
+        entries: &["dno_gdn_norm2"],
+        path_env: "DENNO_PF_GDN_NORM2_PTX",
+        on: crate::cuda::gdn::gdn_norm2_on,
+    },
+    // task 3866: prefill GDN のパス 1 の生値 4 トークン先読み版。PTX が無い /
+    // entry が無いときは `dno_gdn_c64_pre` へ落ちる。
+    GatePtx {
+        env: "DENNO_PF_GDN_C64_PRE2",
+        ptx: "kernels_gdn_pre2.ptx",
+        entries: &["dno_gdn_pre2"],
+        path_env: "DENNO_PF_GDN_C64_PRE2_PTX",
+        on: crate::cuda::gdn::gdn_pre2_on,
+    },
     // 1602: decode の KV ミラーを bf16 で持つ。PTX が無いと f32 の第 3 版へ。
     GatePtx {
         env: "DENNO_CUDA_KV_BF16",

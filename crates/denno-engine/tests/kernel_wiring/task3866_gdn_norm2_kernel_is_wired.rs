@@ -198,6 +198,9 @@ fn task3866_gdn_pre2_kernel_is_wired() {
         "join(\"kernels_gdn_pre2.ptx\")",
         "let pre2 = if gdn_pre2_on() { gdn_pre2_fn() } else { None };",
         "let f = pre2.unwrap_or(fns.f_c64_pre);",
+        // 動的 smem の opt-in (無いと 66,816 B の起動が INVALID_VALUE で落ちる)。
+        "let bytes = c64_pre_smem_bytes(64);",
+        "CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int",
     ] {
         assert!(cuda.contains(s), "cuda/ に {s:?} が無い");
     }
