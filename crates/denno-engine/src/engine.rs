@@ -928,10 +928,10 @@ impl Engine {
         tools: Option<&serde_json::Value>,
         enable_thinking: Option<bool>,
     ) -> Result<usize> {
-        let prompt = self
+        let prompt_ids = self
             .tok
-            .apply_chat_template(system, messages, tools, enable_thinking)?;
-        Ok(self.tok.encode(&prompt)?.len())
+            .apply_chat_template_tokens(system, messages, tools, enable_thinking)?;
+        Ok(prompt_ids.len())
     }
 
     /// P4 ステッパ: リクエスト状態を準備する (トークン化 + max_tokens クランプ +
@@ -962,8 +962,9 @@ impl Engine {
         constraint: Option<&crate::toolmask::ToolConstraint>,
         enable_thinking: Option<bool>,
     ) -> Result<ChatSession> {
-        let prompt = self.tok.apply_chat_template(system, messages, tools, enable_thinking)?;
-        let prompt_ids = self.tok.encode(&prompt)?;
+        let prompt_ids = self
+            .tok
+            .apply_chat_template_tokens(system, messages, tools, enable_thinking)?;
 
         // A5/s46: 末尾 generation prompt のトークン境界を検出する (recurrent
         // モデルのみ・prefix cache の base エントリ用)。
