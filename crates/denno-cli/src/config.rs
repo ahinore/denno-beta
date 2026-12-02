@@ -535,7 +535,7 @@ impl Resolved {
 
     /// task 1001: 構造化サマリ。`--print-config --json` で出す形。
     ///
-    /// キーは `KEYS` の順で 1 個ずつ、未設定なら `{"set": false, "source": "unset"}`。
+    /// キーは 1 個ずつ (serde_json::Map の既定で名前順)、未設定なら `{"set": false, "source": "unset"}`。
     /// 設定済みなら `set` / `value` (整数キーは JSON 数値) / `source` / `detail` /
     /// `origin` / `spec` を持つ。`origin` は `render()` の `# source:` と同じ表記。
     #[allow(dead_code)]
