@@ -1280,6 +1280,11 @@ fn main() -> Result<()> {
             api_key,
             timeout,
         } => {
+            // task 3979: 非有限 / 負の temperature は送信前に引数エラーで止める
+            // (NaN はサンプラを素通りして終了 0 になっていた)。
+            if !temperature.is_finite() || temperature < 0.0 {
+                bail!("--temperature は有限値かつ 0 以上 (got {temperature})");
+            }
             chat::run(chat::ChatOptions {
                 url,
                 api: bench::Api::parse(&api)?,
@@ -1429,6 +1434,12 @@ fn main() -> Result<()> {
         }
         Commands::Generate { repo, prompt, system, max_tokens, temperature, seed, repetition_penalty, frequency_penalty, presence_penalty, no_repeat_ngram_size, quant, raw } => {
             // s56: 引数の検証 (サーバー 400 と同じ規則。失敗は引数エラーで止める)
+            // task 3979: 非有限 / 負の temperature も引数エラーにする。
+            if let Some(t) = temperature {
+                if !t.is_finite() || t < 0.0 {
+                    bail!("--temperature は有限値かつ 0 以上 (got {t})");
+                }
+            }
             if let Some(p) = frequency_penalty {
                 if !p.is_finite() { bail!("--frequency-penalty は有限値 (got {p})"); }
             }
