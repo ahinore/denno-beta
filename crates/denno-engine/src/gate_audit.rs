@@ -826,6 +826,17 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_ATTN_BQ80",
         parse: crate::cuda::pf_attn_bq80_from_value,
     },
+    // task 3917: full attention の 2 本 (どちらも既定 off)。
+    //   SHORT = 短い文脈でも bf16 の flash decoding (attn_dec6 の PTX を使う)。
+    //   DN8   = full 層の qkv / 出力投影を dn8 (mix と同じ PTX) で撃つ。
+    OffGate {
+        env: "DENNO_DEC_FA_SHORT",
+        parse: crate::cuda::fa_short_from_value,
+    },
+    OffGate {
+        env: "DENNO_DEC_FA_DN8",
+        parse: crate::cuda::fa_dn8_gate_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

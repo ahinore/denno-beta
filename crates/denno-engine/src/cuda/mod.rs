@@ -9435,6 +9435,100 @@ pub fn dn7_gate_on() -> bool {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 3917: full attention の 2 つのゲート (どちらも既定 off)
+// ---------------------------------------------------------------------------
+
+/// `DENNO_DEC_FA_SHORT` の解釈 (純関数)。**未設定は off** (明示的な真値だけ on)。
+///
+/// on のとき `attn_flashdec_min_ctx()` の既定を 1 にする = **短い文脈でも
+/// bf16 の flash decoding** (`t2b` + 2 段 combine + gate 融合) を使う。
+/// 従来の短い文脈は `dno_attention_decode` + combine + gate の 3 起動だった。
+pub fn fa_short_from_value(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes")
+    )
+}
+
+
+/// [`fa_short_from_value`] をプロセスで 1 回だけ読む。
+pub fn fa_short_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fa_short_from_value(std::env::var("DENNO_DEC_FA_SHORT").ok().as_deref()))
+}
+
+
+/// `DENNO_DEC_FA_DN8` の解釈 (純関数)。`None` = 未設定 = off。
+///
+/// `qkv` = qkv の GEMV だけ dn8、`all` = qkv と出力投影の両方。
+pub fn fa_dn8_from_value(raw: Option<&str>) -> (bool, bool) {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("qkv") | Some("1") | Some("on") | Some("true") => (true, false),
+        Some("all") | Some("wo") => (true, true),
+        _ => (false, false),
+    }
+}
+
+
+/// [`fa_dn8_from_value`] をプロセスで 1 回だけ読む。
+pub(crate) fn fa_dn8_on() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| fa_dn8_from_value(std::env::var("DENNO_DEC_FA_DN8").ok().as_deref()))
+}
+
+
+/// gate_audit の既定 off 台帳用 (`fn(Option<&str>) -> bool`)。
+pub fn fa_dn8_gate_from_value(raw: Option<&str>) -> bool {
+    let (qkv, wo) = fa_dn8_from_value(raw);
+    qkv || wo
+}
+
+
+/// full 層の qkv GEMV を dn8 で撃つか。
+pub(crate) fn fa_dn8_qkv() -> bool {
+    fa_dn8_on().0
+}
+
+
+/// full 層の出力投影を dn8 で撃つか。
+pub(crate) fn fa_dn8_wo() -> bool {
+    fa_dn8_on().1
+}
+
+
+/// full 層を dn8 で撃った本数 (発火の証拠。`[mix-qchain]` の `f8=` に出る)。
+static DN8_FULL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+/// task 3917: full 層の 1 本を dn8 で撃ったことを数える。
+pub(crate) fn note_dn8_full_hit() {
+    DN8_FULL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+/// task 3917: full 層を dn8 で撃った本数。
+pub fn dn8_full_hits() -> u64 {
+    DN8_FULL_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+/// task 3917: dn8 の計画 (Q8_0 + PTX + 形)。`allow_full` は np が 32 の倍数の形も
+/// 許すか (出力投影は x の使い回しだけが狙い)。
+pub(crate) fn dn8_dec_plan(
+    ty: crate::kquant::GgmlType,
+    k: usize,
+    n: usize,
+    want_rows: usize,
+    allow_full: bool,
+) -> Option<mix::MixDn8Plan> {
+    if ty != crate::kquant::GgmlType::Q8_0 || mix_dn8_kernels().is_none() {
+        return None;
+    }
+    mix_dn8_plan_with(k, n, want_rows, allow_full)
+}
+
+
 thread_local! {
     /// (max|diff|, そのときの |ref|, 閾値超えの個数, 比較した要素数)
     pub(crate) static UPQ8_CHECK: std::cell::RefCell<(f64, f64, u64, u64)> =
