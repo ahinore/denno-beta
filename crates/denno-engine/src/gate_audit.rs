@@ -591,6 +591,21 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "",
         on: crate::cuda::pf_mix_fuse_on,
     },
+    // task 3861: prefill の expert グループを int8 の tensor core で回す
+    // (`kernels_exp_iq_tc8.cu`)。既定 on (lab t3861a: c8000_cold の experts
+    // gpu_busy -15.7%)。PTX が無い / エントリが 4 本でない回は bf16 版へ落ちる。
+    GatePtx {
+        env: "DENNO_PF_IQ3_TC_FUSE",
+        ptx: "kernels_exp_iq_tc8.ptx",
+        entries: &[
+            "dno_exp_tc8_gu_iq2s",
+            "dno_exp_tc8_gu_iq3xxs",
+            "dno_exp_tc8_dn_iq4nl",
+            "dno_exp_tc8_dn_q2_0",
+        ],
+        path_env: "DENNO_EXP_TC8_PTX",
+        on: crate::model::exp_pf::tc8_fuse_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------

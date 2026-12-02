@@ -4418,7 +4418,9 @@ fn moe_experts_iq_pf_layer_stream_io(
                     ff,
                     e,
                 )
+                && exp_tc8_kernels().is_some()
             {
+                // PTX が無いときは下の bf16 版へ落とす (GEMV へは落とさない)。
                 exp_tc8_kernels().map(TcSet::Iq8)
             } else if crate::model::exp_pf::tc_exp_on()
                 && tc_shapes_ok(
@@ -5753,15 +5755,17 @@ mod pf_exp_tc8_tests {
         assert!(!tc8_shapes_ok(Some(1), Some(4), true, 0, 640, 640, 2560));
     }
 
-    /// ゲートの解釈 (明示的な真値だけ on)。
+    /// ゲートの解釈 (既定 on、明示的な偽値だけ off)。task 3861 の lab t3861a で
+    /// c8000_cold の experts gpu_busy が -15.7% になったので既定 on にした。
     #[test]
-    fn tc8_fuse_gate_is_strictly_opt_in() {
-        use crate::model::exp_pf::tc8_fuse_from_value;
-        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
-            assert!(!tc8_fuse_from_value(v), "tc8_fuse({v:?})");
-        }
-        for v in [Some("1"), Some("on"), Some("true"), Some(" TRUE ")] {
+    fn tc8_fuse_gate_is_default_on() {
+        use crate::model::exp_pf::{tc8_fuse_from_value, DEFAULT_TC8_FUSE_ON};
+        assert!(DEFAULT_TC8_FUSE_ON);
+        for v in [None, Some(""), Some("1"), Some("on"), Some("true"), Some(" TRUE ")] {
             assert!(tc8_fuse_from_value(v), "tc8_fuse({v:?})");
+        }
+        for v in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" false ")] {
+            assert!(!tc8_fuse_from_value(v), "tc8_fuse({v:?})");
         }
     }
 

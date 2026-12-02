@@ -1788,7 +1788,7 @@ pub fn tc_exp_on() -> bool {
     *ON.get_or_init(|| tc_exp_from_value(std::env::var(TC_EXP_ENV).ok().as_deref()))
 }
 
-/// `DENNO_PF_IQ3_TC_FUSE=1`: prefill の expert グループを **int8 の tensor core**
+/// `DENNO_PF_IQ3_TC_FUSE`: prefill の expert グループを **int8 の tensor core**
 /// (`mma.sync.aligned.m16n8k32` s8 x s8 -> s32、`kernels_exp_iq_tc8.cu`) で回す
 /// (task 3861)。対象は gate/up が IQ2_S / IQ3_XXS、down が IQ4_NL / Q2_0 の層。
 /// それ以外の型は従来の bf16 tensor core (`DENNO_PF_TC_EXP`) へ落ちる。
@@ -1806,14 +1806,24 @@ pub fn tc_exp_on() -> bool {
 ///
 /// 重みと活性を 32 要素ブロックごとに int8 へ量子化する (誤差 0.4% 程度、
 /// IQ4_NL / Q2_0 の重みは厳密)。prefill の射影はビット一致契約の外。
+///
+/// # 実測 (task 3861、lab t3861a、depth8k、load 4.63)
+///
+/// c8000_cold (14,018) の experts 段 gpu_busy は base 1,378.4 / base2 1,382.1 ms
+/// に対し **1,163.0 ms (-15.7%)**。全体の gpu_busy は 3,550.3 -> 3,337.3 ms
+/// (-6.0%)、壁は 4.68 / 4.39 -> 4.21 s。c2000_cold (3,826) は experts が
+/// 508.7 / 510.6 -> 499.9 ms (-1.7%) で、壁の差 (1.94 / 1.80 -> 2.10 s) は
+/// up_wait の振れ (exposed_host 1,013.7 -> 1,191.8 ms。同じ env の base と
+/// base2 でも 8% 開く)。decode は 9.8-9.9 ms/tok で不変。
 pub const TC8_FUSE_ENV: &str = "DENNO_PF_IQ3_TC_FUSE";
 
-/// [`TC8_FUSE_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+/// 既定値 (**on**。lab t3861a で採用)。
+pub const DEFAULT_TC8_FUSE_ON: bool = true;
+
+/// [`TC8_FUSE_ENV`] の解釈 (純関数)。明示的な偽値 (`0` / `off` / `false` /
+/// `no`) だけが偽で、未設定は [`DEFAULT_TC8_FUSE_ON`]。
 pub fn tc8_fuse_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true")
-    )
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_TC8_FUSE_ON)
 }
 
 /// int8 tensor core の expert GEMM を使うか (プロセスで 1 回だけ env を読む)。
