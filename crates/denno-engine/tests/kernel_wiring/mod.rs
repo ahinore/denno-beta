@@ -89,6 +89,7 @@ mod task3611_gdn_pf_c64_scan_lite_is_wired;
 mod task3636_mix_splitk_gemm_is_wired;
 mod task3666_small_splitk2_is_wired;
 mod task3711_small_m_iq_gemm_is_default_on;
+mod task3866_gdn_norm2_kernel_is_wired;
 mod task393_gdn_wstat_is_wired_through_one_helper;
 mod task393_kv_bulk_is_wired_through_push_many;
 mod task393_ple_pin_is_wired_to_the_round_trip_buffer;
