@@ -1578,6 +1578,34 @@ impl OaToolDeltaTranslator {
     }
 }
 
+/// task 3839: 応答ボディ (SSE の受信側) が落ちた = クライアント切断を、
+/// 次のイベントが届く前でも観測する。
+///
+/// 旧実装は `raw_rx.recv().await` だけで待っていたため、切断後も **次の
+/// イベントが届くまで** (prefill 中や待ち行列中は数十秒) 転送タスクが `raw_rx`
+/// を握り続け、スケジューラの `raw.is_closed()` が false のままだった。その間
+/// ジョブは生きているとみなされ、切断済みクライアントのために prefill が 1 回
+/// 走っていた (`/v1/messages` と Ollama は受信側の drop を直接観測するので
+/// prefill 前に打ち切る — この差を無くす)。
+///
+/// 100ms ごとに `tx.is_closed()` を見るだけ。イベントが流れている間は
+/// `recv()` が即座に勝つので通常経路のコストは増えない。
+async fn next_event_or_closed(
+    raw_rx: &mut tokio::sync::mpsc::Receiver<RawEvent>,
+    tx: &tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
+) -> Option<RawEvent> {
+    loop {
+        tokio::select! {
+            ev = raw_rx.recv() => return ev,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if tx.is_closed() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// SSE 応答。scheduler の生イベントを OpenAI chunk へ組み直す。
 ///
 /// `assemble_tools` が true のときだけ [`StreamAssembler`] を通す
@@ -1643,7 +1671,7 @@ async fn stream_response(
         // tools 有効時のみ (P797): block 境界検出は既存アセンブラに任せる
         let mut asm = if assemble_tools { Some(StreamAssembler::new(0)) } else { None };
         let mut tr = OaToolDeltaTranslator::new();
-        while let Some(ev) = raw_rx.recv().await {
+        while let Some(ev) = next_event_or_closed(&mut raw_rx, &tx).await {
             match ev {
                 RawEvent::Start { input_tokens: n } => input_tokens = n,
                 RawEvent::Delta(text) => {
@@ -2193,7 +2221,7 @@ async fn completion_stream_response(
             }
         let mut reason = "stop";
         let (mut input_tokens, mut output_tokens) = (0usize, 0usize);
-        while let Some(ev) = raw_rx.recv().await {
+        while let Some(ev) = next_event_or_closed(&mut raw_rx, &tx).await {
             match ev {
                 RawEvent::Start { input_tokens: n } => input_tokens = n,
                 RawEvent::Delta(text) => {
