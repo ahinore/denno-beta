@@ -2634,6 +2634,35 @@ pub(crate) fn pf_mix_fuse_max_tok() -> usize {
 /// 融合カーネルを撃った回数 (発火の証拠)。
 pub(crate) static PF_MIX_FUSE_CALLS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// task 3811: inject の部分和 `[PA][nt][hc]` (grow-only、スレッドごと 1 本)。
+    /// PA * nt * hc * 4 B (実形 8 x 19 x 4 x 4 = 2.4 KiB)。
+    static PF_MIX_FUSE_PART: std::cell::RefCell<Option<DevBuffer>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// inject の部分和バッファを用意する (足りなければ作り直す)。
+fn pf_mix_fuse_part(want: usize) -> Option<CUdeviceptr> {
+    PF_MIX_FUSE_PART.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let ok = match slot.as_ref() {
+            Some(b) if b.bytes() >= want => true,
+            _ => match DevBuffer::alloc(want) {
+                Ok(b) => {
+                    *slot = Some(b);
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        if ok {
+            slot.as_ref().map(|b| b.ptr())
+        } else {
+            None
+        }
+    })
+}
+
 /// `kernels_mix_fuse.cu` の関数一式 (down 段と up 段の 2 本)。
 pub(crate) struct MixFuseKernels {
     #[allow(dead_code)]
@@ -2812,10 +2841,13 @@ pub(crate) fn pf_mix_fuse(
             }
         };
         let threads = (PF_MIX_FUSE_THREADS as u32, 1, 1);
-        // 第 1 段: norm + down + lo + inject。
+        let Some(ppart) = pf_mix_fuse_part(pa * nt * hc * 4) else {
+            return Err("inject の部分和バッファを確保できない".into());
+        };
+        // 第 1 段: norm + down + lo + inject の部分和。
         {
             let (mut pres, mut pg, mut pwd, mut pwi) = (res.ptr(), pnorm, pd, pi);
-            let (mut pxn, mut plo, mut pinj) = (xn.ptr(), lo.ptr(), inj.ptr());
+            let (mut pxn, mut plo, mut ppart2) = (xn.ptr(), lo.ptr(), ppart);
             let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
                 (nt as c_int, hc as c_int, e as c_int, lr as c_int);
             let mut rbd_c = rbd as c_int;
@@ -2828,7 +2860,7 @@ pub(crate) fn pf_mix_fuse(
                 &mut pwi as *mut _ as *mut c_void,
                 &mut pxn as *mut _ as *mut c_void,
                 &mut plo as *mut _ as *mut c_void,
-                &mut pinj as *mut _ as *mut c_void,
+                &mut ppart2 as *mut _ as *mut c_void,
                 &mut nt_c as *mut _ as *mut c_void,
                 &mut hc_c as *mut _ as *mut c_void,
                 &mut e_c as *mut _ as *mut c_void,
@@ -2847,22 +2879,27 @@ pub(crate) fn pf_mix_fuse(
         {
             let (mut pwu, mut pxn) = (pu, xn.ptr());
             let (mut plo, mut pgate, mut pmixed) = (lo.ptr(), gate.ptr(), mixed.ptr());
+            let (mut ppart2, mut pinj) = (ppart, inj.ptr());
             let (mut nt_c, mut hc_c, mut e_c, mut lr_c) =
                 (nt as c_int, hc as c_int, e as c_int, lr as c_int);
             let mut rbu_c = rbu as c_int;
             let mut tt_c = tt as c_int;
+            let mut np_c = pa as c_int;
             let mut args = [
                 &mut pwu as *mut _ as *mut c_void,
                 &mut pxn as *mut _ as *mut c_void,
                 &mut plo as *mut _ as *mut c_void,
                 &mut pgate as *mut _ as *mut c_void,
                 &mut pmixed as *mut _ as *mut c_void,
+                &mut ppart2 as *mut _ as *mut c_void,
+                &mut pinj as *mut _ as *mut c_void,
                 &mut nt_c as *mut _ as *mut c_void,
                 &mut hc_c as *mut _ as *mut c_void,
                 &mut e_c as *mut _ as *mut c_void,
                 &mut lr_c as *mut _ as *mut c_void,
                 &mut rbu_c as *mut _ as *mut c_void,
                 &mut tt_c as *mut _ as *mut c_void,
+                &mut np_c as *mut _ as *mut c_void,
             ];
             let grid = (pb as u32, nt.div_ceil(tt) as u32, 1);
             unsafe {

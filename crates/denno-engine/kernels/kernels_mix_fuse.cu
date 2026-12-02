@@ -105,9 +105,10 @@ __device__ __forceinline__ float dno_fuse_dot_q8(
 // ---------------------------------------------------------------------------
 // 第 1 段: grouped RMS norm + down (Q8_0) + lo (silu) + inject
 // ---------------------------------------------------------------------------
-// 引数 (13 本): res [nt][hc*e] / gamma [hc][e] / wd [lr][rbd] Q8_0 /
+// 引数 (14 本): res [nt][hc*e] / gamma [hc][e] / wd [lr][rbd] Q8_0 /
 //               wi (inject の重み) / xn [nt][hc*e] (p == 0 のブロックだけ書く) /
-//               lo [nt][lr] / inj [nt][hc] / nt, hc, e, lr, rbd, wi_bf16, eps
+//               lo [nt][lr] / part [PA][nt][hc] (inject の部分和) /
+//               nt, hc, e, lr, rbd, wi_bf16, eps
 //
 // `wi` は wi_bf16 = 0 なら f32、1 なら BF16 (鎖が `DENNO_PF_INJ_F32_BF16` で
 // f32 を BF16 に丸めたものと同じバイト列)。BF16 は上位 16 bit の複製で戻す。
@@ -118,7 +119,7 @@ extern "C" __global__ void dno_mix_fuse_down(
     const float* __restrict__ wi,
     float* __restrict__ xn,
     float* __restrict__ lo,
-    float* __restrict__ inj,
+    float* __restrict__ part,
     int nt, int hc, int e, int lr, int rbd, int wi_bf16, float eps)
 {
     extern __shared__ float smem[];
@@ -201,36 +202,41 @@ extern "C" __global__ void dno_mix_fuse_down(
         }
     }
 
-    // --- 6. inject: inj[s] = (sum_k wi[s][k] * xn[k]) * (1/hc) ---
-    // s_x がそのまま xn なので、p == 0 のブロックが自分の s_x から撃つ (追加の
-    // 読みは wi の 1 トークンぶんだけ)。hc <= 8 行。
-    if (p == 0 && warp < hc) {
+    // --- 6. inject の部分和: inj[s] = (sum_k wi[s][k] * xn[k]) * (1/hc) ---
+    // 1 ブロックで全部やると wi (1 トークン 160 KiB) の読みが p==0 の臨界路に
+    // 乗る (lab t3811f: down が 135 us)。k を PA に割って部分和を書き、
+    // 縮約は up 段の p==0 ブロックが p 昇順で足す (決定論)。
+    if (warp < hc) {
+        const int ks = kx / gridDim.y;
+        const int k0 = p * ks;
+        const int k1 = (p + 1 == gridDim.y) ? kx : k0 + ks;
         const unsigned char* wb =
             (const unsigned char*)wi + (size_t)warp * (size_t)kx * (size_t)(wi_bf16 ? 2 : 4);
         const float* wr = wi + (size_t)warp * (size_t)kx;
         float acc = 0.0f;
         if (wi_bf16) {
             const unsigned short* wh = (const unsigned short*)wb;
-            for (int k = lane; k < kx; k += 32) {
+            for (int k = k0 + lane; k < k1; k += 32) {
                 const float wv = __uint_as_float((unsigned int)wh[k] << 16);
                 acc = __fmaf_rn(wv, s_x[k], acc);
             }
         } else {
-            for (int k = lane; k < kx; k += 32) acc = __fmaf_rn(wr[k], s_x[k], acc);
+            for (int k = k0 + lane; k < k1; k += 32) acc = __fmaf_rn(wr[k], s_x[k], acc);
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
         }
-        if (lane == 0) inj[(size_t)t * (size_t)hc + warp] = __fmul_rn(acc, inv_hc);
+        if (lane == 0) part[(size_t)(p * nt + t) * (size_t)hc + warp] = acc;
     }
 }
 
 // ---------------------------------------------------------------------------
 // 第 2 段: up (Q8_0) + mixed
 // ---------------------------------------------------------------------------
-// 引数 (11 本): wu [hc*e][rbu] Q8_0 / xn [nt][hc*e] / lo [nt][lr] /
-//               gate [nt][hc*e] / mixed [nt][e] / nt, hc, e, lr, rbu, tok_tile
+// 引数 (13 本): wu [hc*e][rbu] Q8_0 / xn [nt][hc*e] / lo [nt][lr] /
+//               gate [nt][hc*e] / mixed [nt][e] / part [PA][nt][hc] / inj [nt][hc] /
+//               nt, hc, e, lr, rbu, tok_tile, npart (down 段の PA)
 //
 // 1 ブロック = d のスライス (ceil(e/PB) 個) × トークン TT 個。
 // 重み (1 行 340 B) を 1 回読んで **TT トークンぶん使い回す**。入力 lo は
@@ -241,7 +247,9 @@ extern "C" __global__ void dno_mix_fuse_up(
     const float* __restrict__ lo,
     float* __restrict__ gate,
     float* __restrict__ mixed,
-    int nt, int hc, int e, int lr, int rbu, int tok_tile)
+    const float* __restrict__ part,
+    float* __restrict__ inj,
+    int nt, int hc, int e, int lr, int rbu, int tok_tile, int npart)
 {
     extern __shared__ float smem[];
     const int p = blockIdx.x;
@@ -288,18 +296,13 @@ extern "C" __global__ void dno_mix_fuse_up(
             }
             for (int tl = 0; tl < tn; ++tl) {
                 const float* xl = s_lo + tl * lr;
-                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                int b = 0;
-                for (; b + 4 <= nbu; b += 4) {
-                    a0 = __fmaf_rn(wv[b + 0], xl[((b + 0) << 5) + lane], a0);
-                    a1 = __fmaf_rn(wv[b + 1], xl[((b + 1) << 5) + lane], a1);
-                    a2 = __fmaf_rn(wv[b + 2], xl[((b + 2) << 5) + lane], a2);
-                    a3 = __fmaf_rn(wv[b + 3], xl[((b + 3) << 5) + lane], a3);
+                // 添字をコンパイル時に固定する (実行時の添字で wv[] を引くと
+                // レジスタに置けずローカルメモリへ落ちる。lab t3811f で 77 us)。
+                float acc = 0.0f;
+#pragma unroll
+                for (int b = 0; b < FUSE_MAX_NB; ++b) {
+                    if (b < nbu) acc = __fmaf_rn(wv[b], xl[(b << 5) + lane], acc);
                 }
-                for (; b < nbu; ++b) {
-                    a0 = __fmaf_rn(wv[b], xl[(b << 5) + lane], a0);
-                }
-                float acc = __fadd_rn(__fadd_rn(a0, a1), __fadd_rn(a2, a3));
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
                     acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
@@ -312,6 +315,19 @@ extern "C" __global__ void dno_mix_fuse_up(
         }
     }
     __syncthreads();
+
+    // --- 6. inject の縮約: down 段が書いた部分和 (p 昇順) を足して 1/hc を掛ける ---
+    // p == 0 のブロックがこのトークン束のぶんだけ行う (PA*hc*tn 個の読み)。
+    if (p == 0 && tid < tn * hc) {
+        const int tl = tid / hc;
+        const int s = tid - tl * hc;
+        const int t = t0 + tl;
+        float acc = 0.0f;
+        for (int q = 0; q < npart; ++q) {
+            acc = __fadd_rn(acc, part[(size_t)(q * nt + t) * (size_t)hc + s]);
+        }
+        inj[(size_t)t * (size_t)hc + s] = __fmul_rn(acc, inv_hc);
+    }
 
     // --- 5. mixed: out[d] = (sum_s xn[s][d] * sigmoid(gate[s][d])) * (1/hc) ---
     for (int i = tid; i < tn * nd; i += FUSE_THREADS) {
