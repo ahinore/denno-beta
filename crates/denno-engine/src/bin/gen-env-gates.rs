@@ -55,6 +55,12 @@ read them, so it is used only for gates with no direct read site; `(const only)`
 means the name is reached only through a referenced `const NAME = \"DENNO_..\"`.
 When a gate is read from several files the column shows one of them.
 
+The *Default* column is the value the gate takes when the variable is unset,
+when that value is a literal at the read site (`on`, `off`, or a number), taken
+from `denno_engine::gate_audit::KNOWN_ENV_DEFAULTS` (and verified against code
+by `crates/denno-engine/tests/env_gate_defaults_3654.rs`). A `-` means the read
+does not take a single literal default.
+
 Counts are generated, not hand-trusted: `crates/denno-engine/tests/env_gate_counts_3689.rs`
 also verifies that the `Total:` line equals the number of table rows, that each
 `## PREFIX (N)` header equals the rows under it, that every row carries its
@@ -322,11 +328,16 @@ fn render(scan: &Scan) -> String {
     out.push_str(&format!("Total: {} names.\n", scan.names.len()));
     for (prefix, rows) in ordered {
         out.push_str(&format!(
-            "\n## {prefix} ({})\n\n| Variable | Read in |\n| --- | --- |\n",
+            "\n## {prefix} ({})\n\n| Variable | Read in | Default |\n| --- | --- | --- |\n",
             rows.len()
         ));
         for name in rows {
-            out.push_str(&format!("| `{name}` | `{}` |\n", read_in(scan, name)));
+            let def = denno_engine::gate_audit::KNOWN_ENV_DEFAULTS
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| *v)
+                .unwrap_or("-");
+            out.push_str(&format!("| `{name}` | `{}` | {def} |\n", read_in(scan, name)));
         }
     }
     out.push('\n');

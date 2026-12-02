@@ -40,7 +40,7 @@
 //! `model::pf_m1::cpu2_on` と kernel_invariants が固定する。
 
 // task 3584: 環境変数名の全登録簿。`gate_audit` の一部として再公開する。
-pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_GATES};
+pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_DEFAULTS, KNOWN_ENV_GATES};
 
 /// 1 行 = ゲート 1 本が必要とする PTX。
 #[cfg(feature = "cuda")]

@@ -168,7 +168,7 @@ defaults are tuned for decode on a single device.
 | `DENNO_KV_SNAPSHOT_MB` | `512` | Disk quota for KV snapshots in MiB. `0` means unlimited. |
 | `DENNO_PF_CHUNK` | auto | Overrides the prefill layer-loop chunk size (highest priority). Unset uses `1536` on the streaming path and `512` otherwise. |
 | `DENNO_PREFILL_BATCH_CHUNK` | streaming `1024`, otherwise `512` | Tokens per prefill batch chunk when `DENNO_PF_CHUNK` is unset. Clamped to `1..=65536` (streaming) or `1..=512`. |
-| `DENNO_PREFILL_BATCH` | off | `1` enables layer-first batched prefill. Other values leave it off. |
+| `DENNO_PREFILL_BATCH` | off in the engine; `serve-flash` enables it unless the value is exactly `0` | Layer-first batched prefill. The engine helper (`prefill_batch_enabled`) treats only `1` as on; `serve-flash` turns the path on unless the variable is exactly `0`. |
 | `DENNO_PREFILL_WORK_MB` | `0` (off) | Reserve the given MiB as prefill working area before a request. `0`/unset disables the reservation. |
 | `DENNO_PF_POOL_MB` | `2688` | Upper bound (MiB) borrowed from the prefill workspace pool per request. |
 | `DENNO_PF_PREAD_THREADS` | `16` | Number of threads doing `pread` copies during expert prefetch. (An old in-source comment said 32; the constant is 16.) |
