@@ -113,6 +113,7 @@ targets_all=(
     gdn_dec_v2
     gdn_pf_c64
     mix_sk
+    mix_fuse
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
@@ -403,6 +404,10 @@ spec() {
         # 数値契約は無し (prefill のバッチ行列積)。部分和を s 昇順で足すので
         # 決定論的。fmaf を明示しているので fmad で作る (kernels_gemm と同じ)。
         mix_sk)       echo "kernels_mix_sk.cu|fmad" ;;
+        # task 3811: turn2 prefill の hc mix (norm / down / lo / up / mixed /
+        # inject) を 1 ブロック = 1 トークンで 1 起動に畳む版。1 演算 1 丸めを
+        # 読めるように -fmad=false (積和は明示 __fmaf_rn)。
+        mix_fuse)     echo "kernels_mix_fuse.cu|nofmad" ;;
         # task 218: 残差の平均の記録 (加算) とステアリング (引き算 / 射影)。
         # 加算は要素ごとに t 昇順、適用は h - alpha*v / h - alpha*(h.vhat)*vhat で、
         # ホスト側の実装と同じ演算列にするため -fmad=false (明示 __*_rn のみ)。

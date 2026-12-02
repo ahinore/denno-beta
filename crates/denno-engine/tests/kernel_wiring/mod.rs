@@ -58,6 +58,7 @@ mod t349_ple_pipe_is_wired_and_does_not_double_read;
 mod t349_stream_pread_is_wired_through_the_wc_decision;
 mod t357_ple_threads_gate_is_wired_to_the_pool;
 mod t369_kv_async_is_wired;
+mod t3811_mix_fuse_is_wired;
 mod t394_restore_mt_is_wired;
 mod t470_early_route_is_wired;
 mod t474_ram_readahead_cache_is_wired;

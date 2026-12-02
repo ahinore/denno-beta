@@ -8431,8 +8431,8 @@ fn pf_mix_stage_sync_uses_an_event() {
     );
     assert_eq!(
         cuda_rs().matches("pf_stage_sync_maybe(ctx)").count(),
-        2,
-        "pf_mix / pf_combine がゲート付きの同期を通っていない"
+        3,
+        "pf_mix / pf_combine / pf_mix_fuse (task 3811) がゲート付きの同期を通っていない"
     );
     // 計測器 (DENNO_PF_MIX_KPROF) は段の前後にイベントを打っている。
     for k in [

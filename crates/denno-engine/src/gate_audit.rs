@@ -581,6 +581,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_IQ_LD2_PTX",
         on: crate::cuda::iq_ld2_on,
     },
+    // task 3836: 小さい nt の hc mix を 3 起動 (norm / down / up) に畳む。既定 on。
+    // PTX が無い / エントリが 3 本でない回は従来の鎖へ静かに落ちる (値は同じ) ので
+    // 台帳に載せて起動時に WARN を出す。
+    GatePtx {
+        env: "DENNO_PF_MIX_FUSE",
+        ptx: "kernels_mix_fuse.ptx",
+        entries: &["dno_mix_fuse_norm", "dno_mix_fuse_down", "dno_mix_fuse_up"],
+        path_env: "",
+        on: crate::cuda::pf_mix_fuse_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
