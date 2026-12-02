@@ -50,12 +50,17 @@ pub const PH_MISS: usize = 8;
 pub const PH_ALLOC: usize = 9;
 /// ホスト区間: VRAM への積み込み (旧経路の `acquire`)。
 pub const PH_ACQUIRE: usize = 10;
+/// ホスト区間: VRAM LRU のロック取得待ち (task 3867)。`lookup` の内側。
+pub const PH_LKWAIT: usize = 11;
+/// ホスト区間: ロックを取ったあとの参照ループ (task 3867)。`lookup` の内側。
+pub const PH_LKLOOP: usize = 12;
 /// ホスト区間の数。
-pub const NPH: usize = 11;
+pub const NPH: usize = 13;
 
 /// [`NPH`] 本の名前 (レポート用)。
 pub const PH_NAMES: [&str; NPH] = [
     "lookup", "table", "h2d", "launch", "sync", "d2h", "silu", "sum", "miss", "alloc", "acquire",
+    "lk_wait", "lk_loop",
 ];
 
 /// GPU 区間: gate の GEMV。
@@ -78,6 +83,10 @@ static PH_NS: [AtomicU64; NPH] = [const { AtomicU64::new(0) }; NPH];
 static PH_CALLS: [AtomicU64; NPH] = [const { AtomicU64::new(0) }; NPH];
 static GP_NS: [AtomicU64; NGPU] = [const { AtomicU64::new(0) }; NGPU];
 static GP_BYTES: [AtomicU64; NGPU] = [const { AtomicU64::new(0) }; NGPU];
+/// task 3867: 犠牲者選び (`VramLru::victim`) の累積時間と回数。全件走査が
+/// ロックを持ったまま走る時間を、層あたりでなく**絶対値**で読むためのもの。
+static VICTIM_NS: AtomicU64 = AtomicU64::new(0);
+static VICTIM_CALLS: AtomicU64 = AtomicU64::new(0);
 static LAYERS: AtomicU64 = AtomicU64::new(0);
 static TOKENS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
@@ -151,6 +160,16 @@ pub fn add_gpu(g: usize, ns: u64, bytes: usize) {
     GP_BYTES[g].fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
+/// task 3867: 犠牲者選び 1 回ぶんの時間 (ns) を積む。
+#[inline]
+pub fn note_victim_scan(ns: u64) {
+    if !enabled() {
+        return;
+    }
+    VICTIM_NS.fetch_add(ns, Ordering::Relaxed);
+    VICTIM_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// 1 層ぶんを数える。
 #[inline]
 pub fn note_layer() {
@@ -174,6 +193,8 @@ pub fn reset() {
     for c in &GP_BYTES {
         c.store(0, Ordering::Relaxed);
     }
+    VICTIM_NS.store(0, Ordering::Relaxed);
+    VICTIM_CALLS.store(0, Ordering::Relaxed);
     LAYERS.store(0, Ordering::Relaxed);
 }
 
@@ -185,6 +206,9 @@ pub struct Snap {
     pub gp_ns: [u64; NGPU],
     pub gp_bytes: [u64; NGPU],
     pub layers: u64,
+    /// task 3867: 犠牲者選びの累積時間 (ns) と回数。
+    pub victim_ns: u64,
+    pub victim_calls: u64,
 }
 
 /// いまの積算を読む (テストと [`flush`] 用)。
@@ -199,6 +223,8 @@ pub fn snap() -> Snap {
         s.gp_bytes[i] = GP_BYTES[i].load(Ordering::Relaxed);
     }
     s.layers = LAYERS.load(Ordering::Relaxed);
+    s.victim_ns = VICTIM_NS.load(Ordering::Relaxed);
+    s.victim_calls = VICTIM_CALLS.load(Ordering::Relaxed);
     s
 }
 
@@ -252,8 +278,18 @@ pub fn format_line(s: &Snap, tok: u64) -> String {
         }
         gbs.push_str(&format!(" {}={g:.1}", GP_NAMES[i]));
     }
+    // task 3867: 犠牲者選びは層に比例しない (追い出しのたび) ので絶対値で出す。
+    let vic = if s.victim_calls > 0 {
+        format!(
+            " | lru_victim={:.1}ms/{}",
+            s.victim_ns as f64 / 1e6,
+            s.victim_calls
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "[seg-prof] tok={tok} layers={} {host} | {gpu} | {gbs}",
+        "[seg-prof] tok={tok} layers={} {host} | {gpu} | {gbs}{vic}",
         s.layers
     )
 }

@@ -554,6 +554,12 @@ pub struct VramLru<K, V> {
     freq: FreqSketch,
     entries: HashMap<K, Slot<V>>,
     stats: VramStats,
+    /// task 3867: 犠牲者の抽選本数 (0 = 全件走査 = task 794 からの従来動作)。
+    sample: usize,
+    /// task 3867: 抽選の母集団 (insert した鍵を積む。消えた鍵は抽選時に飛ばす)。
+    ring: Vec<K>,
+    /// task 3867: 抽選の乱数状態 (決定的な LCG。プロセス内で再現する)。
+    rng: u64,
 }
 
 impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
@@ -568,6 +574,11 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
 
     /// task 794: 方針を指定して作る。
     pub fn with_policy(cap_bytes: usize, policy: CachePolicy) -> Self {
+        VramLru::with_policy_sample(cap_bytes, policy, 0)
+    }
+
+    /// task 3867: 方針と犠牲者の抽選本数を指定して作る (`sample == 0` は全件走査)。
+    pub fn with_policy_sample(cap_bytes: usize, policy: CachePolicy, sample: usize) -> Self {
         VramLru {
             cap_bytes,
             used_bytes: 0,
@@ -577,7 +588,15 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
             freq: FreqSketch::default(),
             entries: HashMap::new(),
             stats: VramStats::default(),
+            sample,
+            ring: Vec::new(),
+            rng: 0x3867_0000_0000_0001,
         }
+    }
+
+    /// task 3867: 犠牲者の抽選本数 (0 = 全件走査)。
+    pub fn victim_sample(&self) -> usize {
+        self.sample
     }
 
     /// task 794: いまの載せ替え方針。
@@ -778,6 +797,16 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
         self.used_bytes += bytes;
         self.stats.misses += 1;
         self.stats.upload_bytes += bytes as u64;
+        // task 3867: 抽選の母集団へ積む。消えた鍵は抽選時に飛ばすので、
+        // ここでは取り除かない (母集団が実体の 2 倍 + 64 を超えたら組み直す)。
+        if self.sample > 0 {
+            self.ring.push(key);
+            let cap = self.entries.len().saturating_mul(2).saturating_add(64);
+            if self.ring.len() > cap {
+                let keys: Vec<K> = self.entries.keys().copied().collect();
+                self.ring = keys;
+            }
+        }
     }
 
     /// 複数の key の最終使用時刻を「今」にする (**H2D しない**)。
@@ -816,8 +845,49 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
     /// 「推定頻度が最小、同点なら最終使用が最も古い」1 本。
     ///
     /// `last_use` は一意なので、同点でも対象は一意に決まる。
-    fn victim(&self) -> Option<K> {
+    fn victim(&mut self) -> Option<K> {
+        // task 3867: 全件走査の時間を台帳 (`[seg-prof] lru_victim=`) に出す。
+        let t = crate::model::seg_prof::stamp();
+        let out = self.victim_inner();
+        if let Some(t) = t {
+            crate::model::seg_prof::note_victim_scan(t.elapsed().as_nanos() as u64);
+        }
+        out
+    }
+
+    /// [`VramLru::victim`] の本体 (抽選 or 全件走査)。
+    fn victim_inner(&mut self) -> Option<K> {
         let tiny = self.policy == CachePolicy::TinyLfu;
+        // task 3867: 抽選 (母集団から `sample` 本だけ引いて、その中の最冷 1 本)。
+        // 全件走査は 11,300 本 x (key_hash + sketch 参照) で 1 回 300 us 級になり、
+        // 呼び出し元が LRU のロックを持ったままなので decode の lookup が待たされる。
+        if self.sample > 0 && self.ring.len() > self.sample {
+            let mut best: Option<(K, u8, u64)> = None;
+            let n = self.ring.len();
+            let mut state = self.rng;
+            for _ in 0..self.sample {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let k = self.ring[((state >> 33) as usize) % n];
+                let Some(slot) = self.entries.get(&k) else {
+                    continue;
+                };
+                let f = if tiny {
+                    self.freq.estimate(crate::model::cache_policy::key_hash(&k))
+                } else {
+                    0
+                };
+                let lu = slot.last_use;
+                match best {
+                    None => best = Some((k, f, lu)),
+                    Some((_, bf, bt)) if f < bf || (f == bf && lu < bt) => best = Some((k, f, lu)),
+                    _ => {}
+                }
+            }
+            self.rng = state;
+            return best.map(|(k, _, _)| k);
+        }
         let mut best: Option<(K, u8, u64)> = None;
         for (k, s) in self.entries.iter() {
             let f = if tiny {
@@ -2116,9 +2186,18 @@ mod gpu {
                 policy.as_str()
             );
         }
-        let _ = CACHE.set(Mutex::new(VramLru::with_policy(
+        // task 3867: 犠牲者の抽選本数 (`DENNO_DEC_LRU_SAMPLE`、既定 64 = 抽選)。
+        let sample = crate::model::cache_policy::victim_sample();
+        if sample > 0 {
+            eprintln!(
+                "[exp-vram] 犠牲者の抽選 = {sample} 本 ({})",
+                crate::model::cache_policy::VICTIM_SAMPLE_ENV
+            );
+        }
+        let _ = CACHE.set(Mutex::new(VramLru::with_policy_sample(
             super::effective_expert_cap(cap_bytes),
             policy,
+            sample,
         )));
     }
 
@@ -2601,6 +2680,28 @@ mod gpu {
     ///
     /// 載っている expert は LRU の先頭へ移す (prefill でも「最近使った」を保つ)。
     /// 形が登録済みと違う鍵があれば [`lookup`] と同じくエラー。
+    /// task 3867: ロック待ちを積み、参照ループの開始時刻を返す (計測 off なら `None`)。
+    fn note_lk_wait(t_lk: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        let t_loop = crate::model::seg_prof::stamp();
+        if let (Some(a), Some(b)) = (t_lk, t_loop) {
+            crate::model::seg_prof::add_ns(
+                crate::model::seg_prof::PH_LKWAIT,
+                b.saturating_duration_since(a).as_nanos() as u64,
+            );
+        }
+        t_loop
+    }
+
+    /// task 3867: 参照ループ 1 回ぶんの時間を積む。
+    fn note_lk_loop(t_loop: Option<std::time::Instant>) {
+        if let Some(t) = t_loop {
+            crate::model::seg_prof::add_ns(
+                crate::model::seg_prof::PH_LKLOOP,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
+    }
+
     pub fn lookup_many(
         keys: &[ExpertKey],
         shapes: [ExpertShape; 3],
@@ -2608,9 +2709,12 @@ mod gpu {
         let Some(cache) = CACHE.get() else {
             return Ok(vec![None; keys.len()]);
         };
+        // task 3867: 15 us/層の内訳を「ロック待ち」と「参照ループ」に分ける。
+        let t_lk = crate::model::seg_prof::stamp();
         let mut g = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("expert VRAM LRU のロックが poisoned"))?;
+        let t_loop = note_lk_wait(t_lk);
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
             let Some(dev) = g.get_mut(key) else {
@@ -2627,6 +2731,7 @@ mod gpu {
             }
             out.push(Some(Arc::clone(dev)));
         }
+        note_lk_loop(t_loop);
         Ok(out)
     }
 
@@ -2643,9 +2748,12 @@ mod gpu {
             out.resize(keys.len(), None);
             return Ok(());
         };
+        // task 3867: ロック待ちと参照ループを分けて積む (lookup_many と同じ)。
+        let t_lk = crate::model::seg_prof::stamp();
         let mut g = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("expert VRAM LRU のロックが poisoned"))?;
+        let t_loop = note_lk_wait(t_lk);
         out.reserve(keys.len());
         for key in keys {
             let Some(dev) = g.get_mut(key) else {
@@ -2662,6 +2770,7 @@ mod gpu {
             }
             out.push(Some(Arc::clone(dev)));
         }
+        note_lk_loop(t_loop);
         Ok(())
     }
 
@@ -4945,5 +5054,104 @@ mod tests {
             total_hot,
             "LRU の常駐数が予算の本数と違う"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // task 3867: 犠牲者の抽選 (`DENNO_DEC_LRU_SAMPLE`)
+    // -------------------------------------------------------------------
+
+    /// `sample == 0` は従来どおり全件走査で「頻度最小 -> 最古」の 1 本。
+    #[test]
+    fn victim_sample_zero_is_exact_scan() {
+        let mut c: VramLru<u16, ()> = VramLru::with_policy_sample(1000, CachePolicy::TinyLfu, 0);
+        assert_eq!(c.victim_sample(), 0);
+        for k in 0..10u16 {
+            c.make_room(100).unwrap();
+            c.insert(k, 100, ());
+        }
+        // 3 を温める (頻度 5)。残りは頻度 1。
+        for _ in 0..5 {
+            c.get_mut(&3);
+        }
+        // 最古 = 0 が犠牲者 (頻度 1 の同点は last_use の小さい方)。
+        assert_eq!(c.victim(), Some(0));
+        assert_eq!(c.victim(), Some(0), "走査は状態を変えない (rng も動かさない)");
+    }
+
+    /// 抽選でも犠牲者は必ず常駐している 1 本で、同じ系列なら同じ結果になる。
+    #[test]
+    fn victim_sample_is_present_and_deterministic() {
+        let build = || {
+            let mut c: VramLru<u16, ()> =
+                VramLru::with_policy_sample(10_000, CachePolicy::TinyLfu, 8);
+            for k in 0..200u16 {
+                c.make_room(10).unwrap();
+                c.insert(k, 10, ());
+            }
+            c
+        };
+        let mut a = build();
+        let mut b = build();
+        for _ in 0..16 {
+            let va = a.victim().expect("空でない");
+            let vb = b.victim().expect("空でない");
+            assert_eq!(va, vb, "同じ系列なら同じ犠牲者 (決定的)");
+            assert!(a.peek(&va).is_some(), "犠牲者は常駐している");
+        }
+    }
+
+    /// 抽選本数が常駐数以上なら全件走査と同じ 1 本になる。
+    #[test]
+    fn victim_sample_covers_all_matches_exact() {
+        let mut exact: VramLru<u16, ()> = VramLru::with_policy_sample(1000, CachePolicy::TinyLfu, 0);
+        let mut sampled: VramLru<u16, ()> =
+            VramLru::with_policy_sample(1000, CachePolicy::TinyLfu, 64);
+        for k in 0..20u16 {
+            for c in [&mut exact, &mut sampled] {
+                c.make_room(50).unwrap();
+                c.insert(k, 50, ());
+            }
+        }
+        for _ in 0..3 {
+            exact.get_mut(&7);
+            sampled.get_mut(&7);
+        }
+        assert_eq!(exact.victim(), sampled.victim(), "全件が母集団なら同じ");
+    }
+
+    /// 母集団は挿入で伸び、消えた鍵は飛ばし、実体の 2 倍 + 64 で組み直す。
+    #[test]
+    fn victim_ring_stays_bounded_and_skips_removed() {
+        let mut c: VramLru<u16, ()> = VramLru::with_policy_sample(10_000, CachePolicy::Lru, 4);
+        for k in 0..500u16 {
+            c.make_room(10).unwrap();
+            c.insert(k, 10, ());
+        }
+        assert!(c.ring.len() <= c.entries.len() * 2 + 64, "母集団が伸び続けない");
+        // 前半を消す。抽選は消えた鍵を飛ばして常駐している 1 本を返す。
+        for k in 0..250u16 {
+            c.remove(&k);
+        }
+        for _ in 0..8 {
+            let v = c.victim().expect("常駐は残っている");
+            assert!(c.peek(&v).is_some(), "消えた鍵を犠牲者にしない");
+        }
+    }
+
+    /// 抽選経路でも `make_room_for` は予算内に収め、追い出しを数える。
+    #[test]
+    fn make_room_for_with_sampling_evicts_and_fits() {
+        let mut c: VramLru<u16, ()> = VramLru::with_policy_sample(1000, CachePolicy::Lru, 8);
+        for k in 0..10u16 {
+            let ev = c.make_room_for(&k, 100).expect("載る");
+            assert!(ev.is_empty());
+            c.insert(k, 100, ());
+        }
+        let ev = c.make_room_for(&99, 100).expect("追い出して載る");
+        assert_eq!(ev.len(), 1, "1 本だけ追い出す");
+        assert!(c.used_bytes() + 100 <= c.cap_bytes(), "予算内");
+        c.insert(99, 100, ());
+        assert_eq!(c.len(), 10);
+        assert_eq!(c.stats().evictions, 1);
     }
 }

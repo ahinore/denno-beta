@@ -96,6 +96,47 @@ pub fn policy_from_env() -> CachePolicy {
     policy_from_value(std::env::var(EXPERT_CACHE_POLICY_ENV).ok().as_deref())
 }
 
+/// task 3867: 追い出しの犠牲者を**抽選**で選ぶときの本数。**既定 64 (on)**。
+///
+/// 正の整数で「entries からこの本数だけ無作為に引いて、その中で最も冷たい 1 本」を
+/// 犠牲者にする。`tinylfu` の全件走査は 11,300 本 x (key_hash + sketch 参照) で
+/// 1 回 300 us 級になり、LRU のロックを持ったまま走るため decode の
+/// `lookup_many` が待たされる (P3822 の 15 us/層)。`0` / `off` で全件走査へ戻せる。
+pub const VICTIM_SAMPLE_ENV: &str = "DENNO_DEC_LRU_SAMPLE";
+
+/// 既定の抽選本数 (task 3867、lab t3867b/c で採否を決めた値)。
+///
+/// UD-Q4_K_XL の `[seg-prof]` は `lk_wait` 4-32 -> 0.0-0.1 us/層、
+/// `lru_victim` 0.4-3.2 -> 0.0-0.2 ms/token。既定モデル (IQ3_XXS) は
+/// `[dec-hit] miss_wait_ms_tok` 0.73 -> 0.39、decode 中央値 10.8 -> 9.7 ms/tok
+/// (同じコードの対照 base2 は 9.9)。ヒット率は 0.916 -> 0.918 / 0.967 -> 0.967。
+pub const DEFAULT_VICTIM_SAMPLE: usize = 64;
+
+/// [`VICTIM_SAMPLE_ENV`] の解釈 (純関数)。**既定は 64 本 (on)**。
+///
+/// - 未設定・空・数値でない値 -> [`DEFAULT_VICTIM_SAMPLE`]
+/// - `0` / `off` / `false` / `no` -> 0 (全件走査 = task 794 からの従来動作)
+/// - 正の整数 -> その本数 (上限 4096)
+pub fn victim_sample_from_value(v: Option<&str>) -> usize {
+    let Some(s) = v.map(str::trim) else {
+        return DEFAULT_VICTIM_SAMPLE;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "" => DEFAULT_VICTIM_SAMPLE,
+        "0" | "off" | "false" | "no" => 0,
+        _ => s
+            .parse::<usize>()
+            .map(|n| n.min(4096))
+            .unwrap_or(DEFAULT_VICTIM_SAMPLE),
+    }
+}
+
+/// 追い出しの抽選本数 (プロセスで 1 回だけ env を読む)。0 = 全件走査。
+pub fn victim_sample() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| victim_sample_from_value(std::env::var(VICTIM_SAMPLE_ENV).ok().as_deref()))
+}
+
 /// 鍵のハッシュ。`DefaultHasher::new()` は固定鍵なので**プロセス内で再現する**
 /// (sketch は同じ実行の中で頻度を比べるだけなので、プロセス間の一致は要らない)。
 pub fn key_hash<K: Hash + ?Sized>(key: &K) -> u64 {
@@ -249,6 +290,31 @@ mod tests {
         ] {
             assert_eq!(policy_from_value(Some(v)), CachePolicy::TinyLfu, "{v}");
         }
+    }
+
+    /// task 3867: 抽選本数の解釈。**既定 (未設定・空) は 64 本 = on**。
+    #[test]
+    fn victim_sample_env_values() {
+        assert_eq!(victim_sample_from_value(None), DEFAULT_VICTIM_SAMPLE);
+        assert_eq!(victim_sample_from_value(Some("")), DEFAULT_VICTIM_SAMPLE);
+        assert_eq!(victim_sample_from_value(Some("  ")), DEFAULT_VICTIM_SAMPLE);
+        for v in ["0", "off", "false", "no", " 0 ", "OFF"] {
+            assert_eq!(victim_sample_from_value(Some(v)), 0, "{v}");
+        }
+        assert_eq!(victim_sample_from_value(Some("64")), 64);
+        assert_eq!(victim_sample_from_value(Some(" 1 ")), 1);
+        assert_eq!(victim_sample_from_value(Some("4096")), 4096);
+        assert_eq!(victim_sample_from_value(Some("99999")), 4096, "上限で頭打ち");
+        assert_eq!(
+            victim_sample_from_value(Some("abc")),
+            DEFAULT_VICTIM_SAMPLE,
+            "数値でない値は既定 (on)"
+        );
+        assert_eq!(
+            victim_sample_from_value(Some("-4")),
+            DEFAULT_VICTIM_SAMPLE,
+            "負値は数値でない扱い = 既定 (on)"
+        );
     }
 
     #[test]
