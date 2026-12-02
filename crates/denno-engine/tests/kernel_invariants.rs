@@ -12042,3 +12042,53 @@ fn task3720_moe_fuse_kernel_matches_host_launch() {
         }
     }
 }
+
+/// task 3861: int8 tensor core の prefill expert GEMM (`kernels_exp_iq_tc8.cu`)。
+///
+/// 4 本のエントリ、int8 の mma、128 x 64 のタイル、build_ptx.sh の target、
+/// ホスト側の名前 const が揃っていることを固定する。
+#[test]
+fn t3861_int8_expert_gemm_is_wired() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(manifest.join("kernels/kernels_exp_iq_tc8.cu"))
+        .expect("kernels_exp_iq_tc8.cu が読める");
+    let names = [
+        "dno_exp_tc8_gu_iq2s",
+        "dno_exp_tc8_gu_iq3xxs",
+        "dno_exp_tc8_dn_iq4nl",
+        "dno_exp_tc8_dn_q2_0",
+    ];
+    for n in names {
+        assert!(src.contains(n), "{n} が kernels_exp_iq_tc8.cu に無い");
+    }
+    assert!(
+        src.contains("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32"),
+        "int8 の mma.m16n8k32 が無い"
+    );
+    for k in [
+        "#define T8_BM 128",
+        "#define T8_BN 64",
+        "#define T8_THREADS 256",
+    ] {
+        assert!(src.contains(k), "{k} が無い");
+    }
+    let sh = std::fs::read_to_string(manifest.join("kernels/build_ptx.sh"))
+        .expect("build_ptx.sh が読める");
+    assert!(
+        sh.contains("kernels_exp_iq_tc8.cu|fmad|compute_90"),
+        "build_ptx.sh に exp_iq_tc8 の規則が無い"
+    );
+    assert!(
+        sh.contains(" exp_iq_tc8"),
+        "build_ptx.sh の targets_all に exp_iq_tc8 が無い"
+    );
+    let host = std::fs::read_to_string(manifest.join("src/cuda/mod.rs"))
+        .expect("src/cuda/mod.rs が読める");
+    for n in names {
+        assert!(host.contains(n), "ホストの const に {n} が無い");
+    }
+    assert!(
+        host.contains("DENNO_EXP_TC8_PTX"),
+        "PTX の差し替え env が無い"
+    );
+}

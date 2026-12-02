@@ -808,6 +808,8 @@ pub(crate) unsafe fn pf_launch_group(
 ///
 /// `seg` は**相対化していない**表 (`gl` は使わない)、`rows_gu` は行 → トークン、
 /// `rows_id` は down 用の恒等行表。`max_m` はグループ内の最大行数。
+/// `bm` / `bn` はトークン方向 / 出力行方向のタイル (bf16 版は 64 x 64、
+/// task 3861 の int8 版は 128 x 64)。
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn pf_launch_group_tc(
     ctx: &CudaCtx,
@@ -829,11 +831,13 @@ pub(crate) unsafe fn pf_launch_group_tc(
     e: usize,
     rb_g: usize,
     rb_d: usize,
+    bm: usize,
+    bn: usize,
 ) -> Result<()> {
     if nseg == 0 || max_m == 0 {
         return Ok(());
     }
-    let tiles = max_m.div_ceil(EXTC_BM) as u32;
+    let tiles = max_m.div_ceil(bm) as u32;
     let threads = EXTC_THREADS as u32;
     // gate/up: 入力 e、出力 ff。
     {
@@ -863,7 +867,7 @@ pub(crate) unsafe fn pf_launch_group_tc(
         ];
         ctx.launch_async(
             gu_fn,
-            ((ff / EXTC_BN) as u32, tiles, nseg as u32),
+            ((ff / bn) as u32, tiles, nseg as u32),
             (threads, 1, 1),
             0,
             &mut args,
@@ -895,7 +899,7 @@ pub(crate) unsafe fn pf_launch_group_tc(
         ];
         ctx.launch_async(
             dn_fn,
-            ((e / EXTC_BN) as u32, tiles, nseg as u32),
+            ((e / bn) as u32, tiles, nseg as u32),
             (threads, 1, 1),
             0,
             &mut args,

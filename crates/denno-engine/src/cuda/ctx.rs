@@ -2837,12 +2837,19 @@ unsafe impl Send for ExpKtcKernels {}
 
 unsafe impl Sync for ExpKtcKernels {}
 
+unsafe impl Send for ExpTc8Kernels {}
+
+unsafe impl Sync for ExpTc8Kernels {}
+
 
 impl TcSet {
     /// (gate/up の関数, down の関数)。slot は `exp_pf::slot` の値。
     pub(crate) fn pair(&self, slot_gu: usize, slot_d: usize) -> (CUfunction, CUfunction) {
         match self {
             TcSet::Iq(t) => (t.gu[slot_gu], t.dn[slot_d]),
+            // int8 版は IQ2_S (0) / IQ3_XXS (1) の gate/up と
+            // IQ4_NL (4) / Q2_0 (5) の down だけを持つ。
+            TcSet::Iq8(t) => (t.gu[slot_gu], t.dn[slot_d - 4]),
             TcSet::K(t) => {
                 let o = crate::model::exp_pf::K_SLOT0;
                 (t.gu[slot_gu - o], t.dn[slot_d - o])

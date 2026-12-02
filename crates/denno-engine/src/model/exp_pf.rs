@@ -1788,6 +1788,40 @@ pub fn tc_exp_on() -> bool {
     *ON.get_or_init(|| tc_exp_from_value(std::env::var(TC_EXP_ENV).ok().as_deref()))
 }
 
+/// `DENNO_PF_IQ3_TC_FUSE=1`: prefill の expert グループを **int8 の tensor core**
+/// (`mma.sync.aligned.m16n8k32` s8 x s8 -> s32、`kernels_exp_iq_tc8.cu`) で回す
+/// (task 3861)。対象は gate/up が IQ2_S / IQ3_XXS、down が IQ4_NL / Q2_0 の層。
+/// それ以外の型は従来の bf16 tensor core (`DENNO_PF_TC_EXP`) へ落ちる。
+///
+/// # 何が変わるか
+///
+/// 既定モデル (UD-IQ3_XXS) の c8000_cold は experts 段の gpu_busy が 1,376 ms で、
+/// 重みは 1 パス 46.5 GB しかないので DRAM 帯域では説明できない。時間は重みの
+/// デコード (dequant) が使っている: bf16 版は m タイル 64 行ごとに重みタイルを
+/// デコードし直すので、1 expert 545 行では 9 回デコードされる。int8 版は
+/// (a) タイルを 128 トークンに広げ、(b) デコードの出力を int8 の表引きにする
+/// (IQ2_S / IQ3_XXS の格子値は整数、IQ4_NL は元から int8、Q2_0 は q-1)。
+///
+/// # 数値
+///
+/// 重みと活性を 32 要素ブロックごとに int8 へ量子化する (誤差 0.4% 程度、
+/// IQ4_NL / Q2_0 の重みは厳密)。prefill の射影はビット一致契約の外。
+pub const TC8_FUSE_ENV: &str = "DENNO_PF_IQ3_TC_FUSE";
+
+/// [`TC8_FUSE_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+pub fn tc8_fuse_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
+
+/// int8 tensor core の expert GEMM を使うか (プロセスで 1 回だけ env を読む)。
+pub fn tc8_fuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tc8_fuse_from_value(std::env::var(TC8_FUSE_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
 /// expert グループも tensor core の grouped GEMM (`kernels_exp_k_tc.cu`) で回す
 /// (task 416、**既定 on** = lab t416b で採用)。
