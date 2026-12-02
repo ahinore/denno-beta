@@ -2557,11 +2557,11 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
 // 値は丸め順が変わる (決定論的)。norm は既定 on の `dno_pf_rmsgroup_p` と
 // 同一の木なので **xn はビット一致**。GEMM の和の順と sigmoid の exp が違う。
 
-/// `DENNO_PF_MIX_FUSE` の解釈 (純関数)。**明示的な真値だけ on**。
+/// `DENNO_PF_MIX_FUSE` の解釈 (純関数)。**task 3836 で既定 on** (off は明示)。
 pub(crate) fn pf_mix_fuse_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-        None => false,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no"),
+        None => true,
     }
 }
 
@@ -2759,7 +2759,7 @@ fn pf_mix_fuse_part(want: usize) -> Option<CUdeviceptr> {
 pub(crate) struct MixFuseKernels {
     #[allow(dead_code)]
     module: CUmodule,
-    norm: CUfunction,
+    mix_norm: CUfunction,
     down: CUfunction,
     up: CUfunction,
 }
@@ -2820,7 +2820,7 @@ fn mix_fuse_kernels() -> Option<&'static MixFuseKernels> {
             log_kernel_attr(lib, fns[2], "dno_mix_fuse_up");
             Some(MixFuseKernels {
                 module,
-                norm: fns[0],
+                mix_norm: fns[0],
                 down: fns[1],
                 up: fns[2],
             })
@@ -2978,9 +2978,9 @@ pub(crate) fn pf_mix_fuse(
                 &mut eps_c as *mut _ as *mut c_void,
             ];
             let grid = ((nt * hc) as u32, 1, 1);
-            let nthreads = (PF_MIX_FUSE_NORM_THREADS as u32, 1, 1);
+            let nth_norm = (PF_MIX_FUSE_NORM_THREADS as u32, 1, 1);
             unsafe {
-                ctx.launch_async(fns.norm, grid, nthreads, 0, &mut args)
+                ctx.launch_async(fns.mix_norm, grid, nth_norm, 0, &mut args)
                     .map_err(|e| format!("mix_fuse norm launch: {e:#}"))?;
             }
         }
@@ -9553,14 +9553,14 @@ pub(crate) fn pf_take_inj_for_test(out: &mut [f32]) -> bool {
 mod mix_fuse_tests {
     use super::*;
 
-    /// ゲートの解釈: 未設定は既定 off、明示的な真値だけ on。
+    /// ゲートの解釈: 未設定は既定 on (task 3836)、明示的な偽値だけ off。
     #[test]
     fn pf_mix_fuse_gate_truth_table() {
-        assert!(!pf_mix_fuse_from_value(None), "未設定は既定 off");
-        for v in ["0", "off", "false", "no", "", " 1x "] {
+        assert!(pf_mix_fuse_from_value(None), "未設定が off になった");
+        for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!pf_mix_fuse_from_value(Some(v)), "{v:?} が on になった");
         }
-        for v in ["1", "on", "true", "yes", " ON "] {
+        for v in ["1", "on", "true", "yes", " ON ", " 1x "] {
             assert!(pf_mix_fuse_from_value(Some(v)), "{v:?} が off になった");
         }
     }
