@@ -4746,6 +4746,95 @@ pub fn exp_tc_ready() -> bool {
 }
 
 
+// ===========================================================================
+// task 3861: int8 tensor core の grouped expert GEMM (`kernels_exp_iq_tc8.cu`)
+// ===========================================================================
+//
+// `kernels_exp_iq_tc.cu` (bf16 wmma、既定 on) の int8 版。c8000_cold の
+// experts 段は重みのデコード (dequant) が支配していて、bf16 版は m タイル
+// (64 行) ごとに重みタイルをデコードし直すため 1 expert 545 行で 9 回デコード
+// される。こちらは 128 トークンのタイルに広げ、デコードの出力を int8 にして
+// `mma.sync.aligned.m16n8k32` (s8 x s8 -> s32) で積む。ゲートは
+// `DENNO_PF_IQ3_TC_FUSE` (既定 off)。数値は変わる (重みと活性を int8 に丸める)。
+
+/// gate/up のカーネル名。index = `exp_pf::slot` (0 = IQ2_S / 1 = IQ3_XXS)。
+pub(crate) const TC8_GU_NAMES: [&str; 2] = ["dno_exp_tc8_gu_iq2s", "dno_exp_tc8_gu_iq3xxs"];
+
+/// down のカーネル名 (4 = IQ4_NL / 5 = Q2_0)。実モデルの down はこの 2 型。
+pub(crate) const TC8_DN_NAMES: [&str; 2] = ["dno_exp_tc8_dn_iq4nl", "dno_exp_tc8_dn_q2_0"];
+
+/// `.cu` の `T8_BM` / `T8_BN` / `T8_THREADS` と一致させること。
+pub(crate) const EXTC8_BM: usize = 128;
+
+pub(crate) const EXTC8_BN: usize = 64;
+
+/// 起動スレッド数 (bf16 版と同じ 256。テストが .cu と突き合わせる)。
+#[allow(dead_code)]
+pub(crate) const EXTC8_THREADS: usize = 256;
+
+/// カーネル一式 (PTX を起動時に 1 回だけ読む)。
+pub(crate) struct ExpTc8Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    gu: [CUfunction; 2],
+    dn: [CUfunction; 2],
+}
+
+pub(crate) static EXP_TC8_KERNELS: OnceLock<Option<ExpTc8Kernels>> = OnceLock::new();
+
+/// PTX の置き場所。`DENNO_EXP_TC8_PTX` があればそれ、無ければクレート配下
+/// `kernels/kernels_exp_iq_tc8.ptx`。
+pub(crate) fn exp_tc8_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_EXP_TC8_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_exp_iq_tc8.ptx"),
+    }
+}
+
+/// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
+#[cfg(feature = "cuda")]
+pub fn exp_tc8_kernels() -> Option<&'static ExpTc8Kernels> {
+    crate::cuda::moe_pf::exp_tc8_kernels()
+}
+
+/// PTX が読めて関数が引けたか (プールのレイアウト判定から見る)。
+#[cfg(feature = "cuda")]
+pub fn exp_tc8_ready() -> bool {
+    exp_tc8_kernels().is_some()
+}
+
+/// task 3861: この形を int8 tensor core の grouped GEMM で回せるか (純関数)。
+///
+/// - gate と up が同じ型で、IQ2_S (slot 0) か IQ3_XXS (slot 1)、k が 256 の倍数
+/// - down が IQ4_NL (slot 4、k は 32 の倍数) か Q2_0 (slot 5、k は 64 の倍数)
+/// - n が [`EXTC8_BN`] の倍数 (端数タイル無し)
+pub fn tc8_shapes_ok(
+    gu_slot: Option<usize>,
+    dn_slot: Option<usize>,
+    ty_same: bool,
+    k_gu: usize,
+    k_dn: usize,
+    n_gu: usize,
+    n_dn: usize,
+) -> bool {
+    let gu_ok = matches!(gu_slot, Some(0 | 1)) && k_gu % 256 == 0;
+    let dn_ok = match dn_slot {
+        Some(4) => k_dn % 32 == 0,
+        Some(5) => k_dn % 64 == 0,
+        _ => false,
+    };
+    ty_same
+        && gu_ok
+        && dn_ok
+        && k_gu > 0
+        && k_dn > 0
+        && n_gu % EXTC8_BN == 0
+        && n_dn % EXTC8_BN == 0
+}
+
+
 /// task 250: この形を tensor core の grouped GEMM で回せるか (純関数)。
 ///
 /// - gate と up が同じ型 (1 回の起動で 2 枚を同時にデコードする)
@@ -4861,10 +4950,30 @@ pub fn ktc_shapes_ok(
 
 
 /// task 416: グループ GEMM のカーネル一式 (IQ 版 / K 版)。
+/// task 3861: `Iq8` = int8 tensor core 版 (`DENNO_PF_IQ3_TC_FUSE`)。
 #[derive(Clone, Copy)]
 pub(crate) enum TcSet {
     Iq(&'static ExpTcKernels),
+    Iq8(&'static ExpTc8Kernels),
     K(&'static ExpKtcKernels),
+}
+
+impl TcSet {
+    /// トークン方向のタイル (grid.y の割り算に使う)。
+    pub(crate) fn bm(&self) -> usize {
+        match self {
+            TcSet::Iq8(_) => EXTC8_BM,
+            _ => EXTC_BM,
+        }
+    }
+
+    /// 出力行方向のタイル (grid.x の割り算に使う)。
+    pub(crate) fn bn(&self) -> usize {
+        match self {
+            TcSet::Iq8(_) => EXTC8_BN,
+            _ => EXTC_BN,
+        }
+    }
 }
 
 

@@ -1788,6 +1788,50 @@ pub fn tc_exp_on() -> bool {
     *ON.get_or_init(|| tc_exp_from_value(std::env::var(TC_EXP_ENV).ok().as_deref()))
 }
 
+/// `DENNO_PF_IQ3_TC_FUSE`: prefill の expert グループを **int8 の tensor core**
+/// (`mma.sync.aligned.m16n8k32` s8 x s8 -> s32、`kernels_exp_iq_tc8.cu`) で回す
+/// (task 3861)。対象は gate/up が IQ2_S / IQ3_XXS、down が IQ4_NL / Q2_0 の層。
+/// それ以外の型は従来の bf16 tensor core (`DENNO_PF_TC_EXP`) へ落ちる。
+///
+/// # 何が変わるか
+///
+/// 既定モデル (UD-IQ3_XXS) の c8000_cold は experts 段の gpu_busy が 1,376 ms で、
+/// 重みは 1 パス 46.5 GB しかないので DRAM 帯域では説明できない。時間は重みの
+/// デコード (dequant) が使っている: bf16 版は m タイル 64 行ごとに重みタイルを
+/// デコードし直すので、1 expert 545 行では 9 回デコードされる。int8 版は
+/// (a) タイルを 128 トークンに広げ、(b) デコードの出力を int8 の表引きにする
+/// (IQ2_S / IQ3_XXS の格子値は整数、IQ4_NL は元から int8、Q2_0 は q-1)。
+///
+/// # 数値
+///
+/// 重みと活性を 32 要素ブロックごとに int8 へ量子化する (誤差 0.4% 程度、
+/// IQ4_NL / Q2_0 の重みは厳密)。prefill の射影はビット一致契約の外。
+///
+/// # 実測 (task 3861、lab t3861a、depth8k、load 4.63)
+///
+/// c8000_cold (14,018) の experts 段 gpu_busy は base 1,378.4 / base2 1,382.1 ms
+/// に対し **1,163.0 ms (-15.7%)**。全体の gpu_busy は 3,550.3 -> 3,337.3 ms
+/// (-6.0%)、壁は 4.68 / 4.39 -> 4.21 s。c2000_cold (3,826) は experts が
+/// 508.7 / 510.6 -> 499.9 ms (-1.7%) で、壁の差 (1.94 / 1.80 -> 2.10 s) は
+/// up_wait の振れ (exposed_host 1,013.7 -> 1,191.8 ms。同じ env の base と
+/// base2 でも 8% 開く)。decode は 9.8-9.9 ms/tok で不変。
+pub const TC8_FUSE_ENV: &str = "DENNO_PF_IQ3_TC_FUSE";
+
+/// 既定値 (**on**。lab t3861a で採用)。
+pub const DEFAULT_TC8_FUSE_ON: bool = true;
+
+/// [`TC8_FUSE_ENV`] の解釈 (純関数)。明示的な偽値 (`0` / `off` / `false` /
+/// `no`) だけが偽で、未設定は [`DEFAULT_TC8_FUSE_ON`]。
+pub fn tc8_fuse_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_TC8_FUSE_ON)
+}
+
+/// int8 tensor core の expert GEMM を使うか (プロセスで 1 回だけ env を読む)。
+pub fn tc8_fuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tc8_fuse_from_value(std::env::var(TC8_FUSE_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
 /// expert グループも tensor core の grouped GEMM (`kernels_exp_k_tc.cu`) で回す
 /// (task 416、**既定 on** = lab t416b で採用)。

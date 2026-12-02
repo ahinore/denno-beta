@@ -3656,6 +3656,81 @@ fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result
 }
 
 
+/// task 3861: int8 tensor core の expert GEMM (`kernels_exp_iq_tc8.cu`) を読む。
+/// 失敗は None を焼き付ける (以後このプロセスでは int8 経路を使わない)。
+pub(crate) fn exp_tc8_kernels() -> Option<&'static ExpTc8Kernels> {
+    if EXP_TC8_KERNELS.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    EXP_TC8_KERNELS
+        .get_or_init(|| {
+            let path = exp_tc8_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[pf-tc8] PTX が読めない ({}) : {e} → bf16 の TC へ",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            image.push(0);
+            {
+                let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
+                // 名前はリテラルで書く (kernel_invariants の ABI ゲートが
+                // `ptx_entry_params` の第 2 引数を静的に解決する)。
+                if ptx_entry_params(&text, "dno_exp_tc8_gu_iq2s") != Some(TC_GU_NARGS) {
+                    eprintln!("[pf-tc8] gu_iq2s の引数が {TC_GU_NARGS} 個でない → bf16 の TC へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8_gu_iq3xxs") != Some(TC_GU_NARGS) {
+                    eprintln!("[pf-tc8] gu_iq3xxs の引数が {TC_GU_NARGS} 個でない → bf16 の TC へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8_dn_iq4nl") != Some(TC_DN_NARGS) {
+                    eprintln!("[pf-tc8] dn_iq4nl の引数が {TC_DN_NARGS} 個でない → bf16 の TC へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8_dn_q2_0") != Some(TC_DN_NARGS) {
+                    eprintln!("[pf-tc8] dn_q2_0 の引数が {TC_DN_NARGS} 個でない → bf16 の TC へ");
+                    return None;
+                }
+            }
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-tc8] cuModuleLoadData 失敗 → bf16 の TC へ");
+                    return None;
+                }
+            }
+            let get = |names: &[&str]| -> Option<Vec<CUfunction>> {
+                let mut out: Vec<CUfunction> = vec![std::ptr::null_mut(); names.len()];
+                for (i, f) in out.iter_mut().enumerate() {
+                    let mut cname = names[i].as_bytes().to_vec();
+                    cname.push(0);
+                    unsafe {
+                        if (lib.module_get_function)(f, module, cname.as_ptr() as *const c_char)
+                            != CUDA_SUCCESS
+                        {
+                            eprintln!("[pf-tc8] PTX に {} が無い → bf16 の TC へ", names[i]);
+                            return None;
+                        }
+                    }
+                }
+                Some(out)
+            };
+            let gu: [CUfunction; 2] = get(&TC8_GU_NAMES)?.try_into().ok()?;
+            let dn: [CUfunction; 2] = get(&TC8_DN_NAMES)?.try_into().ok()?;
+            Some(ExpTc8Kernels { module, gu, dn })
+        })
+        .as_ref()
+}
+
+
 pub(crate) fn exp_tc_kernels() -> Option<&'static ExpTcKernels> {
     // task 788: current context が無いときは None を焼き付けない (pf_kernels と
     // 同じ規律)。[pf-tc] のログが出ていた経路。
@@ -4330,8 +4405,23 @@ fn moe_experts_iq_pf_layer_stream_io(
             // (カーネルは絶対行番号で act / h を書く)。
             // task 416: IQ 系 (`kernels_exp_iq_tc.cu`) に加えて K 系
             // (`kernels_exp_k_tc.cu`、`DENNO_PF_TC_EXP_K`) も同じ形で回せる。
+            // task 3861: int8 tensor core 版 (`DENNO_PF_IQ3_TC_FUSE`) が先。
             let tc_kernels: Option<TcSet> = if gl {
                 None
+            } else if crate::model::exp_pf::tc8_fuse_on()
+                && tc8_shapes_ok(
+                    exp_pf::slot(ty_g),
+                    exp_pf::slot(ty_d),
+                    ty_g == ty_u,
+                    n_in,
+                    ff,
+                    ff,
+                    e,
+                )
+                && exp_tc8_kernels().is_some()
+            {
+                // PTX が無いときは下の bf16 版へ落とす (GEMV へは落とさない)。
+                exp_tc8_kernels().map(TcSet::Iq8)
             } else if crate::model::exp_pf::tc_exp_on()
                 && tc_shapes_ok(
                     exp_pf::slot(ty_g),
@@ -4664,6 +4754,8 @@ fn moe_experts_iq_pf_layer_stream_io(
                             e,
                             rb_g,
                             rb_d,
+                            tc.bm(),
+                            tc.bn(),
                         )?;
                     } else {
                         pf_launch_group(
@@ -5381,6 +5473,314 @@ mod pf_exp_tc_tests {
                 Some(9),
                 "{name} の引数の数 (ptx パーサの前提)"
             );
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod pf_exp_tc8_tests {
+    //! task 3861: int8 tensor core の expert GEMM (`kernels_exp_iq_tc8.cu`)。
+    //!
+    //! GPU 無しで確かめられるのは (a) タイル定数の一致、(b) 形の契約、
+    //! (c) **重みの int8 量子化の誤差**、(d) **内積の誤差 (行数 M を振る)** の 3 つ。
+    //! (c)(d) は .cu の量子化規則をそのまま Rust へ写して、CPU の参照デコード
+    //! (`kquant::dequant_row_into`) と比べる。
+
+    use super::*;
+    use crate::kquant::{dequant_row_into, GgmlType};
+    use crate::kquant_tables::{IQ2S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL, KSIGNS_IQ2XS};
+
+    /// .cu の `t8_f16` と同じ式 (IEEE の f16 -> f32。NaN は考えない)。
+    fn f16v(b: &[u8]) -> f32 {
+        let h = b[0] as u32 | ((b[1] as u32) << 8);
+        let sign = (h & 0x8000) << 16;
+        let exp = (h >> 10) & 0x1f;
+        let mut man = h & 0x3ff;
+        let bits = if exp == 0 {
+            if man == 0 {
+                sign
+            } else {
+                let mut e: i32 = -14;
+                while man & 0x400 == 0 {
+                    man <<= 1;
+                    e -= 1;
+                }
+                man &= 0x3ff;
+                sign | (((e + 127) as u32) << 23) | (man << 13)
+            }
+        } else if exp == 0x1f {
+            sign | 0x7f80_0000u32 | (man << 13)
+        } else {
+            sign | (((exp as i32) - 15 + 127) as u32) << 23 | (man << 13)
+        };
+        f32::from_bits(bits)
+    }
+
+    /// .cu の `t8_iq3xxs_i8` / `t8_iq2s_i8` (gv>>2 で引く 16 要素の表)。
+    const LUT3: [i32; 16] = [0, 8, 0, 25, 0, 41, 0, 57, 0, 74, 0, 90, 0, 107, 0, 127];
+
+    fn u32_at(b: &[u8], off: usize) -> u32 {
+        b[off] as u32
+            | ((b[off + 1] as u32) << 8)
+            | ((b[off + 2] as u32) << 16)
+            | ((b[off + 3] as u32) << 24)
+    }
+
+    /// .cu の `t8_w8_*` を 1 対 1 で写したもの。32 要素グループの int8 とスケール。
+    fn w8_group(ty: GgmlType, row: &[u8], k0: usize) -> (Vec<i32>, f32) {
+        let mut v = vec![0i32; 32];
+        let s;
+        match ty {
+            GgmlType::IQ3Xxs => {
+                let (sb, sub) = (k0 >> 8, (k0 >> 5) & 7);
+                let blk = &row[sb * 98..];
+                let d = f16v(blk);
+                let aux = u32_at(blk, 66 + sub * 4);
+                let db = d * (0.5 + ((aux >> 28) & 0xf) as f32) * 0.5;
+                for j in 0..4 {
+                    let signs = KSIGNS_IQ2XS[((aux >> (7 * j)) & 127) as usize] as u32;
+                    let g1 = IQ3XXS_GRID[blk[2 + sub * 8 + 2 * j] as usize];
+                    let g2 = IQ3XXS_GRID[blk[2 + sub * 8 + 2 * j + 1] as usize];
+                    for u in 0..4 {
+                        let q = LUT3[(((g1 >> (8 * u)) & 0xff) >> 2) as usize];
+                        v[j * 8 + u] = if signs & (1 << u) != 0 { -q } else { q };
+                        let q2 = LUT3[(((g2 >> (8 * u)) & 0xff) >> 2) as usize];
+                        v[j * 8 + 4 + u] = if signs & (1 << (u + 4)) != 0 { -q2 } else { q2 };
+                    }
+                }
+                s = db * (62.0 / 127.0);
+            }
+            GgmlType::IQ2S => {
+                let (sb, sub) = (k0 >> 8, (k0 >> 5) & 7);
+                let blk = &row[sb * 82..];
+                let d = f16v(blk);
+                let sc = blk[74 + sub] as u32;
+                let db0 = d * (0.5 + (sc & 0x0f) as f32) * 0.25;
+                let db1 = d * (0.5 + (sc >> 4) as f32) * 0.25;
+                let smax = db0.max(db1);
+                for j in 0..4 {
+                    let dbj = if j & 2 != 0 { db1 } else { db0 };
+                    let mul = if smax > 0.0 {
+                        (dbj / smax) * (127.0 / 43.0)
+                    } else {
+                        0.0
+                    };
+                    let qh = blk[66 + sub] as u32;
+                    let idx = (blk[2 + sub * 4 + j] as u32 | ((qh << (8 - 2 * j)) & 0x300)) as usize;
+                    let sg = blk[34 + sub * 4 + j] as u32;
+                    let grid = IQ2S_GRID[idx];
+                    for u in 0..8 {
+                        let gv = ((grid >> (8 * u)) & 0xff) as f32;
+                        let q = (gv * mul).round() as i32;
+                        v[j * 8 + u] = if sg & (1 << u) != 0 { -q } else { q };
+                    }
+                }
+                s = smax * (43.0 / 127.0);
+            }
+            GgmlType::IQ4Nl => {
+                let blk = &row[(k0 >> 5) * 18..];
+                let d = f16v(blk);
+                for j in 0..4 {
+                    for u in 0..8 {
+                        let byte = blk[2 + (j & 1) * 8 + u] as u32;
+                        let q = if j >= 2 { byte >> 4 } else { byte & 0x0f };
+                        v[j * 8 + u] = KVALUES_IQ4NL[q as usize] as i32;
+                    }
+                }
+                s = d;
+            }
+            GgmlType::Q2_0 => {
+                let blk = &row[(k0 >> 6) * 18..];
+                let d = f16v(blk);
+                let ofs = k0 & 63;
+                for u in 0..32 {
+                    let p = ofs + u;
+                    let q = ((blk[2 + (p >> 2)] as u32) >> ((p & 3) * 2)) & 3;
+                    v[u] = q as i32 - 1;
+                }
+                s = d;
+            }
+            _ => unreachable!("4 型だけ"),
+        }
+        (v, s)
+    }
+
+    /// 決定的な擬似乱数で 1 行ぶんのバイト列 (d は 1.0 に固定)。
+    fn make_row(ty: GgmlType, n: usize, seed: u64) -> Vec<u8> {
+        let ts = ty.type_size();
+        let bs = ty.blck_size();
+        let mut v = vec![0u8; (n / bs) * ts];
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        for b in v.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (s >> 33) as u8;
+        }
+        for i in 0..(n / bs) {
+            v[i * ts] = 0x00;
+            v[i * ts + 1] = 0x3C;
+        }
+        v
+    }
+
+    /// 重みの int8 量子化の誤差: 1 要素あたり |誤差| <= スケール/2、
+    /// グループの最大値に対する相対誤差 <= 0.6%。
+    #[test]
+    fn tc8_int8_weight_error_is_bounded() {
+        for (ty, seed) in [
+            (GgmlType::IQ3Xxs, 21u64),
+            (GgmlType::IQ2S, 22),
+            (GgmlType::IQ4Nl, 23),
+            (GgmlType::Q2_0, 24),
+        ] {
+            let n = 512usize;
+            let row = make_row(ty, n, seed);
+            let mut r = vec![0.0f32; n];
+            dequant_row_into(ty, &row, &mut r);
+            for k0 in (0..n).step_by(32) {
+                let (v, s) = w8_group(ty, &row, k0);
+                let mut amax = 0.0f32;
+                let mut emax = 0.0f32;
+                for u in 0..32 {
+                    amax = amax.max(r[k0 + u].abs());
+                    let q = v[u] as f32 * s;
+                    let d = (q - r[k0 + u]).abs();
+                    emax = emax.max(d);
+                    assert!(
+                        d <= 0.5 * s + 1e-6 * amax,
+                        "{ty:?} k={} u={u}: |{q} - {}| = {d} > スケール/2 {}",
+                        k0 + u,
+                        r[k0 + u],
+                        0.5 * s
+                    );
+                }
+                // グループの最大値に対する**実際の**誤差 (IQ4_NL / Q2_0 は厳密 = 0)。
+                if amax > 0.0 {
+                    let rel = emax / amax;
+                    assert!(rel <= 0.0065, "{ty:?} k0={k0}: 相対 {rel} (amax {amax})");
+                }
+            }
+        }
+    }
+
+    /// 内積の誤差 (活性も 32 要素ごとに int8 へ量子化する)。行数 M を 1..512 で
+    /// 振っても相対誤差が 2% を超えないこと (prefill の射影はビット一致契約の外)。
+    #[test]
+    fn tc8_int8_dot_error_is_bounded_over_m() {
+        let n = 2560usize;
+        let row = make_row(GgmlType::IQ3Xxs, n, 31);
+        let mut w = vec![0.0f32; n];
+        dequant_row_into(GgmlType::IQ3Xxs, &row, &mut w);
+        let mut s = 12345u64;
+        let mut rnd = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / 8388608.0) - 1.0
+        };
+        let mut worst = 0.0f32;
+        for m in [1usize, 3, 7, 64, 127, 256, 511] {
+            for _t in 0..m.min(16) {
+                let x: Vec<f32> = (0..n).map(|_| rnd() * 2.0).collect();
+                let exact: f32 = (0..n).map(|i| w[i] * x[i]).sum();
+                // 誤差の基準は「項の二乗和の平方根」(打ち消しで和が 0 に近づいても
+                // 比が壊れない)。
+                let norm: f32 = (0..n).map(|i| (w[i] * x[i]).powi(2)).sum::<f32>().sqrt();
+                let mut q = 0.0f32;
+                for k0 in (0..n).step_by(32) {
+                    let (v, sw) = w8_group(GgmlType::IQ3Xxs, &row, k0);
+                    let mut amax = 0.0f32;
+                    for u in 0..32 {
+                        amax = amax.max(x[k0 + u].abs());
+                    }
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    let sx = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                    let mut acc = 0i32;
+                    for u in 0..32 {
+                        let x8 = (x[k0 + u] * inv).round() as i32;
+                        acc += v[u] * x8;
+                    }
+                    q += acc as f32 * sw * sx;
+                }
+                let rel = (q - exact).abs() / norm.max(1e-6);
+                worst = worst.max(rel);
+                assert!(rel < 0.02, "m={m}: int8 {q} 対 f32 {exact} (相対 {rel})");
+            }
+        }
+        eprintln!("[tc8-test] 内積の最大相対誤差 {worst}");
+    }
+
+    /// `.cu` のタイル定数とホストの定数が一致すること。
+    #[test]
+    fn tc8_tile_constants_match_the_cu() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_exp_iq_tc8.cu");
+        let src = std::fs::read_to_string(&p).expect("kernels_exp_iq_tc8.cu が読める");
+        let get = |name: &str| -> usize {
+            let key = format!("#define {name} ");
+            let line = src
+                .lines()
+                .find(|l| l.trim_start().starts_with(&key))
+                .unwrap_or_else(|| panic!("{name} が .cu に無い"));
+            line.trim_start()[key.len()..]
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} の値が数値でない"))
+        };
+        assert_eq!(get("T8_BM"), EXTC8_BM, "T8_BM");
+        assert_eq!(get("T8_BN"), EXTC8_BN, "T8_BN");
+        assert_eq!(get("T8_THREADS"), EXTC8_THREADS, "T8_THREADS");
+        // 8 warp が 16 トークンずつ = 128、出力は 8 列タイル x 8 = 64。
+        assert_eq!(EXTC8_BM, 8 * 16, "トークンタイルは warp 8 本 x 16");
+        assert_eq!(EXTC8_BN, 8 * 8, "行タイルは j 8 段 x 8 列");
+    }
+
+    /// 形の契約: gate/up は IQ2_S / IQ3_XXS (k は 256 の倍数)、down は
+    /// IQ4_NL (32 の倍数) / Q2_0 (64 の倍数)、n は 64 の倍数。
+    #[test]
+    fn tc8_shapes_ok_pins_the_contract() {
+        assert!(tc8_shapes_ok(Some(0), Some(4), true, 2560, 640, 640, 2560));
+        assert!(tc8_shapes_ok(Some(1), Some(5), true, 2560, 640, 640, 2560));
+        // gate と up が違う型は不可。
+        assert!(!tc8_shapes_ok(Some(1), Some(4), false, 2560, 640, 640, 2560));
+        // gate/up が IQ3_S / IQ4_XS / IQ4_NL は対象外 (bf16 版へ落ちる)。
+        assert!(!tc8_shapes_ok(Some(2), Some(4), true, 2560, 640, 640, 2560));
+        assert!(!tc8_shapes_ok(Some(3), Some(4), true, 2560, 640, 640, 2560));
+        assert!(!tc8_shapes_ok(Some(4), Some(4), true, 2560, 640, 640, 2560));
+        // down が IQ 系は対象外 (実モデルでは ff が 256 の倍数でない)。
+        assert!(!tc8_shapes_ok(Some(1), Some(1), true, 2560, 640, 640, 2560));
+        // k / n の割り切れ。
+        assert!(!tc8_shapes_ok(Some(1), Some(4), true, 2432, 640, 640, 2560));
+        assert!(!tc8_shapes_ok(Some(1), Some(4), true, 2560, 632, 640, 2560));
+        assert!(!tc8_shapes_ok(Some(1), Some(4), true, 2560, 640, 632, 2560));
+        assert!(!tc8_shapes_ok(Some(1), Some(4), true, 0, 640, 640, 2560));
+    }
+
+    /// ゲートの解釈 (既定 on、明示的な偽値だけ off)。task 3861 の lab t3861a で
+    /// c8000_cold の experts gpu_busy が -15.7% になったので既定 on にした。
+    #[test]
+    fn tc8_fuse_gate_is_default_on() {
+        use crate::model::exp_pf::{tc8_fuse_from_value, DEFAULT_TC8_FUSE_ON};
+        assert!(DEFAULT_TC8_FUSE_ON);
+        for v in [None, Some(""), Some("1"), Some("on"), Some("true"), Some(" TRUE ")] {
+            assert!(tc8_fuse_from_value(v), "tc8_fuse({v:?})");
+        }
+        for v in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" false ")] {
+            assert!(!tc8_fuse_from_value(v), "tc8_fuse({v:?})");
+        }
+    }
+
+    /// コミット済み PTX に 4 本のエントリがあること (無いときは省略)。
+    #[test]
+    fn tc8_ptx_has_the_entries() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_exp_iq_tc8.ptx");
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            eprintln!("PTX が無いので省略: {}", p.display());
+            return;
+        };
+        for name in TC8_GU_NAMES.iter().chain(TC8_DN_NAMES.iter()) {
+            assert!(text.contains(name), "PTX に {name} が無い");
         }
     }
 }

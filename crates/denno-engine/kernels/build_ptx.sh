@@ -80,6 +80,7 @@ targets_all=(
     gdn_pf_wy
     gdn_pf_wy4
     exp_iq_tc
+    exp_iq_tc8
     exp_iq_v3
     exp_iq_lut
     mix_dev3
@@ -156,6 +157,10 @@ spec() {
         # 数値契約は無し (bf16 に丸める) ので FMA 可。bf16 の mma は compute_80
         # 以降なので、この target だけ arch を上げる (gemm_tc2 と同じ compute_90)。
         exp_iq_tc)    echo "kernels_exp_iq_tc.cu|fmad|compute_90" ;;
+        # task 3861: 同じ grouped expert GEMM の **int8 tensor core** 版
+        # (mma.m16n8k32 s8、128 トークン x 64 行)。int8 の mma は sm_80 以降
+        # なので arch は exp_iq_tc と同じ compute_90。
+        exp_iq_tc8)   echo "kernels_exp_iq_tc8.cu|fmad|compute_90" ;;
         # task 416: 同じ形の **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) 版。
         # 数値契約は無し (bf16 に丸める) ので FMA 可。bf16 の mma なので
         # compute_90 (IQ 版と同じ)。

@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 742 names.
+Total: 744 names.
 
-## PF (239)
+## PF (240)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -105,6 +105,7 @@ Total: 742 names.
 | `DENNO_PF_GDN_WSTAT` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_HOSTPROF` | `crates/denno-engine/src/model/pf_host.rs` | - |
 | `DENNO_PF_INJ_F32_BF16` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_PF_IQ3_TC_FUSE` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_KV_ASYNC` | `crates/denno-engine/src/cuda/pf_chain.rs` | - |
 | `DENNO_PF_KV_BULK` | `crates/denno-engine/src/model/qwen4exp_attn.rs` | - |
 | `DENNO_PF_KV_DEFER` | `crates/denno-engine/src/cuda/pf_chain.rs` | - |
@@ -529,7 +530,7 @@ Total: 742 names.
 | `DENNO_CUDA_PDL` | `crates/denno-engine/src/cuda/pdl.rs` | - |
 | `DENNO_CUDA_PF_CHUNK_AUTO` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 
-## EXP (19)
+## EXP (20)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -549,6 +550,7 @@ Total: 742 names.
 | `DENNO_EXP_PF_DBG` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | off |
 | `DENNO_EXP_PF_PTX` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_EXP_SCRATCH` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
+| `DENNO_EXP_TC8_PTX` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_EXP_TC_PTX` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_EXP_UP_FILL` | `crates/denno-engine/src/model/exp_up_worker.rs` | - |
 | `DENNO_EXP_UP_FILL_MULT` | `crates/denno-engine/src/model/exp_up_worker.rs` | - |
