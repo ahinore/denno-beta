@@ -9803,6 +9803,24 @@ fn t3941_up_ring_is_depth_driven_and_bounded() {
     assert!(st.contains("depth: usize"), "PfUpSplit に深さが無い");
     assert!(src.contains("s.depth != depth"), "深さが変わっても作り直さない");
     // 予算と上限は exp_pf 側の 1 箇所で決める。
+    // task 3941: 既定 on (lab t3941a / t3941b で採った)。`0` / `2` で
+    // task 481 の 2 枚へ切り戻せる。PTX を読まないので DEFAULT_ON_GATES には
+    // 載せず、ここで既定を固定する (task 3637 / 3711 と同じ規律)。
+    assert_eq!(
+        denno_engine::model::exp_pf::DEFAULT_UP_RING,
+        3,
+        "lab で採った既定 (3 枚) が戻っている"
+    );
+    assert_eq!(
+        denno_engine::model::exp_pf::up_ring_from_value(None),
+        3,
+        "未設定が既定 on でない"
+    );
+    assert_eq!(
+        denno_engine::model::exp_pf::up_ring_from_value(Some("0")),
+        2,
+        "切り戻しの口が無い"
+    );
     assert_eq!(denno_engine::model::exp_pf::MAX_UP_RING, 4);
     assert_eq!(denno_engine::model::exp_pf::UP_RING_BUDGET, 64 << 20);
     assert!(

@@ -2477,8 +2477,10 @@ pub fn split_chunk_for(base: usize, wide: usize, has_src: bool) -> usize {
 // task 637 が確かめた「同時に生きるバウンス 48-64 MiB」の範囲)。
 pub const UP_RING_ENV: &str = "DENNO_PF_UP_RING";
 
-/// 輪の深さの既定 (2 = task 481 と同じ挙動)。
-pub const DEFAULT_UP_RING: usize = 2;
+/// 輪の深さの既定 (**3**、lab t3941a / t3941b で採った)。
+///
+/// 2 = task 481 の形 (切り戻しは `DENNO_PF_UP_RING=0` / `2`)。
+pub const DEFAULT_UP_RING: usize = 3;
 
 /// 輪の深さの上限 (メモリの上限の契約)。
 pub const MAX_UP_RING: usize = 4;
@@ -2486,20 +2488,20 @@ pub const MAX_UP_RING: usize = 4;
 /// 同時に生きてよいバウンスの合計 (バイト)。task 637 の 48-64 MiB に合わせる。
 pub const UP_RING_BUDGET: usize = 64 << 20;
 
-/// [`UP_RING_ENV`] の解釈 (純関数)。未設定 / 空 / 解析不能は既定 (2)、
-/// `0` / `off` も 2、正の値は 2..=[`MAX_UP_RING`] に丸める。
+/// [`UP_RING_ENV`] の解釈 (純関数)。未設定 / 空 / 解析不能は既定 (3)。
+///
+/// `0` / `off` は **2 枚 = task 481 の形へ切り戻す**。`1` は真偽の on として
+/// 既定と同じ (1 枚の輪は成り立たない)。正の値は 2..=[`MAX_UP_RING`] に丸める。
 pub fn up_ring_from_value(v: Option<&str>) -> usize {
     let Some(s) = v.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_UP_RING;
     };
     match s.parse::<usize>() {
-        // `0` / `1` は「既定の深さ」と「既定より 1 段深い」の意味にする
-        // (1 枚の輪は成り立たないので、1 は深さではなく真偽の on として読む)。
-        Ok(0) => DEFAULT_UP_RING,
-        Ok(1) => DEFAULT_UP_RING + 1,
-        Ok(n) => n.clamp(DEFAULT_UP_RING, MAX_UP_RING),
+        Ok(0) => 2,
+        Ok(1) => DEFAULT_UP_RING,
+        Ok(n) => n.clamp(2, MAX_UP_RING),
         Err(_) => match s.to_ascii_lowercase().as_str() {
-            "on" | "true" | "yes" => DEFAULT_UP_RING + 1,
+            "off" | "false" | "no" => 2,
             _ => DEFAULT_UP_RING,
         },
     }
@@ -2511,22 +2513,9 @@ pub fn up_ring_depth() -> usize {
     *N.get_or_init(|| up_ring_from_value(std::env::var(UP_RING_ENV).ok().as_deref()))
 }
 
-/// ゲートが on か。`gate_audit` の `OffGate` 用。
-///
-/// **明示的な真値だけ**が on (未設定 / 空 / 未知の綴りは off)。数値は深さとして
-/// 読み、既定 (2) より深ければ on。深さの解釈 ([`up_ring_from_value`]) と
-/// 必ず一致させる。
+/// 輪が 2 枚より深いか (既定 on の判定。`DENNO_PF_UP_RING=0` / `2` で off)。
 pub fn up_ring_on_from_value(v: Option<&str>) -> bool {
-    let Some(s) = v.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    if matches!(
-        s.to_ascii_lowercase().as_str(),
-        "1" | "on" | "true" | "yes"
-    ) {
-        return true;
-    }
-    up_ring_from_value(Some(s)) > DEFAULT_UP_RING
+    up_ring_from_value(v) > 2
 }
 
 /// バウンスの添字 (順序の契約)。
@@ -8647,38 +8636,36 @@ mod tests {
         );
     }
 
-    /// task 3941: `DENNO_PF_UP_RING` の解釈。既定は 2 (task 481 と同じ)、
-    /// 2..=4 に丸める。ゲートの on/off は「深さが既定より深いか」。
+    /// task 3941: `DENNO_PF_UP_RING` の解釈。既定は 3 (lab t3941a / t3941b で
+    /// 採った)、2..=4 に丸める。`0` / `off` は 2 枚 = task 481 の形へ切り戻す。
     #[test]
     fn task3941_up_ring_gate_truth_table() {
         assert_eq!(UP_RING_ENV, "DENNO_PF_UP_RING");
-        assert_eq!(DEFAULT_UP_RING, 2, "既定は 2 枚 (task 481 と同じ)");
+        assert_eq!(DEFAULT_UP_RING, 3, "既定は 3 枚 (lab で採った)");
         assert_eq!(MAX_UP_RING, 4, "上限は 4 枚");
-        assert_eq!(up_ring_from_value(None), 2);
-        assert_eq!(up_ring_from_value(Some("")), 2);
-        assert_eq!(up_ring_from_value(Some("   ")), 2);
-        assert_eq!(up_ring_from_value(Some("0")), 2, "0 は既定へ");
-        assert_eq!(up_ring_from_value(Some("1")), 3, "1 は真偽の on = 1 段深く");
-        assert_eq!(up_ring_from_value(Some("on")), 3, "on も 1 段深く");
+        assert_eq!(up_ring_from_value(None), 3);
+        assert_eq!(up_ring_from_value(Some("")), 3);
+        assert_eq!(up_ring_from_value(Some("   ")), 3);
+        assert_eq!(up_ring_from_value(Some("0")), 2, "0 は切り戻し (2 枚)");
+        assert_eq!(up_ring_from_value(Some("off")), 2, "off も切り戻し");
+        assert_eq!(up_ring_from_value(Some("no")), 2);
+        assert_eq!(up_ring_from_value(Some("1")), 3, "1 は真偽の on = 既定");
+        assert_eq!(up_ring_from_value(Some("on")), 3);
         assert_eq!(up_ring_from_value(Some("true")), 3);
-        assert_eq!(up_ring_from_value(Some("2")), 2);
+        assert_eq!(up_ring_from_value(Some("2")), 2, "2 は明示の切り戻し");
         assert_eq!(up_ring_from_value(Some(" 3 ")), 3);
         assert_eq!(up_ring_from_value(Some("4")), 4);
         assert_eq!(up_ring_from_value(Some("99")), 4, "上限で切る");
-        assert_eq!(up_ring_from_value(Some("x")), 2, "解析不能は既定");
-        assert_eq!(up_ring_from_value(Some("off")), 2, "off は既定");
-        assert_eq!(up_ring_from_value(Some("no")), 2);
-        // ゲートの on/off (gate_audit の OffGate.parse)。
-        assert!(!up_ring_on_from_value(None), "未設定は off");
-        assert!(!up_ring_on_from_value(Some("")));
-        assert!(!up_ring_on_from_value(Some("0")));
+        assert_eq!(up_ring_from_value(Some("x")), 3, "解析不能は既定");
+        // 深さが 2 より大きいか (= ゲート on)。
+        assert!(up_ring_on_from_value(None), "未設定は既定 on");
+        assert!(up_ring_on_from_value(Some("")));
+        assert!(!up_ring_on_from_value(Some("0")), "0 で切り戻せる");
         assert!(!up_ring_on_from_value(Some("2")));
-        assert!(!up_ring_on_from_value(Some("x")), "未知の綴りは off");
-        assert!(up_ring_on_from_value(Some("1")));
-        assert!(up_ring_on_from_value(Some("on")));
+        assert!(!up_ring_on_from_value(Some("off")));
         assert!(up_ring_on_from_value(Some("3")));
         assert!(up_ring_on_from_value(Some("4")));
-        assert!(up_ring_on_from_value(Some("99")), "上限へ丸めても on");
+        assert!(up_ring_on_from_value(Some("on")));
     }
 
     /// task 3941: バウンスの添字は依頼をまたいで 0,1,..,depth-1,0,.. と巡る
@@ -8706,8 +8693,11 @@ mod tests {
     #[test]
     fn task3941_ring_bytes_bounded() {
         let wide = 16 << 20;
-        assert_eq!(ring_chunk(2, wide), wide, "既定の塊は変えない");
+        assert_eq!(ring_chunk(2, wide), wide, "切り戻しの塊は変えない");
         assert_eq!(up_ring_bytes(2, wide), 32 << 20);
+        // 既定 (3 枚) は 48 MiB で、task 637 の 48-64 MiB の下端。
+        assert_eq!(ring_chunk(DEFAULT_UP_RING, wide), wide);
+        assert_eq!(up_ring_bytes(DEFAULT_UP_RING, wide), 48 << 20);
         for depth in 2..=MAX_UP_RING {
             let c = ring_chunk(depth, wide);
             let b = up_ring_bytes(depth, c);
