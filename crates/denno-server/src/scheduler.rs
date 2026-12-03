@@ -107,6 +107,16 @@
 //!   `in_flight` / `pending` / busy スロットはすべて 0 に戻る。32 本の同時
 //!   バーストに即時キャンセルを混ぜても許可は漏れず、後続の波は 200 で通る。
 //!   検証は `crates/denno-server/tests/concurrency_limits_3924.rs`。
+//!
+//! - task 4139: 背圧・同時バースト・キャンセル・スロット非漏洩の横断監査 (実装は
+//!   変えず、不変条件をテストで固定)。飽和時の追加要求は 3 経路の native 封筒
+//!   (503 `overloaded_error` / 429 `rate_limit_exceeded` / 503) + `Retry-After: 1`
+//!   で即座に返り、500 にもハングにもならない。待ち行列中 (pull 前) と生成中の
+//!   受信側 drop は許可と KV スロットを回収し、後続要求が飢餓しない。正常完了 /
+//!   400 / 429・503 拒否 / 途中キャンセルを混ぜた後で `/health` は ok、
+//!   `/ready` と `/metrics` の in-flight / queued ゲージは 0 に戻り、`completed`
+//!   と `aborted_*` の計数は受付数と厳密に一致する。検証は
+//!   `crates/denno-server/tests/scheduler_backpressure_4139.rs`。
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
