@@ -2634,7 +2634,9 @@ pub(crate) fn pf_mix_tcsk_plan(nt: usize, k: usize, n: usize) -> Option<usize> {
 pub(crate) struct MixTcskKernels {
     #[allow(dead_code)]
     module: CUmodule,
-    gemm: CUfunction,
+    // フィールド名は kernel_invariants の起動サイト表がそのまま使うので、
+    // 他のモジュールの `gemm` と衝突しない名前にする (task 3876 と同じ理由)。
+    tcsk: CUfunction,
 }
 
 unsafe impl Send for MixTcskKernels {}
@@ -2674,9 +2676,9 @@ fn mix_tcsk_kernels() -> Option<&'static MixTcskKernels> {
                 tracing::info!("[mix-tcsk] cuModuleLoadData 失敗 → sn3 へ");
                 return None;
             }
-            let mut gemm: CUfunction = std::ptr::null_mut();
+            let mut tcsk: CUfunction = std::ptr::null_mut();
             if (lib.module_get_function)(
-                &mut gemm,
+                &mut tcsk,
                 module,
                 b"dno_mix_tcsk_q8_0\0".as_ptr() as *const c_char,
             ) != CUDA_SUCCESS
@@ -2684,8 +2686,8 @@ fn mix_tcsk_kernels() -> Option<&'static MixTcskKernels> {
                 tracing::info!("[mix-tcsk] PTX に dno_mix_tcsk_q8_0 が無い → sn3 へ");
                 return None;
             }
-            log_kernel_attr(lib, gemm, "dno_mix_tcsk_q8_0");
-            Some(MixTcskKernels { module, gemm })
+            log_kernel_attr(lib, tcsk, "dno_mix_tcsk_q8_0");
+            Some(MixTcskKernels { module, tcsk })
         }
     })
     .as_ref()
@@ -2731,7 +2733,7 @@ pub(crate) fn mix_tcsk_launch(
     );
     pf_log_grid("tcsk", grid, 256);
     unsafe {
-        ctx.launch_async(fns.gemm, grid, (256, 1, 1), 0, &mut args)
+        ctx.launch_async(fns.tcsk, grid, (256, 1, 1), 0, &mut args)
             .map_err(|e| anyhow::anyhow!("mix_tcsk gemm launch: {e:#}"))?;
     }
     // nsplit = 1 のときは部分和 = 出力なので縮約を撃たない (part は y)。

@@ -116,11 +116,11 @@ targets_all=(
     gdn_pf_c64
     mix_sk
     mix_fuse
-    mix_tcsk
     gdn_norm2
     gdn_pre2
     attn_pf5
     attn_pf6
+    mix_tcsk
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。

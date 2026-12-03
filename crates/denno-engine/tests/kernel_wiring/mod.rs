@@ -42,6 +42,7 @@ mod mix_inj2_gemv_kernel_is_wired;
 mod mix_inj_gemv_kernel_is_wired;
 mod mix_pf_gemm_kernel_is_wired;
 mod mix_split_gemm_kernel_is_wired;
+mod mix_tcsk_kernel_is_wired;
 mod mix_up_warp_per_row_kernel_is_wired;
 mod mix_upmix_kernel_is_wired;
 mod pf195_ple_fast_is_wired;
