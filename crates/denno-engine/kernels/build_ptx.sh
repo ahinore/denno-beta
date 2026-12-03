@@ -120,6 +120,7 @@ targets_all=(
     gdn_pre2
     attn_pf5
     attn_pf6
+    mix_tcsk
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
@@ -423,6 +424,10 @@ spec() {
         # 数値契約は無し (prefill のバッチ行列積)。部分和を s 昇順で足すので
         # 決定論的。fmaf を明示しているので fmad で作る (kernels_gemm と同じ)。
         mix_sk)       echo "kernels_mix_sk.cu|fmad" ;;
+        # task 4056: hc mix の down (Q8_0) を k 分割するテンソルコア版
+        # (sn3 と同じ 64x64 タイル)。数値契約は無し (prefill のバッチ行列積)。
+        # 部分和を s 昇順で足すので決定論的。bf16 の mma なので arch は compute_90。
+        mix_tcsk)     echo "kernels_mix_tcsk.cu|fmad|compute_90" ;;
         # task 3811: turn2 prefill の hc mix (norm / down / lo / up / mixed /
         # inject) を 1 ブロック = 1 トークンで 1 起動に畳む版。1 演算 1 丸めを
         # 読めるように -fmad=false (積和は明示 __fmaf_rn)。

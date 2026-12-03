@@ -1739,6 +1739,8 @@ pub mod pf_mix_kprof {
         CALLS.store(0, Ordering::Relaxed);
         // task 617: inject を k 分割で撃った回数も同じ区切りで戻す。
         pf_inj2_calls_reset();
+        // task 4056: down の k 分割テンソルコア版の回数も同じ区切りで戻す。
+        PF_MIX_TCSK_CALLS.store(0, Ordering::Relaxed);
         open_reset();
     }
 
@@ -1794,6 +1796,11 @@ pub mod pf_mix_kprof {
         let inj2 = pf_inj2_calls();
         if inj2 > 0 {
             s.push_str(&format!(" | inj2_calls={inj2}"));
+        }
+        // task 4056: down を k 分割のテンソルコア版で撃った回数 (発火の証拠)。
+        let tcsk = PF_MIX_TCSK_CALLS.load(Ordering::Relaxed);
+        if tcsk > 0 {
+            s.push_str(&format!(" | tcsk_calls={tcsk}"));
         }
         vec![s]
     }
@@ -2531,6 +2538,230 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
 }
 
 // ---------------------------------------------------------------------------
+// task 4056: hc mix の down (Q8_0, k = hc_dim, n = lr) を k 方向に分割する
+// テンソルコア GEMM (`DENNO_PF_MIX_TCSK`)
+// ---------------------------------------------------------------------------
+//
+// 台帳 (t4056b の ncu、SCENARIO=depth) で `dno_gemm_sn3_q8_0_w` の down 起動は
+// grid 150 (5 x 30) / waves 0.22 / achieved occupancy 16.65% / 363 us だった
+// (同じ発数の up は grid 4,800 / waves 7.06 / occupancy 63% / 184 us)。n = lr =
+// 320 は 64 行タイルで 5 ブロックしか出ず、1 ブロックが k/32 = 320 個の量子
+// ブロックを同期付きで順に回すのでレイテンシが隠れない。k を nsplit 個に割って
+// grid を (n/64, nt/64, nsplit) にすると鎖が 1/nsplit になり、SM あたりの
+// ブロック数も増える。部分和は s 昇順で足す (決定論)。丸め順だけが sn3 と違う。
+
+/// `DENNO_PF_MIX_TCSK` の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// lab t4056e/t4056f で採択 (mix 段 busy 466.8 -> 378.4 ms、-19.0%)。
+pub(crate) fn pf_mix_tcsk_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
+    }
+}
+
+/// k 分割テンソルコア GEMM を使うか (プロセスで 1 回だけ読む)。
+pub(crate) fn pf_mix_tcsk_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pf_mix_tcsk_from_value(std::env::var("DENNO_PF_MIX_TCSK").ok().as_deref()))
+}
+
+/// 分割数の明示指定 (`DENNO_PF_MIX_TCSK_NS`、0 / 未設定は自動)。lab の掃引用。
+pub(crate) fn pf_mix_tcsk_ns_from_value(v: Option<&str>) -> usize {
+    match v.map(|s| s.trim()) {
+        Some(s) => s.parse::<usize>().unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// 分割数を返す (0 = 自動)。
+pub(crate) fn pf_mix_tcsk_ns() -> usize {
+    static NS: OnceLock<usize> = OnceLock::new();
+    *NS.get_or_init(|| {
+        pf_mix_tcsk_ns_from_value(std::env::var("DENNO_PF_MIX_TCSK_NS").ok().as_deref())
+    })
+}
+
+/// k 分割のテンソルコア GEMM を撃った回数 (発火の証拠)。
+pub(crate) static PF_MIX_TCSK_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// カーネルのタイル (kernels_mix_tcsk.cu の TCSK_BM / TCSK_BN と同じ)。
+pub(crate) const PF_TCSK_BM: usize = 64;
+pub(crate) const PF_TCSK_BN: usize = 64;
+/// 分割を考える grid の上限 (これ以上は既に SM を埋めている)。
+pub(crate) const PF_TCSK_MAX_BLOCKS: usize = 170;
+/// 分割で目指す総ブロック数 (SM 170 x 4)。
+pub(crate) const PF_TCSK_TARGET_BLOCKS: usize = 680;
+/// 分割数の上限。
+pub(crate) const PF_TCSK_MAX_SPLIT: usize = 8;
+
+/// 分割を考える k の下限 (これ未満は分割せず 1 発で撃つ)。
+pub(crate) const PF_TCSK_MIN_SPLIT_K: usize = 1024;
+
+/// その形を k 分割のテンソルコア GEMM で回すか (純関数)。`Some(nsplit)` = 分割数
+/// (1 = 分割なしで直接 y へ書く)。
+///
+/// 条件: nt >= 64 / n が 64 の倍数 / k が 32 の倍数で 64 以上。
+/// grid (64 行タイル x 64 トークンタイル) が [`PF_TCSK_MAX_BLOCKS`] 以上、または
+/// k が [`PF_TCSK_MIN_SPLIT_K`] 未満なら分割しない。それ以外は総ブロック数が
+/// [`PF_TCSK_TARGET_BLOCKS`] に届く最小の分割数 (上限 [`PF_TCSK_MAX_SPLIT`])。
+pub(crate) fn pf_mix_tcsk_plan(nt: usize, k: usize, n: usize) -> Option<usize> {
+    if nt < PF_TCSK_BM || k < 64 || k % 32 != 0 || n == 0 || n % PF_TCSK_BN != 0 {
+        return None;
+    }
+    let blocks = (n / PF_TCSK_BN) * nt.div_ceil(PF_TCSK_BM);
+    if blocks == 0 {
+        return None;
+    }
+    let nb = k / 32;
+    if blocks >= PF_TCSK_MAX_BLOCKS || k < PF_TCSK_MIN_SPLIT_K {
+        return Some(1);
+    }
+    let want = PF_TCSK_TARGET_BLOCKS.div_ceil(blocks);
+    let mut s = want.min(PF_TCSK_MAX_SPLIT).min(nb / 16);
+    let ns = pf_mix_tcsk_ns();
+    if ns >= 2 {
+        s = ns.min(PF_TCSK_MAX_SPLIT).min(nb / 16);
+    }
+    if s < 2 {
+        Some(1)
+    } else {
+        Some(s)
+    }
+}
+
+/// `kernels_mix_tcsk.cu` の関数一式。
+pub(crate) struct MixTcskKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    // フィールド名は kernel_invariants の起動サイト表がそのまま使うので、
+    // 他のモジュールの `gemm` と衝突しない名前にする (task 3876 と同じ理由)。
+    tcsk: CUfunction,
+}
+
+unsafe impl Send for MixTcskKernels {}
+unsafe impl Sync for MixTcskKernels {}
+
+/// PTX の置き場所 (`DENNO_MIX_TCSK_PTX` があればそれ)。
+fn mix_tcsk_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_MIX_TCSK_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_mix_tcsk.ptx"),
+    }
+}
+
+/// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
+/// **current context を張った後に呼ぶこと**。
+fn mix_tcsk_kernels() -> Option<&'static MixTcskKernels> {
+    static K: OnceLock<Option<MixTcskKernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        let path = mix_tcsk_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::info!(
+                    "[mix-tcsk] PTX が読めない ({}) : {e} → sn3 へ",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                tracing::info!("[mix-tcsk] cuModuleLoadData 失敗 → sn3 へ");
+                return None;
+            }
+            let mut tcsk: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut tcsk,
+                module,
+                b"dno_mix_tcsk_q8_0\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[mix-tcsk] PTX に dno_mix_tcsk_q8_0 が無い → sn3 へ");
+                return None;
+            }
+            log_kernel_attr(lib, tcsk, "dno_mix_tcsk_q8_0");
+            Some(MixTcskKernels { module, tcsk })
+        }
+    })
+    .as_ref()
+}
+
+/// k 分割の GEMM と縮約を撃つ (部分和は s 昇順で足す = 決定論)。
+///
+/// 縮約は `kernels_mix_sk.ptx` の `dno_mix_sk_reduce` をそのまま使う
+/// (レイアウトは `part[(s * nt + t) * n_out + r]`)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_tcsk_launch(
+    ctx: &CudaCtx,
+    fns: &MixTcskKernels,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    y: CUdeviceptr,
+    part: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    nsplit: usize,
+) -> Result<()> {
+    let red = mix_sk_kernels().ok_or_else(|| anyhow::anyhow!("mix_sk の縮約が無い"))?;
+    let (mut pw, mut px, mut pp) = (w, x, part);
+    let (mut nt_c, mut k_c, mut n_c) = (nt as c_int, n_in as c_int, n_out as c_int);
+    let mut rb_c = row_bytes as c_int;
+    let mut s_c = nsplit as c_int;
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut pp as *mut _ as *mut c_void,
+        &mut nt_c as *mut _ as *mut c_void,
+        &mut k_c as *mut _ as *mut c_void,
+        &mut n_c as *mut _ as *mut c_void,
+        &mut rb_c as *mut _ as *mut c_void,
+        &mut s_c as *mut _ as *mut c_void,
+    ];
+    let grid = (
+        (n_out / PF_TCSK_BN) as u32,
+        nt.div_ceil(PF_TCSK_BM) as u32,
+        nsplit as u32,
+    );
+    pf_log_grid("tcsk", grid, 256);
+    unsafe {
+        ctx.launch_async(fns.tcsk, grid, (256, 1, 1), 0, &mut args)
+            .map_err(|e| anyhow::anyhow!("mix_tcsk gemm launch: {e:#}"))?;
+    }
+    // nsplit = 1 のときは部分和 = 出力なので縮約を撃たない (part は y)。
+    if nsplit > 1 {
+        let total = nt * n_out;
+        let mut py = y;
+        let mut tot_c = total as c_int;
+        let mut n2_c = n_out as c_int;
+        let mut s2_c = nsplit as c_int;
+        let mut args2 = [
+            &mut pp as *mut _ as *mut c_void,
+            &mut py as *mut _ as *mut c_void,
+            &mut tot_c as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut n2_c as *mut _ as *mut c_void,
+            &mut s2_c as *mut _ as *mut c_void,
+        ];
+        let rgrid = (total.div_ceil(256) as u32, 1, 1);
+        unsafe {
+            ctx.launch_async(red.reduce, rgrid, (256, 1, 1), 0, &mut args2)
+                .map_err(|e| anyhow::anyhow!("mix_tcsk reduce launch: {e:#}"))?;
+        }
+    }
+    PF_MIX_TCSK_CALLS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // task 3811: 小さい nt の hc mix を 1 起動に畳む (`DENNO_PF_MIX_FUSE`)
 // ---------------------------------------------------------------------------
 //
@@ -3131,6 +3362,15 @@ pub fn pf_mix(
     if pf_mix_kprof::on() {
         pf_mix_kprof::note_call();
     }
+    // task 4056: k 分割の down 用の部分和バッファ (PF_DEV を借りる前に取る)。
+    // 分割しない (nsplit = 1) ときは y へ直接書くのでバッファを取らない。
+    let tcsk_part: Option<(CUdeviceptr, usize)> = if pf_mix_tcsk_on() {
+        pf_mix_tcsk_plan(nt, hc_dim, lr)
+            .filter(|s| *s >= 2)
+            .and_then(|s| super::pf_chain::pf_sk2_part_ptr(nt, lr, s).map(|p| (p, s)))
+    } else {
+        None
+    };
     let r = PF_DEV.with(|cell| -> Result<(), String> {
         let d = cell.borrow();
         if nt > d.nt || hc != d.hc || e != d.e || lr != d.lr {
@@ -3265,6 +3505,28 @@ pub fn pf_mix(
                         .map_err(|e| format!("mix_inj2 gemv launch: {e:#}"))?;
                     }
                     return Ok(());
+                }
+            }
+            // task 4056: mix の down (k = hc_dim, n = lr) と up (k = lr,
+            // n = hc_dim) を、重みを連続読みする k 分割テンソルコア版で撃つ
+            // (`DENNO_PF_MIX_TCSK`)。down は grid が SM を埋めないので k 分割 +
+            // 部分和の縮約、up は grid が足りているので 1 発 (縮約なし)。
+            // 形が違う / 部分和バッファか PTX が無いときは下の sn3 へ落ちる。
+            if let PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) = kind {
+                let down = kk == hc_dim && nn == lr;
+                let up = kk == lr && nn == hc_dim;
+                let hit = if down {
+                    tcsk_part
+                } else if up && pf_mix_tcsk_on() && pf_mix_tcsk_plan(nt, kk, nn).is_some() {
+                    Some((y, 1))
+                } else {
+                    None
+                };
+                if let Some((part, nsplit)) = hit {
+                    if let Some(fns) = mix_tcsk_kernels() {
+                        return mix_tcsk_launch(ctx, fns, w, x, y, part, nt, kk, nn, rb, nsplit)
+                            .map_err(|e| format!("mix_tcsk gemm launch: {e:#}"));
+                    }
                 }
             }
             // task 222: BF16 の down / up をテンソルコアの GEMM で回す
@@ -9469,6 +9731,111 @@ mod mix_sk_tests {
         assert!(
             cu.contains("part[((size_t)blockIdx.z * nt + t) * n_out + row0 + tx]"),
             "部分和の書き込み形が変わった"
+        );
+    }
+}
+
+
+/// task 4056: hc mix down の k 分割テンソルコア GEMM (ゲート・計画・配線)。
+#[cfg(test)]
+mod mix_tcsk_tests {
+    use super::*;
+
+    /// 既定は on (lab t4056e で採択)。明示的な偽値だけ off。
+    #[test]
+    fn mix_tcsk_gate_truth_table() {
+        assert!(pf_mix_tcsk_from_value(None), "未設定が既定 on でない");
+        for v in ["0", "off", "false", "no", "", " OFF ", "no "] {
+            assert!(!pf_mix_tcsk_from_value(Some(v)), "{v:?} が on になった");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_mix_tcsk_from_value(Some(v)), "{v:?} が off のまま");
+        }
+        // 分割数の指定は数値だけを受ける (壊れた値は自動 = 0)。
+        assert_eq!(pf_mix_tcsk_ns_from_value(None), 0);
+        assert_eq!(pf_mix_tcsk_ns_from_value(Some("4")), 4);
+        assert_eq!(pf_mix_tcsk_ns_from_value(Some(" 6 ")), 6);
+        assert_eq!(pf_mix_tcsk_ns_from_value(Some("x")), 0);
+        assert_eq!(pf_mix_tcsk_ns_from_value(Some("")), 0);
+    }
+
+    /// 実形 (hc=4 / e=2560 / lr=320) の down だけが k 分割の対象。
+    #[test]
+    fn mix_tcsk_plan_matches_real_shapes() {
+        // down: k = 10240, n = 320 → 64 行タイルで 5 x ceil(nt/64) ブロック。
+        // nt = 544 (実チャンク): 45 ブロック → 8 分割 (360 ブロック)。
+        assert_eq!(pf_mix_tcsk_plan(544, 10240, 320), Some(8));
+        // nt = 1,920 (depth シナリオのチャンク): 150 ブロック → 5 分割。
+        assert_eq!(pf_mix_tcsk_plan(1920, 10240, 320), Some(5));
+        // nt = 64 (最小): 5 ブロック → 上限 8 分割。
+        assert_eq!(pf_mix_tcsk_plan(64, 10240, 320), Some(8));
+        // up: n = 10240 → 160 x ceil(nt/64) ブロックで既に SM を埋めている
+        // (分割せず 1 発 = 重みの連続読みだけが効く)。
+        assert_eq!(pf_mix_tcsk_plan(544, 320, 10240), Some(1));
+        assert_eq!(pf_mix_tcsk_plan(1920, 320, 10240), Some(1));
+        // k が短い (1,024 未満) も分割しない。
+        assert_eq!(pf_mix_tcsk_plan(544, 512, 320), Some(1));
+        // 形の前提外。
+        assert_eq!(pf_mix_tcsk_plan(63, 10240, 320), None, "nt < 64");
+        assert_eq!(pf_mix_tcsk_plan(544, 40, 320), None, "k < 64");
+        assert_eq!(
+            pf_mix_tcsk_plan(544, 10300, 320),
+            None,
+            "k が 32 の倍数でない"
+        );
+        assert_eq!(
+            pf_mix_tcsk_plan(544, 10240, 300),
+            None,
+            "n が 64 の倍数でない"
+        );
+        assert_eq!(pf_mix_tcsk_plan(544, 10240, 0), None);
+        // 分割は 1 個あたり 16 量子ブロック以上残す。
+        assert_eq!(pf_mix_tcsk_plan(544, 1056, 320), Some(2));
+    }
+
+    /// 部分和バッファは nsplit x nt x n_out の f32 (実形で 5.3 MiB)。
+    #[test]
+    fn mix_tcsk_part_bytes_real_shape() {
+        let (nt, lr, s) = (544usize, 320usize, 8usize);
+        let want = nt * lr * s * 4;
+        assert_eq!(want, 5_570_560);
+        // `pf_sk2_part_ptr` の確保式と同じであること。
+        assert_eq!(
+            want,
+            nt.saturating_mul(lr).saturating_mul(s).saturating_mul(4)
+        );
+    }
+
+    /// カーネルのソースと Rust 側の定数・entry 名が一致している。
+    #[test]
+    fn mix_tcsk_cu_source_is_wired() {
+        let cu = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("kernels")
+                .join("kernels_mix_tcsk.cu"),
+        )
+        .expect("kernels_mix_tcsk.cu が読めない");
+        assert!(
+            cu.contains("__global__ void dno_mix_tcsk_q8_0("),
+            "entry dno_mix_tcsk_q8_0 が .cu に無い"
+        );
+        assert!(
+            cu.contains(&format!("#define TCSK_BM {PF_TCSK_BM}")),
+            "TCSK_BM が PF_TCSK_BM と違う"
+        );
+        assert!(
+            cu.contains(&format!("#define TCSK_BN {PF_TCSK_BN}")),
+            "TCSK_BN が PF_TCSK_BN と違う"
+        );
+        // 分割の範囲は blockIdx.z (グリッドの 3 番目の軸)。
+        assert!(
+            cu.contains("const int b0 = blockIdx.z * per;"),
+            "k 範囲の始点が blockIdx.z でない"
+        );
+        // 部分和の書き込みは [z][m][n] (縮約の読みと一致)。
+        assert!(
+            cu.contains("part + (size_t)blockIdx.z * nt * n_out"),
+            "部分和のレイアウトが変わった"
         );
     }
 }

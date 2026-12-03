@@ -445,6 +445,8 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_SK_PTX",
         on: || crate::cuda::pf_small_splitk2_on(),
     },
+    // 4056: hc mix の down (Q8_0) の k 分割テンソルコア GEMM は lab t4056e で
+    // 採択され、`DEFAULT_ON_GATES` へ移した (ここには残さない)。
     GatePtx {
         env: "DENNO_PF_FULL_DEV",
         ptx: "kernels_pf2.ptx",
@@ -656,6 +658,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         ],
         path_env: "DENNO_EXP_TC8Q_PTX",
         on: crate::model::exp_pf::tc8_aq_on,
+    },
+    // task 4056: hc mix の down (Q8_0) を k 分割し、重みを連続読みするテンソル
+    // コア GEMM (up も同じカーネルを nsplit = 1 で使う)。縮約は
+    // kernels_mix_sk.ptx の `dno_mix_sk_reduce` をそのまま使う (上の行が監査する)。
+    // 既定 on (lab t4056e: mix 段 busy 466.8 -> 378.4 ms、-19.0%)。
+    GatePtx {
+        env: "DENNO_PF_MIX_TCSK",
+        ptx: "kernels_mix_tcsk.ptx",
+        entries: &["dno_mix_tcsk_q8_0"],
+        path_env: "DENNO_MIX_TCSK_PTX",
+        on: || crate::cuda::pf_mix_tcsk_on(),
     },
 ];
 

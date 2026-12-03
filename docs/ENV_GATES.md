@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 759 names.
+Total: 762 names.
 
-## PF (250)
+## PF (252)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -160,6 +160,8 @@ Total: 759 names.
 | `DENNO_PF_MIX_SPLIT` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_STAGE` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_TC` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_PF_MIX_TCSK` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_PF_MIX_TCSK_NS` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_NC` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_ONEPASS` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_OVERLAP` | `crates/denno-engine/src/cuda/mod.rs` | - |
@@ -434,7 +436,7 @@ Total: 759 names.
 | `DENNO_DEC_UP_WORKER` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
 | `DENNO_DEC_UP_WORKER_MAX` | `crates/denno-engine/src/model/exp_markov.rs` | - |
 
-## MIX (38)
+## MIX (39)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -469,6 +471,7 @@ Total: 759 names.
 | `DENNO_MIX_QUANT_GPU` | `crates/denno-engine/src/model/qwen4exp/mix.rs` | - |
 | `DENNO_MIX_SK_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_SPLIT_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_MIX_TCSK_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_UP4_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_UPMIX_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_UPQ8` | `crates/denno-engine/src/cuda/mix.rs` | - |
