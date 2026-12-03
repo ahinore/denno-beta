@@ -9485,10 +9485,13 @@ pub(crate) fn fa_dn8_on() -> (bool, bool) {
 }
 
 
-/// gate_audit の既定 off 台帳用 (`fn(Option<&str>) -> bool`)。
+/// gate_audit の既定 off 台帳用 (`fn(Option<&str>) -> bool`)。真値の集合は
+/// [`fa_dn8_from_value`] と同じ (qkv / wo / all のどれでも on 側)。
 pub fn fa_dn8_gate_from_value(raw: Option<&str>) -> bool {
-    let (qkv, wo) = fa_dn8_from_value(raw);
-    qkv || wo
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes") | Some("qkv") | Some("all") | Some("wo")
+    )
 }
 
 

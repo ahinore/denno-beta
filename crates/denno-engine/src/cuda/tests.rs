@@ -10575,10 +10575,22 @@ mod fa3917_tests {
         assert_eq!(fa_dn8_from_value(Some("all")), (true, true));
         // task 3917: `wo` は出力投影だけ (qkv との寄与を分けて測る)。
         assert_eq!(fa_dn8_from_value(Some("wo")), (false, true));
-        // 台帳用の bool 版はどちらかが on なら true。
-        assert!(fa_dn8_gate_from_value(Some("qkv")));
-        assert!(fa_dn8_gate_from_value(Some("all")));
-        assert!(!fa_dn8_gate_from_value(None));
+        // 台帳用の bool 版は「どちらかが on」と一致する。
+        for v in [
+            None,
+            Some("0"),
+            Some("off"),
+            Some(""),
+            Some("dn8"),
+            Some("1"),
+            Some("on"),
+            Some("qkv"),
+            Some("wo"),
+            Some("all"),
+        ] {
+            let (qkv, wo) = fa_dn8_from_value(v);
+            assert_eq!(fa_dn8_gate_from_value(v), qkv || wo, "v={v:?}");
+        }
     }
 
     /// dn8 の計画: qkv (n_in 2,560 = np 40) はレーン詰めで選ばれる。
