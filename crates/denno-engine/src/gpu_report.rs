@@ -185,6 +185,15 @@ pub fn sh_gu_line() -> Option<String> {
     None
 }
 
+/// task 4080: down 側 (IQ4_NL) の 2 行 / warp 版 (`DENNO_DEC_EXP_DN2`) の診断行。
+/// ゲート off なら `None`。cuda 無しのビルドでは常に `None`。
+pub fn exp_dn2_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::exp_dn2_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
 /// task 1377: PDL (`DENNO_CUDA_PDL`) の集計行。
 /// ゲート off / 1 回も判定していなければ `None`。cuda 無しでは常に `None`。
 pub fn cuda_pdl_line() -> Option<String> {

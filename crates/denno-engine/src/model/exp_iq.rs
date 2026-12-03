@@ -242,6 +242,88 @@ pub fn iq_ld2_from_value(v: Option<&str>) -> bool {
 pub const IQ_LD2_SUFFIX: &str = "";
 
 // ---------------------------------------------------------------------------
+// task 4080: decode expert GEMV の down 側を 2 行 / warp で回す (`DENNO_DEC_EXP_DN2`)
+// ---------------------------------------------------------------------------
+//
+// P2510 / P3645 の台帳: decode の expert 段 44.6 us/層のうち down が 16.1 us/層
+// (IQ4_NL、k=640 / n_out=2,560)。ncu (P1635 / P2485) の実測は DRAM 17.6% /
+// L1/TEX 58.7% (最大のパイプ) / 占有 64% (regs 56)。L1 が最大なのは x (活性化) の
+// 読み直しが重みの 7 倍あるため (1 層 65 MB 対 9.2 MB)。
+//
+// 既存カーネルは 2 レーン / 32 要素ブロックなので k=640 (20 ブロック) では
+// 1 warp が 16 ブロックを見て 2 周目は 8 レーンしか働かず、レーン利用率 62.5%。
+// `dno_exp_gemv_iq4nl_x2` (`kernels_exp_iq_dn2.cu`) は 8 レーン / ブロック・
+// 1 レーン 4 要素にして 100% にし、さらに **1 warp = 2 行**で同じ x を 2 行に
+// 使い回す (x の L1 トラフィック半減、レジスタも大きく減る)。
+//
+// 足す順が変わるので既存経路とはビット一致しない (決定性は保つ)。
+// **既定 on** (lab t4080b: down 16.7 -> 13.6 us/層 = -18%、experts 段
+// 43.6 -> 40.6 us/層 = -6.9%、短い decode 9.6 -> 9.4 ms/tok、text 全 COND
+// looks ok / errors 0。10% の線には届かないが、どの点も悪化しない本物の短縮)。
+pub const EXPERT_DN2_ENV: &str = "DENNO_DEC_EXP_DN2";
+
+/// [`EXPERT_DN2_ENV`] の解釈 (純関数)。**既定 on**。明示的な偽値だけが切る。
+pub fn exp_dn2_from_value(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn exp_dn2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exp_dn2_from_value(std::env::var(EXPERT_DN2_ENV).ok().as_deref()))
+}
+
+/// この形を `dno_exp_gemv_iq4nl_x2` で回せるか (純関数)。
+///
+/// カーネルは 1 周で 4 個の 32 要素ブロックを見るので `k % 128 == 0` が要る。
+/// 行は 2 行 / warp なので `n_out % 8 == 0` が要る (端数の扱いを入れない)。
+pub fn dn2_shape_ok(k: usize, n_out: usize) -> bool {
+    k != 0 && n_out != 0 && k % 128 == 0 && n_out % 8 == 0
+}
+
+/// task 4080: `DENNO_DEC_EXP_SUM4` — decode の expert 和 (`dno_dec_exp_sum`) を
+/// 4 本の独立アキュムレータ版 (`dno_dec_exp_sum4`) で回す。**既定 off**。
+///
+/// 既存版は t 昇順の 1 アキュムレータなので `h[t*e+j]` の 10 本のロードが直列に
+/// つながる。e=2,560 / blockDim 256 で 10 ブロックしか出ないため、その依存鎖が
+/// そのままカーネル時間になる (実測 4.1 us/層 = 0.2 ms/tok)。足す順が変わるので
+/// ビット一致はしない (決定性は保つ)。
+pub const EXPERT_SUM4_ENV: &str = "DENNO_DEC_EXP_SUM4";
+
+/// [`EXPERT_SUM4_ENV`] の解釈 (純関数)。**既定 off**。明示的な真値だけ on。
+pub fn exp_sum4_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn exp_sum4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exp_sum4_from_value(std::env::var(EXPERT_SUM4_ENV).ok().as_deref()))
+}
+
+/// `dno_exp_gemv_iq4nl_x2` の起動形 (純関数)。`None` = この形では撃たない。
+pub fn dn2_launch(nseg: usize, n_out: usize) -> Option<IqLaunch> {
+    if nseg == 0 || n_out == 0 || n_out % 8 != 0 {
+        return None;
+    }
+    let tiles = n_out / 8;
+    if nseg > 65535 || tiles > 65535 {
+        return None;
+    }
+    Some(IqLaunch {
+        grid: (tiles as u32, nseg as u32, 1),
+        block: (128, 1, 1),
+    })
+}
+
+
+// ---------------------------------------------------------------------------
 // task 3720: decode MoE の融合 (`DENNO_DEC_FUSE_MOE`)
 // ---------------------------------------------------------------------------
 
@@ -2067,6 +2149,73 @@ mod tests {
         for i in 0..SLOTS {
             assert!(kernel_name(i).is_some(), "slot {i}");
         }
+    }
+
+    /// task 4080: `DENNO_DEC_EXP_DN2` は lab t4080b で採否 yes = **既定 on**
+    /// (明示的な偽値だけが切る)。`DENNO_DEC_EXP_SUM4` は中立だったので既定 off。
+    #[test]
+    fn dn2_defaults_on_and_sum4_defaults_off() {
+        assert!(exp_dn2_from_value(None));
+        assert!(exp_dn2_from_value(Some("")));
+        assert!(exp_dn2_from_value(Some("1")));
+        assert!(exp_dn2_from_value(Some(" on ")));
+        assert!(!exp_dn2_from_value(Some("0")));
+        assert!(!exp_dn2_from_value(Some("off")));
+        assert!(!exp_dn2_from_value(Some("false")));
+        assert!(!exp_dn2_from_value(Some("no")));
+        for f in [exp_sum4_from_value] {
+            assert!(!f(None));
+            assert!(!f(Some("")));
+            assert!(!f(Some("0")));
+            assert!(!f(Some("off")));
+            assert!(!f(Some("false")));
+            assert!(!f(Some("no")));
+            assert!(f(Some("1")));
+            assert!(f(Some(" on ")));
+            assert!(f(Some("true")));
+            assert!(f(Some("yes")));
+        }
+        assert_eq!(EXPERT_DN2_ENV, "DENNO_DEC_EXP_DN2");
+        assert_eq!(EXPERT_SUM4_ENV, "DENNO_DEC_EXP_SUM4");
+    }
+
+    /// task 4080: 2 行 / warp 版の起動形と形の門番。
+    #[test]
+    fn dn2_launch_covers_rows_and_guards_shape() {
+        // 実形 (down: k=640 / n_out=2,560 / nseg=10) と gate/up (k=2,560 / n_out=640)。
+        let p = dn2_launch(10, 2560).expect("down");
+        assert_eq!(p.grid, (320, 10, 1));
+        assert_eq!(p.block, (128, 1, 1));
+        let p = dn2_launch(8, 640).expect("gate/up");
+        assert_eq!(p.grid, (80, 8, 1));
+        // 1 ブロック 8 行 x 4 warp なので、行数は 8 の倍数だけ。
+        assert!(dn2_launch(1, 12).is_none());
+        assert!(dn2_launch(0, 8).is_none());
+        assert!(dn2_shape_ok(640, 2560));
+        assert!(dn2_shape_ok(2560, 640));
+        assert!(!dn2_shape_ok(96, 2560), "k が 128 の倍数でない");
+        assert!(!dn2_shape_ok(640, 100), "n_out が 8 の倍数でない");
+    }
+
+    /// task 4080: レーン割り当てが (ブロック, 要素) をちょうど 1 回ずつ覆う。
+    /// カーネルは 8 レーン / 32 要素ブロック、1 レーン 4 要素、1 周で 4 ブロック。
+    #[test]
+    fn dn2_lane_mapping_is_a_permutation() {
+        const NB: usize = 20; // k=640 のブロック数
+        let mut seen = vec![0u32; NB * 32];
+        let npass = NB / 4;
+        for p in 0..npass {
+            for lane in 0..32usize {
+                let g = lane & 7;
+                let bi = lane >> 3;
+                let blk = p * 4 + bi;
+                for j in 0..4 {
+                    seen[blk * 32 + g * 4 + j] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&c| c == 1), "覆い方が 1 回ずつでない");
+        assert_eq!(seen.len(), 640);
     }
 
     /// task 3645: コミット済みの LD2 版 PTX (あれば) が 8 引数で、`.cu` と同じ

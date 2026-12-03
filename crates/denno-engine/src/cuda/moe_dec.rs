@@ -883,6 +883,111 @@ fn exp_iq_kernels_ld2() -> Option<&'static ExpIqKernels> {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 4080: down 側 (IQ4_NL) の 2 行 / warp 版 (`DENNO_DEC_EXP_DN2`)
+// ---------------------------------------------------------------------------
+//
+// ゲート・形の門番・起動形は `model::exp_iq` 側 (純関数) に置いてある。
+// ここは PTX を読んで関数を 1 本引き、撃った回数を数えるだけ。
+
+/// task 4080: 差し替えるスロット (IQ4_NL)。
+pub(crate) const EXP_DN2_SLOT: usize = 4;
+
+/// task 4080: PTX のエントリ名。
+pub(crate) const EXP_DN2_KERNEL: &str = "dno_exp_gemv_iq4nl_x2";
+
+pub(crate) struct ExpDn2Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    pub(crate) iq4nl: CUfunction,
+}
+
+unsafe impl Send for ExpDn2Kernels {}
+
+unsafe impl Sync for ExpDn2Kernels {}
+
+static EXP_DN2_KERNELS: std::sync::OnceLock<Option<ExpDn2Kernels>> = std::sync::OnceLock::new();
+
+/// task 4080: PTX の置き場所 (`DENNO_EXP_IQ_DN2_PTX` で差し替え可)。
+fn exp_dn2_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_EXP_IQ_DN2_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_exp_iq_dn2.ptx"),
+    }
+}
+
+/// task 4080: 2 行 / warp 版のカーネル一式 (初回だけ PTX を読む)。
+///
+/// 無い / エントリが無いときは `None` (= 既存の down カーネルのまま。性能だけの
+/// ゲートなので CPU へは落とさない)。
+pub(crate) fn exp_dn2_kernels() -> Option<&'static ExpDn2Kernels> {
+    EXP_DN2_KERNELS
+        .get_or_init(|| {
+            let path = exp_dn2_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[exp-dn2] PTX が読めない ({}) : {e} → 既存の down カーネルで回す",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            image.push(0);
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[exp-dn2] cuModuleLoadData 失敗 → 既存の down カーネルで回す");
+                    return None;
+                }
+            }
+            let mut cname = EXP_DN2_KERNEL.as_bytes().to_vec();
+            cname.push(0);
+            let mut f: CUfunction = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_get_function)(&mut f, module, cname.as_ptr() as *const c_char)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!(
+                        "[exp-dn2] PTX に {EXP_DN2_KERNEL} が無い → 既存の down カーネルで回す"
+                    );
+                    return None;
+                }
+            }
+            Some(ExpDn2Kernels { module, iq4nl: f })
+        })
+        .as_ref()
+}
+
+static EXP_DN2_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// task 4080: 分岐が発火した証拠 (撃った回数)。緑 = 発火ではないので数える。
+pub(crate) fn note_exp_dn2_launch() {
+    EXP_DN2_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// task 4080: `[exp-dn2]` の 1 行 (ゲート off なら `None`)。
+pub fn exp_dn2_line() -> Option<String> {
+    if !crate::model::exp_iq::exp_dn2_enabled() {
+        return None;
+    }
+    let n = EXP_DN2_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+    Some(format!(
+        "[exp-dn2] launches={n} ptx={}",
+        if exp_dn2_kernels().is_some() {
+            "ok"
+        } else {
+            "none"
+        }
+    ))
+}
+
 /// decode の層一括 GEMV に使うカーネル一式。
 ///
 /// `DENNO_EXP_IQ_V2=1` かつ v2 の PTX が読めたときだけ v2。それ以外は v1
@@ -1147,6 +1252,8 @@ pub(crate) struct DecEpiKernels {
     /// silu(g) * u
     #[allow(dead_code)]
     pub(crate) silu: CUfunction,
+    /// task 4080: 4 アキュムレータ版の和 (古い PTX では null)
+    pub(crate) sum4: CUfunction,
 }
 
 
@@ -1201,7 +1308,14 @@ pub(crate) fn dec_epi_kernels() -> Option<&'static DecEpiKernels> {
             };
             let sum = get(module, "dno_dec_exp_sum")?;
             let silu = get(module, "dno_dec_silu_mul")?;
-            Some(DecEpiKernels { module, sum, silu })
+            // task 4080: 4 アキュムレータ版は任意 (古い PTX でも動く)。
+            let sum4 = get(module, "dno_dec_exp_sum4").unwrap_or(std::ptr::null_mut());
+            Some(DecEpiKernels {
+                module,
+                sum,
+                silu,
+                sum4,
+            })
         })
         .as_ref()
 }

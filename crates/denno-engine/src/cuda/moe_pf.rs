@@ -1492,6 +1492,21 @@ where
         };
         let fuse_gu = fuse_slots.is_some();
         let fuse_dc = fuse_gu && fuse_mode >= 2 && sum_mode && sum_e == e && nseg > 0;
+        // task 4080: down 側 (IQ4_NL) の 2 行 / warp 版。形が合わない / PTX が無い
+        // ときは `None` = 既存の down カーネルで回す (性能だけのゲート)。
+        let dn2_fn = if crate::model::exp_iq::exp_dn2_enabled()
+            && ty_d == crate::kquant::GgmlType::IQ4Nl
+            && crate::model::exp_iq::dn2_shape_ok(ff, e)
+        {
+            crate::cuda::moe_dec::exp_dn2_kernels().map(|k| k.iq4nl)
+        } else {
+            None
+        };
+        let dn2_plan = if dn2_fn.is_some() {
+            crate::model::exp_iq::dn2_launch(nseg, e)
+        } else {
+            None
+        };
         // 縮約カウンタ (u64 x grid.x)。バッファを作り直したら 0 に戻す (base も 0)。
         // 層をまたいで単調増加させ、起動ごとに `base` を積む (memset を挟まない)。
         if fuse_dc {
@@ -1718,6 +1733,32 @@ where
                 )?;
                 dec_exp_kprof::mark(dec_exp_kprof::DOWN);
                 dec_exp_kprof::mark(dec_exp_kprof::SUM);
+            } else if let (Some(dfn), Some(dplan)) = (dn2_fn, dn2_plan) {
+                // task 4080: IQ4_NL の down を 2 行 / warp のカーネルで回す。
+                // 引数は既存カーネルと同じ 8 本 (segment 表 / 行長 / x / 出力)。
+                let mut pw = pd_addr as *mut c_void;
+                let mut px = act.ptr;
+                let mut po = h.ptr;
+                let mut ps = sgd_addr as *mut c_void;
+                let (mut ns, mut ni, mut no, mut rb) = (
+                    nseg as c_int,
+                    ff as c_int,
+                    e as c_int,
+                    crate::model::exp_iq::row_bytes(ty_d, ff).unwrap_or(0) as c_int,
+                );
+                let mut args = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void,
+                    &mut ns as *mut _ as *mut c_void,
+                    &mut ni as *mut _ as *mut c_void,
+                    &mut no as *mut _ as *mut c_void,
+                    &mut rb as *mut _ as *mut c_void,
+                ];
+                ctx.launch_async(dfn, dplan.grid, dplan.block, 0, &mut args)?;
+                crate::cuda::moe_dec::note_exp_dn2_launch();
+                dec_exp_kprof::mark(dec_exp_kprof::DOWN);
             } else {
                 let mut pw = pd_addr as *mut c_void;
                 let mut px = act.ptr;
@@ -1787,7 +1828,20 @@ where
                 ];
                 let threads = 256usize;
                 let blocks = sum_e.div_ceil(threads) as u32;
-                ctx.launch_async(sk.sum, (blocks.max(1), 1, 1), (threads as u32, 1, 1), 0, &mut args)?;
+                // task 4080: `DENNO_DEC_EXP_SUM4` のときは 4 アキュムレータ版で撃つ
+                // (PTX に無ければ従来版へ。足す順だけが変わる)。
+                let sum_fn = if crate::model::exp_iq::exp_sum4_enabled() && !sk.sum4.is_null() {
+                    sk.sum4
+                } else {
+                    sk.sum
+                };
+                ctx.launch_async(
+                    sum_fn,
+                    (blocks.max(1), 1, 1),
+                    (threads as u32, 1, 1),
+                    0,
+                    &mut args,
+                )?;
                 dec_exp_kprof::mark(dec_exp_kprof::SUM);
                 if zc_ptr.is_some() {
                     crate::model::exp_iq::note_sum_zc_layer();

@@ -1093,6 +1093,11 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     if let Some(line) = denno_engine::gpu_report::sh_gu_line() {
         eprintln!("{line}");
     }
+    // task 4080: down 側 (IQ4_NL) の 2 行 / warp 版が撃たれた回数
+    // (`DENNO_DEC_EXP_DN2` のときだけ 1 行)。
+    if let Some(line) = denno_engine::gpu_report::exp_dn2_line() {
+        eprintln!("{line}");
+    }
     // task 358: pinned バウンス (`DENNO_PF_PIN_STAGE`) が流した量 (発火しなければ出ない)。
     if let Some(line) = denno_engine::gpu_report::pf_pin_line() {
         eprintln!("{line}");
