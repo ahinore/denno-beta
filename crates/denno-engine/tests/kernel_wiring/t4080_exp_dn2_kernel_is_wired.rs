@@ -75,23 +75,26 @@ fn exp_dn2_gate_is_wired() {
     ] {
         assert!(gates.contains(&name), "{name} が KNOWN_ENV_GATES に無い");
     }
-    // DN2 は lab t4080b で採否 yes = 既定 on の台帳 (PTX とエントリ付き)。
-    let on = denno_engine::gate_audit::DEFAULT_ON_GATES;
-    let dn2 = on
-        .iter()
-        .find(|g| g.env == "DENNO_DEC_EXP_DN2")
-        .expect("DENNO_DEC_EXP_DN2 が既定 on の台帳に無い");
-    assert_eq!(dn2.ptx, "kernels_exp_iq_dn2.ptx");
-    assert_eq!(dn2.entries, &["dno_exp_gemv_iq4nl_x2"]);
-    assert_eq!(dn2.path_env, "DENNO_EXP_IQ_DN2_PTX");
-    assert!((dn2.on)(), "DENNO_DEC_EXP_DN2 が既定 on でない");
-    // SUM4 は lab で中立だったので既定 off のまま。
-    assert!(
-        denno_engine::gate_audit::DEFAULT_OFF_GATES
+    #[cfg(feature = "cuda")]
+    {
+        // DN2 は lab t4080b で採否 yes = 既定 on の台帳 (PTX とエントリ付き)。
+        let on = denno_engine::gate_audit::DEFAULT_ON_GATES;
+        let dn2 = on
             .iter()
-            .any(|g| g.env == "DENNO_DEC_EXP_SUM4"),
-        "DENNO_DEC_EXP_SUM4 が既定 off の台帳に無い"
-    );
+            .find(|g| g.env == "DENNO_DEC_EXP_DN2")
+            .expect("DENNO_DEC_EXP_DN2 が既定 on の台帳に無い");
+        assert_eq!(dn2.ptx, "kernels_exp_iq_dn2.ptx");
+        assert_eq!(dn2.entries, &["dno_exp_gemv_iq4nl_x2"]);
+        assert_eq!(dn2.path_env, "DENNO_EXP_IQ_DN2_PTX");
+        assert!((dn2.on)(), "DENNO_DEC_EXP_DN2 が既定 on でない");
+        // SUM4 は lab で中立だったので既定 off のまま。
+        assert!(
+            denno_engine::gate_audit::DEFAULT_OFF_GATES
+                .iter()
+                .any(|g| g.env == "DENNO_DEC_EXP_SUM4"),
+            "DENNO_DEC_EXP_SUM4 が既定 off の台帳に無い"
+        );
+    }
     // 起動形: grid = (n_out / 8, nseg)、block 128。
     let plan = denno_engine::model::exp_iq::dn2_launch(10, 2560).expect("実形");
     assert_eq!(plan.grid, (320, 10, 1));
