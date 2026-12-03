@@ -1100,10 +1100,30 @@ pub fn add_bias(x: &mut [f32], bias: &[f32], cols: usize) {
 /// LayerNorm (GPT-2系)。input: [rows, cols] → 新しいバッファ
 pub fn layernorm(x: &[f32], w: &[f32], b: &[f32], cols: usize, eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; x.len()];
+    // cols == 0 は要素なしの正当な形。`chunks(0)` は panic するので先に抜ける
+    // (task 4074)。
+    if cols == 0 {
+        return out;
+    }
     for (row_in, row_out) in x.chunks(cols).zip(out.chunks_mut(cols)) {
-        let mean = row_in.iter().sum::<f32>() / cols as f32;
+        let sum = row_in.iter().sum::<f32>();
+        // task 4074: |x| が大きいと f32 の総和が inf になり、mean = inf で
+        // 全要素が NaN に落ちていた。溢れた行だけ f64 で平均を取り直す
+        // (通常行は同じ f32 経路 = ビット一致)。
+        let mean = if sum.is_finite() {
+            sum / cols as f32
+        } else {
+            (row_in.iter().map(|v| *v as f64).sum::<f64>() / cols as f64) as f32
+        };
         let var = row_in.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / cols as f32;
-        let inv = 1.0 / (var + eps).sqrt();
+        // 分散 0 + eps 0 (定数行) では 1/sqrt(0) = inf で `0 * inf = NaN` に
+        // なっていた。正規化係数を 0 に倒して有限ゼロを返す (task 4074)。
+        // 通常行 (var + eps > 0) の演算列は変えない。
+        let inv = if var + eps > 0.0 {
+            1.0 / (var + eps).sqrt()
+        } else {
+            0.0
+        };
         for i in 0..cols {
             row_out[i] = (row_in[i] - mean) * inv * w[i] + b[i];
         }
@@ -1124,13 +1144,24 @@ pub fn rmsnorm(x: &[f32], w: &[f32], cols: usize, eps: f32) -> Vec<f32> {
 /// 毎トークン 40 KB 級の確保を避けるために prefill の PLE 注入から使う。
 pub fn rmsnorm_into(x: &[f32], w: &[f32], cols: usize, eps: f32, out: &mut [f32]) {
     assert_eq!(out.len(), x.len(), "rmsnorm_into: out の長さが x と違う");
+    // cols == 0 は要素なしの正当な形。`chunks(0)` は panic するので先に抜ける
+    // (task 4074)。
+    if cols == 0 {
+        return;
+    }
     for (row_in, row_out) in x.chunks(cols).zip(out.chunks_mut(cols)) {
         let ss = row_in.iter().map(|v| v * v).sum::<f32>() / cols as f32;
         // task 2842: |x| が ~1.8e19 を超えると f32 の 2 乗和が inf になり、
         // `inv = 1/sqrt(inf) = 0` で出力が全 0 に潰れていた。溢れた行だけ
         // f64 で 2 乗和を取り直す (通常行は同じ f32 経路 = ビット一致)。
+        // task 4074: ss == 0 かつ eps == 0 (全ゼロ行) は 1/sqrt(0) = inf で
+        // `0 * inf = NaN` になっていた。この場合だけ inv を 0 に倒す。
         let inv = if ss.is_finite() {
-            1.0 / (ss + eps).sqrt()
+            if ss > 0.0 || eps > 0.0 {
+                1.0 / (ss + eps).sqrt()
+            } else {
+                0.0
+            }
         } else {
             let ss64 = row_in.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
                 / cols as f64;
@@ -1155,8 +1186,14 @@ pub fn qknorm_rows_inplace(x: &mut [f32], rows: usize, heads: usize, dh: usize, 
             let ss = seg.iter().map(|v| v * v).sum::<f32>() / dh as f32;
             // task 2842: `rmsnorm_into` と同じ溢れ対策 (f32 の 2 乗和が inf に
             // なった区間だけ f64 で取り直す)。
+            // task 4074: ss == 0 かつ eps == 0 の 0 除算も NaN にしない
+            // (`rmsnorm_into` と同じ扱い)。
             let inv = if ss.is_finite() {
-                1.0 / (ss + eps).sqrt()
+                if ss > 0.0 || eps > 0.0 {
+                    1.0 / (ss + eps).sqrt()
+                } else {
+                    0.0
+                }
             } else {
                 let ss64 = seg.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
                     / dh as f64;
