@@ -445,6 +445,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_SK_PTX",
         on: || crate::cuda::pf_small_splitk2_on(),
     },
+    // 4056: hc mix の down (Q8_0) を k 分割するテンソルコア GEMM。縮約は
+    // kernels_mix_sk.ptx の `dno_mix_sk_reduce` をそのまま使う (上の行が監査する)。
+    // 既定 off (lab の A/B で採否を決める)。
+    GatePtx {
+        env: "DENNO_PF_MIX_TCSK",
+        ptx: "kernels_mix_tcsk.ptx",
+        entries: &["dno_mix_tcsk_q8_0"],
+        path_env: "DENNO_MIX_TCSK_PTX",
+        on: || crate::cuda::pf_mix_tcsk_on(),
+    },
     GatePtx {
         env: "DENNO_PF_FULL_DEV",
         ptx: "kernels_pf2.ptx",
