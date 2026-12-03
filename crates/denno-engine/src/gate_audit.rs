@@ -550,6 +550,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_KV_BF16_PTX",
         on: crate::cuda::dec_kv_bf16_only_on,
     },
+    // task 3917: 短い文脈でも bf16 の flash decoding (attn_dec6 の PTX を使う)。
+    // lab t3917c/e/g の 3 run・40 サンプルで full 段 0.985 -> 0.888 ms/tok。
+    GatePtx {
+        env: "DENNO_DEC_FA_SHORT",
+        ptx: "kernels_attn_dec6.ptx",
+        entries: &["dno_attn_flashdec_t2b", "dno_kv_f32_to_bf16_d"],
+        path_env: "DENNO_KV_BF16_PTX",
+        on: crate::cuda::fa_short_on,
+    },
     // task 3515 (br1650 の task 1650 を移植): decode の貪欲 head をデバイスで
     // argmax して 4 B だけ戻す (1 MB の logits D2H を消す)。PTX が無ければ
     // 従来の logits 経路へ fail closed。
@@ -830,6 +839,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     // t3941b)。PTX を読まないゲートなので `DEFAULT_ON_GATES` には載せない
     // (task 3637 / 3711 と同じ扱い)。既定 on は `model::exp_pf::DEFAULT_UP_RING`
     // と kernel_invariants の `t3941_up_ring_is_depth_driven_and_bounded` が固定する。
+    // task 3917: full 層の qkv / 出力投影を dn8 (mix と同じ PTX) で撃つ。
+    // 既定 off (lab t3917g: qkv は短い文脈で GPU -5 % / wall 同じ、wo は +13 % で負け)。
+    OffGate {
+        env: "DENNO_DEC_FA_DN8",
+        parse: crate::cuda::fa_dn8_gate_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

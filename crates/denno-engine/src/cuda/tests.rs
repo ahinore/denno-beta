@@ -10542,3 +10542,74 @@ mod p2150_slot_audit {
         .unwrap();
     }
 }
+
+
+/// task 3917: full attention の 2 ゲート (`DENNO_DEC_FA_SHORT` / `_DN8`) の真理値表と、
+/// dn8 の起動形がこのモデルの形 (qkv: n_in 2,560 / wo: n_in 6,144) で選ばれること。
+#[cfg(test)]
+mod fa3917_tests {
+    use super::*;
+
+    #[test]
+    fn fa_short_truth_table() {
+        // task 3917: lab の 3 run で -9.8 % だったので既定 on。
+        // 明示的な偽値だけ off、typo も off (既定へは戻さない)。
+        assert!(fa_short_from_value(None));
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(fa_short_from_value(Some(v)), "v={v} は on のはず");
+        }
+        for v in ["0", "off", "false", "no", "", "short"] {
+            assert!(!fa_short_from_value(Some(v)), "v={v} は off のはず");
+        }
+    }
+
+    #[test]
+    fn fa_dn8_truth_table() {
+        assert_eq!(fa_dn8_from_value(None), (false, false));
+        for v in ["0", "off", "", "dn8"] {
+            assert_eq!(fa_dn8_from_value(Some(v)), (false, false), "v={v}");
+        }
+        for v in ["1", "on", "true", "qkv"] {
+            assert_eq!(fa_dn8_from_value(Some(v)), (true, false), "v={v}");
+        }
+        assert_eq!(fa_dn8_from_value(Some("all")), (true, true));
+        // task 3917: `wo` は出力投影だけ (qkv との寄与を分けて測る)。
+        assert_eq!(fa_dn8_from_value(Some("wo")), (false, true));
+        // 台帳用の bool 版は「どちらかが on」と一致する。
+        for v in [
+            None,
+            Some("0"),
+            Some("off"),
+            Some(""),
+            Some("dn8"),
+            Some("1"),
+            Some("on"),
+            Some("qkv"),
+            Some("wo"),
+            Some("all"),
+        ] {
+            let (qkv, wo) = fa_dn8_from_value(v);
+            assert_eq!(fa_dn8_gate_from_value(v), qkv || wo, "v={v:?}");
+        }
+    }
+
+    /// dn8 の計画: qkv (n_in 2,560 = np 40) はレーン詰めで選ばれる。
+    /// wo (n_in 6,144 = np 96) は `allow_full` のときだけ (x の使い回し狙い)。
+    #[test]
+    fn fa_dn8_plan_shapes() {
+        let qkv = mix_dn8_plan_with(2_560, 13_312, 16, false).expect("qkv は dn8 の形");
+        assert_eq!(qkv.np, 40);
+        assert_eq!(qkv.rows, 16);
+        assert_eq!(qkv.block, 640, "items = 16 * 40 = 640 (block の上限)");
+        assert_eq!(qkv.grid, 13_312usize.div_ceil(16));
+        // 16 行 x 40 対 = 640 レーンで np=40 が 100 % 埋まる (dn6 は 64 レーン)。
+        assert!((dn8_fill(16 * qkv.np, qkv.block) - 1.0).abs() < 1e-9);
+
+        assert!(mix_dn8_plan_with(6_144, 2_560, 6, false).is_none(), "np=96 は dn6 で 100 %");
+        let wo = mix_dn8_plan_with(6_144, 2_560, 6, true).expect("allow_full なら選べる");
+        assert_eq!(wo.np, 96);
+        assert_eq!(wo.block, 576);
+        // block の上限 (640) を超える rows は None へ落ちる。
+        assert!(mix_dn8_plan_with(6_144, 2_560, 8, true).is_none());
+    }
+}

@@ -626,6 +626,31 @@ pub(crate) mod dec_full_dev {
         let qkv_ptr = st.qkv.as_ref().expect("ensure 済み").ptr();
         for u in a.qkv_units {
             let w = weights_for_gguf(u.uid, u.ty, u.blocks, u.k, u.n)?;
+            // task 3917: dn8 (`DENNO_DEC_FA_DN8`) は 1 ブロック = rows * np 個の
+            // (行, 対) でレーンを詰める。qkv は n_in = 2,560 (np = 40) なので
+            // dn6 では 64 レーン中 24 が遊ぶ (埋まり 62.5 %)。dn8 は 100 %。
+            // 1 対の積和は dn6 と同一で、変わるのは対の部分和の足し方だけ。
+            // rows = 16 で items = 640 = block の上限 (t496b が通した形)。
+            // 副次効果として x (10 KB) の読みがブロック数ぶんに減る。
+            if fa_dn8_qkv() {
+                if let (Some(dp), Some(rb)) = (dn8_dec_plan(u.ty, u.k, u.n, 16, false), gguf_row_bytes(u.ty, u.k))
+                {
+                    if w.buf.bytes() == u.n * rb {
+                        launch_mix_dn8(
+                            ctx,
+                            &dp,
+                            w.buf.ptr(),
+                            x_ptr,
+                            qkv_ptr + (u.out_row * 4) as u64,
+                            u.k,
+                            u.n,
+                            rb,
+                        )?;
+                        note_dn8_full_hit();
+                        continue;
+                    }
+                }
+            }
             // task 427: dn6 (`DENNO_FULL_DEC_FAST=dn6*`) は 1 ブロック rows 行 /
             // 1 レーン 1 対 (`dno_mix_gemv_q8_0_dn6`)。形 (Q8_0 / n_in % 64 == 0 /
             // warps <= 8) と PTX が揃えば v5 の代わりに撃つ (丸め順だけが変わる)。
@@ -911,9 +936,35 @@ pub(crate) mod dec_full_dev {
         let w_wo = weights_for_gguf(a.wo_uid, a.wo_ty, a.wo_blocks, a.wo_k, a.wo_n)?;
         Scratch::ensure(&mut st.out, a.wo_n * 4)?;
         let optr = st.out.as_ref().expect("ensure 済み").ptr();
+        // task 3917: `DENNO_DEC_FA_DN8=all` の回は wo (n_in 6,144 / n_out 2,560) も
+        // dn8 で撃つ (x を shared に 1 回だけ置いて rows 本で使い回す)。
+        let mut wo_done = false;
+        if fa_dn8_wo() {
+            if let (Some(dp), Some(rb)) = (
+                dn8_dec_plan(a.wo_ty, a.wo_k, a.wo_n, 6, true),
+                gguf_row_bytes(a.wo_ty, a.wo_k),
+            ) {
+                if w_wo.buf.bytes() == a.wo_n * rb {
+                    launch_mix_dn8(
+                        ctx,
+                        &dp,
+                        w_wo.buf.ptr(),
+                        aptr,
+                        optr,
+                        a.wo_k,
+                        a.wo_n,
+                        rb,
+                    )?;
+                    note_dn8_full_hit();
+                    wo_done = true;
+                }
+            }
+        }
         // task 427: dn6 経路 (既定は v5)。形が合わなければ下の v5 / v4 へ落ちる。
         // task 504: `DENNO_FULL_DEC_FAST=dn7` なら先に dn7 (1 対 = 4 レーン)。
-        let dn6_wo = if full_dec_dn7_on() {
+        let dn6_wo = if wo_done {
+            None
+        } else if full_dec_dn7_on() {
             let dn7_wo = dn7_dec_plan(a.wo_ty, a.wo_k, a.wo_n);
             if let (Some((rows7, thr7)), Some(rb)) = (dn7_wo, gguf_row_bytes(a.wo_ty, a.wo_k)) {
                 if w_wo.buf.bytes() != a.wo_n * rb {
@@ -938,7 +989,9 @@ pub(crate) mod dec_full_dev {
         } else {
             dn6_gemv_plan(a.wo_ty, a.wo_k, a.wo_n, dn6_rows())
         };
-        if let (Some((warps, rows)), Some(rb)) = (dn6_wo, gguf_row_bytes(a.wo_ty, a.wo_k)) {
+        if wo_done {
+            // dn8 で撃ち終えた (下の 3 経路は走らせない)。
+        } else if let (Some((warps, rows)), Some(rb)) = (dn6_wo, gguf_row_bytes(a.wo_ty, a.wo_k)) {
             if w_wo.buf.bytes() != a.wo_n * rb {
                 bail!("出力投影の重みのバイト数が合わない");
             }
@@ -4971,8 +5024,11 @@ pub(crate) fn attn_flashdec_min_ctx() -> usize {
         }
     }
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        parse_attn_flashdec_min_ctx(std::env::var("DENNO_ATTN_FLASHDEC_MIN_CTX").ok().as_deref())
+    *N.get_or_init(|| match std::env::var("DENNO_ATTN_FLASHDEC_MIN_CTX").ok() {
+        // task 3917: `DENNO_DEC_FA_SHORT` の回は既定を 1 にする (短い文脈でも
+        // bf16 の flash decoding)。明示した `DENNO_ATTN_FLASHDEC_MIN_CTX` が勝つ。
+        None if crate::cuda::fa_short_on() => 1,
+        v => parse_attn_flashdec_min_ctx(v.as_deref()),
     })
 }
 
