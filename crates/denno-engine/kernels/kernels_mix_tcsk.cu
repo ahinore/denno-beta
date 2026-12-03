@@ -61,24 +61,40 @@ __device__ __forceinline__ void dno_tcsk_store8(__nv_bfloat16* dst, const float*
     *reinterpret_cast<uint4*>(dst) = make_uint4(t[0], t[1], t[2], t[3]);
 }
 
-// 1 行の k ステップ (32 要素) のうち j..j+7 を f32 へ展開する (Q8_0 専用)。
-__device__ __forceinline__ void dno_tcsk_w8(const unsigned char* row, int k0, int j, float* v)
-{
-    const unsigned char* blk = row + (size_t)(k0 >> 5) * 34u;
-    const float d = dno_tcsk_f16(blk);
-    const signed char* q = reinterpret_cast<const signed char*>(blk + 2 + j);
-#pragma unroll
-    for (int u = 0; u < 8; ++u) v[u] = (float)q[u] * d;
-}
-
-// 重みタイル [TCSK_BN][TCSK_BK] を 1 回ぶん読む (スレッドは 8 要素 x 1)。
+// 重みタイル [TCSK_BN][TCSK_BK] を 1 回ぶん読む。
+//
+// t4056b の ncu は sn3 系の重み読みが「過剰なグローバルセクタ 71%」=
+// Q8_0 を 1 バイトずつ読んでいることを示した。ここでは **1 warp = 2 行 x
+// 16 レーン**で、16 レーンが 32 バイト (量子ブロック 1 個の qs) を連続に読む
+// (1 レーン = 2 要素 = u16)。4 反復で 64 行を覆う。
+// 丸めは sn3 と同じ ((float)q * d を bf16 へ RN)。
 __device__ __forceinline__ void dno_tcsk_load_w(const unsigned char* __restrict__ w,
                                                 int n0, int row_bytes, int k0, int tid,
-                                                float v[8])
+                                                unsigned int v[4])
 {
-    const int j = (tid & 3) * 8;
-    const int row = tid >> 2;   // 0..63
-    dno_tcsk_w8(w + (size_t)(n0 + row) * row_bytes, k0, j, v);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int half = lane >> 4;         // warp 内の 2 行
+    const int c2 = (lane & 15) << 1;    // 0, 2, ..., 30 (2 要素ずつ)
+    const int blk = k0 >> 5;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = warp * 2 + half + i * 16;
+        const unsigned char* p = w + (size_t)(n0 + row) * row_bytes + (size_t)blk * 34u;
+        const float d = dno_tcsk_f16(p);
+        // qs は p + 2 から 32 バイト。c2 は偶数なので u16 で読める (整列は 2 の倍数)。
+        const unsigned short qq = *reinterpret_cast<const unsigned short*>(p + 2 + c2);
+        const float q0 = (float)(signed char)(qq & 0xffu);
+        const float q1 = (float)(signed char)(qq >> 8);
+        const __nv_bfloat162 h = __floats2bfloat162_rn(q0 * d, q1 * d);
+        v[i] = *reinterpret_cast<const unsigned int*>(&h);
+    }
+}
+
+// 重みの 1 断片 (bf16 2 個 = 4 バイト) を smem へ書く。dst は 4 バイト整列。
+__device__ __forceinline__ void dno_tcsk_store_w(__nv_bfloat16* dst, unsigned int v)
+{
+    *reinterpret_cast<unsigned int*>(dst) = v;
 }
 
 // 入力タイル [TCSK_BM][TCSK_BK] を 1 回ぶん読む (スレッドは 8 要素 x 1)。
@@ -128,9 +144,6 @@ extern "C" __global__ void dno_mix_tcsk_q8_0(
     const int per = (kb + nsplit - 1) / nsplit;
     const int b0 = blockIdx.z * per;
     const int b1 = min(kb, b0 + per);
-    if (b0 >= b1) {
-        return;
-    }
 
     using namespace nvcuda;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
@@ -140,13 +153,21 @@ extern "C" __global__ void dno_mix_tcsk_q8_0(
 
     const int jcol = (tid & 3) * 8;
     const int jrow = tid >> 2;
+    // 重みの書き込み位置 (1 warp = 2 行 x 16 レーン、4 反復で 64 行)。
+    const int wrow0 = warp * 2 + (lane >> 4);
+    const int wcol = (lane & 15) << 1;
 
     // ---- 先頭ステップを流し込む ----
-    {
-        float wv[8], xv[8];
+    // (b0 >= b1 は計画の制約 (nsplit <= kb/16) では起きないが、起きても
+    //  0 の部分和を書いて縮約を壊さないようにする)
+    if (b0 < b1) {
+        unsigned int wv[4];
+        float xv[8];
         dno_tcsk_load_w(w, n0, row_bytes, b0 << 5, tid, wv);
         dno_tcsk_load_x(x, m0, nt, n_in, b0 << 5, tid, xv);
-        dno_tcsk_store8(sW + jrow * TCSK_LD + jcol, wv);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            dno_tcsk_store_w(sW + (wrow0 + i * 16) * TCSK_LD + wcol, wv[i]);
         dno_tcsk_store8(sX + jrow * TCSK_LD + jcol, xv);
     }
     __syncthreads();
@@ -159,7 +180,8 @@ extern "C" __global__ void dno_mix_tcsk_q8_0(
         const bool more = (k + 1) < b1;
 
         // ---- 次のステップの生データをレジスタへ (この mma と重ねる) ----
-        float wv[8], xv[8];
+        unsigned int wv[4];
+        float xv[8];
         if (more) {
             dno_tcsk_load_w(w, n0, row_bytes, (k + 1) << 5, tid, wv);
             dno_tcsk_load_x(x, m0, nt, n_in, (k + 1) << 5, tid, xv);
@@ -188,7 +210,9 @@ extern "C" __global__ void dno_mix_tcsk_q8_0(
 
         // ---- 次のステップを共有メモリへ (global の到着をここで待つ) ----
         if (more) {
-            dno_tcsk_store8(sW + nxt + jrow * TCSK_LD + jcol, wv);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                dno_tcsk_store_w(sW + nxt + (wrow0 + i * 16) * TCSK_LD + wcol, wv[i]);
             dno_tcsk_store8(sX + nxtx + jrow * TCSK_LD + jcol, xv);
         }
         __syncthreads();

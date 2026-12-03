@@ -2595,20 +2595,28 @@ pub(crate) const PF_TCSK_TARGET_BLOCKS: usize = 680;
 /// 分割数の上限。
 pub(crate) const PF_TCSK_MAX_SPLIT: usize = 8;
 
-/// その形を k 分割で回すか (純関数)。`Some(nsplit)` = 分割数。
+/// 分割を考える k の下限 (これ未満は分割せず 1 発で撃つ)。
+pub(crate) const PF_TCSK_MIN_SPLIT_K: usize = 1024;
+
+/// その形を k 分割のテンソルコア GEMM で回すか (純関数)。`Some(nsplit)` = 分割数
+/// (1 = 分割なしで直接 y へ書く)。
 ///
-/// 条件: nt >= 64 / n が 64 の倍数 / k が 32 の倍数で 1,024 以上 /
-/// 64 行タイルの grid が [`PF_TCSK_MAX_BLOCKS`] 未満 (= SM を埋めていない) /
-/// 1 分割あたり 16 量子ブロック以上残る。
+/// 条件: nt >= 64 / n が 64 の倍数 / k が 32 の倍数で 64 以上。
+/// grid (64 行タイル x 64 トークンタイル) が [`PF_TCSK_MAX_BLOCKS`] 以上、または
+/// k が [`PF_TCSK_MIN_SPLIT_K`] 未満なら分割しない。それ以外は総ブロック数が
+/// [`PF_TCSK_TARGET_BLOCKS`] に届く最小の分割数 (上限 [`PF_TCSK_MAX_SPLIT`])。
 pub(crate) fn pf_mix_tcsk_plan(nt: usize, k: usize, n: usize) -> Option<usize> {
-    if nt < PF_TCSK_BM || k < 1024 || k % 32 != 0 || n == 0 || n % PF_TCSK_BN != 0 {
+    if nt < PF_TCSK_BM || k < 64 || k % 32 != 0 || n == 0 || n % PF_TCSK_BN != 0 {
         return None;
     }
     let blocks = (n / PF_TCSK_BN) * nt.div_ceil(PF_TCSK_BM);
-    if blocks == 0 || blocks >= PF_TCSK_MAX_BLOCKS {
+    if blocks == 0 {
         return None;
     }
     let nb = k / 32;
+    if blocks >= PF_TCSK_MAX_BLOCKS || k < PF_TCSK_MIN_SPLIT_K {
+        return Some(1);
+    }
     let want = PF_TCSK_TARGET_BLOCKS.div_ceil(blocks);
     let mut s = want.min(PF_TCSK_MAX_SPLIT).min(nb / 16);
     let ns = pf_mix_tcsk_ns();
@@ -2616,7 +2624,7 @@ pub(crate) fn pf_mix_tcsk_plan(nt: usize, k: usize, n: usize) -> Option<usize> {
         s = ns.min(PF_TCSK_MAX_SPLIT).min(nb / 16);
     }
     if s < 2 {
-        None
+        Some(1)
     } else {
         Some(s)
     }
@@ -2726,23 +2734,26 @@ pub(crate) fn mix_tcsk_launch(
         ctx.launch_async(fns.gemm, grid, (256, 1, 1), 0, &mut args)
             .map_err(|e| anyhow::anyhow!("mix_tcsk gemm launch: {e:#}"))?;
     }
-    let total = nt * n_out;
-    let mut py = y;
-    let mut tot_c = total as c_int;
-    let mut n2_c = n_out as c_int;
-    let mut s2_c = nsplit as c_int;
-    let mut args2 = [
-        &mut pp as *mut _ as *mut c_void,
-        &mut py as *mut _ as *mut c_void,
-        &mut tot_c as *mut _ as *mut c_void,
-        &mut nt_c as *mut _ as *mut c_void,
-        &mut n2_c as *mut _ as *mut c_void,
-        &mut s2_c as *mut _ as *mut c_void,
-    ];
-    let rgrid = (total.div_ceil(256) as u32, 1, 1);
-    unsafe {
-        ctx.launch_async(red.reduce, rgrid, (256, 1, 1), 0, &mut args2)
-            .map_err(|e| anyhow::anyhow!("mix_tcsk reduce launch: {e:#}"))?;
+    // nsplit = 1 のときは部分和 = 出力なので縮約を撃たない (part は y)。
+    if nsplit > 1 {
+        let total = nt * n_out;
+        let mut py = y;
+        let mut tot_c = total as c_int;
+        let mut n2_c = n_out as c_int;
+        let mut s2_c = nsplit as c_int;
+        let mut args2 = [
+            &mut pp as *mut _ as *mut c_void,
+            &mut py as *mut _ as *mut c_void,
+            &mut tot_c as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut n2_c as *mut _ as *mut c_void,
+            &mut s2_c as *mut _ as *mut c_void,
+        ];
+        let rgrid = (total.div_ceil(256) as u32, 1, 1);
+        unsafe {
+            ctx.launch_async(red.reduce, rgrid, (256, 1, 1), 0, &mut args2)
+                .map_err(|e| anyhow::anyhow!("mix_tcsk reduce launch: {e:#}"))?;
+        }
     }
     PF_MIX_TCSK_CALLS.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -3350,8 +3361,10 @@ pub fn pf_mix(
         pf_mix_kprof::note_call();
     }
     // task 4056: k 分割の down 用の部分和バッファ (PF_DEV を借りる前に取る)。
+    // 分割しない (nsplit = 1) ときは y へ直接書くのでバッファを取らない。
     let tcsk_part: Option<(CUdeviceptr, usize)> = if pf_mix_tcsk_on() {
         pf_mix_tcsk_plan(nt, hc_dim, lr)
+            .filter(|s| *s >= 2)
             .and_then(|s| super::pf_chain::pf_sk2_part_ptr(nt, lr, s).map(|p| (p, s)))
     } else {
         None
@@ -3492,14 +3505,22 @@ pub fn pf_mix(
                     return Ok(());
                 }
             }
-            // task 4056: down (k = hc_dim, n = lr) は 64 行タイルで grid が
-            // SM を埋めないので、k 分割のテンソルコア版で撃つ
-            // (`DENNO_PF_MIX_TCSK`)。形が違う / 部分和バッファか PTX が無い
-            // ときは下の sn3 へ落ちる (fail open)。
-            if let (Some((part, nsplit)), PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _)) =
-                (tcsk_part, kind)
-            {
-                if kk == hc_dim && nn == lr {
+            // task 4056: mix の down (k = hc_dim, n = lr) と up (k = lr,
+            // n = hc_dim) を、重みを連続読みする k 分割テンソルコア版で撃つ
+            // (`DENNO_PF_MIX_TCSK`)。down は grid が SM を埋めないので k 分割 +
+            // 部分和の縮約、up は grid が足りているので 1 発 (縮約なし)。
+            // 形が違う / 部分和バッファか PTX が無いときは下の sn3 へ落ちる。
+            if let PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) = kind {
+                let down = kk == hc_dim && nn == lr;
+                let up = kk == lr && nn == hc_dim;
+                let hit = if down {
+                    tcsk_part
+                } else if up && pf_mix_tcsk_plan(nt, kk, nn).is_some() {
+                    Some((y, 1))
+                } else {
+                    None
+                };
+                if let Some((part, nsplit)) = hit {
                     if let Some(fns) = mix_tcsk_kernels() {
                         return mix_tcsk_launch(ctx, fns, w, x, y, part, nt, kk, nn, rb, nsplit)
                             .map_err(|e| format!("mix_tcsk gemm launch: {e:#}"));
@@ -9736,7 +9757,7 @@ mod mix_tcsk_tests {
         assert_eq!(pf_mix_tcsk_ns_from_value(Some("")), 0);
     }
 
-    /// 実形 (hc=4 / e=2560 / lr=320) の down だけが分割の対象。
+    /// 実形 (hc=4 / e=2560 / lr=320) の down だけが k 分割の対象。
     #[test]
     fn mix_tcsk_plan_matches_real_shapes() {
         // down: k = 10240, n = 320 → 64 行タイルで 5 x ceil(nt/64) ブロック。
@@ -9746,12 +9767,15 @@ mod mix_tcsk_tests {
         assert_eq!(pf_mix_tcsk_plan(1920, 10240, 320), Some(5));
         // nt = 64 (最小): 5 ブロック → 上限 8 分割。
         assert_eq!(pf_mix_tcsk_plan(64, 10240, 320), Some(8));
-        // up: n = 10240 → 160 x ceil(nt/64) ブロックで既に SM を埋めている。
-        assert_eq!(pf_mix_tcsk_plan(544, 320, 10240), None);
-        assert_eq!(pf_mix_tcsk_plan(1920, 320, 10240), None);
+        // up: n = 10240 → 160 x ceil(nt/64) ブロックで既に SM を埋めている
+        // (分割せず 1 発 = 重みの連続読みだけが効く)。
+        assert_eq!(pf_mix_tcsk_plan(544, 320, 10240), Some(1));
+        assert_eq!(pf_mix_tcsk_plan(1920, 320, 10240), Some(1));
+        // k が短い (1,024 未満) も分割しない。
+        assert_eq!(pf_mix_tcsk_plan(544, 512, 320), Some(1));
         // 形の前提外。
         assert_eq!(pf_mix_tcsk_plan(63, 10240, 320), None, "nt < 64");
-        assert_eq!(pf_mix_tcsk_plan(544, 512, 320), None, "k < 1024");
+        assert_eq!(pf_mix_tcsk_plan(544, 40, 320), None, "k < 64");
         assert_eq!(
             pf_mix_tcsk_plan(544, 10300, 320),
             None,
