@@ -22,6 +22,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 mod lifecycle;
 mod logging;
+/// task 4014: 推論イベントの JSONL トレースライタ (1 行 1 JSON・行混在無し・
+/// 資格情報を書かない・失敗しても panic しない)。
+pub mod trace;
 /// P877: Prometheus `/metrics` (依存クレート無し) の計器。
 pub mod metrics;
 /// P837: OpenAI Structured Outputs のスキーマ検証 (`response_format: json_schema`)。
