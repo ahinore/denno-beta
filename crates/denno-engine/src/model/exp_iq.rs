@@ -743,7 +743,9 @@ pub fn row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
     if bs == 0 || ts == 0 || k == 0 || k % bs != 0 {
         return None;
     }
-    Some((k / bs) * ts)
+    // task 4009: `(k/bs)*ts` は usize で溢れうる (F32 の k=usize::MAX など)。
+    // 溢れは None (呼び出し側は「この形は扱えない」へ落ちる)。
+    (k / bs).checked_mul(ts)
 }
 
 /// カーネルの起動形。

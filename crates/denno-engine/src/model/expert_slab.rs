@@ -143,11 +143,17 @@ pub fn slack_ok(capacity: usize, need: usize) -> bool {
 }
 
 /// `n` を [`SLOT_ALIGN`] の倍数へ切り上げる (0 は 0 のまま)。
+///
+/// task 4009: `n` が [`SLOT_ALIGN`] の倍数へ切り上げられないほど大きい
+/// (`n > usize::MAX - (SLOT_ALIGN - 1)`) ときは `usize::MAX` へ飽和させる
+/// (wrap させない。呼び出し側は容量検査で弾く)。
 pub fn align_up(n: usize) -> usize {
     if n == 0 {
         0
     } else {
-        n.div_ceil(SLOT_ALIGN) * SLOT_ALIGN
+        n.div_ceil(SLOT_ALIGN)
+            .checked_mul(SLOT_ALIGN)
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -155,11 +161,12 @@ pub fn align_up(n: usize) -> usize {
 ///
 /// 戻り値は `(gate のオフセット, up のオフセット, down のオフセット, スロット全体)`。
 /// 各行列の先頭を [`SLOT_ALIGN`] に合わせる (アラインメントを保つ)。
+/// 桁溢れは `usize::MAX` へ飽和させる (task 4009)。
 pub fn slot_layout(bytes: [usize; 3]) -> ([usize; 3], usize) {
     let g = 0;
     let u = align_up(bytes[0]);
-    let d = u + align_up(bytes[1]);
-    let total = d + align_up(bytes[2]);
+    let d = u.saturating_add(align_up(bytes[1]));
+    let total = d.saturating_add(align_up(bytes[2]));
     ([g, u, d], total)
 }
 

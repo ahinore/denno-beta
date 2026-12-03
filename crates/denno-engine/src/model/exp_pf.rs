@@ -4229,7 +4229,9 @@ pub fn row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
     if bs == 0 || ts == 0 || k == 0 || !k.is_multiple_of(bs) {
         return None;
     }
-    Some((k / bs) * ts)
+    // task 4009: `(k/bs)*ts` は usize で溢れうる (F32 の k=usize::MAX など)。
+    // 溢れは None。
+    (k / bs).checked_mul(ts)
 }
 
 /// カーネル名 (`kernels_exp_iq_pf.cu` の `.visible .entry`)。
