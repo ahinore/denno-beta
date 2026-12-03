@@ -909,10 +909,193 @@ pub(crate) unsafe fn pf_launch_group_tc(
 }
 
 
+/// task 3946: 量子化カーネルへ渡すポインタの**グループ局所**の規約。
+///
+/// 置き場 (xq / xs) はグループ先頭から書くので 0 起点、`rows` の表だけを
+/// グループ先頭の行ぶん進める (表の中身は絶対のトークン行で、`x` を引くのに
+/// 使う)。返り値は (xq のバイト, xs のバイト, rows の要素) のオフセット。
+///
+/// ここを絶対行でずらすと、置き場がグループ 1 個ぶんしかないので
+/// グループ先頭が 0 でないとき (gl=false の 2 個目以降のグループ) に
+/// 書き込みが置き場の外へ出る。lab t3946b/t3946c の aq が空出力になった原因。
+pub(crate) fn tc8q_quant_offsets(ro_start: usize) -> (u64, u64, u64) {
+    (0, 0, (ro_start * 4) as u64)
+}
+
+/// task 3946: [`pf_launch_group_tc`] の int8 版で、**活性の量子化を出力タイルの
+/// ブロックの外へ出した**もの (`kernels_exp_iq_tc8q.cu`)。
+///
+/// `xq` / `xs` は `[rows_cap][n_in]` / `[rows_cap][n_in/32]` の行基準の置き場、
+/// `actq` / `acts` は `[rows_cap][ff]` / `[rows_cap][ff/32]`。どれも**グループ
+/// 先頭からの行番号**で引く (絶対行番号はカーネルが `ro_base` を引いて直す)。
+/// `ro_start` / `ro_end` はグループの絶対行の範囲で、量子化カーネルと `rows`
+/// の表の先頭を決めるのにだけ使う。
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn pf_launch_group_tc8q(
+    ctx: &CudaCtx,
+    quant_fn: CUfunction,
+    gu_fn: CUfunction,
+    dn_fn: CUfunction,
+    pg: CUdeviceptr,
+    pu: CUdeviceptr,
+    pd: CUdeviceptr,
+    xb: CUdeviceptr,
+    xq: CUdeviceptr,
+    xs: CUdeviceptr,
+    actq: CUdeviceptr,
+    acts: CUdeviceptr,
+    hb: CUdeviceptr,
+    seg: CUdeviceptr,
+    rows_gu: CUdeviceptr,
+    rows_id: CUdeviceptr,
+    nseg: usize,
+    max_m: usize,
+    n_in: usize,
+    ff: usize,
+    e: usize,
+    rb_g: usize,
+    rb_d: usize,
+    ro_start: usize,
+    ro_end: usize,
+    bm: usize,
+    bn: usize,
+) -> Result<()> {
+    if nseg == 0 || max_m == 0 {
+        return Ok(());
+    }
+    // (1) グループの行の入力を 1 回だけ int8 へ落とす。
+    {
+        let nrows = ro_end.saturating_sub(ro_start);
+        let nb = n_in >> 5;
+        if nrows > 0 && nb > 0 {
+            let total = (nrows * nb) as u64;
+            let threads = 256usize;
+            let blocks = total.div_ceil(threads as u64) as u32;
+            // 置き場 (xq / xs / actq / acts) は**グループ先頭からの行番号**で
+            // 引く。quant も gu / dn と同じ規約にする: 出力はグループ先頭
+            // (offset 0) から書き、`rows` の表だけをグループ先頭の行ぶん進める
+            // (表の中身は絶対のトークン行で、`x` を引くのに使う)。
+            let (off_q, off_s, off_r) = tc8q_quant_offsets(ro_start);
+            let mut px = xb;
+            let mut pq = xq + off_q;
+            let mut psc = xs + off_s;
+            let mut pr = rows_gu + off_r;
+            let (mut nr, mut ni) = (nrows as c_int, n_in as c_int);
+            let mut args = [
+                &mut px as *mut _ as *mut c_void,
+                &mut pq as *mut _ as *mut c_void,
+                &mut psc as *mut _ as *mut c_void,
+                &mut pr as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut ni as *mut _ as *mut c_void,
+            ];
+            ctx.launch_async(quant_fn, (blocks.max(1), 1, 1), (threads as u32, 1, 1), 0, &mut args)?;
+        }
+    }
+    let tiles = max_m.div_ceil(bm) as u32;
+    let threads = EXTC_THREADS as u32;
+    // 量子化の置き場はグループの行数ぶんしかないので、カーネルには
+    // 「絶対行番号 - ro_base」で引かせる。
+    let mut rbase = ro_start as c_int;
+    // (2) gate/up: 入力は量子化済みの xq / xs、出力は int8 の actq / acts。
+    {
+        let mut pw_g = pg;
+        let mut pw_u = pu;
+        let mut pxq = xq;
+        let mut pxs = xs;
+        let mut paq = actq;
+        let mut pas = acts;
+        let mut ps = seg;
+        let mut pr = rows_gu;
+        let (mut ns, mut ni, mut no, mut rbg) = (
+            nseg as c_int,
+            n_in as c_int,
+            ff as c_int,
+            rb_g as c_int,
+        );
+        let mut args = [
+            &mut pw_g as *mut _ as *mut c_void,
+            &mut pw_u as *mut _ as *mut c_void,
+            &mut pxq as *mut _ as *mut c_void,
+            &mut pxs as *mut _ as *mut c_void,
+            &mut paq as *mut _ as *mut c_void,
+            &mut pas as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut pr as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+            &mut no as *mut _ as *mut c_void,
+            &mut rbg as *mut _ as *mut c_void,
+            &mut rbase as *mut _ as *mut c_void,
+        ];
+        ctx.launch_async(
+            gu_fn,
+            ((ff / bn) as u32, tiles, nseg as u32),
+            (threads, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+    // (3) down: 入力は actq / acts、出力は hb。
+    {
+        let mut pw = pd;
+        let mut pxq = actq;
+        let mut pxs = acts;
+        let mut po = hb;
+        let mut ps = seg;
+        let mut pr = rows_id;
+        let (mut ns, mut ni, mut no, mut rbd) = (
+            nseg as c_int,
+            ff as c_int,
+            e as c_int,
+            rb_d as c_int,
+        );
+        let mut args = [
+            &mut pw as *mut _ as *mut c_void,
+            &mut pxq as *mut _ as *mut c_void,
+            &mut pxs as *mut _ as *mut c_void,
+            &mut po as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut pr as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void,
+            &mut no as *mut _ as *mut c_void,
+            &mut rbd as *mut _ as *mut c_void,
+            &mut rbase as *mut _ as *mut c_void,
+        ];
+        ctx.launch_async(
+            dn_fn,
+            ((e / bn) as u32, tiles, nseg as u32),
+            (threads, 1, 1),
+            0,
+            &mut args,
+        )?;
+    }
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod grouped_tests {
     //! P40: 起動形の純関数 (GPU 無しでも検証できる部分)。
     use super::*;
+
+    /// task 3946: 量子化カーネルの置き場はグループ先頭が 0 でないときも 0 起点で、
+    /// 進めるのは `rows` の表だけ。絶対行でずらすと置き場 (グループ 1 個ぶん) の
+    /// 外へ書く (lab t3946b/t3946c の aq が空出力になった)。
+    #[test]
+    fn tc8q_quant_offsets_are_group_local() {
+        for ro_start in [0usize, 1, 127, 3826, 14016] {
+            let (off_q, off_s, off_r) = tc8q_quant_offsets(ro_start);
+            assert_eq!((off_q, off_s), (0, 0), "置き場を絶対行でずらしている");
+            assert_eq!(off_r, (ro_start * 4) as u64, "rows の表を進めていない");
+        }
+        // ソースにも古い式が残っていないこと (コメントではなくコード)。
+        // リテラルを分けて組む (この assert 自身が include_str! に写るため)。
+        let src = include_str!("gemm.rs");
+        let old = ["xq + (ro_start * n", "in)"].concat();
+        assert!(!src.contains(&old), "quant の置き場が絶対行のまま");
+    }
 
     #[test]
     fn launch_plan_sizes_smem_for_two_matrices() {

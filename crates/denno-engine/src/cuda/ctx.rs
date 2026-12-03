@@ -2842,7 +2842,21 @@ unsafe impl Send for ExpTc8Kernels {}
 unsafe impl Sync for ExpTc8Kernels {}
 
 
+// 生ハンドル (context / module / function)。CudaCtx と同じ規約。
+unsafe impl Send for ExpTc8qKernels {}
+
+unsafe impl Sync for ExpTc8qKernels {}
+
+
 impl TcSet {
+    /// task 3946: 活性の量子化カーネル (Iq8q だけが持つ)。
+    pub(crate) fn quant(&self) -> Option<CUfunction> {
+        match self {
+            TcSet::Iq8q(t) => Some(t.quant),
+            _ => None,
+        }
+    }
+
     /// (gate/up の関数, down の関数)。slot は `exp_pf::slot` の値。
     pub(crate) fn pair(&self, slot_gu: usize, slot_d: usize) -> (CUfunction, CUfunction) {
         match self {
@@ -2850,6 +2864,8 @@ impl TcSet {
             // int8 版は IQ2_S (0) / IQ3_XXS (1) の gate/up と
             // IQ4_NL (4) / Q2_0 (5) の down だけを持つ。
             TcSet::Iq8(t) => (t.gu[slot_gu], t.dn[slot_d - 4]),
+            // task 3946: 同じ index の持ち方 (gu 0/1、dn 4/5 -> 0/1)。
+            TcSet::Iq8q(t) => (t.gu[slot_gu], t.dn[slot_d - 4]),
             TcSet::K(t) => {
                 let o = crate::model::exp_pf::K_SLOT0;
                 (t.gu[slot_gu - o], t.dn[slot_d - o])

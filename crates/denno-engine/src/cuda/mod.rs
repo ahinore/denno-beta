@@ -4835,6 +4835,60 @@ pub fn tc8_shapes_ok(
 }
 
 
+// ===========================================================================
+// task 3946: 活性の量子化をブロックの外へ出した int8 grouped expert GEMM
+// (`kernels_exp_iq_tc8q.cu`、`DENNO_PF_TC8_AQ`)
+// ===========================================================================
+//
+// tc8 版 (既定 on) は活性の量子化 (`t8_q8`) を**出力タイルのブロックごとに**
+// やり直す。gu は grid.x = n_gu/64 = 10、dn は grid.x = n_dn/64 = 40 なので、
+// 同じ活性を 10 回 / 40 回 quantize し、そのたびに f32 を読み直していた
+// (14k cold で gu 403 GB / dn 483 GB の L1/L2 読み)。
+//
+// tc8q 版はグループごとに 1 回だけ活性を int8 + 32 要素ブロックの f32
+// スケールへ落とし、gu も silu(g)*u をその場で int8 にして書く。量子化の
+// 数学は tc8 版と 1 命令も変えていないので、出力はビット一致する。
+
+/// gate/up のカーネル名。index = `exp_pf::slot` (0 = IQ2_S / 1 = IQ3_XXS)。
+pub(crate) const TC8Q_GU_NAMES: [&str; 2] = ["dno_exp_tc8q_gu_iq2s", "dno_exp_tc8q_gu_iq3xxs"];
+
+/// down のカーネル名 (4 = IQ4_NL / 5 = Q2_0)。
+pub(crate) const TC8Q_DN_NAMES: [&str; 2] = ["dno_exp_tc8q_dn_iq4nl", "dno_exp_tc8q_dn_q2_0"];
+
+/// 活性の量子化カーネル (グループの行を 1 回だけ int8 へ)。
+pub(crate) const TC8Q_QUANT_NAME: &str = "dno_exp_tc8q_quant";
+
+/// カーネル引数の数 (ABI ゲート)。quant は 6、gu は 13、down は 11。
+pub(crate) const TC8Q_QUANT_NARGS: usize = 6;
+
+pub(crate) const TC8Q_GU_NARGS: usize = 13;
+
+pub(crate) const TC8Q_DN_NARGS: usize = 11;
+
+/// カーネル一式 (PTX を起動時に 1 回だけ読む)。
+pub(crate) struct ExpTc8qKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    quant: CUfunction,
+    gu: [CUfunction; 2],
+    dn: [CUfunction; 2],
+}
+
+pub(crate) static EXP_TC8Q_KERNELS: OnceLock<Option<ExpTc8qKernels>> = OnceLock::new();
+
+/// PTX の置き場所。`DENNO_EXP_TC8Q_PTX` があればそれ、無ければクレート配下
+/// `kernels/kernels_exp_iq_tc8q.ptx`。
+pub(crate) fn exp_tc8q_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_EXP_TC8Q_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_exp_iq_tc8q.ptx"),
+    }
+}
+
+
+
 /// task 250: この形を tensor core の grouped GEMM で回せるか (純関数)。
 ///
 /// - gate と up が同じ型 (1 回の起動で 2 枚を同時にデコードする)
@@ -4955,6 +5009,8 @@ pub fn ktc_shapes_ok(
 pub(crate) enum TcSet {
     Iq(&'static ExpTcKernels),
     Iq8(&'static ExpTc8Kernels),
+    /// task 3946: 活性の量子化をブロックの外へ出した int8 版。
+    Iq8q(&'static ExpTc8qKernels),
     K(&'static ExpKtcKernels),
 }
 
@@ -4962,7 +5018,7 @@ impl TcSet {
     /// トークン方向のタイル (grid.y の割り算に使う)。
     pub(crate) fn bm(&self) -> usize {
         match self {
-            TcSet::Iq8(_) => EXTC8_BM,
+            TcSet::Iq8(_) | TcSet::Iq8q(_) => EXTC8_BM,
             _ => EXTC_BM,
         }
     }
@@ -4970,7 +5026,7 @@ impl TcSet {
     /// 出力行方向のタイル (grid.x の割り算に使う)。
     pub(crate) fn bn(&self) -> usize {
         match self {
-            TcSet::Iq8(_) => EXTC8_BN,
+            TcSet::Iq8(_) | TcSet::Iq8q(_) => EXTC8_BN,
             _ => EXTC_BN,
         }
     }

@@ -3745,6 +3745,87 @@ pub(crate) fn exp_tc8_kernels() -> Option<&'static ExpTc8Kernels> {
 }
 
 
+/// task 3946: 活性の量子化を出力タイルのブロックの外へ出した int8 版
+/// (`kernels_exp_iq_tc8q.cu`、`DENNO_PF_TC8_AQ`)。PTX が無い / 引数の数が
+/// 違う回は None を焼き付け、呼び出し側は tc8 版へ落ちる。
+pub(crate) fn exp_tc8q_kernels() -> Option<&'static ExpTc8qKernels> {
+    if EXP_TC8Q_KERNELS.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    EXP_TC8Q_KERNELS
+        .get_or_init(|| {
+            let path = exp_tc8q_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[pf-tc8q] PTX が読めない ({}) : {e} → tc8 へ",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            image.push(0);
+            {
+                let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
+                // 名前はリテラルで書く (kernel_invariants の ABI ゲートが
+                // `ptx_entry_params` の第 2 引数を静的に解決する)。
+                if ptx_entry_params(&text, "dno_exp_tc8q_quant") != Some(TC8Q_QUANT_NARGS) {
+                    eprintln!("[pf-tc8q] quant の引数が {TC8Q_QUANT_NARGS} 個でない → tc8 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q_gu_iq2s") != Some(TC8Q_GU_NARGS) {
+                    eprintln!("[pf-tc8q] gu_iq2s の引数が {TC8Q_GU_NARGS} 個でない → tc8 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q_gu_iq3xxs") != Some(TC8Q_GU_NARGS) {
+                    eprintln!("[pf-tc8q] gu_iq3xxs の引数が {TC8Q_GU_NARGS} 個でない → tc8 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q_dn_iq4nl") != Some(TC8Q_DN_NARGS) {
+                    eprintln!("[pf-tc8q] dn_iq4nl の引数が {TC8Q_DN_NARGS} 個でない → tc8 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q_dn_q2_0") != Some(TC8Q_DN_NARGS) {
+                    eprintln!("[pf-tc8q] dn_q2_0 の引数が {TC8Q_DN_NARGS} 個でない → tc8 へ");
+                    return None;
+                }
+            }
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-tc8q] cuModuleLoadData 失敗 → tc8 へ");
+                    return None;
+                }
+            }
+            let get = |names: &[&str]| -> Option<Vec<CUfunction>> {
+                let mut out: Vec<CUfunction> = vec![std::ptr::null_mut(); names.len()];
+                for (i, f) in out.iter_mut().enumerate() {
+                    let mut cname = names[i].as_bytes().to_vec();
+                    cname.push(0);
+                    unsafe {
+                        if (lib.module_get_function)(f, module, cname.as_ptr() as *const c_char)
+                            != CUDA_SUCCESS
+                        {
+                            eprintln!("[pf-tc8q] PTX に {} が無い → tc8 へ", names[i]);
+                            return None;
+                        }
+                    }
+                }
+                Some(out)
+            };
+            let quant: CUfunction = get(&[TC8Q_QUANT_NAME])?.pop()?;
+            let gu: [CUfunction; 2] = get(&TC8Q_GU_NAMES)?.try_into().ok()?;
+            let dn: [CUfunction; 2] = get(&TC8Q_DN_NAMES)?.try_into().ok()?;
+            Some(ExpTc8qKernels { module, quant, gu, dn })
+        })
+        .as_ref()
+}
+
+
 pub(crate) fn exp_tc_kernels() -> Option<&'static ExpTcKernels> {
     // task 788: current context が無いときは None を焼き付けない (pf_kernels と
     // 同じ規律)。[pf-tc] のログが出ていた経路。
@@ -4423,6 +4504,21 @@ fn moe_experts_iq_pf_layer_stream_io(
             let tc_kernels: Option<TcSet> = if gl {
                 None
             } else if crate::model::exp_pf::tc8_fuse_on()
+                && crate::model::exp_pf::tc8_aq_on()
+                && tc8_shapes_ok(
+                    exp_pf::slot(ty_g),
+                    exp_pf::slot(ty_d),
+                    ty_g == ty_u,
+                    n_in,
+                    ff,
+                    ff,
+                    e,
+                )
+                && exp_tc8q_kernels().is_some()
+            {
+                // task 3946: 活性の量子化をブロックの外へ出した版が先。
+                exp_tc8q_kernels().map(TcSet::Iq8q)
+            } else if crate::model::exp_pf::tc8_fuse_on()
                 && tc8_shapes_ok(
                     exp_pf::slot(ty_g),
                     exp_pf::slot(ty_d),
@@ -4493,8 +4589,30 @@ fn moe_experts_iq_pf_layer_stream_io(
                     sc.u.as_ref().expect("確保済み").ptr(),
                 )
             };
-            ensure_region(&mut sc.act, crate::model::pf_pool::R::Act, 0, rows_cap * ff * 4)?;
-            let act = sc.act.as_ref().expect("確保済み").ptr();
+            // task 3946: tc8q 経路は活性を int8 で持つ。置き場は**グループの
+            // 行数ぶん**だけ取る (絶対行番号はカーネルが `ro_base` で引く)。
+            // f32 の act 区画はこの経路では使わないので確保しない
+            // (14k で 0.29 GB 減る)。
+            let q_on = matches!(tc_kernels, Some(TcSet::Iq8q(_)));
+            let (act, xq, xs, actq, acts) = if q_on {
+                let nbs = (n_in / 32).max(1);
+                let rows_q = exp_pf::max_group_rows(seg, &bounds).unwrap_or(total_rows);
+                let xq_b = rows_q * n_in;
+                let xs_b = rows_q * nbs * 4;
+                let aq_b = rows_q * ff;
+                let as_b = rows_q * (ff / 32) * 4;
+                ensure_region(&mut sc.act, crate::model::pf_pool::R::Act, 0, xq_b)?;
+                let xq = sc.act.as_ref().expect("確保済み").ptr();
+                ensure_region(&mut sc.g, crate::model::pf_pool::R::G, 0, xs_b + aq_b + as_b + 768)?;
+                let gp = sc.g.as_ref().expect("確保済み").ptr();
+                let aq_off = (xs_b + 255) / 256 * 256;
+                let as_off = aq_off + (aq_b + 255) / 256 * 256;
+                (xq, xq, gp, gp + aq_off as u64, gp + as_off as u64)
+            } else {
+                ensure_region(&mut sc.act, crate::model::pf_pool::R::Act, 0, rows_cap * ff * 4)?;
+                let act = sc.act.as_ref().expect("確保済み").ptr();
+                (act, 0u64, 0u64, 0u64, 0u64)
+            };
             // グループ局所のときは、行の先頭を**グループの先頭から**の相対番号へ
             // 直した `seg` を積む (カーネルは `obase + (s.ro + r)*n_out` に書く)。
             let seg_gl: Option<Vec<u32>> = if gl {
@@ -4748,29 +4866,62 @@ fn moe_experts_iq_pf_layer_stream_io(
                         let max_m = (a..b).map(|i| seg[i * 4] as usize).max().unwrap_or(0);
                         // task 416: IQ 版 / K 版でモジュールが違うので、ここで関数を引く。
                         let (gu_fn, dn_fn) = tc.pair(slot_g, slot_d);
-                        pf_launch_group_tc(
-                            ctx,
-                            gu_fn,
-                            dn_fn,
-                            pg_tab.ptr() + (a * 8) as u64,
-                            pu_tab.ptr() + (a * 8) as u64,
-                            pd_tab.ptr() + (a * 8) as u64,
-                            xb,
-                            act,
-                            hb,
-                            segb + (a * 16) as u64,
-                            rg,
-                            rid,
-                            b - a,
-                            max_m,
-                            n_in,
-                            ff,
-                            e,
-                            rb_g,
-                            rb_d,
-                            tc.bm(),
-                            tc.bn(),
-                        )?;
+                        if let Some(qf) = tc.quant() {
+                            // task 3946: 活性の量子化をブロックの外へ出した版。
+                            pf_launch_group_tc8q(
+                                ctx,
+                                qf,
+                                gu_fn,
+                                dn_fn,
+                                pg_tab.ptr() + (a * 8) as u64,
+                                pu_tab.ptr() + (a * 8) as u64,
+                                pd_tab.ptr() + (a * 8) as u64,
+                                xb,
+                                xq,
+                                xs,
+                                actq,
+                                acts,
+                                hb,
+                                segb + (a * 16) as u64,
+                                rg,
+                                rid,
+                                b - a,
+                                max_m,
+                                n_in,
+                                ff,
+                                e,
+                                rb_g,
+                                rb_d,
+                                ro_start,
+                                ro_end,
+                                tc.bm(),
+                                tc.bn(),
+                            )?;
+                        } else {
+                            pf_launch_group_tc(
+                                ctx,
+                                gu_fn,
+                                dn_fn,
+                                pg_tab.ptr() + (a * 8) as u64,
+                                pu_tab.ptr() + (a * 8) as u64,
+                                pd_tab.ptr() + (a * 8) as u64,
+                                xb,
+                                act,
+                                hb,
+                                segb + (a * 16) as u64,
+                                rg,
+                                rid,
+                                b - a,
+                                max_m,
+                                n_in,
+                                ff,
+                                e,
+                                rb_g,
+                                rb_d,
+                                tc.bm(),
+                                tc.bn(),
+                            )?;
+                        }
                     } else {
                         pf_launch_group(
                             ctx,
@@ -5781,6 +5932,40 @@ mod pf_exp_tc8_tests {
         for v in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" false ")] {
             assert!(!tc8_fuse_from_value(v), "tc8_fuse({v:?})");
         }
+    }
+
+    /// task 3946: 活性の量子化をブロックの外へ出すゲートは**既定 on**
+    /// (lab t3946e で採った)。明示的な偽値で tc8 版へ戻せる。
+    #[test]
+    fn tc8_aq_gate_is_default_on() {
+        use crate::model::exp_pf::{tc8_aq_from_value, DEFAULT_TC8_AQ_ON};
+        assert!(DEFAULT_TC8_AQ_ON, "lab t3946e で採った既定 on が戻っている");
+        for v in [None, Some(""), Some("1"), Some("on"), Some("true"), Some(" TRUE ")] {
+            assert!(tc8_aq_from_value(v), "tc8_aq({v:?})");
+        }
+        for v in [Some("0"), Some("off"), Some("false"), Some(" no ")] {
+            assert!(!tc8_aq_from_value(v), "tc8_aq({v:?})");
+        }
+    }
+
+    /// task 3946: 選ぶ順が「tc8q -> tc8 -> bf16」で、tc8q は tc8 のゲートにも
+    /// 従うこと (tc8 を切ったら tc8q も出ない)。
+    #[test]
+    fn tc8_aq_is_selected_before_tc8() {
+        let src = include_str!("moe_pf.rs");
+        let at_aq = src.find("exp_tc8q_kernels().map(TcSet::Iq8q)").expect("tc8q の選択が無い");
+        let at_tc8 = src.find("exp_tc8_kernels().map(TcSet::Iq8)").expect("tc8 の選択が無い");
+        assert!(at_aq < at_tc8, "tc8q が tc8 より後に選ばれている");
+        let before = &src[..at_aq];
+        let tail = &before[before.len().saturating_sub(1200)..];
+        assert!(
+            tail.contains("tc8_aq_on()"),
+            "tc8q の選択に tc8_aq_on() が無い"
+        );
+        assert!(
+            tail.contains("tc8_fuse_on()"),
+            "tc8q が tc8 のゲートに従っていない"
+        );
     }
 
     /// コミット済み PTX に 4 本のエントリがあること (無いときは省略)。

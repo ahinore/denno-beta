@@ -81,6 +81,7 @@ targets_all=(
     gdn_pf_wy4
     exp_iq_tc
     exp_iq_tc8
+    exp_iq_tc8q
     exp_iq_v3
     exp_iq_lut
     mix_dev3
@@ -165,6 +166,9 @@ spec() {
         # (mma.m16n8k32 s8、128 トークン x 64 行)。int8 の mma は sm_80 以降
         # なので arch は exp_iq_tc と同じ compute_90。
         exp_iq_tc8)   echo "kernels_exp_iq_tc8.cu|fmad|compute_90" ;;
+        # task 3946: tc8 版から活性の量子化を出力タイルのブロックの外へ出した版。
+        # 量子化の数学は tc8 と同じ (出力はビット一致) なので FMA 可。
+        exp_iq_tc8q)  echo "kernels_exp_iq_tc8q.cu|fmad|compute_90" ;;
         # task 416: 同じ形の **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) 版。
         # 数値契約は無し (bf16 に丸める) ので FMA 可。bf16 の mma なので
         # compute_90 (IQ 版と同じ)。

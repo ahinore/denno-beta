@@ -1857,6 +1857,46 @@ pub fn tc8_fuse_on() -> bool {
     *ON.get_or_init(|| tc8_fuse_from_value(std::env::var(TC8_FUSE_ENV).ok().as_deref()))
 }
 
+/// `DENNO_PF_TC8_AQ`: [`TC8_FUSE_ENV`] の int8 経路で、**活性の量子化を
+/// 出力タイルのブロックの外へ出す** (`kernels_exp_iq_tc8q.cu`、task 3946)。
+///
+/// # 何が変わるか
+///
+/// tc8 版は活性の量子化 (`t8_q8`) をブロックごとにやり直す。gu は
+/// grid.x = n_out/64 = 10、dn は 40 なので、同じ活性を 10 回 / 40 回
+/// quantize し、そのたびに f32 を読み直していた (ncu t3946a: gu の
+/// 過剰グローバルセクタ 69%、dn 64%、DRAM は 4.6% / 9.9% しか使っていない)。
+/// この版はグループごとに 1 回だけ活性を int8 + f32 スケールへ落とし、
+/// gu は silu(g)*u をその場で int8 にして書く。
+///
+/// # 数値
+///
+/// 量子化の数学 (32 要素の amax、127/amax、round-to-nearest-even、±127 飽和)
+/// は tc8 版と同一なので、**出力は tc8 版とビット一致**する (md5 で確かめる)。
+///
+/// # 既定
+///
+/// **on** (lab t3946e、depth8k、`62ea5167`)。14k cold の `[q4ledger-pf]`
+/// experts 段の gpu_busy が base 1,158 / 1,162 ms に対し aq 981 / 995 ms
+/// (-15.3% / -14.4%)、gpu_busy 合計 3,185 / 3,144 → 2,957 / 2,977 ms
+/// (-7.1% / -5.3%)、c8000_cold の壁は 5,126 / 4,581 → 4,943 / 4,072 ms で
+/// 同じ位置の base より速い。`DENNO_PF_TC8_AQ=0` で tc8 版へ戻る。
+pub const TC8_AQ_ENV: &str = "DENNO_PF_TC8_AQ";
+
+/// 既定値 (on)。
+pub const DEFAULT_TC8_AQ_ON: bool = true;
+
+/// [`TC8_AQ_ENV`] の解釈 (純関数)。
+pub fn tc8_aq_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_TC8_AQ_ON)
+}
+
+/// 活性の量子化をブロックの外へ出すか (プロセスで 1 回だけ env を読む)。
+pub fn tc8_aq_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tc8_aq_from_value(std::env::var(TC8_AQ_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
 /// expert グループも tensor core の grouped GEMM (`kernels_exp_k_tc.cu`) で回す
 /// (task 416、**既定 on** = lab t416b で採用)。
