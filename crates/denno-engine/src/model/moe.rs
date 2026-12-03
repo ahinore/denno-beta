@@ -85,9 +85,15 @@ fn dot_row(w: &[f32], x: &[f32]) -> f32 {
 /// 並びも従来と同一 (同値は小さい index が勝つ)。NaN を含む入力だけは
 /// `partial_cmp` が順序にならないため、従来の走査 [`select_topk_scan`] へ落とす。
 pub(crate) fn select_topk(probs: &[f32], k: usize) -> Vec<usize> {
+    // task 4174: `k == 0` / 空入力 / `k > n` でも panic せず、選べる個数
+    // (`min(k, n)`) だけ返す。通常のルータは `1 <= k <= n` なので出力は不変。
+    let kk = k.min(probs.len());
+    if kk == 0 {
+        return Vec::new();
+    }
     let mut buf: Vec<u32> = Vec::new();
-    let mut out = vec![0usize; k];
-    select_topk_into(probs, k, &mut buf, &mut out);
+    let mut out = vec![0usize; kk];
+    select_topk_into(probs, kk, &mut buf, &mut out);
     out
 }
 
@@ -98,9 +104,14 @@ pub(crate) fn select_topk(probs: &[f32], k: usize) -> Vec<usize> {
 /// 残りが k 個未満のときだけ、無効化を無視した従来の選択へ落ちる (設定の検証で
 /// 弾いているので通常は起きない。起きてもルータが panic しないための逃げ道)。
 pub(crate) fn select_topk_mask(probs: &[f32], k: usize, mask: &[u64]) -> Vec<usize> {
+    // task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
+    let kk = k.min(probs.len());
+    if kk == 0 {
+        return Vec::new();
+    }
     let mut buf: Vec<u32> = Vec::new();
-    let mut out = vec![0usize; k];
-    select_topk_into_mask(probs, k, Some(mask), &mut buf, &mut out);
+    let mut out = vec![0usize; kk];
+    select_topk_into_mask(probs, kk, Some(mask), &mut buf, &mut out);
     out
 }
 
@@ -114,14 +125,18 @@ pub(crate) fn select_topk_into_mask(
     out: &mut [usize],
 ) {
     let n = probs.len();
+    // task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
+    let kk = k.min(n);
+    if kk == 0 {
+        return;
+    }
     let Some(m) = mask else {
-        return select_topk_into(probs, k, buf, out);
+        return select_topk_into(probs, kk, buf, out);
     };
-    assert!(k >= 1 && k <= n, "k={} は 1..={} の範囲外", k, n);
-    assert_eq!(out.len(), k, "out.len() は k と一致する必要がある");
+    assert!(out.len() >= kk, "out.len() は k 以上である必要がある");
     if m.len() * 64 < n {
         // ビット列が短い (設定と形の取り違え)。安全側で従来の選択に落ちる。
-        return select_topk_into(probs, k, buf, out);
+        return select_topk_into(probs, kk, buf, out);
     }
     buf.clear();
     for i in 0..n {
@@ -129,14 +144,14 @@ pub(crate) fn select_topk_into_mask(
             buf.push(i as u32);
         }
     }
-    if buf.len() < k {
-        return select_topk_into(probs, k, buf, out);
+    if buf.len() < kk {
+        return select_topk_into(probs, kk, buf, out);
     }
     if probs.iter().any(|v| v.is_nan()) {
         // NaN 入りは比較が全順序にならない (従来の走査規則を許可集合で使う)。
-        let mut sel = Vec::with_capacity(k);
+        let mut sel = Vec::with_capacity(kk);
         let mut used = vec![false; n];
-        for _ in 0..k {
+        for _ in 0..kk {
             let mut best: Option<usize> = None;
             for &c in buf.iter() {
                 let i = c as usize;
@@ -157,16 +172,16 @@ pub(crate) fn select_topk_into_mask(
             sel.push(b);
         }
         sel.sort_unstable();
-        out.copy_from_slice(&sel);
+        out[..kk].copy_from_slice(&sel);
         return;
     }
-    buf.select_nth_unstable_by(k - 1, |&a, &b| {
+    buf.select_nth_unstable_by(kk - 1, |&a, &b| {
         let (pa, pb) = (probs[a as usize], probs[b as usize]);
         pb.partial_cmp(&pa)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.cmp(&b))
     });
-    let sel = &mut buf[..k];
+    let sel = &mut buf[..kk];
     sel.sort_unstable();
     for (o, &v) in out.iter_mut().zip(sel.iter()) {
         *o = v as usize;
@@ -188,22 +203,26 @@ pub(crate) fn select_topk_into_mask(
 pub(crate) fn select_topk_into_fast(probs: &[f32], k: usize, out: &mut [usize]) {
     const MAX_K: usize = 32;
     let n = probs.len();
-    assert!(k >= 1 && k <= n, "k={} は 1..={} の範囲外", k, n);
-    assert_eq!(out.len(), k, "out.len() は k と一致する必要がある");
-    if k > MAX_K || probs.iter().any(|v| v.is_nan()) {
+    // task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
+    let kk = k.min(n);
+    if kk == 0 {
+        return;
+    }
+    assert!(out.len() >= kk, "out.len() は k 以上である必要がある");
+    if kk > MAX_K || probs.iter().any(|v| v.is_nan()) {
         let mut buf: Vec<u32> = Vec::new();
-        select_topk_into(probs, k, &mut buf, out);
+        select_topk_into(probs, kk, &mut buf, out);
         return;
     }
     let mut idx = [0usize; MAX_K];
     let mut val = [0f32; MAX_K];
     let mut cnt = 0usize;
     for (i, &p) in probs.iter().enumerate() {
-        if cnt == k && !(p > val[k - 1]) {
+        if cnt == kk && !(p > val[kk - 1]) {
             continue;
         }
         // 挿入位置を探す (値の降順、同値なら小さい index が先)。
-        let mut pos = if cnt < k { cnt } else { k - 1 };
+        let mut pos = if cnt < kk { cnt } else { kk - 1 };
         while pos > 0 && (p > val[pos - 1] || (p == val[pos - 1] && i < idx[pos - 1])) {
             val[pos] = val[pos - 1];
             idx[pos] = idx[pos - 1];
@@ -211,38 +230,42 @@ pub(crate) fn select_topk_into_fast(probs: &[f32], k: usize, out: &mut [usize]) 
         }
         val[pos] = p;
         idx[pos] = i;
-        if cnt < k {
+        if cnt < kk {
             cnt += 1;
         }
     }
     // 出力は index 昇順 (従来の `sort_unstable` と同じ並び)。
     let mut sel = idx;
     sel[..cnt].sort_unstable();
-    out.copy_from_slice(&sel[..k]);
+    out.copy_from_slice(&sel[..kk]);
 }
 
 /// [`select_topk`] の作業域版。`buf` を使い回すのでトークンごとの確保が無い。
 /// `out` には **index 昇順** で k 個を書く。
 pub(crate) fn select_topk_into(probs: &[f32], k: usize, buf: &mut Vec<u32>, out: &mut [usize]) {
     let n = probs.len();
-    assert!(k >= 1 && k <= n, "k={} は 1..={} の範囲外", k, n);
-    assert_eq!(out.len(), k, "out.len() は k と一致する必要がある");
+    // task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
+    let kk = k.min(n);
+    if kk == 0 {
+        return;
+    }
+    assert!(out.len() >= kk, "out.len() は k 以上である必要がある");
     if probs.iter().any(|v| v.is_nan()) {
         // NaN 入りは比較が全順序にならない (現行の走査規則をそのまま使う)。
-        select_topk_scan(probs, k, out);
+        select_topk_scan(probs, kk, out);
         return;
     }
     buf.clear();
     buf.extend(0..n as u32);
     // 先頭 k 個が「上位 k 個」になる (k 番目未満は比較キーで k 番目以下)。
-    buf.select_nth_unstable_by(k - 1, |&a, &b| {
+    buf.select_nth_unstable_by(kk - 1, |&a, &b| {
         let (pa, pb) = (probs[a as usize], probs[b as usize]);
         // 値の降順 → index 昇順 (同値は小さい index が先)
         pb.partial_cmp(&pa)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.cmp(&b))
     });
-    let sel = &mut buf[..k];
+    let sel = &mut buf[..kk];
     sel.sort_unstable();
     for (o, &v) in out.iter_mut().zip(sel.iter()) {
         *o = v as usize;
@@ -255,8 +278,14 @@ pub(crate) fn select_topk_into(probs: &[f32], k: usize, buf: &mut Vec<u32>, out:
 /// 同値なら先に見つかった (= 小さい index) が残る。O(k * n)。
 pub(crate) fn select_topk_scan(probs: &[f32], k: usize, out: &mut [usize]) {
     let n = probs.len();
+    // task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
+    let kk = k.min(n);
+    if kk == 0 {
+        return;
+    }
+    assert!(out.len() >= kk, "out.len() は k 以上である必要がある");
     let mut used = vec![false; n];
-    for slot in out.iter_mut().take(k) {
+    for slot in out.iter_mut().take(kk) {
         let mut best: Option<usize> = None;
         for i in 0..n {
             if used[i] {
@@ -275,7 +304,7 @@ pub(crate) fn select_topk_scan(probs: &[f32], k: usize, out: &mut [usize]) {
         used[b] = true;
         *slot = b;
     }
-    out.sort_unstable();
+    out[..kk].sort_unstable();
 }
 
 /// 1 つの expert の FFN 出力 `h = down( silu(gate(x)) * up(x) )` を書く。

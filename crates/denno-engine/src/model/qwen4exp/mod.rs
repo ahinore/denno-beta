@@ -94,22 +94,40 @@ pub mod router_audit {
     }
 
     /// 走査版 (規則の参照実装)。NaN 入りの入力も本番でここへ落ちる。
+    ///
+    /// task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
     pub fn topk_scan(probs: &[f32], k: usize) -> Vec<usize> {
-        let mut out = vec![0usize; k];
-        moe::select_topk_scan(probs, k, &mut out);
+        let kk = k.min(probs.len());
+        if kk == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0usize; kk];
+        moe::select_topk_scan(probs, kk, &mut out);
         out
     }
 
     /// decode (1 行) の既定経路 (挿入法)。
+    ///
+    /// task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
     pub fn topk_fast(probs: &[f32], k: usize) -> Vec<usize> {
-        let mut out = vec![0usize; k];
-        moe::select_topk_into_fast(probs, k, &mut out);
+        let kk = k.min(probs.len());
+        if kk == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0usize; kk];
+        moe::select_topk_into_fast(probs, kk, &mut out);
         out
     }
 
     /// mask 付き (bit 1 = 無効 expert)。残りが k 未満なら mask 無しへ落ちる。
+    ///
+    /// task 4174: `k == 0` / 空入力 / `k > n` は `min(k, n)` 個に丸める。
     pub fn topk_mask(probs: &[f32], k: usize, mask: &[u64]) -> Vec<usize> {
-        moe::select_topk_mask(probs, k, mask)
+        let kk = k.min(probs.len());
+        if kk == 0 {
+            return Vec::new();
+        }
+        moe::select_topk_mask(probs, kk, mask)
     }
 
     /// prefill の行処理 (softmax は呼ばない。`probs` は行優先 `[nt][ne]`)。
@@ -124,10 +142,19 @@ pub mod router_audit {
         fast: bool,
         mask: Option<&[u64]>,
     ) -> (Vec<usize>, Vec<f32>) {
+        // task 4174: `ne == 0` / `k == 0` / 空入力 / `k > ne` でも panic せず、
+        // 選べる個数 (`min(k, ne)`) だけ返す。
+        if ne == 0 || k == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let kk = k.min(ne);
         let nt = probs.len() / ne;
-        let mut sels = vec![0usize; nt * k];
-        let mut weights = vec![0f32; nt * k];
-        prefill::router_topk_rows(probs, ne, k, &mut sels, &mut weights, block, fast, mask);
+        if nt == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut sels = vec![0usize; nt * kk];
+        let mut weights = vec![0f32; nt * kk];
+        prefill::router_topk_rows(probs, ne, kk, &mut sels, &mut weights, block, fast, mask);
         (sels, weights)
     }
 

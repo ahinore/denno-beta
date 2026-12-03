@@ -226,23 +226,23 @@ fn top_k_equals_n_expert_returns_all_sorted() {
     }
 }
 
-/// k > n_expert は範囲外として明示 panic する (黙って OOB しない)。
+/// task 4174: k > n_expert は範囲外 panic ではなく `min(k, n)` に丸める
+/// (以前は明示 panic だった。通常のルータは `1 <= k <= n` なので出力は不変)。
 #[test]
-#[should_panic(expected = "範囲外")]
-fn top_k_greater_than_n_expert_panics_in_select() {
-    let _ = topk(&[0.5f32, 0.5], 3);
+fn top_k_greater_than_n_expert_clamps_in_select() {
+    assert_eq!(topk(&[0.5f32, 0.5], 3), vec![0, 1]);
 }
 
 #[test]
-#[should_panic(expected = "範囲外")]
-fn top_k_greater_than_n_expert_panics_in_fast_path() {
-    let _ = topk_fast(&[0.5f32, 0.5], 3);
+fn top_k_greater_than_n_expert_clamps_in_fast_path() {
+    assert_eq!(topk_fast(&[0.5f32, 0.5], 3), vec![0, 1]);
 }
 
 #[test]
-#[should_panic(expected = "範囲外")]
-fn top_k_greater_than_n_expert_panics_in_batched_rows() {
-    let _ = topk_rows(&[0.5f32, 0.5], 2, 3, None, false, None);
+fn top_k_greater_than_n_expert_clamps_in_batched_rows() {
+    let (sels, weights) = topk_rows(&[0.5f32, 0.5], 2, 3, None, false, None);
+    assert_eq!(sels, vec![0, 1]);
+    assert_eq!(weights.len(), 2);
 }
 
 #[test]
