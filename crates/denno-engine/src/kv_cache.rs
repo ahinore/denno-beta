@@ -36,6 +36,62 @@ pub struct KvCache {
     gdn: Vec<Option<(Vec<f32>, Vec<f32>)>>,
 }
 
+/// task 4134: panic しない容量・長さ操作 (`try_*`) の失敗。
+///
+/// 厳格な既存 API (`kv_bufs` / `advance` / `truncate`) は従来どおり
+/// 不変条件違反を panic で知らせる。0 容量・極小容量の設定や、prefix 復元の
+/// 巻き戻し目標が現在長を超えるケースを呼び出し側が**例外にせず**扱えるよう、
+/// 同じ検査を `Result` で返す経路を並置する (既定経路の数値・挙動は不変)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvCacheError {
+    /// 要求した系列長が `max_len` を超える。
+    CapacityExceeded { need: usize, max_len: usize },
+    /// `トークン数 × 次元` が `usize` で溢れる (異常な形状)。
+    Overflow,
+}
+
+impl std::fmt::Display for KvCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KvCacheError::CapacityExceeded { need, max_len } => {
+                write!(f, "need {need} > max_len {max_len}")
+            }
+            KvCacheError::Overflow => write!(f, "トークン数 × 次元が usize で溢れる"),
+        }
+    }
+}
+
+impl std::error::Error for KvCacheError {}
+
+/// task 4134: `try_truncate` の適用結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruncateOutcome {
+    /// 指定長へ切り詰めた (`len == 現在長` の no-op を含む)。
+    Applied(usize),
+    /// 目標が現在長より長かったので現在長へクランプした (状態は無変更)。
+    Clamped(usize),
+}
+
+/// task 4134: `try_truncate` の失敗。巻き戻し不能な再帰状態を表す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruncateError {
+    /// GDN 状態スロットを持つキャッシュは位置を巻き戻せない。
+    RewindUnsupported { current: usize, requested: usize },
+}
+
+impl std::fmt::Display for TruncateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TruncateError::RewindUnsupported { current, requested } => write!(
+                f,
+                "GDN 状態スロットを持つキャッシュは巻き戻せない (len {current} -> {requested})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TruncateError {}
+
 /// KvCache インスタンス ID 採番 (P17g: GPU KV ミラーのキー)
 static KV_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -205,17 +261,25 @@ impl KvCache {
 
     /// 全層のバッファを need トークン分まで成長させる (倍々・上限 max_len)。
     /// 既に書き込んだ行は保存される。
-    fn ensure(&mut self, need: usize) {
-        assert!(
-            need <= self.max_len,
-            "KV cache overflow: {need} > {}",
-            self.max_len
-        );
+    ///
+    /// task 4134: 検査と成長を `Result` で返す実体。`ensure` はこれを panic に
+    /// 変換するだけの薄いラッパにした (0 容量・極小容量でも `try_*` 経由なら
+    /// panic しない)。`new_cap * kv_dim` は checked_mul で溢れを弾く
+    /// (release のラップで短いバッファを確保し、len だけ進む事故を防ぐ)。
+    fn try_ensure(&mut self, need: usize) -> Result<(), KvCacheError> {
+        if need > self.max_len {
+            return Err(KvCacheError::CapacityExceeded {
+                need,
+                max_len: self.max_len,
+            });
+        }
         if need <= self.cap {
-            return;
+            return Ok(());
         }
         let new_cap = self.max_len.min(need.max(self.cap.saturating_mul(2)));
-        let elems = new_cap * self.kv_dim;
+        let elems = new_cap
+            .checked_mul(self.kv_dim)
+            .ok_or(KvCacheError::Overflow)?;
         // GDN スロット層は KV を書かないので確保しない (A3)。空 Vec のまま →
         // kv_bufs/kv_bufs_ref が GDN 層で呼ばれないのは呼び出し側契約
         // (qwen35.rs は full_attention 層にのみ書く)。
@@ -232,13 +296,32 @@ impl KvCache {
             buf.resize(elems, 0.0);
         }
         self.cap = new_cap;
+        Ok(())
+    }
+
+    fn ensure(&mut self, need: usize) {
+        if let Err(e) = self.try_ensure(need) {
+            panic!("KV cache overflow: {e}");
+        }
     }
 
     /// 層 `layer` の K/V バッファ (分割借用)。続けて n トークン分を
     /// `len` 行目から書き込めるよう、事前に全層の容量を確保する (P17e)。
     pub fn kv_bufs(&mut self, layer: usize, n: usize) -> (&mut [f32], &mut [f32]) {
-        self.ensure(self.len + n);
+        self.ensure(self.len.saturating_add(n));
         (&mut self.k[layer], &mut self.v[layer])
+    }
+
+    /// task 4134: `kv_bufs` の panic しない版。0 容量・極小容量の設定でも
+    /// 容量不足を [`KvCacheError`] として返す (バッファは返さない)。
+    pub fn try_kv_bufs(
+        &mut self,
+        layer: usize,
+        n: usize,
+    ) -> Result<(&mut [f32], &mut [f32]), KvCacheError> {
+        let need = self.len.checked_add(n).ok_or(KvCacheError::Overflow)?;
+        self.try_ensure(need)?;
+        Ok((&mut self.k[layer], &mut self.v[layer]))
     }
 
     /// 指定層の K/V バッファ (読み取り専用)。attention など並列タスクから
@@ -249,26 +332,35 @@ impl KvCache {
 
     /// 指定層の K バッファ全体 (使用済みは先頭 len 行)。n トークン追記分を確保。
     pub fn k_buf(&mut self, layer: usize, n: usize) -> &mut [f32] {
-        self.ensure(self.len + n);
+        self.ensure(self.len.saturating_add(n));
         &mut self.k[layer]
     }
 
     /// 指定層の V バッファ全体。n トークン追記分を確保。
     pub fn v_buf(&mut self, layer: usize, n: usize) -> &mut [f32] {
-        self.ensure(self.len + n);
+        self.ensure(self.len.saturating_add(n));
         &mut self.v[layer]
     }
 
     /// n トークン書き終わったら進める
     pub fn advance(&mut self, n: usize) {
-        assert!(
-            self.len + n <= self.max_len,
-            "KV cache overflow: {} + {} > {}",
-            self.len,
-            n,
-            self.max_len
-        );
-        self.len += n;
+        if let Err(e) = self.try_advance(n) {
+            panic!("KV cache overflow: {e}");
+        }
+    }
+
+    /// task 4134: `advance` の panic しない版。`max_len` 超過・加算溢れを
+    /// [`KvCacheError`] として返し、状態は変えない。
+    pub fn try_advance(&mut self, n: usize) -> Result<(), KvCacheError> {
+        let need = self.len.checked_add(n).ok_or(KvCacheError::Overflow)?;
+        if need > self.max_len {
+            return Err(KvCacheError::CapacityExceeded {
+                need,
+                max_len: self.max_len,
+            });
+        }
+        self.len = need;
+        Ok(())
     }
 
     /// キャッシュを len トークンまで縮める (prefix cache 用)。
@@ -282,14 +374,36 @@ impl KvCache {
     /// (`install_session` は純拡張のみ live 再利用) だが、API でも塞いでおく。
     /// 同じ長さへの truncate は no-op なので許す。
     pub fn truncate(&mut self, len: usize) {
-        assert!(len <= self.len, "KV cache truncate: {len} > {}", self.len);
-        assert!(
-            len == self.len || self.gdn.iter().all(|g| g.is_none()),
-            "KV cache truncate: GDN 状態スロットを持つキャッシュは巻き戻せない \
-             (len {} -> {len}。再帰状態は位置スライス不可なので reset + 再 prefill する)",
-            self.len
-        );
+        match self.try_truncate(len) {
+            Ok(TruncateOutcome::Applied(_)) => {}
+            Ok(TruncateOutcome::Clamped(current)) => {
+                panic!("KV cache truncate: {len} > {current}");
+            }
+            Err(e) => panic!("KV cache truncate: {e}"),
+        }
+    }
+
+    /// task 4134: `truncate` の panic しない版。
+    ///
+    /// - 目標が現在長より長い → 現在長へ**安全にクランプ**して
+    ///   [`TruncateOutcome::Clamped`] を返す (状態は無変更。古い LCP から
+    ///   巻き戻し目標を計算した場合でも OOB も panic もしない)
+    /// - 目標 == 現在長 → no-op ([`TruncateOutcome::Applied`])
+    /// - 目標 < 現在長で GDN スロットを持つ → 再帰状態は位置スライスできない
+    ///   ため [`TruncateError::RewindUnsupported`] (状態は無変更)
+    /// - それ以外 → 切り詰めて [`TruncateOutcome::Applied`]
+    pub fn try_truncate(&mut self, len: usize) -> Result<TruncateOutcome, TruncateError> {
+        if len > self.len {
+            return Ok(TruncateOutcome::Clamped(self.len));
+        }
+        if len < self.len && self.gdn.iter().any(|g| g.is_some()) {
+            return Err(TruncateError::RewindUnsupported {
+                current: self.len,
+                requested: len,
+            });
+        }
         self.len = len;
+        Ok(TruncateOutcome::Applied(len))
     }
 
     /// 先頭 n 行 (トークン) のスナップショットを抽出する (マルチエントリ prefix cache 用)。
@@ -308,7 +422,11 @@ impl KvCache {
                 self.cap
             );
         }
-        let take = n * self.kv_dim;
+        // P4134: `n * kv_dim` は checked_mul で溢れを弾く。release のラップで
+        // 短い take になり、スナップショットが silently 切り詰まる事故を防ぐ。
+        let take = n
+            .checked_mul(self.kv_dim)
+            .expect("KV cache snapshot: n * kv_dim が usize で溢れる");
         // GDN スロット層は空ベクタ (KV 非保持)。restore 側も空なら skip する。
         let k = self
             .k
@@ -356,7 +474,11 @@ impl KvCache {
             self.v.len(),
             "KV cache restore: layer count mismatch"
         );
-        let take = n * self.kv_dim;
+        // P4134: スナップショット側と同じく `n * kv_dim` の溢れを明示的に弾く
+        // (ラップした take で短い接頭辞だけコピーし len=n にする事故を防ぐ)。
+        let take = n
+            .checked_mul(self.kv_dim)
+            .expect("KV cache restore: n * kv_dim が usize で溢れる");
         // P2447: 検証を**全層ぶん先に**済ませる。旧実装は層ループの中で
         // 長さ・マスクを検査しながらコピーしていたため、途中の層で不正な
         // スナップショットに当たると、先行層のコピー・容量成長・epoch 加算が
