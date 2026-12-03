@@ -1876,11 +1876,15 @@ pub fn tc8_fuse_on() -> bool {
 ///
 /// # 既定
 ///
-/// off。lab の A/B で採否を決める。
+/// **on** (lab t3946e、depth8k、`62ea5167`)。14k cold の `[q4ledger-pf]`
+/// experts 段の gpu_busy が base 1,158 / 1,162 ms に対し aq 981 / 995 ms
+/// (-15.3% / -14.4%)、gpu_busy 合計 3,185 / 3,144 → 2,957 / 2,977 ms
+/// (-7.1% / -5.3%)、c8000_cold の壁は 5,126 / 4,581 → 4,943 / 4,072 ms で
+/// 同じ位置の base より速い。`DENNO_PF_TC8_AQ=0` で tc8 版へ戻る。
 pub const TC8_AQ_ENV: &str = "DENNO_PF_TC8_AQ";
 
-/// 既定値 (off)。
-pub const DEFAULT_TC8_AQ_ON: bool = false;
+/// 既定値 (on)。
+pub const DEFAULT_TC8_AQ_ON: bool = true;
 
 /// [`TC8_AQ_ENV`] の解釈 (純関数)。
 pub fn tc8_aq_from_value(v: Option<&str>) -> bool {

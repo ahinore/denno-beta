@@ -631,6 +631,23 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_TC8_PTX",
         on: crate::model::exp_pf::tc8_fuse_on,
     },
+    // task 3946: tc8 版の活性の量子化を出力タイルのブロックの外へ出した版。
+    // 既定 on (lab t3946e: 14k cold の experts gpu_busy -14.4% / -15.3%、
+    // gpu_busy 合計 -5.3% / -7.1%)。PTX が無い / エントリが 5 本でない回は
+    // tc8 版へ落ちる (値は同じ)。
+    GatePtx {
+        env: "DENNO_PF_TC8_AQ",
+        ptx: "kernels_exp_iq_tc8q.ptx",
+        entries: &[
+            "dno_exp_tc8q_quant",
+            "dno_exp_tc8q_gu_iq2s",
+            "dno_exp_tc8q_gu_iq3xxs",
+            "dno_exp_tc8q_dn_iq4nl",
+            "dno_exp_tc8q_dn_q2_0",
+        ],
+        path_env: "DENNO_EXP_TC8Q_PTX",
+        on: crate::model::exp_pf::tc8_aq_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -718,19 +735,7 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
     },
     // task 3946: tc8 版の活性の量子化を出力タイルのブロックの外へ出した版。
     // 既定 off。PTX が無い / エントリが 5 本でない回は tc8 版へ落ちる。
-    GatePtx {
-        env: "DENNO_PF_TC8_AQ",
-        ptx: "kernels_exp_iq_tc8q.ptx",
-        entries: &[
-            "dno_exp_tc8q_quant",
-            "dno_exp_tc8q_gu_iq2s",
-            "dno_exp_tc8q_gu_iq3xxs",
-            "dno_exp_tc8q_dn_iq4nl",
-            "dno_exp_tc8q_dn_q2_0",
-        ],
-        path_env: "DENNO_EXP_TC8Q_PTX",
-        on: crate::model::exp_pf::tc8_aq_on,
-    },
+    // task 3946 (3/n) で既定 on になったので [`DEFAULT_ON_GATES`] へ移した。
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -842,12 +847,8 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         parse: crate::cuda::pf_attn_bq80_from_value,
     },
     // task 3946: tc8 版の活性の量子化を出力タイルのブロックの外へ出す
-    // (`kernels_exp_iq_tc8q.cu`)。既定 off (lab の A/B で採否を決める)。
-    // PTX が無い回は tc8 版へ落ちる。
-    OffGate {
-        env: "DENNO_PF_TC8_AQ",
-        parse: crate::model::exp_pf::tc8_aq_from_value,
-    },
+    // (`kernels_exp_iq_tc8q.cu`)。task 3946 (3/n) で既定 on になったので
+    // [`DEFAULT_ON_GATES`] へ移した (ここには残さない)。
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

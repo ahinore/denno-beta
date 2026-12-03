@@ -5920,16 +5920,17 @@ mod pf_exp_tc8_tests {
         }
     }
 
-    /// task 3946: 活性の量子化をブロックの外へ出すゲートは**既定 off**。
+    /// task 3946: 活性の量子化をブロックの外へ出すゲートは**既定 on**
+    /// (lab t3946e で採った)。明示的な偽値で tc8 版へ戻せる。
     #[test]
-    fn tc8_aq_gate_is_default_off() {
+    fn tc8_aq_gate_is_default_on() {
         use crate::model::exp_pf::{tc8_aq_from_value, DEFAULT_TC8_AQ_ON};
-        assert!(!DEFAULT_TC8_AQ_ON);
-        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some(" no ")] {
-            assert!(!tc8_aq_from_value(v), "tc8_aq({v:?})");
-        }
-        for v in [Some("1"), Some("on"), Some("true"), Some(" TRUE ")] {
+        assert!(DEFAULT_TC8_AQ_ON, "lab t3946e で採った既定 on が戻っている");
+        for v in [None, Some(""), Some("1"), Some("on"), Some("true"), Some(" TRUE ")] {
             assert!(tc8_aq_from_value(v), "tc8_aq({v:?})");
+        }
+        for v in [Some("0"), Some("off"), Some("false"), Some(" no ")] {
+            assert!(!tc8_aq_from_value(v), "tc8_aq({v:?})");
         }
     }
 
