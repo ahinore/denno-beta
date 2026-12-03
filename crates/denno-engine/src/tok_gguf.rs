@@ -523,7 +523,7 @@ fn meta_token_id(f: &GgufFile, key: &str, n_vocab: usize) -> Result<Option<u32>>
     let Some(raw) = v.as_u64() else {
         bail!("メタデータ {key} が整数でない");
     };
-    if raw as usize >= n_vocab {
+    if raw >= n_vocab as u64 {
         bail!("メタデータ {key} = {raw} が語彙数 {n_vocab} の外");
     }
     Ok(Some(raw as u32))

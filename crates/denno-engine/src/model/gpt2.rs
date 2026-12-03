@@ -53,7 +53,12 @@ impl Gpt2 {
         let ctx = cfg_u64(cfg, "n_ctx")? as usize;
         let vocab = cfg_u64(cfg, "vocab_size")? as usize;
         let n_layer = cfg_u64(cfg, "n_layer")? as usize;
-        let eos = cfg["eos_token_id"].as_u64().unwrap_or(50256) as u32;
+        // 明示された eos_token_id は語彙数の範囲を検査する (負数・範囲外で
+        // panic しない)。未指定時の既定 50256 は従来どおり検査しない。
+        let eos = crate::model::parse_eos_ids(cfg, "eos_token_id", vocab, 50256)?
+            .into_iter()
+            .next()
+            .unwrap_or(50256);
 
         // GPT-2 は head_dim を config に持たない (n_embd / n_head)。
         // 0 ヘッドでも 0 除算で panic せず、検証で説明付きエラーにする。

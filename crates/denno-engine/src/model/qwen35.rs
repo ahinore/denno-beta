@@ -649,18 +649,9 @@ impl Qwen35 {
             None => {}
         }
 
-        let mut eos_ids = Vec::new();
-        match &tc["eos_token_id"] {
-            serde_json::Value::Number(n) => eos_ids.push(n.as_u64().unwrap() as u32),
-            serde_json::Value::Array(a) => {
-                for v in a {
-                    if let Some(n) = v.as_u64() {
-                        eos_ids.push(n as u32);
-                    }
-                }
-            }
-            _ => eos_ids.push(151643),
-        }
+        // 明示された eos_token_id (単一 or 配列) は語彙数の範囲を検査する
+        // (負数・小数・範囲外で panic しない)。
+        let eos_ids = crate::model::parse_eos_ids(tc, "eos_token_id", vocab, 151643)?;
 
         // GGUF を開く
         let gguf_path = pick_gguf(dir)?;
@@ -4909,7 +4900,6 @@ mod tests {
             "attention_bias": false,
             "attn_output_gate": true,
             "dtype": "bfloat16",
-            "eos_token_id": 151643,
             "full_attention_interval": 4,
             "head_dim": DH,
             "hidden_act": "silu",

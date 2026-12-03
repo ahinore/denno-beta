@@ -93,6 +93,36 @@ fn contains_special(haystack: &str, specials: &[String]) -> bool {
     specials.iter().any(|s| haystack.contains(s.as_str()))
 }
 
+/// tokenizer_config.json に明示された `bos_token_id` / `eos_token_id` /
+/// `pad_token_id` を語彙数の範囲で検査する。
+///
+/// HF の tokenizer_config.json はこれらを数値で持つことがある。範囲外の id は
+/// 生成時の EOS 判定や pad 埋めで「どのトークンにも一致しない」静かな不具合に
+/// なるため、ロード時にキー名と値を含む Err にする。未指定 / null は許容する。
+fn validate_special_ids(cfg: &serde_json::Value, vocab: usize) -> Result<()> {
+    for key in ["bos_token_id", "eos_token_id", "pad_token_id"] {
+        match cfg.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Number(n)) => {
+                let raw = n.as_u64().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "tokenizer_config.json の {key} が 0 以上の整数ではありません: {n}"
+                    )
+                })?;
+                if raw > u32::MAX as u64 || raw as usize >= vocab {
+                    bail!(
+                        "tokenizer_config.json の {key} = {raw} が語彙数 {vocab} の範囲外"
+                    );
+                }
+            }
+            Some(other) => bail!(
+                "tokenizer_config.json の {key} が整数ではありません: {other}"
+            ),
+        }
+    }
+    Ok(())
+}
+
 impl DennoTokenizer {
     pub fn load(dir: &std::path::Path) -> Result<Self> {
         // P2759: 読めない/UTF-8 でない tokenizer ファイルは、どのファイルが
@@ -123,6 +153,18 @@ impl DennoTokenizer {
             )
         })?;
         let template = cfg["chat_template"].as_str().map(|s| s.to_string());
+        // 語彙 0 のトークナイザはどの入力も符号化できず、decode も常に空になる。
+        // 壊れた成果物として、後段で静かに空列を返す前にロード時に拒否する。
+        let vocab_size = tok.get_vocab_size(true);
+        if vocab_size == 0 {
+            bail!(
+                "tokenizer.json の語彙が空です (token が 1 個もありません): {}",
+                tok_path.display()
+            );
+        }
+        // 明示された特殊トークン id が語彙の範囲外なら、後段の decode / 生成で
+        // 静かに無視されたり panic したりする前に説明付き Err にする。
+        validate_special_ids(&cfg, vocab_size)?;
         let (special_strings, plain) = build_plain_tokenizer(&tok_json);
 
         Ok(Self {
