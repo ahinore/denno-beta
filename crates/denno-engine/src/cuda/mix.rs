@@ -2550,14 +2550,14 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
 // grid を (n/64, nt/64, nsplit) にすると鎖が 1/nsplit になり、SM あたりの
 // ブロック数も増える。部分和は s 昇順で足す (決定論)。丸め順だけが sn3 と違う。
 
-/// `DENNO_PF_MIX_TCSK` の解釈 (純関数)。明示的な真値だけ on。
+/// `DENNO_PF_MIX_TCSK` の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
 ///
-/// lab の A/B で採否を決めるまで**既定 off**。
+/// lab t4056e/t4056f で採択 (mix 段 busy 466.8 -> 378.4 ms、-19.0%)。
 pub(crate) fn pf_mix_tcsk_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
+    }
 }
 
 /// k 分割テンソルコア GEMM を使うか (プロセスで 1 回だけ読む)。
@@ -3515,7 +3515,7 @@ pub fn pf_mix(
                 let up = kk == lr && nn == hc_dim;
                 let hit = if down {
                     tcsk_part
-                } else if up && pf_mix_tcsk_plan(nt, kk, nn).is_some() {
+                } else if up && pf_mix_tcsk_on() && pf_mix_tcsk_plan(nt, kk, nn).is_some() {
                     Some((y, 1))
                 } else {
                     None
@@ -9739,11 +9739,11 @@ mod mix_sk_tests {
 mod mix_tcsk_tests {
     use super::*;
 
-    /// 既定は off (lab の A/B で採否を決めるまで)。明示的な真値だけ on。
+    /// 既定は on (lab t4056e で採択)。明示的な偽値だけ off。
     #[test]
     fn mix_tcsk_gate_truth_table() {
-        assert!(!pf_mix_tcsk_from_value(None), "未設定が既定 on になった");
-        for v in ["0", "off", "false", "no", "", " ONX "] {
+        assert!(pf_mix_tcsk_from_value(None), "未設定が既定 on でない");
+        for v in ["0", "off", "false", "no", "", " OFF ", "no "] {
             assert!(!pf_mix_tcsk_from_value(Some(v)), "{v:?} が on になった");
         }
         for v in ["1", "on", "true", "yes", " ON "] {
