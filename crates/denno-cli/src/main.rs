@@ -1440,6 +1440,14 @@ fn main() -> Result<()> {
                     bail!("--temperature は有限値かつ 0 以上 (got {t})");
                 }
             }
+            if let Some(p) = repetition_penalty {
+                // task 4079: serve と同じ規則。非有限 / 0 / 負値は sampler 側で
+                // no-op になるか (inf は既出トークンの logit を 0 にして) 出力を
+                // 黙って変えるため、生成を始める前に引数エラーで止める。
+                if !p.is_finite() || p <= 0.0 {
+                    bail!("--repetition-penalty は有限の正の値 (got {p})");
+                }
+            }
             if let Some(p) = frequency_penalty {
                 if !p.is_finite() { bail!("--frequency-penalty は有限値 (got {p})"); }
             }
