@@ -630,8 +630,10 @@ pub(crate) mod dec_full_dev {
             // (行, 対) でレーンを詰める。qkv は n_in = 2,560 (np = 40) なので
             // dn6 では 64 レーン中 24 が遊ぶ (埋まり 62.5 %)。dn8 は 100 %。
             // 1 対の積和は dn6 と同一で、変わるのは対の部分和の足し方だけ。
+            // rows = 16 で items = 640 = block の上限 (t496b が通した形)。
+            // 副次効果として x (10 KB) の読みがブロック数ぶんに減る。
             if fa_dn8_qkv() {
-                if let (Some(dp), Some(rb)) = (dn8_dec_plan(u.ty, u.k, u.n, 8, false), gguf_row_bytes(u.ty, u.k))
+                if let (Some(dp), Some(rb)) = (dn8_dec_plan(u.ty, u.k, u.n, 16, false), gguf_row_bytes(u.ty, u.k))
                 {
                     if w.buf.bytes() == u.n * rb {
                         launch_mix_dn8(

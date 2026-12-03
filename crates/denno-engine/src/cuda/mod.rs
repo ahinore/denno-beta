@@ -9465,7 +9465,9 @@ pub fn fa_short_on() -> bool {
 pub fn fa_dn8_from_value(raw: Option<&str>) -> (bool, bool) {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("qkv") | Some("1") | Some("on") | Some("true") => (true, false),
-        Some("all") | Some("wo") => (true, true),
+        Some("all") => (true, true),
+        // task 3917: `wo` は出力投影だけ (qkv との寄与を分けて測るため)。
+        Some("wo") => (false, true),
         _ => (false, false),
     }
 }

@@ -10571,9 +10571,9 @@ mod fa3917_tests {
         for v in ["1", "on", "true", "qkv"] {
             assert_eq!(fa_dn8_from_value(Some(v)), (true, false), "v={v}");
         }
-        for v in ["all", "wo"] {
-            assert_eq!(fa_dn8_from_value(Some(v)), (true, true), "v={v}");
-        }
+        assert_eq!(fa_dn8_from_value(Some("all")), (true, true));
+        // task 3917: `wo` は出力投影だけ (qkv との寄与を分けて測る)。
+        assert_eq!(fa_dn8_from_value(Some("wo")), (false, true));
         // 台帳用の bool 版はどちらかが on なら true。
         assert!(fa_dn8_gate_from_value(Some("qkv")));
         assert!(fa_dn8_gate_from_value(Some("all")));
@@ -10584,13 +10584,13 @@ mod fa3917_tests {
     /// wo (n_in 6,144 = np 96) は `allow_full` のときだけ (x の使い回し狙い)。
     #[test]
     fn fa_dn8_plan_shapes() {
-        let qkv = mix_dn8_plan_with(2_560, 13_312, 8, false).expect("qkv は dn8 の形");
+        let qkv = mix_dn8_plan_with(2_560, 13_312, 16, false).expect("qkv は dn8 の形");
         assert_eq!(qkv.np, 40);
-        assert_eq!(qkv.rows, 8);
-        assert_eq!(qkv.block, 320, "items = 8 * 40 = 320");
-        assert_eq!(qkv.grid, 13_312usize.div_ceil(8));
-        // 8 行 x 40 対 = 320 レーンで np=40 が 100 % 埋まる (dn6 は 64 レーン)。
-        assert!((dn8_fill(8 * qkv.np, qkv.block) - 1.0).abs() < 1e-9);
+        assert_eq!(qkv.rows, 16);
+        assert_eq!(qkv.block, 640, "items = 16 * 40 = 640 (block の上限)");
+        assert_eq!(qkv.grid, 13_312usize.div_ceil(16));
+        // 16 行 x 40 対 = 640 レーンで np=40 が 100 % 埋まる (dn6 は 64 レーン)。
+        assert!((dn8_fill(16 * qkv.np, qkv.block) - 1.0).abs() < 1e-9);
 
         assert!(mix_dn8_plan_with(6_144, 2_560, 6, false).is_none(), "np=96 は dn6 で 100 %");
         let wo = mix_dn8_plan_with(6_144, 2_560, 6, true).expect("allow_full なら選べる");
