@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 
@@ -194,7 +194,143 @@ pub struct GgufFile {
     pub tensor_order: Vec<String>,
 }
 
+/// split GGUF のシャード名を解釈する (`<stem>-<index>-of-<total>.gguf`、1 始まり)。
+///
+/// 返り値は `(stem, index, total, index の桁数, total の桁数)`。
+/// パターンに合わない名前は `None` (単一ファイル扱いにフォールバック)。
+fn parse_shard_name(name: &str) -> Option<(String, u64, u64, usize, usize)> {
+    let body = name.strip_suffix(".gguf")?;
+    let (left, total_s) = body.rsplit_once('-')?;
+    let (left2, of) = left.rsplit_once('-')?;
+    let (stem, index_s) = left2.rsplit_once('-')?;
+    if of != "of" || stem.is_empty() {
+        return None;
+    }
+    if index_s.is_empty()
+        || total_s.is_empty()
+        || !index_s.bytes().all(|b| b.is_ascii_digit())
+        || !total_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let index = index_s.parse::<u64>().ok()?;
+    let total = total_s.parse::<u64>().ok()?;
+    Some((stem.to_string(), index, total, index_s.len(), total_s.len()))
+}
+
+/// split GGUF のシャード総数の上限 (task 4149)。
+///
+/// `of-999999999` のような壊れた宣言でディレクトリ全走査や巨大な確保をしないための
+/// 上限。実在する分割モデルは数本〜数十本なので 65535 で十分。
+const MAX_SPLIT_SHARDS: u64 = 65535;
+
+/// 1 本の GGUF パスから、同じディレクトリ内の分割シャードを決定的な順序で解決する。
+///
+/// - ファイル名が `<stem>-<index>-of-<total>.gguf` に一致し `total > 1` なら、
+///   同じ stem / total を持つ兄弟をディレクトリから集め、`index` 昇順に並べて返す。
+/// - シャード番号は 1 始まり。`00000-of-...` / `...-of-00000` / `index > total` /
+///   `total > MAX_SPLIT_SHARDS` は `Err` (パニックも巨大確保もしない)。
+/// - 欠番があれば **欠けているシャード名を名指しして** `Err`。
+/// - パターンに一致しない名前 (通常の単一ファイル) は `vec![path]` を返す
+///   (従来どおりの単一ファイル経路)。`total == 1` も単一ファイルとして扱う。
+///
+/// 返すパスはすべて実在するファイル。並びはファイル名の index 昇順で、
+/// 呼び出し側はそのまま [`GgufFile::open_split`] に渡せる。
+pub fn discover_shard_paths(path: &Path) -> Result<Vec<PathBuf>, GgufError> {
+    let file_name = match path.file_name().and_then(|s| s.to_str()) {
+        Some(n) => n,
+        None => return Ok(vec![path.to_path_buf()]),
+    };
+    let Some((stem, index, total, idx_w, total_w)) = parse_shard_name(file_name) else {
+        return Ok(vec![path.to_path_buf()]);
+    };
+    // 1 始まり・件数の整合・上限。どれも走査前に弾く (OOM 防止)。
+    if total == 0 {
+        return err(format!("split シャード名の総数が 0: {file_name:?}"));
+    }
+    if total > MAX_SPLIT_SHARDS {
+        return err(format!(
+            "split シャード名の総数 {total} が上限 {MAX_SPLIT_SHARDS} を超える: {file_name:?}"
+        ));
+    }
+    if index == 0 {
+        return err(format!("split シャード番号が 0 (1 始まり): {file_name:?}"));
+    }
+    if index > total {
+        return err(format!(
+            "split シャード番号 {index} が総数 {total} を超える: {file_name:?}"
+        ));
+    }
+    if total == 1 {
+        return Ok(vec![path.to_path_buf()]);
+    }
+
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let entries = std::fs::read_dir(&dir).map_err(|e| {
+        GgufError(format!(
+            "split シャードのディレクトリを読めない {dir:?}: {e}"
+        ))
+    })?;
+    let mut found: Vec<Option<PathBuf>> = vec![None; total as usize];
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| GgufError(format!("split シャードの列挙に失敗 {dir:?}: {e}")))?;
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((s, i, t, _, _)) = parse_shard_name(name) else {
+            continue;
+        };
+        if s != stem || t != total || i == 0 || i > total {
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        let slot = &mut found[(i - 1) as usize];
+        if let Some(prev) = slot {
+            return err(format!(
+                "split シャード番号 {i} が重複: {:?} と {:?}",
+                prev, p
+            ));
+        }
+        *slot = Some(p);
+    }
+    let mut paths = Vec::with_capacity(total as usize);
+    for (i, slot) in found.into_iter().enumerate() {
+        match slot {
+            Some(p) => paths.push(p),
+            None => {
+                let missing = format!(
+                    "{stem}-{:0idx_w$}-of-{:0total_w$}.gguf",
+                    i + 1,
+                    total,
+                    idx_w = idx_w,
+                    total_w = total_w
+                );
+                return err(format!(
+                    "split GGUF のシャードが欠けている: {missing} (split.count={total})"
+                ));
+            }
+        }
+    }
+    Ok(paths)
+}
+
 impl GgufFile {
+    /// 1 本のパスから分割シャードを自動解決して開く (task 4149)。
+    ///
+    /// [`discover_shard_paths`] で兄弟シャードを index 昇順に集め、[`Self::open_split`]
+    /// に渡す。通常の単一ファイルはそのまま単一ファイルとして開く。
+    pub fn open_sharded(path: impl AsRef<Path>) -> Result<Self, GgufError> {
+        let paths = discover_shard_paths(path.as_ref())?;
+        Self::open_split(&paths)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
         let mut part = GgufPart::map(path.as_ref())?;
         let p = parse_fields(&part.mmap)?;
@@ -229,7 +365,22 @@ impl GgufFile {
             return err("open_split: パスが空");
         }
         if paths.len() == 1 {
-            return Self::open(&paths[0]);
+            // task 4149: 分割 GGUF の 1 パートだけを渡された場合、`Self::open` は
+            // `split.count` を見ずに「単一ファイル」として黙って開いていた。
+            // ミドルシャード (`...-00002-of-00003.gguf`) を 1 本だけ渡すと、
+            // 残りのパートのテンソルが欠けたまま成功する (silent corruption)。
+            // 宣言されたパート数が 2 以上なら欠けとして明示エラーにする。
+            // 単一ファイル (`split.count` 無し / 1) の経路は従来どおり。
+            let f = Self::open(&paths[0])?;
+            if let Some(count) = f.metadata.get("split.count").and_then(|v| v.as_u64()) {
+                if count > 1 {
+                    return err(format!(
+                        "split.count={count} の GGUF を 1 パートだけで開こうとした: パートが欠けている ({:?})",
+                        paths[0]
+                    ));
+                }
+            }
+            return Ok(f);
         }
 
         // 1. 全パートを mmap してヘッダを解析する。
