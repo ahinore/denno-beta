@@ -12,15 +12,15 @@
 //!    列挙する (stdout のみ、stderr は空)。
 //! 3. `--max-tokens -1` と値なしの `--model` は clap の解析段で終了コード 2。
 //!    stdout は空で、stderr 1 行目が `error:`。
-//! 4. `--temperature nan` は clap の f32 解析を通る (実測)。REPL は標準入力の
-//!    EOF で終了コード 0、panic しない。ここは「拒否される」ではなく
-//!    「解析は通るが落ちない」を固定する。
+//! 4. `--temperature nan` は clap の f32 解析を通るが、task 3979 で送信前の
+//!    引数エラー (終了コード 1、`--temperature` を名指し) になる。
 //! 5. 接続先が無いときの発話は stderr に `error:` を出して REPL を続け、
 //!    EOF で終了コード 0。panic も backtrace も出さない。
 //!
 //! 実測メモ: `--temperature nan` は clap の `f32` パーサが受け付けるため解析
-//! エラーにならない。`--max-tokens -1` は負数リテラルとしてフラグ扱いされ
-//! `unexpected argument '-1'` になる。どちらも panic はしない。
+//! エラーにならない (値の妥当性は main が検査する)。`--max-tokens -1` は負数
+//! リテラルとしてフラグ扱いされ `unexpected argument '-1'` になる。どちらも
+//! panic はしない。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -375,18 +375,18 @@ fn chat_rejects_non_numeric_temperature_and_max_tokens() {
     }
 }
 
-// ===== 4. `nan` は解析を通る (実測の固定) =====
+// ===== 4. `nan` は値として通り、送信前に引数エラー =====
 
 #[test]
-fn chat_accepts_nan_temperature_and_exits_cleanly_on_eof() {
-    // `--temperature nan` は clap の f32 パーサが受理するため解析エラーにならない。
-    // 標準入力が即 EOF なら REPL は何も送らず終了コード 0 で終わる。
+fn chat_rejects_nan_temperature_before_connecting() {
+    // `--temperature nan` は clap の f32 パーサが受理する (解析エラーではない)。
+    // task 3979: 非有限値は REPL / HTTP に入る前に引数エラー (終了 1) で止める。
     let t = TempDir::new("nan_temp");
     let o = denno_with_stdin(&t, &["chat", "--temperature", "nan"], "");
     assert_no_panic(&o, "denno chat --temperature nan");
     assert_eq!(
         o.status.code(),
-        Some(0),
+        Some(1),
         "nan temperature: stderr={}",
         stderr(&o)
     );
@@ -396,6 +396,10 @@ fn chat_accepts_nan_temperature_and_exits_cleanly_on_eof() {
         stdout(&o)
     );
     let err = stderr(&o);
+    assert!(
+        err.contains("--temperature"),
+        "nan temperature did not name the flag: {err}"
+    );
     assert!(
         !err.contains("invalid value"),
         "nan was rejected by clap, expectation changed: {err}"
