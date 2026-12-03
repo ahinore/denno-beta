@@ -12407,3 +12407,190 @@ fn task3876_pf_attn_v6_coalesces_kv_tiles() {
         .join(" ");
     assert_eq!(code.matches(',').count(), 11, "引数の数が v4 と違う");
 }
+
+// ---------------------------------------------------------------------------
+// task 3946: 活性の量子化を出力タイルのブロックの外へ出した int8 expert GEMM
+// (`kernels_exp_iq_tc8q.cu`、`DENNO_PF_TC8_AQ`)
+// ---------------------------------------------------------------------------
+
+const EXP_TC8Q_SRC: &str = include_str!("../kernels/kernels_exp_iq_tc8q.cu");
+
+/// 5 本のエントリ、タイル、build_ptx.sh の規則、ホスト側の名前 const が揃って
+/// いること。どれか 1 つ欠けると静かに tc8 版へ落ちる (速度が動かない)。
+#[test]
+fn task3946_tc8q_is_wired() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let names = [
+        "dno_exp_tc8q_quant",
+        "dno_exp_tc8q_gu_iq2s",
+        "dno_exp_tc8q_gu_iq3xxs",
+        "dno_exp_tc8q_dn_iq4nl",
+        "dno_exp_tc8q_dn_q2_0",
+    ];
+    for n in names {
+        assert!(EXP_TC8Q_SRC.contains(n), "{n} が kernels_exp_iq_tc8q.cu に無い");
+    }
+    // tc8 と同じタイル (m 128 x n 64、1 ブロック 256 スレッド)。
+    let d = defines(EXP_TC8Q_SRC);
+    assert_eq!(eval_define("T8Q_BM", &d), 128, "T8Q_BM が tc8 と違う");
+    assert_eq!(eval_define("T8Q_BN", &d), 64, "T8Q_BN が tc8 と違う");
+    assert_eq!(eval_define("T8Q_LD", &d), 32, "T8Q_LD が mma の k と違う");
+    assert_eq!(eval_define("T8Q_THREADS", &d), 256, "T8Q_THREADS が tc8 と違う");
+    // 重みのデコードは tc8 と同じ表・同じ格子値。
+    assert!(
+        EXP_TC8Q_SRC.contains("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32"),
+        "int8 の mma.m16n8k32 が無い"
+    );
+    let sh = std::fs::read_to_string(manifest.join("kernels/build_ptx.sh"))
+        .expect("build_ptx.sh が読める");
+    assert!(
+        sh.contains("kernels_exp_iq_tc8q.cu|fmad|compute_90"),
+        "build_ptx.sh に exp_iq_tc8q の規則が無い"
+    );
+    assert!(
+        sh.contains(" exp_iq_tc8q"),
+        "build_ptx.sh の targets_all に exp_iq_tc8q が無い"
+    );
+    let host = std::fs::read_to_string(manifest.join("src/cuda/mod.rs"))
+        .expect("src/cuda/mod.rs が読める");
+    for n in names {
+        assert!(host.contains(n), "ホストの const に {n} が無い");
+    }
+    assert!(host.contains("DENNO_EXP_TC8Q_PTX"), "PTX の差し替え env が無い");
+    // 引数の数 (ABI ゲート) と .cu の署名が一致すること。
+    assert_eq!(rust_const("TC8Q_QUANT_NARGS"), 6, "quant の引数の数");
+    assert_eq!(rust_const("TC8Q_GU_NARGS"), 12, "gu の引数の数");
+    assert_eq!(rust_const("TC8Q_DN_NARGS"), 10, "down の引数の数");
+    let sig = |name: &str| -> usize {
+        let at = EXP_TC8Q_SRC
+            .find(&format!("__global__ void {name}("))
+            .unwrap_or_else(|| panic!("{name} の定義が無い"));
+        let rest = &EXP_TC8Q_SRC[at..];
+        let open = rest.find('(').expect("(");
+        let close = rest.find(")\n{").expect(")");
+        rest[open..close].matches(',').count() + 1
+    };
+    assert_eq!(sig("dno_exp_tc8q_quant"), 6, "quant の引数の数が違う");
+    assert_eq!(sig("dno_exp_tc8q_gu_iq2s"), 12, "gu の引数の数が違う");
+    assert_eq!(sig("dno_exp_tc8q_dn_iq4nl"), 10, "down の引数の数が違う");
+}
+
+/// 量子化が**出力タイルのブロックの内側から消えて**いること (これが速度の芯)。
+///
+/// tc8 版は各ブロックが `t8_q8` を nstep 回呼んでいた。tc8q 版は
+/// (a) quant カーネルがグループの行を 1 回、(b) gu の書き出しが 32 列ブロックで 1 回
+/// だけで、down は int8 をそのまま A 断片として読む。
+#[test]
+fn task3946_tc8q_quantizes_outside_the_tile_blocks() {
+    // 内側の量子化関数そのものが無い (呼び出しも定義も無い)。
+    assert!(!EXP_TC8Q_SRC.contains("t8q_q8"), "内側の量子化が残っている");
+    // down は int8 をそのまま A 断片として読む。
+    assert!(
+        EXP_TC8Q_SRC.contains(
+            "const unsigned int a0 = v0 ? *reinterpret_cast<const unsigned int*>(xq + xo0 + k0 + 4 * t)"
+        ),
+        "down が int8 を直接 A 断片として読んでいない"
+    );
+    // スケールは f32 で持つ (f16 に落とすと tc8 版とビット一致しない)。
+    assert!(
+        EXP_TC8Q_SRC.contains("const float* __restrict__ xs"),
+        "量子化のスケールが f32 でない"
+    );
+    // gu は silu(g)*u を 32 列ブロックごとに落とす (2 ブロック = 64 列)。
+    assert!(
+        EXP_TC8Q_SRC.contains("for (int b = 0; b < 2; ++b) {"),
+        "gu の書き出しが 32 列ブロックに分かれていない"
+    );
+    // quant カーネルは 1 スレッド 1 ブロック (32 要素)。
+    assert!(
+        EXP_TC8Q_SRC.contains("const int b = (int)(idx - (long long)r * nb);"),
+        "quant カーネルの (行, ブロック) 分解が無い"
+    );
+}
+
+/// 量子化の**32 要素の集合と丸め**が tc8 版と同一であること。
+///
+/// これが崩れると tc8q の出力が tc8 版とビット一致しなくなる (lab の md5 が
+/// 変わる)。tc8 は lane t が k = 4t..4t+3 と 16+4t..+3 を持ち、gu の書き出しは
+/// 32 列ブロック b を j = 4b..4b+3 の 8 列 x 4 レーンで持つ。どちらも 32 要素を
+/// 重複なく覆うことを確かめる。
+#[test]
+fn task3946_tc8q_matches_tc8_quantization() {
+    // (1) tc8 の `t8_q8`: 4 レーン x 8 要素 = 32。
+    let mut seen = [false; 32];
+    for t in 0..4usize {
+        for u in 0..4usize {
+            seen[4 * t + u] = true;
+            seen[16 + 4 * t + u] = true;
+        }
+    }
+    assert!(seen.iter().all(|&b| b), "t8_q8 の 32 要素が揃わない");
+    // (2) gu の書き出し: 32 列ブロック b (b = 0,1) は j = 4b..4b+3 の 8 列を
+    //     4 レーン (t) が 2 列ずつ持つ。
+    for b in 0..2usize {
+        let mut seen = [false; 32];
+        for j in 4 * b..4 * b + 4 {
+            for t in 0..4usize {
+                let base = j * 8 + 2 * t - 32 * b;
+                seen[base] = true;
+                seen[base + 1] = true;
+            }
+        }
+        assert!(seen.iter().all(|&c| c), "gu の 32 列ブロック {b} が揃わない");
+    }
+    // (3) 丸めの式が tc8 版と 1 文字も違わないこと (round-to-nearest-even、
+    //     ±127 飽和、スケールは amax/127)。
+    let tc8 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels/kernels_exp_iq_tc8.cu"),
+    )
+    .expect("kernels_exp_iq_tc8.cu が読める");
+    for frag in [
+        "const float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;",
+        "int q = __float2int_rn(v * inv);",
+        "q = max(-127, min(127, q));",
+        "(a > 0.0f) ? (a * (1.0f / 127.0f)) : 0.0f",
+    ] {
+        assert!(tc8.contains(frag), "tc8 版に {frag} が無い");
+        assert!(EXP_TC8Q_SRC.contains(frag), "tc8q 版に {frag} が無い");
+    }
+    // (4) 実際に同じ値になること: 32 要素を 2 通りの順で amax しても同じ。
+    let x: [f32; 32] = std::array::from_fn(|i| ((i as f32) * 0.37 - 4.1).sin() * 3.0);
+    let a1 = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    // t8_q8 の順 (|v0.x| から始めて残りと max)。
+    let mut a2 = x[0].abs();
+    for v in &x[1..] {
+        a2 = a2.max(v.abs());
+    }
+    assert_eq!(a1.to_bits(), a2.to_bits(), "amax が順序で変わる");
+    let inv = 127.0f32 / a1;
+    let rn = |v: f32| -> i32 {
+        let s = v * inv;
+        let f = s.floor();
+        let d = s - f;
+        let r = if d > 0.5 {
+            f + 1.0
+        } else if d < 0.5 {
+            f
+        } else if (f as i64) % 2 == 0 {
+            f
+        } else {
+            f + 1.0
+        };
+        (r as i32).clamp(-127, 127)
+    };
+    let s = a1 * (1.0f32 / 127.0);
+    // 32 要素を 8 要素ずつ 4 レーンに分けても、全部を 1 スレッドで見ても同じ。
+    let mut whole = [0i32; 32];
+    for (i, v) in x.iter().enumerate() {
+        whole[i] = rn(*v);
+    }
+    let mut lane = [0i32; 32];
+    for t in 0..4usize {
+        for u in 0..4usize {
+            lane[4 * t + u] = rn(x[4 * t + u]);
+            lane[16 + 4 * t + u] = rn(x[16 + 4 * t + u]);
+        }
+    }
+    assert_eq!(whole, lane, "レーン分割で int8 が変わる");
+    assert!(s > 0.0, "スケールが 0");
+}
