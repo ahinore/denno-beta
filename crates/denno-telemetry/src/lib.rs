@@ -2147,15 +2147,19 @@ pub fn arch_dbg() -> bool {
 }
 
 /// ベクトルの RMS (二乗平均平方根)。空・全部 0 は 0。
+///
+/// 二乗和は `f64` で持つ。`f32` で積むと `f32::MAX` のような有限入力でも
+/// `v * v` が Inf に溢れ、結果が Inf になってしまう (task 4039)。
 pub fn rms(x: &[f32]) -> f32 {
     if x.is_empty() {
         return 0.0;
     }
-    let mut s = 0.0f32;
+    let mut s = 0.0f64;
     for &v in x {
-        s += v * v;
+        let d = v as f64;
+        s += d * d;
     }
-    (s / x.len() as f32).sqrt()
+    (s / x.len() as f64).sqrt() as f32
 }
 
 /// 5 役割の生値 `[attn, gdn, router, shex, ple]` を**層内最大**で割る (P54)。
