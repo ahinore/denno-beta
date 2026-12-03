@@ -826,6 +826,10 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_ATTN_BQ80",
         parse: crate::cuda::pf_attn_bq80_from_value,
     },
+    // task 3941 の `DENNO_PF_UP_RING` は **既定 on** にした (lab t3941a /
+    // t3941b)。PTX を読まないゲートなので `DEFAULT_ON_GATES` には載せない
+    // (task 3637 / 3711 と同じ扱い)。既定 on は `model::exp_pf::DEFAULT_UP_RING`
+    // と kernel_invariants の `t3941_up_ring_is_depth_driven_and_bounded` が固定する。
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

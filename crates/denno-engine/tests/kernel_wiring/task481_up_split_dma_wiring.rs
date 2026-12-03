@@ -36,7 +36,10 @@ fn task481_up_split_dma_wiring() {
         // 依頼をまたいだ再利用待ち (ここを依頼内の番号にすると重みが壊れる)。
         "if s.used[b] {",
         "s.used[b] = true;",
-        "used: [bool; 2],",
+        // task 3941: バウンスは 2 枚固定ではなく、深さを env から取る輪。
+        "used: vec![false; depth],",
+        "exp_pf::up_ring_depth()",
+        "exp_pf::ring_index(i, s.depth)",
         // 写し -> DMA を 1 塊ずつ。
         "pf_copy_into_pin_at(ptr, &job.parts, off, n, job.pread);",
         "\"cuMemcpyHtoDAsync (分割 DMA)\",",

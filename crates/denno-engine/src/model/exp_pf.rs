@@ -2461,12 +2461,111 @@ pub fn split_chunk_for(base: usize, wide: usize, has_src: bool) -> usize {
     }
 }
 
+// ---------------------------------------------------------------------------
+// task 3941: 分割 DMA のバウンスを何枚の輪で回すか (`DENNO_PF_UP_RING`)
+// ---------------------------------------------------------------------------
+//
+// task 481 は 2 枚のバウンスを交互に使い、写し (i+1) を DMA (i) と重ねた。
+// 2 枚だと「写し i+2」は「DMA i」の完了を待つので、輪の深さは 2 段しかない。
+// 上げスレッドが 1 本の既定モデルでは 1 グループ = 34 MB = 16 MiB の塊 3 個で、
+// 2 枚の輪だとグループの境目で必ず 1 回 DMA の完了を待つ (`pf_up_run_split` の
+// `esync`)。その待ちは `copy_s` / `enq_s` / `slotwait_s` のどれにも入らないので、
+// 台帳では `ready_s` と `wall - gpu_busy` にだけ現れる。
+//
+// 深さ 3 にすると写しは DMA の 2 個先まで進める。バイト数は
+// `up_ring_bytes` が 64 MiB で頭打ちにする (9800X3D の L3 96 MB に対して、
+// task 637 が確かめた「同時に生きるバウンス 48-64 MiB」の範囲)。
+pub const UP_RING_ENV: &str = "DENNO_PF_UP_RING";
+
+/// 輪の深さの既定 (**3**、lab t3941a / t3941b で採った)。
+///
+/// 2 = task 481 の形 (切り戻しは `DENNO_PF_UP_RING=0` / `2`)。
+pub const DEFAULT_UP_RING: usize = 3;
+
+/// 輪の深さの上限 (メモリの上限の契約)。
+pub const MAX_UP_RING: usize = 4;
+
+/// 同時に生きてよいバウンスの合計 (バイト)。task 637 の 48-64 MiB に合わせる。
+pub const UP_RING_BUDGET: usize = 64 << 20;
+
+/// [`UP_RING_ENV`] の解釈 (純関数)。未設定 / 空 / 解析不能は既定 (3)。
+///
+/// `0` / `off` は **2 枚 = task 481 の形へ切り戻す**。`1` は真偽の on として
+/// 既定と同じ (1 枚の輪は成り立たない)。正の値は 2..=[`MAX_UP_RING`] に丸める。
+pub fn up_ring_from_value(v: Option<&str>) -> usize {
+    let Some(s) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_UP_RING;
+    };
+    match s.parse::<usize>() {
+        Ok(0) => 2,
+        Ok(1) => DEFAULT_UP_RING,
+        Ok(n) => n.clamp(2, MAX_UP_RING),
+        Err(_) => match s.to_ascii_lowercase().as_str() {
+            "off" | "false" | "no" => 2,
+            _ => DEFAULT_UP_RING,
+        },
+    }
+}
+
+/// 輪の深さ (プロセスで 1 回だけ env を読む)。
+pub fn up_ring_depth() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| up_ring_from_value(std::env::var(UP_RING_ENV).ok().as_deref()))
+}
+
+/// 輪が 2 枚より深いか (既定 on の判定。`DENNO_PF_UP_RING=0` / `2` で off)。
+pub fn up_ring_on_from_value(v: Option<&str>) -> bool {
+    up_ring_from_value(v) > 2
+}
+
+/// バウンスの添字 (順序の契約)。
+///
+/// 依頼をまたいで 0,1,..,depth-1,0,.. と巡る。`depth` が 0 でも 0 を返す
+/// (呼び出し側が 0 で割らない)。
+pub fn ring_index(i: usize, depth: usize) -> usize {
+    if depth == 0 {
+        0
+    } else {
+        i % depth
+    }
+}
+
+/// 輪が同時に持つバイト数 (上限の契約)。
+///
+/// `depth * chunk` が [`UP_RING_BUDGET`] を超えるときは、呼び出し側が
+/// `ring_chunk` で塊を縮める。
+pub fn up_ring_bytes(depth: usize, chunk: usize) -> usize {
+    depth.clamp(1, MAX_UP_RING).saturating_mul(chunk)
+}
+
+/// 輪に入る 1 枚の大きさ (塊が大きすぎるときは縮める)。
+pub fn ring_chunk(depth: usize, chunk: usize) -> usize {
+    let d = depth.clamp(1, MAX_UP_RING);
+    chunk.min((UP_RING_BUDGET / d).max(1))
+}
+
 /// 分割 DMA を積んだ回数 (診断。0 ならゲートが発火していない)。
 static UP_SPLIT_CHUNKS: AtomicU64 = AtomicU64::new(0);
 
 /// 分割 DMA を 1 回積んだ。
 pub fn note_up_split() {
     UP_SPLIT_CHUNKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// task 3941: 輪のバウンスを前回の DMA が読み終えるのを待った時間 (ns)。
+///
+/// `copy_s` / `enq_s` / `slotwait_s` のどれにも入らない待ちで、輪を深くした
+/// 効果はまずここに現れる。
+static UP_BOUNCE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// task 3941: バウンスの再利用待ちを 1 回ぶん積む。
+pub fn note_up_bounce_wait(ns: u64) {
+    UP_BOUNCE_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+/// task 3941: バウンスの再利用待ちの合計 (ns、診断用)。
+pub fn up_bounce_wait_ns() -> u64 {
+    UP_BOUNCE_WAIT_NS.load(Ordering::Relaxed)
 }
 
 /// task 538: 広い塊 (`DENNO_PF_SPLIT_WIDE_KB`) で写した回数 (発火の証拠)。
@@ -6176,7 +6275,7 @@ pub fn stats_line() -> Option<String> {
              rows_per_expert={:.1} up_MB={:.1} copy_s={copy:.2} enq_s={enq:.2} \
              ready_s={ready:.2} wait_s={wait:.2} slotwait_s={slotw:.2} use_s={use_s:.2} \
              probe_GBs={probe:.1} spill={} cpu_miss_ms={:.1} pin={} wc={} spread={} ut={} dec={} gpuw={} nsync={} group={} min_tok={} \
-             chunk_kb={} src={} reg_MB={:.1} reg_ok_MB={:.1} reg_calls={} reg_s={:.2} reg_flags={:#x} retry={} wbl={} wbskip={} usplit={} usplit_kb={} usplit_wide={} usplit_wide_kb={}",
+             chunk_kb={} src={} reg_MB={:.1} reg_ok_MB={:.1} reg_calls={} reg_s={:.2} reg_flags={:#x} retry={} wbl={} wbskip={} usplit={} usplit_kb={} usplit_wide={} usplit_wide_kb={} up_ring={} bw_s={:.2}",
             STREAM_GROUPS.load(Ordering::Relaxed),
             if exps > 0 {
                 rows as f64 / exps as f64
@@ -6209,6 +6308,8 @@ pub fn stats_line() -> Option<String> {
             up_split_bytes() >> 10,
             UP_SPLIT_WIDE_CHUNKS.load(Ordering::Relaxed),
             split_wide_bytes() >> 10,
+            up_ring_depth(),
+            UP_BOUNCE_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e9,
         ));
         // task 254: 表の非同期 H2D が発火したか (gate on の証拠)。
         #[cfg(feature = "cuda")]
@@ -6287,6 +6388,7 @@ pub fn stats_reset() {
         &REG_NS,
         &UP_SPLIT_CHUNKS,
         &UP_SPLIT_WIDE_CHUNKS,
+        &UP_BOUNCE_WAIT_NS,
     ] {
         c.store(0, Ordering::Relaxed);
     }
@@ -8532,5 +8634,85 @@ mod tests {
             DEFAULT_STAGE_WAIT_MS,
             "解析不能は既定"
         );
+    }
+
+    /// task 3941: `DENNO_PF_UP_RING` の解釈。既定は 3 (lab t3941a / t3941b で
+    /// 採った)、2..=4 に丸める。`0` / `off` は 2 枚 = task 481 の形へ切り戻す。
+    #[test]
+    fn task3941_up_ring_gate_truth_table() {
+        assert_eq!(UP_RING_ENV, "DENNO_PF_UP_RING");
+        assert_eq!(DEFAULT_UP_RING, 3, "既定は 3 枚 (lab で採った)");
+        assert_eq!(MAX_UP_RING, 4, "上限は 4 枚");
+        assert_eq!(up_ring_from_value(None), 3);
+        assert_eq!(up_ring_from_value(Some("")), 3);
+        assert_eq!(up_ring_from_value(Some("   ")), 3);
+        assert_eq!(up_ring_from_value(Some("0")), 2, "0 は切り戻し (2 枚)");
+        assert_eq!(up_ring_from_value(Some("off")), 2, "off も切り戻し");
+        assert_eq!(up_ring_from_value(Some("no")), 2);
+        assert_eq!(up_ring_from_value(Some("1")), 3, "1 は真偽の on = 既定");
+        assert_eq!(up_ring_from_value(Some("on")), 3);
+        assert_eq!(up_ring_from_value(Some("true")), 3);
+        assert_eq!(up_ring_from_value(Some("2")), 2, "2 は明示の切り戻し");
+        assert_eq!(up_ring_from_value(Some(" 3 ")), 3);
+        assert_eq!(up_ring_from_value(Some("4")), 4);
+        assert_eq!(up_ring_from_value(Some("99")), 4, "上限で切る");
+        assert_eq!(up_ring_from_value(Some("x")), 3, "解析不能は既定");
+        // 深さが 2 より大きいか (= ゲート on)。
+        assert!(up_ring_on_from_value(None), "未設定は既定 on");
+        assert!(up_ring_on_from_value(Some("")));
+        assert!(!up_ring_on_from_value(Some("0")), "0 で切り戻せる");
+        assert!(!up_ring_on_from_value(Some("2")));
+        assert!(!up_ring_on_from_value(Some("off")));
+        assert!(up_ring_on_from_value(Some("3")));
+        assert!(up_ring_on_from_value(Some("4")));
+        assert!(up_ring_on_from_value(Some("on")));
+    }
+
+    /// task 3941: バウンスの添字は依頼をまたいで 0,1,..,depth-1,0,.. と巡る
+    /// (隣り合う 2 個が同じにならない = 上書き中のバウンスを読まない)。
+    #[test]
+    fn task3941_ring_index_walks_in_order() {
+        assert_eq!(ring_index(0, 0), 0, "深さ 0 でも 0 割りしない");
+        for depth in [2usize, 3, 4] {
+            let seq: Vec<usize> = (0..(depth * 3)).map(|i| ring_index(i, depth)).collect();
+            for (i, &b) in seq.iter().enumerate() {
+                assert_eq!(b, i % depth, "depth={depth} i={i}");
+                if i > 0 {
+                    assert_ne!(seq[i - 1], b, "隣り合うバウンスが同じ (depth={depth})");
+                }
+            }
+            // 1 周で全部のバウンスを 1 回ずつ使う。
+            let mut seen = seq[..depth].to_vec();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..depth).collect::<Vec<_>>(), "depth={depth}");
+        }
+    }
+
+    /// task 3941: 輪のバイト数は 64 MiB で頭打ち。既定 (深さ 2 / 16 MiB) は
+    /// 32 MiB で、task 637 が確かめた 48-64 MiB の範囲に収まる。
+    #[test]
+    fn task3941_ring_bytes_bounded() {
+        let wide = 16 << 20;
+        assert_eq!(ring_chunk(2, wide), wide, "切り戻しの塊は変えない");
+        assert_eq!(up_ring_bytes(2, wide), 32 << 20);
+        // 既定 (3 枚) は 48 MiB で、task 637 の 48-64 MiB の下端。
+        assert_eq!(ring_chunk(DEFAULT_UP_RING, wide), wide);
+        assert_eq!(up_ring_bytes(DEFAULT_UP_RING, wide), 48 << 20);
+        for depth in 2..=MAX_UP_RING {
+            let c = ring_chunk(depth, wide);
+            let b = up_ring_bytes(depth, c);
+            assert!(
+                b <= UP_RING_BUDGET,
+                "depth={depth} の輪が予算 {} MiB を超えた: {} MiB",
+                UP_RING_BUDGET >> 20,
+                b >> 20
+            );
+            assert!(b >= (16 << 20), "depth={depth} で 1 枚が小さすぎる");
+        }
+        // 上限を超える塊は縮める (64 MiB / 4 枚 = 16 MiB)。
+        assert_eq!(ring_chunk(4, 64 << 20), 16 << 20);
+        assert_eq!(ring_chunk(3, 64 << 20), (64 << 20) / 3, "64 MiB / 3 の切り捨て");
+        // 予算は task 637 の実測範囲の上端。
+        assert_eq!(UP_RING_BUDGET, 64 << 20);
     }
 }
