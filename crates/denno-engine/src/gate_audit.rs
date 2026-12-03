@@ -615,6 +615,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_IQ_LD2_PTX",
         on: crate::cuda::iq_ld2_on,
     },
+    // task 4080: IQ4_NL の down を 2 行 / warp (8 レーン / 32 要素ブロック) で回す。
+    // lab t4080b で down 16.7 -> 13.6 us/層 (-18%)、experts 段 -6.9%、text 健全。
+    // PTX が無い / エントリが無いときは既存の down カーネルで回す (値は元から
+    // ビット一致しないので性能だけのゲート)。
+    GatePtx {
+        env: "DENNO_DEC_EXP_DN2",
+        ptx: "kernels_exp_iq_dn2.ptx",
+        entries: &["dno_exp_gemv_iq4nl_x2"],
+        path_env: "DENNO_EXP_IQ_DN2_PTX",
+        on: crate::model::exp_iq::exp_dn2_enabled,
+    },
     // task 3836: 小さい nt の hc mix を 3 起動 (norm / down / up) に畳む。既定 on。
     // PTX が無い / エントリが 3 本でない回は従来の鎖へ静かに落ちる (値は同じ) ので
     // 台帳に載せて起動時に WARN を出す。
@@ -786,12 +797,6 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
-    // task 4080: decode expert GEMV の down 側 (IQ4_NL) を 2 行 / warp で回す
-    // (`kernels_exp_iq_dn2.cu`)。足す順が変わるので既定 off。
-    OffGate {
-        env: "DENNO_DEC_EXP_DN2",
-        parse: crate::model::exp_iq::exp_dn2_from_value,
-    },
     // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
     OffGate {
         env: "DENNO_DEC_EXP_SUM4",

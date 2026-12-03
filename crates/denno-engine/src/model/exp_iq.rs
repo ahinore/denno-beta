@@ -257,14 +257,16 @@ pub const IQ_LD2_SUFFIX: &str = "";
 // 使い回す (x の L1 トラフィック半減、レジスタも大きく減る)。
 //
 // 足す順が変わるので既存経路とはビット一致しない (決定性は保つ)。
-// **既定 off** (採否は lab で決める)。
+// **既定 on** (lab t4080b: down 16.7 -> 13.6 us/層 = -18%、experts 段
+// 43.6 -> 40.6 us/層 = -6.9%、短い decode 9.6 -> 9.4 ms/tok、text 全 COND
+// looks ok / errors 0。10% の線には届かないが、どの点も悪化しない本物の短縮)。
 pub const EXPERT_DN2_ENV: &str = "DENNO_DEC_EXP_DN2";
 
-/// [`EXPERT_DN2_ENV`] の解釈 (純関数)。**既定 off**。明示的な真値だけ on。
+/// [`EXPERT_DN2_ENV`] の解釈 (純関数)。**既定 on**。明示的な偽値だけが切る。
 pub fn exp_dn2_from_value(v: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
+        Some("0" | "off" | "false" | "no")
     )
 }
 
@@ -2149,11 +2151,19 @@ mod tests {
         }
     }
 
-    /// task 4080: ゲート `DENNO_DEC_EXP_DN2` / `DENNO_DEC_EXP_SUM4` は既定 off。
-    /// 明示的な真値だけ on。
+    /// task 4080: `DENNO_DEC_EXP_DN2` は lab t4080b で採否 yes = **既定 on**
+    /// (明示的な偽値だけが切る)。`DENNO_DEC_EXP_SUM4` は中立だったので既定 off。
     #[test]
-    fn dn2_and_sum4_gates_default_off() {
-        for f in [exp_dn2_from_value, exp_sum4_from_value] {
+    fn dn2_defaults_on_and_sum4_defaults_off() {
+        assert!(exp_dn2_from_value(None));
+        assert!(exp_dn2_from_value(Some("")));
+        assert!(exp_dn2_from_value(Some("1")));
+        assert!(exp_dn2_from_value(Some(" on ")));
+        assert!(!exp_dn2_from_value(Some("0")));
+        assert!(!exp_dn2_from_value(Some("off")));
+        assert!(!exp_dn2_from_value(Some("false")));
+        assert!(!exp_dn2_from_value(Some("no")));
+        for f in [exp_sum4_from_value] {
             assert!(!f(None));
             assert!(!f(Some("")));
             assert!(!f(Some("0")));
