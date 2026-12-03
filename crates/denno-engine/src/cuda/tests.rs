@@ -10552,8 +10552,9 @@ mod fa3917_tests {
 
     #[test]
     fn fa_short_truth_table() {
-        // 未設定は off (既定 off のゲート)。明示的な真値だけ on。
-        assert!(!fa_short_from_value(None));
+        // task 3917: lab の 3 run で -9.8 % だったので既定 on。
+        // 明示的な偽値だけ off、typo も off (既定へは戻さない)。
+        assert!(fa_short_from_value(None));
         for v in ["1", "on", "true", "yes", " ON "] {
             assert!(fa_short_from_value(Some(v)), "v={v} は on のはず");
         }

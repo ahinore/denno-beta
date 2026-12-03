@@ -9439,16 +9439,21 @@ pub fn dn7_gate_on() -> bool {
 // task 3917: full attention の 2 つのゲート (どちらも既定 off)
 // ---------------------------------------------------------------------------
 
-/// `DENNO_DEC_FA_SHORT` の解釈 (純関数)。**未設定は off** (明示的な真値だけ on)。
+/// `DENNO_DEC_FA_SHORT` の解釈 (純関数)。**未設定は on** (明示的な偽値だけ off)。
 ///
 /// on のとき `attn_flashdec_min_ctx()` の既定を 1 にする = **短い文脈でも
 /// bf16 の flash decoding** (`t2b` + 2 段 combine + gate 融合) を使う。
 /// 従来の短い文脈は `dno_attention_decode` + combine + gate の 3 起動だった。
+///
+/// lab t3917c / t3917e / t3917g の 3 run・40 サンプルで full 段の wall が
+/// 0.985 -> 0.888 ms/tok (-9.8 %、全サンプルで base より下)、2k/14k は不変、
+/// text 健全・errors 0。decode 全体では -0.097 ms/tok (Target の 0.25 には
+/// 届かない)。切り戻しは `DENNO_DEC_FA_SHORT=0`。
 pub fn fa_short_from_value(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1") | Some("on") | Some("true") | Some("yes")
-    )
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None => true,
+        Some(s) => matches!(s, "1" | "on" | "true" | "yes"),
+    }
 }
 
 
