@@ -4575,26 +4575,29 @@ fn moe_experts_iq_pf_layer_stream_io(
                     sc.u.as_ref().expect("確保済み").ptr(),
                 )
             };
-            ensure_region(&mut sc.act, crate::model::pf_pool::R::Act, 0, rows_cap * ff * 4)?;
-            let act = sc.act.as_ref().expect("確保済み").ptr();
-            // task 3946: 量子化した活性 (int8 + f32 スケール) の置き場。
-            // tensor core 経路では G / U の区画が空いているので、そこへ載せる
-            // (行番号で引く。xq は [rows_cap][n_in] バイト、xs は [rows_cap][n_in/32] f32)。
-            let (xq, xs, actq, acts) = if matches!(tc_kernels, Some(TcSet::Iq8q(_))) {
+            // task 3946: tc8q 経路は活性を int8 で持つ。置き場は**グループの
+            // 行数ぶん**だけ取る (絶対行番号はカーネルが `ro_base` で引く)。
+            // f32 の act 区画はこの経路では使わないので確保しない
+            // (14k で 0.29 GB 減る)。
+            let q_on = matches!(tc_kernels, Some(TcSet::Iq8q(_)));
+            let (act, xq, xs, actq, acts) = if q_on {
                 let nbs = (n_in / 32).max(1);
-                let xq_b = rows_cap * n_in;
-                let xs_b = rows_cap * nbs * 4;
-                let aq_b = rows_cap * ff;
-                let as_b = rows_cap * (ff / 32) * 4;
-                ensure_region(&mut sc.g, crate::model::pf_pool::R::G, 0, xq_b + xs_b + 256)?;
-                ensure_region(&mut sc.u, crate::model::pf_pool::R::U, 0, aq_b + as_b + 256)?;
+                let rows_q = exp_pf::max_group_rows(seg, &bounds).unwrap_or(total_rows);
+                let xq_b = rows_q * n_in;
+                let xs_b = rows_q * nbs * 4;
+                let aq_b = rows_q * ff;
+                let as_b = rows_q * (ff / 32) * 4;
+                ensure_region(&mut sc.act, crate::model::pf_pool::R::Act, 0, xq_b)?;
+                let xq = sc.act.as_ref().expect("確保済み").ptr();
+                ensure_region(&mut sc.g, crate::model::pf_pool::R::G, 0, xs_b + aq_b + as_b + 768)?;
                 let gp = sc.g.as_ref().expect("確保済み").ptr();
-                let up = sc.u.as_ref().expect("確保済み").ptr();
-                let xs_off = (xq_b + 255) / 256 * 256;
-                let as_off = (aq_b + 255) / 256 * 256;
-                (gp, gp + xs_off as u64, up, up + as_off as u64)
+                let aq_off = (xs_b + 255) / 256 * 256;
+                let as_off = aq_off + (aq_b + 255) / 256 * 256;
+                (xq, xq, gp, gp + aq_off as u64, gp + as_off as u64)
             } else {
-                (0u64, 0u64, 0u64, 0u64)
+                ensure_region(&mut sc.act, crate::model::pf_pool::R::Act, 0, rows_cap * ff * 4)?;
+                let act = sc.act.as_ref().expect("確保済み").ptr();
+                (act, 0u64, 0u64, 0u64, 0u64)
             };
             // グループ局所のときは、行の先頭を**グループの先頭から**の相対番号へ
             // 直した `seg` を積む (カーネルは `obase + (s.ro + r)*n_out` に書く)。

@@ -975,6 +975,9 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
     }
     let tiles = max_m.div_ceil(bm) as u32;
     let threads = EXTC_THREADS as u32;
+    // 量子化の置き場はグループの行数ぶんしかないので、カーネルには
+    // 「絶対行番号 - ro_base」で引かせる。
+    let mut rbase = ro_start as c_int;
     // (2) gate/up: 入力は量子化済みの xq / xs、出力は int8 の actq / acts。
     {
         let mut pw_g = pg;
@@ -1004,6 +1007,7 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
             &mut ni as *mut _ as *mut c_void,
             &mut no as *mut _ as *mut c_void,
             &mut rbg as *mut _ as *mut c_void,
+            &mut rbase as *mut _ as *mut c_void,
         ];
         ctx.launch_async(
             gu_fn,
@@ -1038,6 +1042,7 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
             &mut ni as *mut _ as *mut c_void,
             &mut no as *mut _ as *mut c_void,
             &mut rbd as *mut _ as *mut c_void,
+            &mut rbase as *mut _ as *mut c_void,
         ];
         ctx.launch_async(
             dn_fn,

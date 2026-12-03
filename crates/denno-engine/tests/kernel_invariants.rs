@@ -12459,8 +12459,8 @@ fn task3946_tc8q_is_wired() {
     assert!(host.contains("DENNO_EXP_TC8Q_PTX"), "PTX の差し替え env が無い");
     // 引数の数 (ABI ゲート) と .cu の署名が一致すること。
     assert_eq!(rust_const("TC8Q_QUANT_NARGS"), 6, "quant の引数の数");
-    assert_eq!(rust_const("TC8Q_GU_NARGS"), 12, "gu の引数の数");
-    assert_eq!(rust_const("TC8Q_DN_NARGS"), 10, "down の引数の数");
+    assert_eq!(rust_const("TC8Q_GU_NARGS"), 13, "gu の引数の数");
+    assert_eq!(rust_const("TC8Q_DN_NARGS"), 11, "down の引数の数");
     let sig = |name: &str| -> usize {
         let at = EXP_TC8Q_SRC
             .find(&format!("__global__ void {name}("))
@@ -12471,8 +12471,8 @@ fn task3946_tc8q_is_wired() {
         rest[open..close].matches(',').count() + 1
     };
     assert_eq!(sig("dno_exp_tc8q_quant"), 6, "quant の引数の数が違う");
-    assert_eq!(sig("dno_exp_tc8q_gu_iq2s"), 12, "gu の引数の数が違う");
-    assert_eq!(sig("dno_exp_tc8q_dn_iq4nl"), 10, "down の引数の数が違う");
+    assert_eq!(sig("dno_exp_tc8q_gu_iq2s"), 13, "gu の引数の数が違う");
+    assert_eq!(sig("dno_exp_tc8q_dn_iq4nl"), 11, "down の引数の数が違う");
 }
 
 /// 量子化が**出力タイルのブロックの内側から消えて**いること (これが速度の芯)。

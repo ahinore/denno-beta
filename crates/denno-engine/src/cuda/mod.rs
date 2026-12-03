@@ -4858,12 +4858,12 @@ pub(crate) const TC8Q_DN_NAMES: [&str; 2] = ["dno_exp_tc8q_dn_iq4nl", "dno_exp_t
 /// 活性の量子化カーネル (グループの行を 1 回だけ int8 へ)。
 pub(crate) const TC8Q_QUANT_NAME: &str = "dno_exp_tc8q_quant";
 
-/// カーネル引数の数 (ABI ゲート)。quant は 6、gu は 11、down は 10。
+/// カーネル引数の数 (ABI ゲート)。quant は 6、gu は 13、down は 11。
 pub(crate) const TC8Q_QUANT_NARGS: usize = 6;
 
-pub(crate) const TC8Q_GU_NARGS: usize = 12;
+pub(crate) const TC8Q_GU_NARGS: usize = 13;
 
-pub(crate) const TC8Q_DN_NARGS: usize = 10;
+pub(crate) const TC8Q_DN_NARGS: usize = 11;
 
 /// カーネル一式 (PTX を起動時に 1 回だけ読む)。
 pub(crate) struct ExpTc8qKernels {

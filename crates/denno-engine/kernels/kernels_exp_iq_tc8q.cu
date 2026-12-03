@@ -296,7 +296,7 @@ __device__ __forceinline__ void t8q_body_gu(
     const signed char* __restrict__ xq, const float* __restrict__ xs,
     signed char* __restrict__ act8, float* __restrict__ act_s,
     const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
-    int n_in, int n_out, int row_bytes)
+    int n_in, int n_out, int row_bytes, int ro_base)
 {
     __shared__ __align__(16) unsigned char sWG[2 * T8Q_BN * T8Q_LD];
     __shared__ __align__(16) unsigned char sWU[2 * T8Q_BN * T8Q_LD];
@@ -326,10 +326,12 @@ __device__ __forceinline__ void t8q_body_gu(
     const int tok1 = tok0 + 8;
     const bool v0 = tok0 < s.m;
     const bool v1 = tok1 < s.m;
-    // 量子化済みの活性は**行番号**で引く (xq は行あたり n_in バイト、xs は
-    // 行あたり nbs 個)。`rows` は quant カーネルだけが使う (トークン -> 行)。
-    const size_t xr0 = v0 ? (size_t)(s.ro + tok0) : 0u;
-    const size_t xr1 = v1 ? (size_t)(s.ro + tok1) : 0u;
+    // 量子化済みの活性は**グループ先頭からの行番号**で引く (xq は行あたり
+    // n_in バイト、xs は行あたり nbs 個)。置き場はグループの行数ぶんしか
+    // 取らないので、絶対行番号から `ro_base` を引く。
+    const int rb = s.ro - ro_base;
+    const size_t xr0 = v0 ? (size_t)(rb + tok0) : 0u;
+    const size_t xr1 = v1 ? (size_t)(rb + tok1) : 0u;
     const size_t xo0 = xr0 * (size_t)n_in;
     const size_t xo1 = xr1 * (size_t)n_in;
     const size_t so0 = xr0 * (size_t)nbs;
@@ -445,9 +447,9 @@ __device__ __forceinline__ void t8q_body_gu(
         const float inv1 = (m1 > 0.0f) ? (127.0f / m1) : 0.0f;
         const int sblk = (n0 >> 5) + b;
         if (t == 0) {
-            if (v0) act_s[(size_t)(s.ro + tok0) * (size_t)nb_out + (size_t)sblk] =
+            if (v0) act_s[(size_t)(rb + tok0) * (size_t)nb_out + (size_t)sblk] =
                 (m0 > 0.0f) ? (m0 * (1.0f / 127.0f)) : 0.0f;
-            if (v1) act_s[(size_t)(s.ro + tok1) * (size_t)nb_out + (size_t)sblk] =
+            if (v1) act_s[(size_t)(rb + tok1) * (size_t)nb_out + (size_t)sblk] =
                 (m1 > 0.0f) ? (m1 * (1.0f / 127.0f)) : 0.0f;
         }
 #pragma unroll
@@ -458,11 +460,11 @@ __device__ __forceinline__ void t8q_body_gu(
             const unsigned int q1 = (unsigned int)t8q_q1(p[j][2], inv1) & 0xffu
                                     | (((unsigned int)t8q_q1(p[j][3], inv1) & 0xffu) << 8);
             if (v0) {
-                signed char* o = act8 + (size_t)(s.ro + tok0) * (size_t)n_out + (size_t)col;
+                signed char* o = act8 + (size_t)(rb + tok0) * (size_t)n_out + (size_t)col;
                 *reinterpret_cast<unsigned short*>(o) = (unsigned short)q0;
             }
             if (v1) {
-                signed char* o = act8 + (size_t)(s.ro + tok1) * (size_t)n_out + (size_t)col;
+                signed char* o = act8 + (size_t)(rb + tok1) * (size_t)n_out + (size_t)col;
                 *reinterpret_cast<unsigned short*>(o) = (unsigned short)q1;
             }
         }
@@ -476,7 +478,8 @@ template <int TY>
 __device__ __forceinline__ void t8q_body_dn(
     const unsigned long long* __restrict__ wdtab, const signed char* __restrict__ xq,
     const float* __restrict__ xs, float* __restrict__ out, const unsigned int* __restrict__ seg,
-    const unsigned int* __restrict__ rows, int nseg, int n_in, int n_out, int row_bytes)
+    const unsigned int* __restrict__ rows, int nseg, int n_in, int n_out, int row_bytes,
+    int ro_base)
 {
     __shared__ __align__(16) unsigned char sW[2 * T8Q_BN * T8Q_LD];
     __shared__ __align__(16) __half sS[2 * T8Q_BN];
@@ -502,10 +505,12 @@ __device__ __forceinline__ void t8q_body_dn(
     const int tok1 = tok0 + 8;
     const bool v0 = tok0 < s.m;
     const bool v1 = tok1 < s.m;
-    // 量子化済みの活性は**行番号**で引く (xq は行あたり n_in バイト、xs は
-    // 行あたり nbs 個)。`rows` は quant カーネルだけが使う (トークン -> 行)。
-    const size_t xr0 = v0 ? (size_t)(s.ro + tok0) : 0u;
-    const size_t xr1 = v1 ? (size_t)(s.ro + tok1) : 0u;
+    // 量子化済みの活性は**グループ先頭からの行番号**で引く (xq は行あたり
+    // n_in バイト、xs は行あたり nbs 個)。置き場はグループの行数ぶんしか
+    // 取らないので、絶対行番号から `ro_base` を引く。
+    const int rb = s.ro - ro_base;
+    const size_t xr0 = v0 ? (size_t)(rb + tok0) : 0u;
+    const size_t xr1 = v1 ? (size_t)(rb + tok1) : 0u;
     const size_t xo0 = xr0 * (size_t)n_in;
     const size_t xo1 = xr1 * (size_t)n_in;
     const size_t so0 = xr0 * (size_t)nbs;
@@ -585,9 +590,10 @@ extern "C" __global__ void dno_exp_tc8q_gu_iq2s(
     const signed char* __restrict__ xq, const float* __restrict__ xs,
     signed char* __restrict__ act8, float* __restrict__ act_s,
     const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
-    int n_in, int n_out, int row_bytes)
+    int n_in, int n_out, int row_bytes, int ro_base)
 {
-    t8q_body_gu<0>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes);
+    t8q_body_gu<0>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes,
+                   ro_base);
 }
 
 extern "C" __global__ void dno_exp_tc8q_gu_iq3xxs(
@@ -595,23 +601,26 @@ extern "C" __global__ void dno_exp_tc8q_gu_iq3xxs(
     const signed char* __restrict__ xq, const float* __restrict__ xs,
     signed char* __restrict__ act8, float* __restrict__ act_s,
     const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
-    int n_in, int n_out, int row_bytes)
+    int n_in, int n_out, int row_bytes, int ro_base)
 {
-    t8q_body_gu<1>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes);
+    t8q_body_gu<1>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes,
+                   ro_base);
 }
 
 extern "C" __global__ void dno_exp_tc8q_dn_iq4nl(
     const unsigned long long* __restrict__ wdtab, const signed char* __restrict__ xq,
     const float* __restrict__ xs, float* __restrict__ out, const unsigned int* __restrict__ seg,
-    const unsigned int* __restrict__ rows, int nseg, int n_in, int n_out, int row_bytes)
+    const unsigned int* __restrict__ rows, int nseg, int n_in, int n_out, int row_bytes,
+    int ro_base)
 {
-    t8q_body_dn<4>(wdtab, xq, xs, out, seg, rows, nseg, n_in, n_out, row_bytes);
+    t8q_body_dn<4>(wdtab, xq, xs, out, seg, rows, nseg, n_in, n_out, row_bytes, ro_base);
 }
 
 extern "C" __global__ void dno_exp_tc8q_dn_q2_0(
     const unsigned long long* __restrict__ wdtab, const signed char* __restrict__ xq,
     const float* __restrict__ xs, float* __restrict__ out, const unsigned int* __restrict__ seg,
-    const unsigned int* __restrict__ rows, int nseg, int n_in, int n_out, int row_bytes)
+    const unsigned int* __restrict__ rows, int nseg, int n_in, int n_out, int row_bytes,
+    int ro_base)
 {
-    t8q_body_dn<5>(wdtab, xq, xs, out, seg, rows, nseg, n_in, n_out, row_bytes);
+    t8q_body_dn<5>(wdtab, xq, xs, out, seg, rows, nseg, n_in, n_out, row_bytes, ro_base);
 }
