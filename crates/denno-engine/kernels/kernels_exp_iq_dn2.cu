@@ -80,39 +80,39 @@ __device__ __forceinline__ float dn2_reduce(float acc)
 }
 
 // 1 ブロック (32 要素) の、このレーンの 4 要素ぶんの重み。
-//   g = 0..7 (ブロック内の 4 要素区画)。qs のバイト 2g と 2g+1 がその 4 要素。
+//
+// IQ4_NL のブロックは d(2B) + qs[16] で、**qs のバイト i が要素 i (下位ニブル) と
+// 要素 i+16 (上位ニブル)** を持つ (ggml の dequantize_row_iq4_nl と同じ。2i / 2i+1
+// ではない)。レーン g (0..7) は要素 4g..4g+3 を持つので、
+//   g <  4: 要素 4g..4g+3  = バイト 4g..4g+3 の下位ニブル
+//   g >= 4: 要素 4g..4g+3  = 要素 16+4(g-4).. = バイト 4(g-4)..4(g-4)+3 の上位ニブル
+// になる。どちらも同じ 4 バイト (u32) を読み、ニブルの側だけが違う。
 struct Dn2W {
     float d;
-    unsigned char q0;
-    unsigned char q1;
+    unsigned int q;   // qs の 4 バイト (バイト 2 + 4*(g & 3))
 };
 
 __device__ __forceinline__ Dn2W dn2_prep(const unsigned char* blk, int g)
 {
     Dn2W r;
     r.d = dn2_f16(blk);
-    r.q0 = blk[2 + 2 * g];
-    r.q1 = blk[2 + 2 * g + 1];
+    const unsigned char* q = blk + 2 + 4 * (g & 3);
+    r.q = (unsigned int)q[0] | ((unsigned int)q[1] << 8) | ((unsigned int)q[2] << 16)
+          | ((unsigned int)q[3] << 24);
     return r;
 }
 
 // 4 要素ぶんの積和を 4 本のアキュムレータへ (配列を経由しない = レジスタに載る)。
+// `hi` は上位ニブル側かどうか (g >= 4)。
 __device__ __forceinline__ void dn2_acc4(const Dn2W& w, const float4& xf, const signed char* kv,
-                                         float& a0, float& a1, float& a2, float& a3)
+                                         bool hi, float& a0, float& a1, float& a2, float& a3)
 {
     const float d = w.d;
-    {
-        const unsigned int lo = (unsigned int)w.q0 & 0x0fu;
-        const unsigned int hi = (unsigned int)w.q0 >> 4;
-        a0 += (d * (float)kv[lo]) * xf.x;
-        a1 += (d * (float)kv[hi]) * xf.y;
-    }
-    {
-        const unsigned int lo = (unsigned int)w.q1 & 0x0fu;
-        const unsigned int hi = (unsigned int)w.q1 >> 4;
-        a2 += (d * (float)kv[lo]) * xf.z;
-        a3 += (d * (float)kv[hi]) * xf.w;
-    }
+    const int sh = hi ? 4 : 0;
+    a0 += (d * (float)kv[(w.q >> (0 + sh)) & 0x0fu]) * xf.x;
+    a1 += (d * (float)kv[(w.q >> (8 + sh)) & 0x0fu]) * xf.y;
+    a2 += (d * (float)kv[(w.q >> (16 + sh)) & 0x0fu]) * xf.z;
+    a3 += (d * (float)kv[(w.q >> (24 + sh)) & 0x0fu]) * xf.w;
 }
 
 extern "C" __global__ void dno_exp_gemv_iq4nl_x2(
@@ -146,6 +146,7 @@ extern "C" __global__ void dno_exp_gemv_iq4nl_x2(
 
     const int g = lane & (DN2_LANES_PER_BLK - 1);   // ブロック内の 4 要素区画
     const int bi = lane >> 3;                       // warp が 1 周で見る 4 ブロックの何番目
+    const bool hi = g >= 4;                         // 上位ニブル側か (要素 16..31)
     const int nb = n_in >> 5;                       // 32 要素ブロック数
     const int npass = nb >> 2;                      // 4 ブロック / 周 (nb は 4 の倍数)
 
@@ -166,9 +167,9 @@ extern "C" __global__ void dno_exp_gemv_iq4nl_x2(
             }
             const float4 xf =
                 __ldg(reinterpret_cast<const float4*>(x + (size_t)blk * 32u + (size_t)g * 4u));
-            dn2_acc4(wa, xf, sh_kv, a0, a1, a2, a3);
+            dn2_acc4(wa, xf, sh_kv, hi, a0, a1, a2, a3);
             if (two) {
-                dn2_acc4(wb, xf, sh_kv, b0, b1, b2, b3);
+                dn2_acc4(wb, xf, sh_kv, hi, b0, b1, b2, b3);
             }
             blk += 4;
             wa = na;

@@ -31,14 +31,20 @@ fn exp_dn2_kernel_is_wired() {
     ] {
         assert!(DN2_SRC.contains(s), "dn2 カーネルに {s} が無い");
     }
-    // x は 1 レーン 1 本の float4 (16 B)、重みは qs 2 バイト + d。
+    // x は 1 レーン 1 本の float4 (16 B)、重みは qs 4 バイト (u32) + d。
     for s in [
         "__ldg(reinterpret_cast<const float4*>(x + (size_t)blk * 32u + (size_t)g * 4u))",
-        "r.q0 = blk[2 + 2 * g];",
-        "r.q1 = blk[2 + 2 * g + 1];",
+        "const unsigned char* q = blk + 2 + 4 * (g & 3);",
+        "const bool hi = g >= 4;",
+        "const int sh = hi ? 4 : 0;",
     ] {
         assert!(DN2_SRC.contains(s), "dn2 カーネルに {s} が無い");
     }
+    // IQ4_NL のニブル配置 (バイト i = 要素 i / i+16) を取り違えていないこと。
+    assert!(
+        DN2_SRC.contains("要素 i+16 (上位ニブル)"),
+        "ニブル配置のコメントが無い (バイト i = 要素 i / i+16)"
+    );
     // 2 行ぶんの出力を別々に書く (取り違えの防止)。
     assert!(DN2_SRC.contains("out[rowA] = sa;"), "rowA を書いていない");
     assert!(DN2_SRC.contains("out[rowB] = sb;"), "rowB を書いていない");
