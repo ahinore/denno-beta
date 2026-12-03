@@ -64,6 +64,12 @@ const SETTLE: Duration = Duration::from_secs(10);
 /// 逐次 / バーストの完了ウォッチドッグ。
 const BURST_BUDGET: Duration = Duration::from_secs(60);
 
+/// `/metrics` の完了 / 打ち切り計数はプロセス全体の static カウンタで、同じ
+/// テストバイナリ内の全テストが共有する。このファイルの 4 テストを並列実行すると
+/// 他テストの完走がこのテストの差分に混入するため、1 本ずつ直列に走らせる。
+/// (サーバは 1 プロセス 1 アプリなので本番の計数意味は変わらない。テスト隔離の話。)
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // ---------------------------------------------------------------------------
 // 解放バリア付きの合成バックエンド
 // ---------------------------------------------------------------------------
@@ -584,6 +590,7 @@ async fn assert_health_ready_baseline(app: &Router, ctx: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burst_exceeding_active_and_queue_gets_native_envelopes() {
+    let _serial = SERIAL.lock().await;
     assert_eq!(
         Scheduler::max_active_sessions(),
         ACTIVE,
@@ -663,6 +670,7 @@ async fn burst_exceeding_active_and_queue_gets_native_envelopes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_queued_and_midflight_releases_permits() {
+    let _serial = SERIAL.lock().await;
     let (engine, counts) = no_eos_engine(Duration::from_millis(2));
     let sched = Scheduler::spawn_with_limits(engine.clone(), 8, Limits::default());
 
@@ -778,6 +786,7 @@ fn wait_sync(mut pred: impl FnMut() -> bool) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metrics_health_return_to_baseline_after_mixed_waves() {
+    let _serial = SERIAL.lock().await;
     let barrier = Arc::new(Barrier::default());
     let (state, app) = app_with(barrier.clone(), 2);
 
@@ -963,6 +972,7 @@ async fn metrics_health_return_to_baseline_after_mixed_waves() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rapid_sequential_and_interleaved_bursts_complete_bounded() {
+    let _serial = SERIAL.lock().await;
     let barrier = Arc::new(Barrier::default());
     let (state, app) = app_with(barrier, 64);
 
