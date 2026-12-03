@@ -1897,6 +1897,59 @@ pub fn tc8_aq_on() -> bool {
     *ON.get_or_init(|| tc8_aq_from_value(std::env::var(TC8_AQ_ENV).ok().as_deref()))
 }
 
+/// `DENNO_PF_TC8Q2`: tc8q 版 (`kernels_exp_iq_tc8q.cu`) の smem の
+/// **bank 衝突を消した第 2 版** (`kernels_exp_iq_tc8q2.cu`、task 4106)。
+///
+/// # 何が変わるか
+///
+/// ncu (t4106a / t4106b、int-auto f771faa2、depth、sm_120) で tc8q 版は
+/// gu が register 138/thread で 1 ブロック/SM (占有 16.7%)、gu と dn の
+/// 両方が「過剰 smem wavefront 37%」だった (重みタイルの 8 行が同じ 8 バンク群を
+/// 2 回踏む)。この版は行の 16 B を (行 >> 2) & 1 で入れ替えて衝突を消し、
+/// gu の silu 積の一時配列を 32 列ブロックで閉じて register を減らし、
+/// register 上限の違う gu (2 ブロック / 3 ブロック) を PTX に 2 組持つ。
+///
+/// # 数値
+///
+/// mma の断片・積の順・量子化の集合と丸めは tc8q 版と同一。**出力は tc8q 版と
+/// ビット一致**する (lab の md5 で確かめる)。
+///
+/// # 既定
+///
+/// off (lab の A/B で採否を決める)。値 `2` は gu の register 上限 3 ブロック版。
+pub const TC8Q2_ENV: &str = "DENNO_PF_TC8Q2";
+
+/// 既定値 (off)。
+pub const DEFAULT_TC8Q2_ON: bool = false;
+
+/// [`TC8Q2_ENV`] の解釈 (純関数)。`2` は「gu の 3 ブロック版」を意味するので
+/// 真。それ以外は通常の真偽値 (`1` / `true` / `yes` / `on` が真、`0` / `false` /
+/// `no` / `off` / 空 / 未知は [`DEFAULT_TC8Q2_ON`])。
+pub fn tc8q2_from_value(v: Option<&str>) -> bool {
+    if v.map(|s| s.trim()) == Some("2") {
+        return true;
+    }
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_TC8Q2_ON)
+}
+
+/// smem の bank 衝突を消した第 2 版を使うか (プロセスで 1 回だけ env を読む)。
+pub fn tc8q2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tc8q2_from_value(std::env::var(TC8Q2_ENV).ok().as_deref()))
+}
+
+/// [`TC8Q2_ENV`] が `2` のとき = gu の register 上限 3 ブロック版を使う
+/// (プロセスで 1 回だけ env を読む)。
+pub fn tc8q2_occ3() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(TC8Q2_ENV)
+            .ok()
+            .map(|s| s.trim() == "2")
+            .unwrap_or(false)
+    })
+}
+
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
 /// expert グループも tensor core の grouped GEMM (`kernels_exp_k_tc.cu`) で回す
 /// (task 416、**既定 on** = lab t416b で採用)。
@@ -8756,5 +8809,37 @@ mod tests {
         assert_eq!(ring_chunk(3, 64 << 20), (64 << 20) / 3, "64 MiB / 3 の切り捨て");
         // 予算は task 637 の実測範囲の上端。
         assert_eq!(UP_RING_BUDGET, 64 << 20);
+    }
+}
+
+
+/// task 4106: tc8q2 のゲートは既定 off。`2` だけが「gu の 3 ブロック版」を
+/// 意味する特別値で、それ以外は通常の真偽値として読む。
+#[cfg(test)]
+mod tc8q2_tests {
+    use super::*;
+
+    #[test]
+    fn task4106_tc8q2_gate_truth_table() {
+        assert!(!DEFAULT_TC8Q2_ON, "lab の A/B 前は既定 off");
+        assert!(!tc8q2_from_value(None), "未設定は off");
+        assert!(!tc8q2_from_value(Some("")), "空は未設定 (off)");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!tc8q2_from_value(Some(v)), "{v} が off でない");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(tc8q2_from_value(Some(v)), "{v} が on でない");
+        }
+        // 2 = gu の register 上限 3 ブロック版。真として扱い、
+        // 未知の数値 (3 など) は既定 (off) へ落ちる。
+        assert!(tc8q2_from_value(Some("2")));
+        assert!(tc8q2_from_value(Some(" 2 ")));
+        assert!(!tc8q2_from_value(Some("3")));
+    }
+
+    /// ゲートの env 名は 1 本だけ (PTX の差し替えは cuda 側の別名)。
+    #[test]
+    fn task4106_tc8q2_env_names() {
+        assert_eq!(TC8Q2_ENV, "DENNO_PF_TC8Q2");
     }
 }

@@ -12750,3 +12750,176 @@ fn t4131_combine2_is_token_major_float4_and_wired() {
         "v1 のエントリが消えた"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// task 4106: tc8q 版の smem の bank 衝突を消した第 2 版
+// (`kernels_exp_iq_tc8q2.cu`、`DENNO_PF_TC8Q2`)
+// ---------------------------------------------------------------------------
+
+const EXP_TC8Q2_SRC: &str = include_str!("../kernels/kernels_exp_iq_tc8q2.cu");
+
+/// 7 本のエントリ、タイル、build_ptx.sh の規則、ホスト側の名前 const、
+/// ゲート台帳 (opt-in と既定 off の両方) が揃っていること。
+#[test]
+fn task4106_tc8q2_is_wired() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let names = [
+        "dno_exp_tc8q2_quant",
+        "dno_exp_tc8q2_gu_iq2s",
+        "dno_exp_tc8q2_gu_iq3xxs",
+        "dno_exp_tc8q2_gu_iq2s_o3",
+        "dno_exp_tc8q2_gu_iq3xxs_o3",
+        "dno_exp_tc8q2_dn_iq4nl",
+        "dno_exp_tc8q2_dn_q2_0",
+    ];
+    for n in names {
+        assert!(EXP_TC8Q2_SRC.contains(n), "{n} が kernels_exp_iq_tc8q2.cu に無い");
+    }
+    // tc8q と同じタイル (m 128 x n 64、1 ブロック 256 スレッド)。
+    let d = defines(EXP_TC8Q2_SRC);
+    assert_eq!(eval_define("T8Q2_BM", &d), 128, "T8Q2_BM が tc8q と違う");
+    assert_eq!(eval_define("T8Q2_BN", &d), 64, "T8Q2_BN が tc8q と違う");
+    assert_eq!(eval_define("T8Q2_LD", &d), 32, "T8Q2_LD が mma の k と違う");
+    assert_eq!(eval_define("T8Q2_THREADS", &d), 256, "T8Q2_THREADS が tc8q と違う");
+    // int8 mma と、register 上限の違う 2 組の launch_bounds。
+    assert!(
+        EXP_TC8Q2_SRC.contains("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32"),
+        "int8 の mma.m16n8k32 が無い"
+    );
+    assert!(
+        EXP_TC8Q2_SRC.contains("__launch_bounds__(T8Q2_THREADS, 2)"),
+        "2 ブロック版の launch_bounds が無い"
+    );
+    assert!(
+        EXP_TC8Q2_SRC.contains("__launch_bounds__(T8Q2_THREADS, 3)"),
+        "3 ブロック版の launch_bounds が無い"
+    );
+    // smem の読み 4 本と書き 1 本がすべて同じ入れ替えを通ること
+    // (1 本でも素の row*T8Q2_LD に戻ると 2-way 衝突が戻る)。
+    assert!(
+        EXP_TC8Q2_SRC.matches("t8q2_swz(").count() >= 5,
+        "smem の番地計算が t8q2_swz を通っていない"
+    );
+    let sh = std::fs::read_to_string(manifest.join("kernels/build_ptx.sh"))
+        .expect("build_ptx.sh が読める");
+    assert!(
+        sh.contains("kernels_exp_iq_tc8q2.cu|fmad|compute_90"),
+        "build_ptx.sh に exp_iq_tc8q2 の規則が無い"
+    );
+    assert!(
+        sh.contains(" exp_iq_tc8q2\n"),
+        "build_ptx.sh の targets_all に exp_iq_tc8q2 が無い"
+    );
+    let host = std::fs::read_to_string(manifest.join("src/cuda/mod.rs"))
+        .expect("src/cuda/mod.rs が読める");
+    for n in names {
+        assert!(host.contains(n), "ホストの const に {n} が無い");
+    }
+    assert!(host.contains("DENNO_EXP_TC8Q2_PTX"), "PTX の差し替え env が無い");
+    // 引数の数 (ABI ゲート) と .cu の署名が一致すること。
+    assert_eq!(rust_const("TC8Q2_QUANT_NARGS"), 6, "quant の引数の数");
+    assert_eq!(rust_const("TC8Q2_GU_NARGS"), 13, "gu の引数の数");
+    assert_eq!(rust_const("TC8Q2_DN_NARGS"), 11, "down の引数の数");
+    let sig = |name: &str| -> usize {
+        // `__launch_bounds__` 付きの定義なので、関数名 + `(` で探す
+        // (名前は本体のどこにも再登場しない)。
+        let at = EXP_TC8Q2_SRC
+            .find(&format!("{name}("))
+            .unwrap_or_else(|| panic!("{name} の定義が無い"));
+        let rest = &EXP_TC8Q2_SRC[at..];
+        let open = rest.find('(').expect("(");
+        let close = rest.find(")\n{").expect(")");
+        rest[open..close].matches(',').count() + 1
+    };
+    assert_eq!(sig("dno_exp_tc8q2_quant"), 6, "quant の引数の数が違う");
+    assert_eq!(sig("dno_exp_tc8q2_gu_iq2s"), 13, "gu の引数の数が違う");
+    assert_eq!(sig("dno_exp_tc8q2_dn_iq4nl"), 11, "down の引数の数が違う");
+    // ゲート台帳: opt-in の PTX 台帳と既定 off の台帳の両方に載る。
+    assert!(
+        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_TC8Q2\""),
+        "gate_audit に DENNO_PF_TC8Q2 が無い"
+    );
+    assert!(
+        GATE_AUDIT_SRC.contains("path_env: \"DENNO_EXP_TC8Q2_PTX\""),
+        "gate_audit に PTX の差し替え env が無い"
+    );
+    for n in names {
+        assert!(GATE_AUDIT_SRC.contains(n), "opt-in 台帳に {n} が無い");
+    }
+    assert!(
+        GATE_AUDIT_SRC.contains("parse: crate::model::exp_pf::tc8q2_from_value"),
+        "既定 off の台帳に解釈関数が無い"
+    );
+}
+
+/// 行の 16 B 入れ替え (`t8q2_swz`) が **8 行 x 4 ワードを 32 バンクへ
+/// 1 回ずつ**写すこと。ここが崩れると ncu の「過剰 smem wavefront 37%」が戻る。
+#[test]
+fn task4106_tc8q2_swizzle_removes_bank_conflicts() {
+    // .cu の t8q2_swz と同じ式 (32 B 行、オフセットは 4 B ワード)。
+    let swz = |row: usize, off: usize| -> usize { row * 32 + (off ^ (((row >> 2) & 1) << 4)) };
+    // B 断片の 2 読み (4t と 16+4t): 8 行 x 4 レーン = 32 ワードが別バンク。
+    for base in [0usize, 16] {
+        let mut bank = [0usize; 32];
+        for row in 0..8usize {
+            for t in 0..4usize {
+                let b = (swz(row, base + 4 * t) / 4) % 32;
+                bank[b] += 1;
+            }
+        }
+        assert!(
+            bank.iter().all(|&c| c == 1),
+            "読み (base={base}) が 32 バンクを 1 回ずつ覆っていない: {bank:?}"
+        );
+    }
+    // 書き (8 B = 2 ワード x 4 スレッド x 8 行): 256 B なので 2 wavefront が最小。
+    // 各バンクがちょうど 2 回ずつ。
+    let mut bank = [0usize; 32];
+    for row in 0..8usize {
+        for wc in 0..4usize {
+            let w = swz(row, wc * 8) / 4;
+            assert_eq!(w % 2, 0, "8 B 書きが 2 ワード境界に乗っていない");
+            bank[w % 32] += 1;
+            bank[(w + 1) % 32] += 1;
+        }
+    }
+    assert!(
+        bank.iter().all(|&c| c == 2),
+        "書きが最小の 2 wavefront になっていない: {bank:?}"
+    );
+    // 入れ替えを外すと 2 行が同じバンク群を踏む (テストが効いていることの確認)。
+    let mut bad = [0usize; 32];
+    for row in 0..8usize {
+        for t in 0..4usize {
+            bad[(row * 32 + 4 * t) / 4 % 32] += 1;
+        }
+    }
+    assert!(bad.iter().any(|&c| c == 2), "素の行ストライドで衝突しないのはおかしい");
+}
+
+/// 量子化と積の順が tc8q 版と 1 文字も違わないこと (出力はビット一致)。
+#[test]
+fn task4106_tc8q2_matches_tc8q_math() {
+    let tc8q = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels/kernels_exp_iq_tc8q.cu"),
+    )
+    .expect("kernels_exp_iq_tc8q.cu が読める");
+    for frag in [
+        "const float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;",
+        "int q = __float2int_rn(v * inv);",
+        "q = max(-127, min(127, q));",
+        "(a > 0.0f) ? (a * (1.0f / 127.0f)) : 0.0f",
+        "const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;",
+        "o->s = db * (62.0f / 127.0f);",
+        "ag[j][0] = fmaf((float)(int)cg[0], dx0 * fg.x, ag[j][0]);",
+    ] {
+        assert!(tc8q.contains(frag), "tc8q 版に {frag} が無い");
+        assert!(EXP_TC8Q2_SRC.contains(frag), "tc8q2 版に {frag} が無い");
+    }
+    // gu の epilogue は 32 列ブロックで閉じる (register 削減の芯)。
+    assert!(
+        EXP_TC8Q2_SRC.contains("float p[4][4];"),
+        "gu の epilogue が 32 列ブロックで閉じていない"
+    );
+}

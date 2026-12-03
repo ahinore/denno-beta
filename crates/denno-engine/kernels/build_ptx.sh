@@ -82,6 +82,7 @@ targets_all=(
     exp_iq_tc
     exp_iq_tc8
     exp_iq_tc8q
+    exp_iq_tc8q2
     exp_iq_v3
     exp_iq_lut
     mix_dev3
@@ -171,6 +172,11 @@ spec() {
         # task 3946: tc8 版から活性の量子化を出力タイルのブロックの外へ出した版。
         # 量子化の数学は tc8 と同じ (出力はビット一致) なので FMA 可。
         exp_iq_tc8q)  echo "kernels_exp_iq_tc8q.cu|fmad|compute_90" ;;
+        # task 4106: tc8q 版の smem の bank 衝突を消し (行の 16 B 入れ替え)、
+        # gu の epilogue を 32 列ブロックで閉じた版。mma の断片・積の順・
+        # 量子化は tc8q と同一なので出力はビット一致。register 上限の違う
+        # gu を 2 組持つ (ホストが DENNO_PF_TC8Q2 の値で選ぶ)。
+        exp_iq_tc8q2) echo "kernels_exp_iq_tc8q2.cu|fmad|compute_90" ;;
         # task 416: 同じ形の **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) 版。
         # 数値契約は無し (bf16 に丸める) ので FMA 可。bf16 の mma なので
         # compute_90 (IQ 版と同じ)。

@@ -780,6 +780,23 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
     // task 3946: tc8 版の活性の量子化を出力タイルのブロックの外へ出した版。
     // 既定 off。PTX が無い / エントリが 5 本でない回は tc8 版へ落ちる。
     // task 3946 (3/n) で既定 on になったので [`DEFAULT_ON_GATES`] へ移した。
+    // task 4106: tc8q 版の smem の bank 衝突を消した第 2 版。既定 off。
+    // PTX が無い / エントリが 7 本でない回は tc8q 版へ落ちる。
+    GatePtx {
+        env: "DENNO_PF_TC8Q2",
+        ptx: "kernels_exp_iq_tc8q2.ptx",
+        entries: &[
+            "dno_exp_tc8q2_quant",
+            "dno_exp_tc8q2_gu_iq2s",
+            "dno_exp_tc8q2_gu_iq3xxs",
+            "dno_exp_tc8q2_gu_iq2s_o3",
+            "dno_exp_tc8q2_gu_iq3xxs_o3",
+            "dno_exp_tc8q2_dn_iq4nl",
+            "dno_exp_tc8q2_dn_q2_0",
+        ],
+        path_env: "DENNO_EXP_TC8Q2_PTX",
+        on: crate::model::exp_pf::tc8q2_on,
+    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -914,6 +931,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     // task 3946: tc8 版の活性の量子化を出力タイルのブロックの外へ出す
     // (`kernels_exp_iq_tc8q.cu`)。task 3946 (3/n) で既定 on になったので
     // [`DEFAULT_ON_GATES`] へ移した (ここには残さない)。
+    // task 4106: tc8q 版の smem の bank 衝突を消した第 2 版
+    // (`kernels_exp_iq_tc8q2.cu`)。既定 off。値 2 は gu の 3 ブロック版。
+    OffGate {
+        env: "DENNO_PF_TC8Q2",
+        parse: crate::model::exp_pf::tc8q2_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。
