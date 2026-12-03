@@ -190,3 +190,51 @@ extern "C" __global__ void dno_pf_combine(
     const size_t i = (size_t)row * (size_t)e + (size_t)d;
     res[i] = __fadd_rn(res[i], __fmul_rn(bo[(size_t)t * (size_t)e + (size_t)d], w));
 }
+
+/// task 4131: hc combine を **トークン単位のブロック**で回す版
+/// (`DENNO_PF_COMBINE2`)。
+///
+/// 元の `dno_pf_combine` は 1 ブロック = 1 行 (t, s) で、同じ `bo[t][d]` を
+/// hc 個のブロックが別々に読む。ここでは 1 ブロック = (1 トークン, e の 1 区間)
+/// にして、bo を 1 回だけ読んで hc 行へ配る。res の読み書きは同じで、減るのは
+/// bo の再読み (hc 回 -> 1 回)、ブロック数 (nt*hc -> nt)、そして **sigmoid の
+/// 回数** (1 要素 1 回 -> 1 ブロック hc 回。expf は double を使う glibc 一致版で
+/// 重いので、ここが効く)。ベクトルは float4 (e % 4 == 0 のときだけホストが撃つ)。
+///
+/// 値は 1 要素ごとに `dno_pf_combine` と**同じ式・同じ丸め**
+/// (`__fadd_rn(res, __fmul_rn(bo, w))`) で、w も同じ入力から 1 回だけ作って
+/// 共有するのでビット一致する。
+/// 起動: grid = (ceil((e/4)/256), nt, 1) / block = (256, 1, 1)。
+extern "C" __global__ void dno_pf_combine_v2(
+    float *__restrict__ res,         // [nt][hc][e]
+    const float *__restrict__ bo,    // [nt][e]
+    const float *__restrict__ inj,   // [nt][hc]
+    int e,
+    int hc)
+{
+    // hc <= DNO_PF_COMBINE2_MAX_HC (ホストの門番と同じ)。sigmoid の結果を
+    // 1 ブロックで 1 回だけ作って配る。
+    __shared__ float wsh[8];
+    const int t = blockIdx.y;
+    if (threadIdx.x < hc) {
+        const int s = threadIdx.x;
+        wsh[s] = __fmul_rn(
+            2.0f,
+            __fdiv_rn(1.0f, __fadd_rn(1.0f, dno_pf_expf(-inj[(size_t)t * (size_t)hc + (size_t)s]))));
+    }
+    __syncthreads();
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= e) return;
+    const float4 b = *reinterpret_cast<const float4 *>(bo + (size_t)t * (size_t)e + (size_t)i);
+    const size_t row0 = (size_t)t * (size_t)hc;
+    for (int s = 0; s < hc; ++s) {
+        const float w = wsh[s];
+        float4 *rp = reinterpret_cast<float4 *>(res + (row0 + (size_t)s) * (size_t)e + (size_t)i);
+        float4 r = *rp;
+        r.x = __fadd_rn(r.x, __fmul_rn(b.x, w));
+        r.y = __fadd_rn(r.y, __fmul_rn(b.y, w));
+        r.z = __fadd_rn(r.z, __fmul_rn(b.z, w));
+        r.w = __fadd_rn(r.w, __fmul_rn(b.w, w));
+        *rp = r;
+    }
+}

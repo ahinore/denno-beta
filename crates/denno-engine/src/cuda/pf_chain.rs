@@ -1770,6 +1770,134 @@ pub(crate) struct PfKernels {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 4131: hc combine をトークン単位のブロックで回す版 (`DENNO_PF_COMBINE2`)
+// ---------------------------------------------------------------------------
+//
+// 台帳 (t4131a の nsys、14k cold prefill) で `dno_pf_combine` は 1,440 発 /
+// 207.4 ms / 平均 144 us だった。1 ブロック = 1 行 (t, s) なので、同じ
+// `bo[t][d]` を hc 個のブロックが別々に読み、ブロック数も nt*hc になる。
+// v2 は 1 ブロック = 1 トークンにして bo を 1 回だけ読み、float4 で 4 要素ずつ
+// 運ぶ。値は 1 要素ごとに同じ式・同じ丸めなのでビット一致する。
+
+/// `DENNO_PF_COMBINE2` の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// lab t4131b で採択: 14k cold の `other` 段 gpu busy 185 -> 105 ms (-43%)、
+/// 3,826 は 51 -> 24 ms (-53%)、gpu_busy 合計は 14k -2.1/-2.7% / 3,826
+/// -2.1/-2.9%。出力はビット一致 (md5 が base と同じ)、errors 0。
+pub(crate) fn pf_combine2_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+    }
+}
+
+/// combine のトークン単位版を使うか (プロセスで 1 回だけ読む)。
+pub(crate) fn pf_combine2_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_COMBINE2_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_combine2_from_value(std::env::var("DENNO_PF_COMBINE2").ok().as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) static PF_COMBINE2_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// v2 を撃った回数 (発火の証拠)。
+pub(crate) static PF_COMBINE2_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// v2 を撃った回数 (台帳用)。
+pub(crate) fn pf_combine2_calls() -> u64 {
+    PF_COMBINE2_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// ベクトル幅 (カーネルの float4 と同じ)。
+pub(crate) const PF_COMBINE2_VEC: usize = 4;
+
+/// カーネルが共有メモリに置ける sigmoid の本数 (kernels_pf.cu の `wsh[8]`)。
+pub(crate) const PF_COMBINE2_MAX_HC: usize = 8;
+
+/// v2 を撃てる形か (純関数)。`Some((grid_x, grid_y))` = 起動形状。
+///
+/// 条件: `e % 4 == 0` (float4 の整列)、`nt > 0`、`hc > 0`、
+/// `grid_y = nt` が CUDA の上限 (65,535) に収まること。
+pub(crate) fn pf_combine2_plan(nt: usize, hc: usize, e: usize) -> Option<(u32, u32)> {
+    if nt == 0 || hc == 0 || hc > PF_COMBINE2_MAX_HC || e == 0 || e % PF_COMBINE2_VEC != 0 {
+        return None;
+    }
+    if nt > 65535 {
+        return None;
+    }
+    let n4 = e / PF_COMBINE2_VEC;
+    let gx = n4.div_ceil(256);
+    if gx == 0 || gx > u32::MAX as usize {
+        return None;
+    }
+    Some((gx as u32, nt as u32))
+}
+
+/// `kernels_pf.cu` の `dno_pf_combine_v2` だけを持つモジュール。
+///
+/// v1 の 5 本とは別に読む (PTX に v2 が無い回は combine を v1 のまま撃つ。
+/// 連鎖ごと CPU へ落とさない)。
+pub(crate) struct PfCombine2 {
+    #[allow(dead_code)]
+    module: CUmodule,
+    combine2: CUfunction,
+}
+
+unsafe impl Send for PfCombine2 {}
+
+unsafe impl Sync for PfCombine2 {}
+
+/// PTX の置き場所 (`DENNO_PF_COMBINE2_PTX` があればそれ、無ければ `DENNO_PF_PTX`
+/// / コミット済みの `kernels_pf.ptx`)。
+fn pf_combine2_kernels() -> Option<&'static PfCombine2> {
+    static K: OnceLock<Option<PfCombine2>> = OnceLock::new();
+    if K.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    K.get_or_init(|| {
+        let mut image = match std::env::var("DENNO_PF_COMBINE2_PTX") {
+            Ok(p) if !p.is_empty() => std::fs::read(&p).ok()?,
+            _ => pf_ptx_image()?,
+        };
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                tracing::info!("[pf-combine2] cuModuleLoadData 失敗 → v1 へ");
+                return None;
+            }
+            let mut combine2: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut combine2,
+                module,
+                b"dno_pf_combine_v2\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[pf-combine2] PTX に dno_pf_combine_v2 が無い → v1 へ");
+                return None;
+            }
+            log_kernel_attr(lib, combine2, "dno_pf_combine_v2");
+            Some(PfCombine2 { module, combine2 })
+        }
+    })
+    .as_ref()
+}
+
+
 // 生ハンドル (CudaCtx / MoeBatchKernels と同じ規約)。
 unsafe impl Send for PfKernels {}
 
@@ -3937,6 +4065,27 @@ fn pf_combine_core(
         };
         let (mut pr, mut pbv, mut pj) = (res.ptr(), pb, inj.ptr());
         let (mut e_c, mut hc_c) = (e as i32, hc as i32);
+        // task 4131: トークン単位 + float4 の版 (`DENNO_PF_COMBINE2`)。形が合い、
+        // PTX にエントリがあるときだけ撃つ (無ければ従来の 1 行 1 ブロック)。
+        let v2 = if pf_combine2_on() {
+            pf_combine2_plan(nt, hc, e).and_then(|g| pf_combine2_kernels().map(|k| (k, g)))
+        } else {
+            None
+        };
+        if let Some((k, (gx, gy))) = v2 {
+            let mut args = [
+                &mut pr as *mut _ as *mut c_void,
+                &mut pbv as *mut _ as *mut c_void,
+                &mut pj as *mut _ as *mut c_void,
+                &mut e_c as *mut _ as *mut c_void,
+                &mut hc_c as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                ctx.launch_async(k.combine2, (gx, gy, 1), (256, 1, 1), 0, &mut args)
+                    .map_err(|e| format!("combine2 launch: {e:#}"))?;
+            }
+            PF_COMBINE2_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
         let grid = ((e.div_ceil(256)) as u32, (nt * hc) as u32, 1);
         let mut args = [
             &mut pr as *mut _ as *mut c_void,
@@ -3948,6 +4097,7 @@ fn pf_combine_core(
         unsafe {
             ctx.launch_async(k.combine, grid, (256, 1, 1), 0, &mut args)
                 .map_err(|e| format!("combine launch: {e:#}"))?;
+        }
         }
         // task 189: mix と同じく、expert upload の別ストリームを待たない。
         // task 334: `DENNO_PF_STAGE_NOSYNC` なら待たない (次の段は同じストリーム)。
@@ -6694,6 +6844,103 @@ mod pf_ple_dev_tests {
                 hmax / hscale < 1e-5,
                 "head={head}: 履歴が違う (max|diff|/scale = {})",
                 hmax / hscale
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// task 4131: hc combine のトークン単位版 (`DENNO_PF_COMBINE2`) のテスト
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod pf_combine2_tests {
+    use super::*;
+
+    /// 既定 on。明示的な偽値だけ off (lab t4131b で採択)。
+    #[test]
+    fn pf_combine2_gate_truth_table() {
+        assert!(
+            pf_combine2_from_value(None),
+            "未設定が既定 on でない (lab t4131b で採択済み)"
+        );
+        for v in [Some("0"), Some("off"), Some("false"), Some("no"), Some("")] {
+            assert!(!pf_combine2_from_value(v), "{v:?} が on になった");
+        }
+        for v in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert!(pf_combine2_from_value(v), "{v:?} が on でない");
+        }
+        // 強制フラグは env より優先する (0 = env に戻す)。
+        PF_COMBINE2_FORCE.store(2, std::sync::atomic::Ordering::Relaxed);
+        assert!(pf_combine2_on(), "強制 on が効かない");
+        PF_COMBINE2_FORCE.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(!pf_combine2_on(), "強制 off が効かない");
+        PF_COMBINE2_FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 実形と境界。`e % 4 != 0` / `hc > 8` / `nt > 65535` は撃たない。
+    #[test]
+    fn pf_combine2_plan_matches_real_shapes() {
+        // 既定モデル: e = 2,560、hc = 4。grid.x = ceil((2560/4)/256) = 3。
+        assert_eq!(pf_combine2_plan(2048, 4, 2560), Some((3, 2048)));
+        assert_eq!(pf_combine2_plan(1913, 4, 2560), Some((3, 1913)));
+        assert_eq!(pf_combine2_plan(1, 4, 2560), Some((3, 1)));
+        // 小さい e
+        assert_eq!(pf_combine2_plan(8, 2, 4), Some((1, 8)));
+        // 落ちるもの
+        assert_eq!(pf_combine2_plan(0, 4, 2560), None, "nt=0");
+        assert_eq!(pf_combine2_plan(8, 0, 2560), None, "hc=0");
+        assert_eq!(pf_combine2_plan(8, 9, 2560), None, "hc が wsh[8] を超える");
+        assert_eq!(pf_combine2_plan(8, 4, 0), None, "e=0");
+        assert_eq!(pf_combine2_plan(8, 4, 2558), None, "e が 4 の倍数でない");
+        assert_eq!(pf_combine2_plan(65536, 4, 2560), None, "grid.y の上限超え");
+    }
+
+    /// 1 トークン × hc 行を、v1 と同じ式で足すこと (鏡)。
+    #[test]
+    fn pf_combine2_matches_v1_formula() {
+        let (nt, hc, e) = (3usize, 4usize, 8usize);
+        let bo: Vec<f32> = (0..nt * e).map(|i| (i as f32) * 0.25 - 3.0).collect();
+        let inj: Vec<f32> = (0..nt * hc).map(|i| (i as f32) * 0.5 - 2.0).collect();
+        let res0: Vec<f32> = (0..nt * hc * e).map(|i| (i as f32) * 0.125).collect();
+        let sig = |x: f32| 2.0f32 * (1.0f32 / (1.0f32 + (-x).exp()));
+        let mut want = res0.clone();
+        for t in 0..nt {
+            for s in 0..hc {
+                let w = sig(inj[t * hc + s]);
+                for d in 0..e {
+                    let i = (t * hc + s) * e + d;
+                    want[i] = res0[i] + bo[t * e + d] * w;
+                }
+            }
+        }
+        // カーネルの割り当て (1 ブロック = 1 トークン、float4) をそのまま写す。
+        let (gx, gy) = pf_combine2_plan(nt, hc, e).expect("撃てる形");
+        assert_eq!(gy as usize, nt);
+        let mut got = res0.clone();
+        for t in 0..gy as usize {
+            for bx in 0..gx as usize {
+                for th in 0..256usize {
+                    let i = (bx * 256 + th) * PF_COMBINE2_VEC;
+                    if i >= e {
+                        continue;
+                    }
+                    for s in 0..hc {
+                        let w = sig(inj[t * hc + s]);
+                        for k in 0..PF_COMBINE2_VEC {
+                            let j = (t * hc + s) * e + i + k;
+                            got[j] = res0[j] + bo[t * e + i + k] * w;
+                        }
+                    }
+                }
+            }
+        }
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+        for i in 0..want.len() {
+            assert!(
+                (want[i] - got[i]).abs() / scale < 1e-6,
+                "i={i}: {} vs {}",
+                want[i],
+                got[i]
             );
         }
     }

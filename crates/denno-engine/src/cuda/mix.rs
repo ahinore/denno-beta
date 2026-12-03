@@ -1802,6 +1802,11 @@ pub mod pf_mix_kprof {
         if tcsk > 0 {
             s.push_str(&format!(" | tcsk_calls={tcsk}"));
         }
+        // task 4131: combine をトークン単位 + float4 の版で撃った回数 (発火の証拠)。
+        let cb2 = crate::cuda::pf_combine2_calls();
+        if cb2 > 0 {
+            s.push_str(&format!(" | combine2_calls={cb2}"));
+        }
         vec![s]
     }
 

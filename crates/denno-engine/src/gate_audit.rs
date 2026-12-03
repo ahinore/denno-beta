@@ -681,6 +681,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_TCSK_PTX",
         on: || crate::cuda::pf_mix_tcsk_on(),
     },
+    // task 4131: hc combine をトークン単位 + float4 で回し、sigmoid を
+    // 1 ブロック hc 回に減らす (`kernels_pf.cu` の `dno_pf_combine_v2`)。
+    // 既定 on (lab t4131b: 14k の `other` 段 gpu busy 185 -> 105 ms = -43%)。
+    // PTX は v1 と同じ `kernels_pf.ptx`。エントリが無ければ v1 のまま撃つ。
+    GatePtx {
+        env: "DENNO_PF_COMBINE2",
+        ptx: "kernels_pf.ptx",
+        entries: &["dno_pf_combine_v2"],
+        path_env: "DENNO_PF_COMBINE2_PTX",
+        on: crate::cuda::pf_combine2_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------

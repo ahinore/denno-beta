@@ -12658,3 +12658,95 @@ fn task3946_tc8q_matches_tc8_quantization() {
     assert_eq!(whole, lane, "レーン分割で int8 が変わる");
     assert!(s > 0.0, "スケールが 0");
 }
+
+// ---------------------------------------------------------------------------
+// task 4131: hc combine のトークン単位 + float4 版 (`DENNO_PF_COMBINE2`)
+// ---------------------------------------------------------------------------
+/// `kernels_pf.cu` の `dno_pf_combine_v2` が
+/// (a) v1 と同じ 5 引数・同じ丸め (`__fadd_rn(res, __fmul_rn(bo, w))`) で、
+/// (b) 1 ブロック = 1 トークン + float4 で bo を 1 回だけ読み、
+/// (c) sigmoid をブロックで 1 回だけ作って共有メモリから配り、
+/// (d) ホストが形を見て撃ち、PTX にエントリがあること。
+#[test]
+fn t4131_combine2_is_token_major_float4_and_wired() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cu = std::fs::read_to_string(manifest.join("kernels/kernels_pf.cu"))
+        .expect("kernels_pf.cu が読めない");
+    let host = std::fs::read_to_string(manifest.join("src/cuda/pf_chain.rs"))
+        .expect("src/cuda/pf_chain.rs が読めない");
+    let build = std::fs::read_to_string(manifest.join("kernels/build_ptx.sh"))
+        .expect("build_ptx.sh が読めない");
+
+    // (a) 入口・引数・丸め
+    assert!(
+        cu.contains("__global__ void dno_pf_combine_v2("),
+        "dno_pf_combine_v2 が無い"
+    );
+    for needle in [
+        "__fadd_rn(r.x, __fmul_rn(b.x, w))",
+        "__fmul_rn(2.0f, __fdiv_rn(1.0f, __fadd_rn(1.0f, dno_pf_expf(",
+        "dno_pf_expf(-inj[(size_t)t * (size_t)hc + (size_t)s])",
+    ] {
+        assert!(
+            cu.contains(needle),
+            "v1 と同じ丸めの式 {needle:?} が無い (ビット一致の契約が崩れた)"
+        );
+    }
+    // (b) float4 と 1 ブロック = 1 トークン
+    for needle in [
+        "const float4 b = *reinterpret_cast<const float4 *>(bo + (size_t)t * (size_t)e + (size_t)i)",
+        "float4 *rp = reinterpret_cast<float4 *>(res + (row0 + (size_t)s) * (size_t)e + (size_t)i)",
+        "const int t = blockIdx.y;",
+    ] {
+        assert!(cu.contains(needle), "float4 / トークン単位の読みが無い: {needle:?}");
+    }
+    // (c) sigmoid は 1 ブロック hc 回 (wsh を共有メモリで配る)
+    assert!(
+        cu.contains("__shared__ float wsh[8]") && cu.contains("if (threadIdx.x < hc)"),
+        "sigmoid をブロックで 1 回にする wsh の配りが無い"
+    );
+    // v1 の「1 ブロック 1 行」の形は残っている (フォールバック)
+    assert!(
+        cu.contains("__global__ void dno_pf_combine("),
+        "v1 の dno_pf_combine が消えた (フォールバックが無い)"
+    );
+
+    // (d) ホスト: 形の門番 -> カーネル取得 -> 起動 -> 発火の記録
+    for needle in [
+        "fn pf_combine2_plan(",
+        "fn pf_combine2_kernels(",
+        "launch_async(k.combine2,",
+        "PF_COMBINE2_CALLS.fetch_add(1",
+        "pf_combine2_plan(nt, hc, e)",
+        "hc > PF_COMBINE2_MAX_HC",
+    ] {
+        assert!(host.contains(needle), "ホストの配線が無い: {needle:?}");
+    }
+    // 既定 off (台帳)
+    let audit = std::fs::read_to_string(manifest.join("src/gate_audit.rs"))
+        .expect("src/gate_audit.rs が読めない");
+    assert!(
+        audit.contains("env: \"DENNO_PF_COMBINE2\"") && audit.contains("kernels_pf.ptx"),
+        "gate_audit に DENNO_PF_COMBINE2 の台帳が無い"
+    );
+    // build_ptx: `pf` が kernels_pf.cu を compute する (PTX の出所)
+    assert!(
+        build.contains("pf)           echo \"kernels_pf.cu|nofmad\""),
+        "build_ptx.sh の pf が kernels_pf.cu を指していない"
+    );
+
+    // PTX のエントリと引数の本数 (v1 と同じ 5 本)
+    let ptx = std::fs::read_to_string(manifest.join("kernels/kernels_pf.ptx"))
+        .expect("kernels_pf.ptx が読めない");
+    let entries = ptx_kernels(&ptx);
+    assert_eq!(
+        entries.get("dno_pf_combine_v2"),
+        Some(&5usize),
+        "kernels_pf.ptx の dno_pf_combine_v2 の引数が 5 本でない (PTX 再生成が要る)"
+    );
+    assert_eq!(
+        entries.get("dno_pf_combine"),
+        Some(&5usize),
+        "v1 のエントリが消えた"
+    );
+}
