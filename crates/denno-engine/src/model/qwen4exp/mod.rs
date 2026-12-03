@@ -495,6 +495,54 @@ impl Qwen4ExpParams {
         if n_ctx == 0 {
             errs.push("qwen4exp.context_length: 0 は不正".to_string());
         }
+        // 上限: u32::MAX 級の値は実在モデル (block_count 48 / expert_count 512 /
+        // context_length 262144) から桁違いに外れた破損値。`from_meta` 自身は
+        // 値を確保に使わないが、後段の層配列・expert 表・KV キャッシュが値に
+        // 比例して確保するため、ここで説明付き Err にする (巨大確保の前に止める)。
+        const MAX_LAYERS: usize = 4096;
+        const MAX_EXPERTS: usize = 65_536;
+        const MAX_CONTEXT: usize = 1 << 24;
+        if n_layer > MAX_LAYERS {
+            errs.push(format!(
+                "qwen4exp.block_count: {n_layer} が上限 {MAX_LAYERS} を超える"
+            ));
+        }
+        if n_expert > MAX_EXPERTS {
+            errs.push(format!(
+                "qwen4exp.expert_count: {n_expert} が上限 {MAX_EXPERTS} を超える"
+            ));
+        }
+        if n_ctx > MAX_CONTEXT {
+            errs.push(format!(
+                "qwen4exp.context_length: {n_ctx} が上限 {MAX_CONTEXT} を超える"
+            ));
+        }
+        // RoPE の底は正の有限値でなければならない。0 / 負 / NaN / inf は角度計算
+        // (freq_base^(-2j/n_rot)) を壊し、panic せず静かに NaN logits を生む。
+        if !(rope_freq_base.is_finite() && rope_freq_base > 0.0) {
+            errs.push(format!(
+                "qwen4exp.rope.freq_base: {rope_freq_base} が正の有限値でない"
+            ));
+        }
+        // RMSNorm の eps も正の有限値。負 / 0 / NaN / inf は 1/sqrt(var + eps) を
+        // 壊す (0 除算・NaN) ため、メタデータ段階で拒否する。
+        if !(rms_eps.is_finite() && rms_eps > 0.0) {
+            errs.push(format!(
+                "qwen4exp.attention.layer_norm_rms_epsilon: {rms_eps} が正の有限値でない"
+            ));
+        }
+        // 形状の積が usize を超えると後段の確保で overflow する。64-bit では
+        // u32 同士の積は収まるが、32-bit ビルドでも panic しないよう検査する。
+        if n_embd.checked_mul(n_hc).is_none() {
+            errs.push(format!(
+                "qwen4exp.hyper_connection: embedding_length({n_embd}) * count({n_hc}) が usize を超える"
+            ));
+        }
+        if n_head.checked_mul(n_embd_head_k).is_none() {
+            errs.push(format!(
+                "qwen4exp.attention: head_count({n_head}) * key_length({n_embd_head_k}) が usize を超える"
+            ));
+        }
         // GQA の repeat 規約: head_count は head_count_kv の整数倍
         if n_head != 0 && n_head_kv != 0 && n_head % n_head_kv != 0 {
             errs.push(format!(
@@ -526,12 +574,19 @@ impl Qwen4ExpParams {
                 "qwen4exp.hyper_connection.count: 1 以下は不正 (実際 {n_hc})"
             ));
         }
-        // ssm.inner_size は v head 次元 × v head 数と一致する (グラフ側の前提)
-        if ssm_d_state != 0 && ssm_dt_rank != 0 && ssm_d_inner != ssm_d_state * ssm_dt_rank {
-            errs.push(format!(
-                "qwen4exp.ssm.inner_size: {ssm_d_inner} が state_size * time_step_rank = {} と違う",
-                ssm_d_state * ssm_dt_rank
-            ));
+        // ssm.inner_size は v head 次元 × v head 数と一致する (グラフ側の前提)。
+        // 積は checked で計算し、usize を超える組み合わせで overflow しない。
+        if ssm_d_state != 0 && ssm_dt_rank != 0 {
+            match ssm_d_state.checked_mul(ssm_dt_rank) {
+                Some(want) if ssm_d_inner == want => {}
+                Some(want) => errs.push(format!(
+                    "qwen4exp.ssm.inner_size: {ssm_d_inner} が state_size * time_step_rank = {want} と違う"
+                )),
+                None => errs.push(
+                    "qwen4exp.ssm.inner_size: state_size * time_step_rank が usize を超える"
+                        .to_string(),
+                ),
+            }
         }
         if compress_ratios.len() != n_layer {
             errs.push(format!(
