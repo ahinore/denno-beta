@@ -874,6 +874,13 @@ pub const DEFAULT_POOL_BIG_FREE_MB: usize = 16_384;
 /// チャンクの上限 (これ以上は連鎖の形が未確認)。
 pub const MAX_BIG_CHUNK: usize = 4096;
 
+/// 大きい計画のタイル候補を作るときのパス数の上限 (task 4009)。
+///
+/// `nt_all` が `usize::MAX` 級でも候補生成が停止・OOM しないための歯止め。
+/// 実用域 (`MAX_TILE_PASSES * 既定タイル` ≈ 3 億トークンまで) は従来と
+/// 同じ候補を返す。
+const MAX_TILE_PASSES: usize = 1 << 16;
+
 /// [`PF_POOL_BIG_ENV`] の解釈 (純関数)。既定 on、**明示的な偽値だけ off**。
 ///
 /// task 265 の 3 本 (`DENNO_PF_POOL` / `DENNO_PF_LM_LAYER` / `DENNO_PF_TC_EXP`) と
@@ -1098,7 +1105,10 @@ pub fn big_candidates(
     let hi_chunk = max_chunk.clamp(1, MAX_BIG_CHUNK).max(base_chunk);
     // タイル: パス数 1 から、`DENNO_PF_LM_TILE` (既定 5,120) まで。
     let mut tiles: Vec<usize> = Vec::new();
-    let max_passes = nt_all.div_ceil(base_tile);
+    // task 4009: `nt_all` が usize::MAX 級だと `max_passes` が天文学的になり、
+    // 候補生成だけで停止・OOM しうる。実用域 (数億トークンまで) は変えず、
+    // 上限だけ設けて `usize::MAX` でも有限時間で返す。
+    let max_passes = nt_all.div_ceil(base_tile).min(MAX_TILE_PASSES);
     for p in 1..=max_passes {
         let t = nt_all.div_ceil(p);
         if t < base_tile {

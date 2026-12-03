@@ -44,7 +44,10 @@ fn row_bytes_any(ty: GgmlType, k: usize) -> Result<usize> {
     if k == 0 || k % bs != 0 {
         bail!("GgufLinear: k={k} が {ty:?} のブロックサイズ {bs} の倍数でない");
     }
-    Ok((k / bs) * ts)
+    // task 4009: `(k/bs)*ts` は usize で溢れうる (F32 の k=usize::MAX など)。
+    (k / bs).checked_mul(ts).ok_or_else(|| {
+        anyhow::anyhow!("GgufLinear: 1 行のバイト数が usize を溢れる (k={k}, ty={ty:?})")
+    })
 }
 
 /// `DENNO_CPU_GEMV_PAR` の値の解釈 (純粋関数)。**既定 on**、`0` のときだけ無効。
