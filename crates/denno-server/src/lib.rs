@@ -15,6 +15,7 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::OnceLock;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -2893,10 +2894,86 @@ fn cache_admin_router() -> Router<Arc<AppState>> {
         .route(CACHE_FLUSH_PATH, delete(cache_flush))
 }
 
+/// task 4069: `HOST:PORT` 文字列を解決して、候補の [`SocketAddr`] を返す。
+///
+/// 起動経路はモデルのロードより前にこれを呼び、不正なアドレスを早期に
+/// (ロードの途中ではなく) 分かりやすいエラーで弾く。ホスト名 (`localhost`
+/// など) は複数アドレスへ解決され得るので、全部返して bind 側で順に試す
+/// (従来の `ToSocketAddrs` 挙動を保つ)。空文字・ポート範囲外・解決できない
+/// ホストはすべて `Err`。panic しない。
+pub fn resolve_bind_addrs(addr: &str) -> Result<Vec<SocketAddr>> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("invalid bind address (empty): expected HOST:PORT such as 127.0.0.1:8080");
+    }
+    let addrs: Vec<SocketAddr> = trimmed
+        .to_socket_addrs()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "invalid bind address {trimmed:?}: {e} (expected HOST:PORT such as 127.0.0.1:8080)"
+            )
+        })?
+        .collect();
+    if addrs.is_empty() {
+        anyhow::bail!("invalid bind address {trimmed:?}: resolved to no socket addresses");
+    }
+    Ok(addrs)
+}
+
+/// task 4069: 先頭の候補アドレスだけを返す (検証・表示用)。
+pub fn resolve_bind_addr(addr: &str) -> Result<SocketAddr> {
+    Ok(resolve_bind_addrs(addr)?[0])
+}
+
+/// task 4069: 解決済みアドレスへ listen する。[`resolve_bind_addrs`] と分けて
+/// あるので、呼び側は 1 回だけ解決してから bind できる。
+///
+/// 使用中ポート / 権限不足は、どのアドレスが原因かを含む文言で `Err` にする
+/// (OS の生メッセージだけでは運用で原因が分かりにくい)。panic しない。
+pub async fn bind_addr(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AddrInUse => anyhow::anyhow!(
+                "cannot bind {addr}: address already in use \
+                 (another process is listening; stop it or choose a free port)"
+            ),
+            std::io::ErrorKind::PermissionDenied => anyhow::anyhow!(
+                "cannot bind {addr}: permission denied \
+                 (ports below 1024 require elevated privileges)"
+            ),
+            _ => anyhow::anyhow!("cannot bind {addr}: {e}"),
+        })
+}
+
+/// task 4069: 候補アドレスを順に bind し、最初に成功した listener を返す。
+/// すべて失敗したら最後のエラーを返す (ホスト名が複数アドレスへ解決される
+/// 場合の従来挙動を保つ)。
+pub async fn bind_addrs(addrs: Vec<SocketAddr>) -> Result<tokio::net::TcpListener> {
+    let mut last_err = None;
+    for addr in addrs {
+        match bind_addr(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("cannot bind: no addresses to try")))
+}
+
+/// task 4069: `HOST:PORT` 文字列を解決して listen する。
+pub async fn bind_listener(addr: &str) -> Result<tokio::net::TcpListener> {
+    bind_addrs(resolve_bind_addrs(addr)?).await
+}
+
 /// サーバーを起動し、停止シグナルまで実行する。
 pub async fn run(cfg: ServeConfig) -> Result<()> {
     let model_dir = cfg.model_dir.clone();
     let name = cfg.name.clone();
+    // task 4069: bind アドレスをモデルのロードより前に検証する。以前は
+    // ロードが終わってから `TcpListener::bind` しており、不正な `--host` /
+    // 使用中ポートでも数分のロードを待たされたうえで OS の生エラーだけが出た。
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let socks = resolve_bind_addrs(&addr)?;
     let seed = cfg.default_seed;
     let quant = cfg.quant;
     tracing::info!("loading model from {:?} ...", model_dir);
@@ -2994,7 +3071,6 @@ pub async fn run(cfg: ServeConfig) -> Result<()> {
     let rate_limiter = ratelimit::RateLimiter::from_env();
     let rate_limit_summary = RateLimitSummary::from_config(&rate_limiter.config());
     let cors_summary = CorsSummary::from_config(&cors);
-    let addr = format!("{}:{}", cfg.host, cfg.port);
     let app = router_with_limits(
         state.clone(),
         cors,
@@ -3002,7 +3078,7 @@ pub async fn run(cfg: ServeConfig) -> Result<()> {
         max_body_bytes,
         request_limits,
     );
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = bind_addrs(socks).await?;
     tracing::info!("listening on http://{}", addr);
     // task 971: 解決済みの設定を 1 つの起動サマリにまとめて出す。値 (API キー)
     // は AuthState が本数だけを持つので、この行から秘密は出ない。
