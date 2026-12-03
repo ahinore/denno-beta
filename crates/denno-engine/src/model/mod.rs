@@ -92,6 +92,56 @@ pub fn cfg_u64(cfg: &serde_json::Value, key: &str) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("config.json に {} がありません", key))
 }
 
+/// config.json の `eos_token_id` (単一 or 配列) を、語彙数の範囲検査付きで読む。
+///
+/// - キーが無い / null: 従来の既定値 `default` をそのまま返す
+///   (小さな合成 config では既定値が語彙外になり得るため、既定値は検査しない =
+///   既存の既定挙動を変えない)。
+/// - 明示された値: 0 以上の整数で、かつ `vocab` 未満であること。負数・小数・
+///   文字列・範囲外は `.unwrap()` で panic せず、どのキーが悪いかを示す Err にする。
+/// - 配列の空配列は従来どおり「EOS 無し」を表す空 Vec。
+pub fn parse_eos_ids(
+    cfg: &serde_json::Value,
+    key: &str,
+    vocab: usize,
+    default: u32,
+) -> Result<Vec<u32>> {
+    match cfg.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(vec![default]),
+        Some(serde_json::Value::Number(n)) => {
+            let id = token_id_number(key, n, vocab)?;
+            Ok(vec![id])
+        }
+        Some(serde_json::Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for (i, v) in a.iter().enumerate() {
+                let name = format!("{key}[{i}]");
+                let id = match v {
+                    serde_json::Value::Number(n) => token_id_number(&name, n, vocab)?,
+                    _ => bail!("config.json の {name} が整数ではありません: {v}"),
+                };
+                out.push(id);
+            }
+            Ok(out)
+        }
+        Some(other) => bail!("config.json の {key} が整数でも配列でもありません: {other}"),
+    }
+}
+
+/// JSON 数値をトークン id (u32) として検証する。負数・小数・u32 超過・語彙外は Err。
+fn token_id_number(name: &str, n: &serde_json::Number, vocab: usize) -> Result<u32> {
+    let raw = n
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("config.json の {name} が 0 以上の整数ではありません: {n}"))?;
+    if raw > u32::MAX as u64 {
+        bail!("config.json の {name} = {raw} がトークン id (u32) の範囲外");
+    }
+    if raw as usize >= vocab {
+        bail!("config.json の {name} = {raw} が vocab_size({vocab}) の範囲外");
+    }
+    Ok(raw as u32)
+}
+
 /// config.json の attention / 埋め込み形状の自己整合を検証する。
 ///
 /// 壊れたメタデータ (0 ヘッド・0 の KV ヘッド・KV ヘッドの除数不正・

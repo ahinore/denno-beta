@@ -95,19 +95,9 @@ impl LlamaQwen2 {
         let theta = cfg["rope_theta"].as_f64().unwrap_or(1_000_000.0) as f32;
         let tied = cfg["tie_word_embeddings"].as_bool().unwrap_or(false);
 
-        // eos_token_id は単一 or 配列の両方があり得る
-        let mut eos_ids = Vec::new();
-        match &cfg["eos_token_id"] {
-            serde_json::Value::Number(n) => eos_ids.push(n.as_u64().unwrap() as u32),
-            serde_json::Value::Array(a) => {
-                for v in a {
-                    if let Some(n) = v.as_u64() {
-                        eos_ids.push(n as u32);
-                    }
-                }
-            }
-            _ => eos_ids.push(151643), // Qwen系のデフォルト
-        }
+        // eos_token_id は単一 or 配列の両方があり得る。明示値は語彙数の範囲を
+        // 検査する (負数・小数・範囲外で panic しない)。
+        let eos_ids = crate::model::parse_eos_ids(cfg, "eos_token_id", vocab, 151643)?;
 
         // 単一ファイル / 分割 checkpoint(index.json + shard 群)を透過的に開く。
         // untied lm_head (例: Qwen2.5-7B の lm_head.weight) は WeightStore が
