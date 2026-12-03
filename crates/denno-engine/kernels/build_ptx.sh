@@ -90,6 +90,7 @@ targets_all=(
     exp_k_tc
     exp_iq_ld2
     mix_inj3
+    exp_iq_dn2
     mix_upmix_q8
     mix_dn5
     mix_dn6
@@ -191,6 +192,10 @@ spec() {
         # warp 全体で 1 語 / レーンずつ協調読みする版 (次の x も 1 ブロック先読み)。
         # 表の値も積の順も v2 と同じ (出力はビット一致) ので FMA を許可する。
         exp_iq_ld2)   echo "kernels_exp_iq_ld2.cu|fmad" ;;
+        # task 4080: IQ4_NL の down を 2 行 / warp で回す版 (8 レーン / 32 要素
+        # ブロック、1 レーン 4 要素)。積和は 4 アキュムレータ + warp の木で、
+        # 足す順が既存と変わる (ビット一致はしない)。FMA を許可する。
+        exp_iq_dn2)   echo "kernels_exp_iq_dn2.cu|fmad" ;;
         # task 3720: decode MoE の融合 (gate+up+silu を 1 発 / down+重み付き和 を
         # 1 発)。1 行の積和と和の順は exp_iq_ld2 と dec_epi の写しなので、
         # **ld2 と同じく FMA を許可する** (同じ式から同じ融合が選ばれるように)。

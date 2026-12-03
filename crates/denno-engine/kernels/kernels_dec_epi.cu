@@ -46,6 +46,45 @@ extern "C" __global__ void dno_dec_exp_sum(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. 同じ和を **4 本の独立したアキュムレータ**で回す版 (task 4080)
+//
+//   `dno_dec_exp_sum` は 1 本のアキュムレータなので `h[t*e+j]` の 10 本のロードが
+//   直列につながる (t 昇順の `acc +=` が依存鎖)。e=2,560 / blockDim 256 で
+//   **10 ブロックしか出ない** (170 SM の 6%) ため、1 回の DRAM 往復 (L2 ヒット
+//   でも ~200 ns) x 10 がそのままカーネル時間になっていた (実測 4.1 us/層)。
+//   ここでは t を 4 本に割って **ロードを独立に出す** (a0: t=0,4,8 / a1: t=1,5,9 /
+//   a2: t=2,6 / a3: t=3,7)。足す順が変わるので既存版とはビット一致しない
+//   (決定性は保つ)。shared の寄与は最後に 1 回だけ足す (既存と同じ)。
+// ---------------------------------------------------------------------------
+extern "C" __global__ void dno_dec_exp_sum4(
+    const float* __restrict__ h,
+    const float* __restrict__ w,
+    const float* __restrict__ sh,
+    float sgw,
+    float* __restrict__ out,
+    int e, int nseg, int has_sh)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= e) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int t = 0;
+    for (; t + 4 <= nseg; t += 4) {
+        a0 += w[t] * h[(size_t)(t + 0) * (size_t)e + (size_t)j];
+        a1 += w[t + 1] * h[(size_t)(t + 1) * (size_t)e + (size_t)j];
+        a2 += w[t + 2] * h[(size_t)(t + 2) * (size_t)e + (size_t)j];
+        a3 += w[t + 3] * h[(size_t)(t + 3) * (size_t)e + (size_t)j];
+    }
+    for (; t < nseg; ++t) {
+        a0 += w[t] * h[(size_t)t * (size_t)e + (size_t)j];
+    }
+    float acc = __fadd_rn(__fadd_rn(a0, a1), __fadd_rn(a2, a3));
+    if (has_sh != 0) {
+        acc += sgw * sh[j];
+    }
+    out[j] = acc;
+}
+
+// ---------------------------------------------------------------------------
 // 2. shared expert の silu(gate) * up (デバイス側で閉じるため)
 //
 //   act[i] = silu(g[i]) * u[i],  silu(x) = x / (1 + exp(-x))

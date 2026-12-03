@@ -786,6 +786,17 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
+    // task 4080: decode expert GEMV の down 側 (IQ4_NL) を 2 行 / warp で回す
+    // (`kernels_exp_iq_dn2.cu`)。足す順が変わるので既定 off。
+    OffGate {
+        env: "DENNO_DEC_EXP_DN2",
+        parse: crate::model::exp_iq::exp_dn2_from_value,
+    },
+    // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
+    OffGate {
+        env: "DENNO_DEC_EXP_SUM4",
+        parse: crate::model::exp_iq::exp_sum4_from_value,
+    },
     OffGate {
         env: "DENNO_CUDA_KV_BF16",
         parse: crate::cuda::parse_kv_bf16,
