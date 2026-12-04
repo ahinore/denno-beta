@@ -3617,7 +3617,148 @@ pub(crate) fn pf_attn_pf6_kernels() -> Option<&'static PfAttnV6> {
 }
 
 
-/// v4 用の bf16 K/V ミラー (1 本を層ごとに使い回す)。
+/// v7 カーネルの静的共有メモリ (v6 の 89,600 B から 91,392 B)。
+pub(crate) const ATTN_PF7_SMEM_BYTES: usize = 91_392;
+
+/// v7 カーネルが前提にする head 次元。
+pub(crate) const ATTN_PF7_DH: usize = 256;
+
+/// v7 カーネルが 1 ブロックで扱うクエリ行数 (v6 と同じ 64)。
+pub(crate) const ATTN_PF7_BQ: usize = 64;
+
+/// v7 カーネルのスレッド数 (v6 の 256 から 512 = 16 warp へ)。
+pub(crate) const ATTN_PF7_THREADS: usize = 512;
+
+
+/// `DENNO_PF_ATTN7` の解釈 (純関数)。**既定 off** (lab で採否を決める)。
+///
+/// v7 は v6 と同じ値の作り方 (bf16 mma・最初のタイルの行最大・causal) のまま、
+/// 512 スレッド (16 warp) にして scheduler あたりの warp を 2 -> 4 に増やし、
+/// s_sm の行ストライドを 36 float にして mma の store の bank 衝突を減らし、
+/// mask と exp2 を融合して行最大をレジスタに持つ。
+pub(crate) fn pf_attn_pf7_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+#[cfg(test)]
+static PF_ATTN_PF7_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+/// prefill の attention で 16 warp 版 (v7) を使うか (**既定 off**)。
+pub(crate) fn pf_attn_pf7_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_ATTN_PF7_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_attn_pf7_from_value(std::env::var("DENNO_PF_ATTN7").ok().as_deref())
+    })
+}
+
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_pf_attn_pf7_for_test(v: Option<bool>) {
+    PF_ATTN_PF7_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+fn pf_attn_pf7_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_ATTN7_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_attn_pf7.ptx"),
+    }
+}
+
+
+/// v7 の入口 (attention 本体だけ。K/V の bf16 ミラーは v4 のものを使う)。
+pub(crate) struct PfAttnV7 {
+    pub(crate) attn7: CUfunction,
+}
+
+
+unsafe impl Send for PfAttnV7 {}
+
+unsafe impl Sync for PfAttnV7 {}
+
+
+/// v7 カーネルのハンドル (ゲート off / PTX 無し / opt-in 失敗は `None`)。
+pub(crate) fn pf_attn_pf7_kernels() -> Option<&'static PfAttnV7> {
+    static K: OnceLock<Option<PfAttnV7>> = OnceLock::new();
+    K.get_or_init(|| {
+        if !pf_attn_pf7_on() {
+            return None;
+        }
+        let path = pf_attn_pf7_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[pf-attn7] PTX が無い ({}) : {e} → v6 へ", path.display());
+                return None;
+            }
+        };
+        image.push(0);
+        let ctx = shared_ctx()?;
+        let _ = ctx;
+        let l = lib().ok()?;
+        unsafe {
+            let mut module: CUmodule = std::ptr::null_mut();
+            if (l.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[pf-attn7] PTX を読めない → v6 へ");
+                return None;
+            }
+            let mut attn7: CUfunction = std::ptr::null_mut();
+            if (l.module_get_function)(
+                &mut attn7,
+                module,
+                b"dno_attention_prefill7\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[pf-attn7] 入口 dno_attention_prefill7 が無い → v6 へ");
+                return None;
+            }
+            let ok = match l.func_set_attribute {
+                Some(fn_attr) => {
+                    (fn_attr)(
+                        attn7,
+                        CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        ATTN_PF7_SMEM_BYTES as c_int,
+                    ) == 0
+                }
+                None => false,
+            };
+            if !ok {
+                eprintln!("[pf-attn7] 動的 smem の opt-in に失敗 → v6 へ");
+                return None;
+            }
+            eprintln!(
+                "[pf-attn7] 16 warp の prefill attention を使う (smem {} B)",
+                ATTN_PF7_SMEM_BYTES
+            );
+            Some(PfAttnV7 { attn7 })
+        }
+    })
+    .as_ref()
+}
+
 pub(crate) struct PfAttnV4Kv {
     k: Option<DevBuffer>,
     v: Option<DevBuffer>,

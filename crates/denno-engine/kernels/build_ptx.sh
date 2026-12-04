@@ -122,6 +122,7 @@ targets_all=(
     gdn_pre2
     attn_pf5
     attn_pf6
+    attn_pf7
     mix_tcsk
     sh_gu2
 )
@@ -305,6 +306,10 @@ spec() {
         # task 3876: prefill attention v6 (v4 の K/V タイル読みを 1 warp = 1 キー行の
         # 連結読みにする)。値も丸め順も v4 と同一なので -fmad=false。
         attn_pf6)     echo "kernels_attn_pf6.cu|nofmad|compute_90" ;;
+        # task 4236: prefill attention v7 (v6 を 512 スレッド = 16 warp にし、
+        # s_sm の行ストライドを 36 float に、mask と exp2 を融合する)。bf16 の
+        # mma が要るので arch は compute_90、丸めは読めるように -fmad=false。
+        attn_pf7)     echo "kernels_attn_pf7.cu|nofmad|compute_90" ;;
         # task 184: decode の GEMV をベクタロード + 複数アキュムレータ +
         # 次ブロック先読みで回す第 5 版 (Q8_0 / Q4_K)。dequant の演算列は
         # v3 / v4 と同じにするため -fmad=false。
