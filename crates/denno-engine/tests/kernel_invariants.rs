@@ -8315,7 +8315,14 @@ fn dec_epi_kernel_is_registered_in_build_ptx() {
     // Rust 側は同じ 8 引数をこの順で渡す (h, w, sh, sgw, out, e, nseg, has_sh)。
     let body = fn_body(cuda_rs(), "fn iq_layer_run<F>(");
     let launch = &body[body.find("dno_dec_exp_sum").unwrap_or(0)..];
-    for p in ["let mut ph = h.ptr;", "let mut pwv = w_addr", "let mut psh = std::ptr::null_mut"] {
+    // task 4300: `psh` / `pw` は合成 (DENNO_DEC_EXP_COMB_DEV) の有無で中身が
+    // 変わるが、**並び** (h, w, sh, sgw, out, e, nseg, has_sh) は変えない。
+    for p in [
+        "let mut ph = h.ptr;",
+        "let mut pwv = w_addr",
+        "let mut psh = comb_ptr as *mut c_void",
+        "let mut pw = comb_w;",
+    ] {
         assert!(launch.contains(p), "起動配列に {p} が無い");
     }
     assert!(

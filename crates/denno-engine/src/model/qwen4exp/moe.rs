@@ -1705,6 +1705,14 @@ pub(crate) fn moe_ffn_quant_impl_pre(
     // task 217: routed expert を切った層は選択後の先読み・寄与計算・GPU 経路を
     // 丸ごと飛ばす (out は 0 のまま)。
     let mut out = vec![0.0f32; e];
+    // task 4300: expert の和と shared expert をデバイスで 1 回に閉じる
+    // (`DENNO_DEC_EXP_COMB_DEV`)。成立した層は `out` に shared まで入っている。
+    #[allow(unused_mut)]
+    let mut comb_ready = false;
+    #[allow(unused_mut)]
+    let mut comb_sgw = 0.0f32;
+    #[allow(unused_mut)]
+    let mut comb_done = false;
     let t_experts = std::time::Instant::now();
     // task 145: 台帳の区間 (experts)。選択 expert の寄与計算だけ。
     let _l_experts = q4ledger::enter(q4ledger::EXPERTS);
@@ -1894,15 +1902,36 @@ pub(crate) fn moe_ffn_quant_impl_pre(
                 false
             };
 
+            // task 4300: expert の和と shared expert をデバイスで 1 回に閉じる。
+            // shared が 4 発のデバイス経路で積まれている層だけ候補にする。
+            #[cfg(feature = "cuda")]
+            {
+                comb_ready = use_gpu
+                    && iq_mode
+                    && sumdev
+                    && crate::model::exp_iq::exp_comb_dev_enabled()
+                    && shed_ov.has_down();
+            }
+
             #[cfg(feature = "cuda")]
             let iq_batched = if use_gpu && iq_mode {
                 // task 158: ミスを GPU で計算する経路 (`DENNO_DEC_MISS_UP`)。
                 // 不発 (`None`) なら従来の「ヒットだけ GPU / ミスは CPU」へ落ちる。
                 match moe_experts_iq_gpu_miss_up(lw, &sel, x, e, ff)? {
                     Some(v) => Some(IqBatchOut::Contribs(v.0, v.1)),
-                    None => {
-                        moe_experts_iq_gpu_batched(lw, &sel, &weights, x, e, ff, sumdev, &mut out)?
-                    }
+                    None => moe_experts_iq_gpu_batched(
+                        lw,
+                        &sel,
+                        &weights,
+                        x,
+                        e,
+                        ff,
+                        sumdev,
+                        &mut out,
+                        comb_ready,
+                        &mut comb_sgw,
+                        &mut comb_done,
+                    )?,
                 }
             } else {
                 None
@@ -2140,6 +2169,26 @@ pub(crate) fn moe_ffn_quant_impl_pre(
         let sff = lw.gate_shexp.n();
         let mut sh = vec![0.0f32; e];
         let mut sg = vec![0.0f32; lw.gate_inp_shexp.n()];
+        // task 4300: 和のカーネルが shared まで足した層は、join もホスト加算も
+        // しない (層の同期で GPU は完了済み)。RMS を見る層だけ写す。
+        if comb_done {
+            crate::model::exp_iq::note_comb_dev_layer();
+            if roles.is_some() {
+                if shed_ov.finish_shared(&mut sh) {
+                    if let Some(r) = roles.as_deref_mut() {
+                        r.shex = rms_of(&sh);
+                    }
+                }
+            } else {
+                #[cfg(feature = "cuda")]
+                let _ = crate::cuda::shared_dev_consumed();
+            }
+            moe_sub_add(2, t_shared.elapsed());
+            return Ok(out);
+        }
+        if comb_ready {
+            crate::model::exp_iq::note_comb_dev_fallback();
+        }
         // task 187: `DENNO_DEC_SHARED_DEV` では gate → up → silu*up → down を router の
         // 時点で 1 本のサイドストリームに積んである。ここでは down の出力を join する
         // だけ (ホストの silu/mul・down の再発行・待ちが消える)。
@@ -2198,14 +2247,19 @@ pub(crate) fn moe_ffn_quant_impl_pre(
                     .gemv_label("shared_down", &sact, &mut sh)
                     .map_err(|err| one(format!("層 {}: ffn_down_shexp: {err}", lw.il)))?;
             }
-        } else {
+        } else if comb_sgw == 0.0 {
             // 係数 `sigmoid(gate_inp_shexp @ x)` はホストで要る (1 行の GEMV)。
+            // task 4300: 和を作るときに先に作ってあれば作り直さない。
             let _s = q4ledger::sub(q4ledger::SUB_SH_SG);
             lw.gate_inp_shexp
                 .gemv_label("shared_gate_inp", x, &mut sg)
                 .map_err(|err| one(format!("層 {}: ffn_gate_inp_shexp: {err}", lw.il)))?;
         }
-        let sgw = hyper::sigmoid(sg[0]);
+        let sgw = if comb_sgw != 0.0 {
+            comb_sgw
+        } else {
+            hyper::sigmoid(sg[0])
+        };
         {
             // task 187: 台帳の副区間 (shared 出力の足し込み + RMS)。
             let _s = q4ledger::sub(q4ledger::SUB_SH_ADD);
@@ -2913,6 +2967,12 @@ pub(crate) fn moe_experts_iq_gpu_batched(
     ff: usize,
     sumdev: bool,
     out: &mut [f32],
+    // task 4300: shared expert の down 出力を同じ和に足す候補があるか
+    // (`DENNO_DEC_EXP_COMB_DEV` が on で、この層の shared が 4 発のデバイス経路で
+    // 積まれている)。成立したら `comb_sgw` に係数、`comb_done` に true を書く。
+    comb_ready: bool,
+    comb_sgw: &mut f32,
+    comb_done: &mut bool,
 ) -> Result<Option<IqBatchOut>> {
     use crate::model::expert_vram::ExpertShape;
 
@@ -3080,6 +3140,23 @@ pub(crate) fn moe_experts_iq_gpu_batched(
         let miss_ids = &fast.miss_ids;
         let h = &mut fast.h;
         let miss = &mut fast.miss;
+        // task 4300: shared expert の down 出力 (デバイス) を同じ和に足す。
+        // ミスのある層は従来どおりホストで足す (足し込み順を変えない)。
+        let mut comb_sh: Option<(u64, f32)> = None;
+        if comb_ready && fast.miss_pos.is_empty() {
+            if let Some(dev) = crate::cuda::shared_dev_out() {
+                if dev.n == e && lw.gate_inp_shexp.n() == 1 {
+                    // 係数 sigmoid(gate_inp_shexp @ x) は GPU の gate/up/down の裏で作る。
+                    let mut sg = [0.0f32; 1];
+                    lw.gate_inp_shexp
+                        .gemv(x, &mut sg)
+                        .map_err(|err| one(format!("層 {}: ffn_gate_inp_shexp: {err}", lw.il)))?;
+                    let sgw = hyper::sigmoid(sg[0]);
+                    *comb_sgw = sgw;
+                    comb_sh = Some((dev.ptr, sgw));
+                }
+            }
+        }
         let ran = crate::cuda::moe_experts_iq_layer_sum_overlap(
             lw.gate_exps.ty,
             lw.up_exps.ty,
@@ -3095,6 +3172,8 @@ pub(crate) fn moe_experts_iq_gpu_batched(
             e,
             hw,
             h,
+            comb_sh,
+            comb_done,
             // task 3570: ゲート off では従来どおり毎層 spawn する (A/B の基準を変えない)。
             !hostfast || !miss_ids.is_empty(),
             || {

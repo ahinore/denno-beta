@@ -553,6 +553,87 @@ pub fn sum_zc_reset() {
 }
 
 // ---------------------------------------------------------------------------
+// task 4300: expert の和と shared expert の寄与をデバイスで 1 回に閉じる
+//           (`DENNO_DEC_EXP_COMB_DEV`)
+// ---------------------------------------------------------------------------
+//
+// 従来の decode は 1 層あたり 2 回ホストへ降りていた:
+//   1. expert の和 (`dno_dec_exp_sum` -> pinned / D2H) を待つ同期
+//   2. shared expert の down 出力 (`shared_gemv_finish` の event 待ち + 写し)
+// 2 つ目は「expert の和が出た後でしか shared を足せない」ために直列に残る。
+// 和のカーネルは `sh` / `sgw` / `has_sh` を既に受け取れるので、shared の down
+// 出力 (デバイス) と `sigmoid(gate_inp_shexp @ x)` を渡せば **1 回の同期**で
+// `out = sum_t w_t h_t + sgw * sh` が完成する。ホストの足し込みも消える。
+//
+// 前提が崩れた層は従来どおりホストで足す (fail closed):
+// - ミス expert がある層 (`cpu_misses > 0`) — ミスの足し込み順を変えない
+// - shared が 4 発のデバイス経路で積まれていない層 / 和のカーネルが無い層
+//
+// 数値: ミスの無い層では「ヒットの和 + shared」の順序が従来と同じ
+// (どちらも `dno_dec_exp_sum` の 1 アキュムレータの最後に `sgw * sh` を足す)。
+pub const EXP_COMB_DEV_ENV: &str = "DENNO_DEC_EXP_COMB_DEV";
+
+/// [`EXP_COMB_DEV_ENV`] の解釈 (純関数)。**既定 off** (lab の結果で決める)。
+/// 明示的な真値 (`1` / `on` / `true` / `yes`) だけ on にする。
+pub fn exp_comb_dev_from_value(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        Some(s) => matches!(
+            s.to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        ),
+        None => false,
+    }
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn exp_comb_dev_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        exp_comb_dev_from_value(std::env::var(EXP_COMB_DEV_ENV).ok().as_deref())
+    })
+}
+
+/// デバイスで shared を足した層の数 (**分岐が発火した証拠**)。
+static COMB_DEV_LAYERS: AtomicU64 = AtomicU64::new(0);
+/// 前提が崩れてホスト加算へ落ちた層の数。
+static COMB_DEV_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// デバイスで足した層を 1 つ数える。
+pub fn note_comb_dev_layer() {
+    COMB_DEV_LAYERS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// ホスト加算へ落ちた層を 1 つ数える。
+pub fn note_comb_dev_fallback() {
+    COMB_DEV_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 1 リクエストぶんの 1 行 (ゲート on でも 0 層なら `None`)。
+pub fn comb_dev_line() -> Option<String> {
+    comb_dev_line_with(exp_comb_dev_enabled())
+}
+
+/// [`comb_dev_line`] の本体 (ゲートの真偽を引数で受ける = テストで両側を踏める)。
+fn comb_dev_line_with(on: bool) -> Option<String> {
+    if !on {
+        return None;
+    }
+    let layers = COMB_DEV_LAYERS.load(Ordering::Relaxed);
+    let fb = COMB_DEV_FALLBACKS.load(Ordering::Relaxed);
+    if layers == 0 && fb == 0 {
+        return None;
+    }
+    Some(format!("[dec-exp-comb] dev_layers={layers} fallback={fb}"))
+}
+
+/// 積算を 0 に戻す (リクエスト終端)。
+pub fn comb_dev_reset() {
+    for c in [&COMB_DEV_LAYERS, &COMB_DEV_FALLBACKS] {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // task 3570: 層ごとのホスト仕事を削る (`DENNO_DEC_EXP_HOSTFAST`)
 // ---------------------------------------------------------------------------
 //
@@ -1463,6 +1544,35 @@ mod tests {
         assert!(line.contains("fallback=1"), "{line}");
         sum_zc_reset();
         assert!(sum_zc_line_with(true).is_none(), "0 に戻したら行を出さない");
+    }
+
+    /// task 4300: `DENNO_DEC_EXP_COMB_DEV` は**既定 off** (明示的な真値だけ on)。
+    /// 分岐が発火した層数を 1 行で出す (ゲート on でも 0 層なら出さない)。
+    #[test]
+    fn comb_dev_gate_and_line() {
+        assert!(!exp_comb_dev_from_value(None), "既定 off");
+        assert!(!exp_comb_dev_from_value(Some("")), "空は off");
+        for v in ["0", "off", "false", "no", " OFF ", "False", "abc"] {
+            assert!(!exp_comb_dev_from_value(Some(v)), "{v:?} は off");
+        }
+        for v in ["1", "on", "true", "yes", " ON ", "TRUE"] {
+            assert!(exp_comb_dev_from_value(Some(v)), "{v:?} は on");
+        }
+        comb_dev_reset();
+        assert!(comb_dev_line_with(true).is_none(), "0 層なら行を出さない");
+        note_comb_dev_layer();
+        note_comb_dev_layer();
+        assert!(
+            comb_dev_line_with(false).is_none(),
+            "ゲート off は数えていても行を出さない"
+        );
+        let line = comb_dev_line_with(true).expect("ゲート on なら行が出る");
+        assert!(line.contains("dev_layers=2"), "{line}");
+        note_comb_dev_fallback();
+        let line = comb_dev_line_with(true).expect("行が出る");
+        assert!(line.contains("fallback=1"), "{line}");
+        comb_dev_reset();
+        assert!(comb_dev_line_with(true).is_none(), "0 に戻したら行を出さない");
     }
 
     /// task 388: `DENNO_DEC_MISS_SPAWN` は**既定 on** (lab t388b で採否 yes)、

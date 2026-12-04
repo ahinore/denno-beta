@@ -1143,8 +1143,8 @@ pub fn moe_experts_iq_layer(
     out_h: &mut [f32],
 ) -> Result<bool> {
     iq_layer_run(
-        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out_h, &[], 0, false, false,
-        || Ok(()),
+        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out_h, &[], 0, None,
+        &mut false, false, false, || Ok(()),
     )
 }
 
@@ -1186,8 +1186,8 @@ where
     F: FnOnce() -> Result<()> + Send,
 {
     iq_layer_run(
-        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out_h, &[], 0, true,
-        cpu_work, cpu_miss,
+        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out_h, &[], 0, None,
+        &mut false, true, cpu_work, cpu_miss,
     )
 }
 
@@ -1217,6 +1217,9 @@ pub fn moe_experts_iq_layer_sum_overlap<F>(
     e: usize,
     w: &[f32],
     out: &mut [f32],
+    // task 4300: shared expert の down 出力 (デバイス) を同じ和に足す。
+    comb_sh: Option<(u64, f32)>,
+    comb_done: &mut bool,
     // task 3570: `cpu_miss` にやることがあるか (無ければ spawn しない)。
     cpu_work: bool,
     cpu_miss: F,
@@ -1225,8 +1228,8 @@ where
     F: FnOnce() -> Result<()> + Send,
 {
     iq_layer_run(
-        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out, w, e, true, cpu_work,
-        cpu_miss,
+        ty_g, ty_u, ty_d, pg, pu, pd, seg_gu, seg_d, x, n_in, ff, e, out, w, e, comb_sh, comb_done,
+        true, cpu_work, cpu_miss,
     )
 }
 
@@ -3664,6 +3667,88 @@ pub fn shared_gemv_finish(p: &mut SharedPending, outs: &mut [&mut [f32]]) -> boo
         s.in_flight = 0;
         s.pins.clear();
         OVERLAP_JOINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    })
+}
+
+
+// ---------------------------------------------------------------------------
+// task 4300: shared expert の down 出力 (デバイス) を expert の和へ直接渡す
+// ---------------------------------------------------------------------------
+//
+// [`shared_expert_begin`] の 4 発経路 (`DENNO_DEC_SHARED_DEV`) は down の出力を
+// デバイスに残している (`s.slots[0].dout`)。従来は join して `pin_o` からホストへ
+// 写していたが、`dno_dec_exp_sum` は `sh` / `sgw` / `has_sh` を受け取れるので、
+// そのまま和のカーネルに読ませれば **層あたりの同期が 1 回減る**。
+//
+// 使い方 (moe.rs):
+//   1. [`shared_dev_out`] で (ポインタ, 長さ, 完了イベント) を取る
+//   2. 和のカーネルを撃つ直前に [`shared_dev_wait_on_null`] で null ストリームに
+//      完了を待たせる (GPU の仕事なのでホストは止まらない)
+//   3. 層の同期が終わったあとに [`shared_dev_consumed`] で in-flight を閉じる
+//      (join も写しもしない。GPU は呼び出し側が既に同期している)
+
+/// [`shared_dev_out`] の戻り値。
+pub struct SharedDevOut {
+    /// down の出力 (デバイス, f32 x `n`)
+    pub ptr: u64,
+    /// 出力長 (通常 `n_embd`)
+    pub n: usize,
+}
+
+/// 4 発経路の down 出力が in-flight なら返す (2 発経路 / 偽 GPU では `None`)。
+pub fn shared_dev_out() -> Option<SharedDevOut> {
+    SHARED_OVERLAP.with(|cell| {
+        let s = cell.borrow();
+        // `dact` は 4 発経路だけが確保する (2 発経路は gate/up の 2 本しか積まない)。
+        if s.in_flight != 1 || s.dact.is_none() {
+            return None;
+        }
+        let slot = s.slots.first()?;
+        let dout = slot.dout.as_ref()?;
+        if slot.n == 0 {
+            return None;
+        }
+        Some(SharedDevOut {
+            ptr: dout.ptr(),
+            n: slot.n,
+        })
+    })
+}
+
+/// 和のカーネルを撃つ前に、null ストリームへ shared の完了を待たせる。
+///
+/// `false` = 待たせられない (イベント / API が無い)。呼び出し側は合成を諦めて
+/// 従来のホスト加算へ落ちる。**カーネルはまだ 1 本も撃っていない**前提で呼ぶ。
+pub fn shared_dev_wait_on_null() -> bool {
+    let Some(l) = lib().ok() else {
+        return false;
+    };
+    let Some(stream_wait_event) = l.stream_wait_event else {
+        return false;
+    };
+    SHARED_OVERLAP.with(|cell| {
+        let s = cell.borrow();
+        let Some(ev) = s.ev_done.as_ref().map(|e| e.0) else {
+            return false;
+        };
+        unsafe { stream_wait_event(std::ptr::null_mut(), ev, 0) == CUDA_SUCCESS }
+    })
+}
+
+/// デバイス側で足し込み済みの shared 出力を「回収済み」にする (待たない・写さない)。
+///
+/// 呼ぶ前に、この層の null ストリーム同期が終わっていること (和のカーネルが
+/// `ev_done` を待ってから走っているので、層の同期 = shared の完了)。
+/// `false` = in-flight が 4 発経路ではなかった (何もしない)。
+pub fn shared_dev_consumed() -> bool {
+    SHARED_OVERLAP.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.in_flight != 1 || s.dact.is_none() {
+            return false;
+        }
+        s.in_flight = 0;
+        s.pins.clear();
         true
     })
 }
