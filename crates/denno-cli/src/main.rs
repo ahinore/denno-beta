@@ -960,7 +960,18 @@ fn resolve_flash_config(
         Some(p) => Some(config::load(p).map_err(|e| anyhow::anyhow!("{e}"))?),
         None => None,
     };
-    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    // task 4189: `std::env::vars()` は非 UTF-8 の env が 1 本でもあると panic する
+    // (`env.rs` の unwrap)。設定解決は名前で引き、値は文字列として解析するだけ
+    // なので、doctor の `detect_env` と同じく lossy 変換で読む。非 UTF-8 の
+    // 数値は解析エラーとして非ゼロで弾かれ、panic にはならない。
+    let env: std::collections::BTreeMap<String, String> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
     // task 1611: 起動前診断 (typo / 非推奨 / 出所の食い違い / 実効値の矛盾)。
     // denno-engine 側の `DENNO_*` は既知の設定名に近くない限り黙る
     // (ラボの env を警告で埋めない)。`--print-config` でも警告は出す。
