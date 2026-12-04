@@ -109,6 +109,7 @@ targets_all=(
     mix_dn8
     attn_dec5
     sh_gu
+    sh_gu2
     gdn_scan3
     qkv_post
     attn_dec6
@@ -378,6 +379,10 @@ spec() {
         # 同一の演算列 (アキュムレータ 4 本 / ブロック 0 -> 1 / shfl 1,2,4) なので
         # bit-exact 契約を守るため -fmad=false。
         sh_gu)        echo "kernels_sh_gu.cu|nofmad" ;;
+        # task 4177: shared expert を 1 warp = 1 行で回す版 (gate/up と down)。
+        # 1 対の積和は sh_gu と同一で、縮約が 32 レーンになる (足す順が変わる) ので
+        # -fmad=false (明示 __*_rn のみ)。
+        sh_gu2)       echo "kernels_sh_gu2.cu|nofmad" ;;
         # task 496: dn6 のレーン詰め版 (1 ブロック = rows*np 個の (行, 対))。
         # 1 対の積和は dn6 と同一なので -fmad=false (丸め契約を揃える)。
         mix_dn8)      echo "kernels_mix_dn8.cu|nofmad" ;;

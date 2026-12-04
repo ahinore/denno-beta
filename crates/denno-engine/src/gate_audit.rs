@@ -810,6 +810,12 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
+    // task 4177: shared expert を 1 warp = 1 行で回す (`kernels_sh_gu2.cu`)。
+    // 1 = gate/up、2 = down も。足す順が変わるので既定 off。
+    OffGate {
+        env: "DENNO_DEC_SH2",
+        parse: crate::cuda::parse_sh2_on,
+    },
     // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
     OffGate {
         env: "DENNO_DEC_EXP_SUM4",

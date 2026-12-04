@@ -6927,6 +6927,82 @@ pub(crate) struct ShGuKernels {
 pub(crate) static SH_GU_KERNELS: OnceLock<Option<ShGuKernels>> = OnceLock::new();
 
 
+// ---------------------------------------------------------------------------
+// task 4177: shared expert (Q8_0) を **1 warp = 1 行**で回す版 (`DENNO_DEC_SH2`)
+// ---------------------------------------------------------------------------
+//
+// 動機 (lab t4177a の ncu、`dno_dec_sh_gateup_silu`): grid 80 x 64 で
+// waves/SM 0.02、achieved occupancy 4.1%、DRAM 8.9%、過剰セクタ 78%。
+// 足りないのは帯域でも演算でもなく **並列度**。1 スレッドが 5 対を直列に
+// 読んでいた。行を warp に割り当て、k を 32 レーンで飛ばして分担させると
+// warp 数 160 -> 640、依存鎖 5 -> 2 になる。down (k=640、np=10) も同じ形で
+// 1 レーン 1 対になる。値は丸め順が変わる (足す順が変わる) ため既定経路とは
+// ビット一致しない。`DENNO_DEC_SH2` の値は 1 = gate/up だけ、2 = down も。
+
+/// gate+up+silu の新カーネル名 (`kernels_sh_gu2.cu`)。
+pub(crate) const SH2_GU_KERNEL_NAME: &str = "dno_dec_sh_gu2";
+
+/// down の新カーネル名 (同じ `.cu`)。
+pub(crate) const SH2_DN_KERNEL_NAME: &str = "dno_dec_sh_dn2";
+
+/// gate/up の引数の数 (wg, wu, x, act, n_in, n_out, row_bytes, warps)。
+pub(crate) const SH2_GU_NARGS: usize = 8;
+
+/// down の引数の数 (w, x, out, n_in, n_out, row_bytes, warps)。
+pub(crate) const SH2_DN_NARGS: usize = 7;
+
+/// 1 ブロックの warp 数 (既定)。gate/up は n_out=640 で 320 ブロック、
+/// down は n_out=2560 で 1280 ブロック (どちらも SM 170 本より多い)。
+pub(crate) const SH2_GU_WARPS: usize = 2;
+pub(crate) const SH2_DN_WARPS: usize = 4;
+
+
+pub(crate) struct Sh2Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    pub(crate) gu: CUfunction,
+    pub(crate) dn: CUfunction,
+}
+
+
+pub(crate) static SH2_KERNELS: OnceLock<Option<Sh2Kernels>> = OnceLock::new();
+
+
+/// `DENNO_DEC_SH2` の解釈 (純関数)。0 = off (既定)、1 = gate/up、2 = gate/up + down。
+pub fn parse_sh2(raw: Option<&str>) -> u8 {
+    match raw {
+        None => 0,
+        Some(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            match s.as_str() {
+                "1" => 1,
+                "2" | "on" | "true" | "yes" => 2,
+                _ => 0,
+            }
+        }
+    }
+}
+
+
+/// `DENNO_DEC_SH2` の bool 版 (台帳 `DEFAULT_OFF_GATES` 用。`parse_sh2(raw) >= 1`)。
+pub(crate) fn parse_sh2_on(raw: Option<&str>) -> bool {
+    parse_sh2(raw) >= 1
+}
+
+
+/// `DENNO_DEC_SH2` が有効か (既定 off)。
+pub(crate) fn sh2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_sh2_on(std::env::var("DENNO_DEC_SH2").ok().as_deref()))
+}
+
+
+/// 発火を数える (診断。`[sh-gu2]` の 1 行に出る)。
+pub(crate) static SH2_GU_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SH2_DN_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SH2_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
 /// `DENNO_DEC_SH_GU` の解釈 (純関数)。未設定は既定 (on)、明示的な偽値だけ off。
 ///
 /// lab t576b (既定モデル、depth8k、2 ラウンド交互) で採った:

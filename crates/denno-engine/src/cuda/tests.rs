@@ -534,6 +534,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// task 4177: `DENNO_DEC_SH2` は既定 off (1 = gate/up、2 = down も) で、
+    /// 1 warp = 1 行の門番は 64 の倍数の k と block 上限だけを見る。
+    #[test]
+    fn task4177_sh2_gate_truth_table_and_shape() {
+        assert_eq!(super::parse_sh2(None), 0, "未設定は既定 off");
+        assert_eq!(super::parse_sh2(Some("1")), 1);
+        assert_eq!(super::parse_sh2(Some(" 2 ")), 2);
+        assert_eq!(super::parse_sh2(Some("on")), 2);
+        assert_eq!(super::parse_sh2(Some("true")), 2);
+        for v in ["", "0", "off", "false", "no", "3", "sh2"] {
+            assert_eq!(super::parse_sh2(Some(v)), 0, "raw={v:?}");
+        }
+        assert!(super::parse_sh2_on(Some("1")));
+        assert!(!super::parse_sh2_on(None));
+        // 実形 (gate/up k=2560 / down k=640) が通り、前提を外すと落ちる。
+        assert!(super::sh2_shape_ok(2560, 640, super::SH2_GU_WARPS));
+        assert!(super::sh2_shape_ok(640, 2560, super::SH2_DN_WARPS));
+        assert!(!super::sh2_shape_ok(2561, 640, 2), "k が 64 の倍数でない");
+        assert!(!super::sh2_shape_ok(2560, 0, 2));
+        assert!(!super::sh2_shape_ok(2560, 640, 0));
+        assert!(!super::sh2_shape_ok(2560, 640, 33), "block が 1024 を超える");
+        // 既定 off の台帳に載っている。
+        #[cfg(feature = "cuda")]
+        {
+            let rows: Vec<_> = crate::gate_audit::DEFAULT_OFF_GATES
+                .iter()
+                .filter(|g| g.env == "DENNO_DEC_SH2")
+                .collect();
+            assert_eq!(rows.len(), 1, "DENNO_DEC_SH2 が台帳に無い/重複");
+            assert!((rows[0].parse)(Some("2")));
+            assert!(!(rows[0].parse)(None));
+        }
+    }
+
     /// task 392: `DENNO_GDN_BA_PAR` は既定 off・明示的な真値だけ on。
     #[test]
     fn gdn_ba_par_gate_truth_table() {

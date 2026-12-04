@@ -100,6 +100,7 @@ mod task407_gdn_pf_wy6_kernel_is_wired;
 mod task407_gdn_pf_wy7_kernel_is_wired;
 mod task407_gdn_tc1_gate_is_wired;
 mod task415_embed_par_and_overlap_are_wired;
+mod task4177_sh2_kernel_is_wired;
 mod task418_mix_dn5_kernel_is_wired;
 mod task419_iq_min_rows_is_wired_into_the_stream_split;
 mod task422_mix_dn6_kernel_is_wired;

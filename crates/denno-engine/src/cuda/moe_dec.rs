@@ -2785,6 +2785,87 @@ pub(crate) fn sh_gu_on() -> bool {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 4177: `DENNO_DEC_SH2` (1 = gate/up を 1 warp = 1 行、2 = down も)
+// ---------------------------------------------------------------------------
+
+fn sh2_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_SH_GU2_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_sh_gu2.ptx"),
+    }
+}
+
+
+/// 新カーネル一式 (gate/up と down が同じ `.cu`)。1 本でも欠ければ `None`。
+fn sh2_kernels() -> Option<&'static Sh2Kernels> {
+    SH2_KERNELS
+        .get_or_init(|| {
+            let path = sh2_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let text = String::from_utf8_lossy(&image).to_string();
+            if ptx_entry_params(&text, SH2_GU_KERNEL_NAME) != Some(SH2_GU_NARGS)
+                || ptx_entry_params(&text, SH2_DN_KERNEL_NAME) != Some(SH2_DN_NARGS)
+            {
+                eprintln!(
+                    "[sh-gu2] PTX の引数が想定と違う -> sh_gu / v5 経路へ。\
+                     `bash build_ptx.sh sh_gu2` で再生成する"
+                );
+                return None;
+            }
+            image.push(0);
+            let lib = lib().ok()?;
+            unsafe {
+                let mut module: CUmodule = std::ptr::null_mut();
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let get = |name: &str| -> Option<CUfunction> {
+                    let mut cname = name.as_bytes().to_vec();
+                    cname.push(0);
+                    let mut f: CUfunction = std::ptr::null_mut();
+                    if (lib.module_get_function)(&mut f, module, cname.as_ptr() as *const c_char)
+                        != CUDA_SUCCESS
+                    {
+                        return None;
+                    }
+                    Some(f)
+                };
+                let gu = get(SH2_GU_KERNEL_NAME)?;
+                let dn = get(SH2_DN_KERNEL_NAME)?;
+                Some(Sh2Kernels { module, gu, dn })
+            }
+        })
+        .as_ref()
+}
+
+
+/// 新カーネルが載っているか (テスト / 診断用)。
+pub fn sh2_loaded() -> bool {
+    sh2_kernels().is_some()
+}
+
+
+/// `DENNO_DEC_SH2` の値 (0 / 1 / 2)。既定 off。
+pub(crate) fn sh2_mode() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| parse_sh2(std::env::var("DENNO_DEC_SH2").ok().as_deref()))
+}
+
+
+/// gate/up の新カーネルの門番 (純関数)。`k` は 64 の倍数 (np が整数)。
+pub fn sh2_shape_ok(k: usize, n: usize, warps: usize) -> bool {
+    k != 0 && n != 0 && k % 64 == 0 && warps != 0 && warps.saturating_mul(32) <= 1024
+}
+
+
 /// 融合経路の門番 (純関数)。`.cu` の前提をここで全部見る。
 ///
 /// - Q8_0 (ホスト側で別途) / `n_in % 64 == 0` / 32 要素ブロック数が偶数 /
@@ -2834,16 +2915,80 @@ pub(crate) fn launch_sh_gu_shape(
         &mut rw as *mut _ as *mut c_void,
         &mut ln as *mut _ as *mut c_void,
     ];
+    // task 4177: kind 1 は 1 warp = 1 行 (`kernels_sh_gu2.cu`、引数 8 本)。
+    let (grid, block, nargs) = if g.kind == 1 {
+        (
+            n_out.div_ceil(g.rows) as u32,
+            (g.rows * 32) as u32,
+            8usize,
+        )
+    } else {
+        (
+            n_out.div_ceil(g.rows) as u32,
+            (g.rows * g.lanes) as u32,
+            9usize,
+        )
+    };
+    unsafe {
+        ctx.launch_async_on(stream, g.f, (grid, 1, 1), (block, 1, 1), 0, &mut args[..nargs])
+    }
+}
+
+
+/// task 4177: down を 1 warp = 1 行 (`dno_dec_sh_dn2`) で積む。
+fn launch_sh2_dn(
+    ctx: &CudaCtx,
+    stream: CUstream,
+    f: CUfunction,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    o: CUdeviceptr,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    warps: usize,
+) -> Result<()> {
+    let (mut pw, mut px, mut po) = (w, x, o);
+    let (mut ni, mut no, mut rb, mut rw) = (
+        n_in as c_int,
+        n_out as c_int,
+        row_bytes as c_int,
+        warps as c_int,
+    );
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut po as *mut _ as *mut c_void,
+        &mut ni as *mut _ as *mut c_void,
+        &mut no as *mut _ as *mut c_void,
+        &mut rb as *mut _ as *mut c_void,
+        &mut rw as *mut _ as *mut c_void,
+    ];
     unsafe {
         ctx.launch_async_on(
             stream,
-            g.f,
-            (n_out.div_ceil(g.rows) as u32, 1, 1),
-            ((g.rows * g.lanes) as u32, 1, 1),
+            f,
+            (n_out.div_ceil(warps) as u32, 1, 1),
+            ((warps * 32) as u32, 1, 1),
             0,
             &mut args,
         )
     }
+}
+
+
+/// task 4177: `[sh-gu2]` の 1 行 (`DENNO_DEC_SH2` が off なら `None`)。
+pub fn sh2_line() -> Option<String> {
+    let mode = sh2_mode();
+    if mode == 0 {
+        return None;
+    }
+    Some(format!(
+        "[sh-gu2] mode={mode} gu2={} dn2={} ptx={}",
+        SH2_GU_FUSED.load(std::sync::atomic::Ordering::Relaxed),
+        SH2_DN_FUSED.load(std::sync::atomic::Ordering::Relaxed),
+        if sh2_loaded() { "ok" } else { "none" },
+    ))
 }
 
 
@@ -2910,12 +3055,15 @@ pub(crate) mod sh_prof {
 }
 
 
-/// 融合 1 発 (`dno_dec_sh_gateup_silu`) の形。
+/// 融合 1 発 (`dno_dec_sh_gateup_silu` / `dno_dec_sh_gu2`) の形。
 #[derive(Clone, Copy)]
 pub(crate) struct ShGuShape {
     f: CUfunction,
     rows: usize,
     lanes: usize,
+    /// task 4177: 0 = v5 形 (rows 行 x lanes レーン)、1 = 1 warp = 1 行
+    /// (`kernels_sh_gu2.cu`。`rows` は 1 ブロックの warp 数、`lanes` は 32)。
+    kind: u8,
 }
 
 /// 1 層ぶんの束 (計画・重みのデバイスポインタ・融合発行の形)。
@@ -3017,6 +3165,24 @@ fn sh_gu_plan_for(
     up: &SharedGemvJob<'_>,
     plans: &[MoeGemvPlan; 3],
 ) -> Option<ShGuShape> {
+    // task 4177: 1 warp = 1 行 (`kernels_sh_gu2.cu`) を先に試す。
+    let both_q8_g = gate.ty == crate::kquant::GgmlType::Q8_0
+        && up.ty == crate::kquant::GgmlType::Q8_0;
+    if sh2_mode() >= 1
+        && both_q8_g
+        && gate.k == up.k
+        && gate.n == up.n
+        && sh2_shape_ok(gate.k, gate.n, SH2_GU_WARPS)
+    {
+        if let Some(kk) = sh2_kernels() {
+            return Some(ShGuShape {
+                f: kk.gu,
+                rows: SH2_GU_WARPS,
+                lanes: 32,
+                kind: 1,
+            });
+        }
+    }
     if !sh_gu_on() {
         return None;
     }
@@ -3039,6 +3205,7 @@ fn sh_gu_plan_for(
             f: kk.f,
             rows: plans[0].rows_per_block,
             lanes: plans[0].lanes,
+            kind: 0,
         })
     } else {
         None
@@ -3290,7 +3457,11 @@ fn shared_expert_enqueue(
     if let Some(g) = gu {
         launch_sh_gu_shape(ctx, stream, g, wptrs[0], wptrs[1], dx, dact, gate.k, gate.n, plans[0].rb)?;
         gu_fused = true;
-        SH_GU_FUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if g.kind == 1 {
+            SH2_GU_FUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            SH_GU_FUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     } else if sh_gu_on() {
         SH_GU_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -3325,7 +3496,32 @@ fn shared_expert_enqueue(
             )?;
         }
     }
-    ctx.launch_moe_gemv_on(&plans[2], wptrs[2], dact, dout, down.k, down.n, stream)?;
+    // task 4177: down も 1 warp = 1 行 (`DENNO_DEC_SH2=2`)。
+    let mut dn_fused = false;
+    if sh2_mode() >= 2
+        && down.ty == crate::kquant::GgmlType::Q8_0
+        && sh2_shape_ok(down.k, down.n, SH2_DN_WARPS)
+    {
+        if let Some(kk) = sh2_kernels() {
+            launch_sh2_dn(
+                ctx,
+                stream,
+                kk.dn,
+                wptrs[2],
+                dact,
+                dout,
+                down.k,
+                down.n,
+                plans[2].rb,
+                SH2_DN_WARPS,
+            )?;
+            dn_fused = true;
+            SH2_DN_FUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if !dn_fused {
+        ctx.launch_moe_gemv_on(&plans[2], wptrs[2], dact, dout, down.k, down.n, stream)?;
+    }
     if unsafe { (l.memcpy_dtoh_async)(po, dout, down.n * 4, stream) } != CUDA_SUCCESS {
         bail!("cuMemcpyDtoHAsync (shared down) が失敗");
     }
