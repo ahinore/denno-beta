@@ -3617,8 +3617,9 @@ pub(crate) fn pf_attn_pf6_kernels() -> Option<&'static PfAttnV6> {
 }
 
 
-/// v7 カーネルの静的共有メモリ (v6 の 89,600 B から 91,392 B)。
-pub(crate) const ATTN_PF7_SMEM_BYTES: usize = 91_392;
+/// v7 カーネルの静的共有メモリ (v6 の 89,600 B から 82,176 B)。
+/// s2_sm を持たない (QK を分割しない) ぶんだけ小さい。
+pub(crate) const ATTN_PF7_SMEM_BYTES: usize = 82_176;
 
 /// v7 カーネルが前提にする head 次元。
 pub(crate) const ATTN_PF7_DH: usize = 256;
@@ -3626,16 +3627,16 @@ pub(crate) const ATTN_PF7_DH: usize = 256;
 /// v7 カーネルが 1 ブロックで扱うクエリ行数 (v6 と同じ 64)。
 pub(crate) const ATTN_PF7_BQ: usize = 64;
 
-/// v7 カーネルのスレッド数 (v6 の 256 から 512 = 16 warp へ)。
-pub(crate) const ATTN_PF7_THREADS: usize = 512;
+/// v7 カーネルのスレッド数 (v6 と同じ 256 = 8 warp)。
+pub(crate) const ATTN_PF7_THREADS: usize = 256;
 
 
 /// `DENNO_PF_ATTN7` の解釈 (純関数)。**既定 off** (lab で採否を決める)。
 ///
-/// v7 は v6 と同じ値の作り方 (bf16 mma・最初のタイルの行最大・causal) のまま、
-/// 512 スレッド (16 warp) にして scheduler あたりの warp を 2 -> 4 に増やし、
-/// s_sm の行ストライドを 36 float にして mma の store の bank 衝突を減らし、
-/// mask と exp2 を融合して行最大をレジスタに持つ。
+/// v7 は v6 と 1 ビット同じ値のまま、mask と exp2 を融合し、行最大をレジスタに
+/// 持ち (同じ warp が m0 と exp を持つので warp 内同期で足りる)、s_sm の行
+/// ストライドを 36 float にし、書き出しを smem 経由の 1/l 掛けにする。
+/// 512 スレッド版は lab t4236a で 14k の full 段 gpu_busy +4.3% の負けだった。
 pub(crate) fn pf_attn_pf7_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
         Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
@@ -3749,8 +3750,9 @@ pub(crate) fn pf_attn_pf7_kernels() -> Option<&'static PfAttnV7> {
                 eprintln!("[pf-attn7] 動的 smem の opt-in に失敗 → v6 へ");
                 return None;
             }
+            log_kernel_attr(l, attn7, "dno_attention_prefill7");
             eprintln!(
-                "[pf-attn7] 16 warp の prefill attention を使う (smem {} B)",
+                "[pf-attn7] 同期と smem 往復を削った prefill attention を使う (smem {} B)",
                 ATTN_PF7_SMEM_BYTES
             );
             Some(PfAttnV7 { attn7 })

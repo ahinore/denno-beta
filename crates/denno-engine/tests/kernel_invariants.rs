@@ -12473,20 +12473,22 @@ fn task3876_pf_attn_v6_coalesces_kv_tiles() {
 }
 
 // ---------------------------------------------------------------------------
-// task 4236: prefill attention v7 (`kernels_attn_pf7.cu` = v6 を 16 warp に)
+// task 4236: prefill attention v7 (`kernels_attn_pf7.cu` = v6 の同期と往復を削る)
 // ---------------------------------------------------------------------------
 
 const ATTN_PF7_SRC: &str = include_str!("../kernels/kernels_attn_pf7.cu");
 
-/// v7 が v6 と同じ値の作り方のまま、512 スレッド・36 float ストライド・
-/// mask と exp2 の融合へ変わっていること、そして配線が揃っていること。
+/// v7 が v6 と同じ値の作り方 (bf16 mma・最初のタイルの行最大・causal) のまま、
+/// mask と exp2 の融合・行最大のレジスタ化・smem 経由の 1/l 掛けへ変わって
+/// いること、そして配線が揃っていること。
 ///
-/// ncu (lab t3916a、`dno_attention_prefill6`) は占有 16.7% (8 warp/SM、
-/// 2 warp/scheduler)、レジスタ 136/thread、smem 89.6 KB で 1 block/SM、
-/// 共有メモリの余剰 wavefront 15% を出した。v7 は warp を 2 倍にし、
-/// s_sm の行ストライドを 36 float にして mma の store の衝突を減らす。
+/// ncu (lab t3916a、`dno_attention_prefill6`) は占有 16.7% (8 warp/SM)、
+/// レジスタ 136/thread、smem 89.6 KB で 1 block/SM、共有メモリの余剰
+/// wavefront 15% を出した。512 スレッド (16 warp) 版は lab t4236a で
+/// 14k の full 段 gpu_busy が +4.3% の負けだったので、v7 は 8 warp のまま
+/// タイル内の同期 (6 -> 4 回) と smem の往復だけを削る。
 #[test]
-fn task4236_pf_attn_v7_uses_16_warps_and_fused_mask() {
+fn task4236_pf_attn_v7_fuses_mask_and_drops_smem_roundtrip() {
     let d = defines(ATTN_PF7_SRC);
     let bq = eval_define("A7_BQ", &d);
     let bk = eval_define("A7_BK", &d);
@@ -12497,50 +12499,48 @@ fn task4236_pf_attn_v7_uses_16_warps_and_fused_mask() {
     let smem = eval_define("A7_SMEM_BYTES", &d);
     assert_eq!(bq, 64, "A7_BQ が v6 と違う (行数は変えない)");
     assert_eq!(bk, 32, "A7_BK が v6 と違う");
-    assert_eq!(thr, 512, "A7_THREADS が 512 (16 warp) でない");
+    assert_eq!(thr, 256, "A7_THREADS が v6 と違う (8 warp のまま)");
     assert_eq!(qd, 264, "A7_QD が 264 でない");
     assert_eq!(pd, 40, "A7_PD が 40 でない");
     assert_eq!(ss, 36, "A7_SS が 36 float でない (32 は全行が同じ bank)");
-    // 内訳: q / k / v / s / s2 / p / lst。stg は s + s2 の領域を使い回す。
-    let expect = bq * qd * 2
-        + bk * qd * 2
-        + bk * qd * 2
-        + bq * ss * 4
-        + bq * ss * 4
-        + bq * pd * 2
-        + bq * 4;
+    // 内訳: q / k / v / s / p / lst。s2_sm は持たない。
+    let expect = bq * qd * 2 + bk * qd * 2 + bk * qd * 2 + bq * ss * 4 + bq * pd * 2 + bq * 4;
     assert_eq!(expect, smem, "A7_SMEM_BYTES の見積りが違う");
     assert!(
-        (16 * 256 * 4) <= 2 * bq * ss * 4,
-        "stg (16 warp x 256 f32) が s_sm + s2_sm の領域に収まらない"
+        (8 * 256 * 4) <= bq * ss * 4,
+        "stg (8 warp x 256 f32) が s_sm の領域に収まらない"
     );
-    // レジスタを 128 に抑えて 512 スレッドを 1 block/SM に収める。
     assert!(
-        ATTN_PF7_SRC.contains("__launch_bounds__(A7_THREADS, 1)"),
-        "launch bounds が無い (512 スレッド x 128 レジスタを超える)"
+        !ATTN_PF7_SRC.contains("__launch_bounds__"),
+        "launch bounds を付けるとレジスタが 128 に切られて v6 (136) と変わる"
     );
-    // K/V: 1 warp = 1 キー行、16 warp x 2 回。
+    // K/V: 1 warp = 1 キー行、8 warp x 4 回。
     assert!(
-        ATTN_PF7_SRC.contains("const int jl = warp + pass * 16;"),
-        "K/V のキー割り当てが 16 warp x 2 になっていない"
+        ATTN_PF7_SRC.contains("const int jl = warp + pass * 8;"),
+        "K/V のキー割り当てが 8 warp x 4 になっていない"
     );
-    // QK: 8 タイルを 16 warp で kk の半分ずつ。
+    // mask と exp2 の融合、行最大はレジスタ (行 r = warp + 8k を同じ warp が持つ)。
     assert!(
-        ATTN_PF7_SRC.contains("const int kk0 = qk_half * (dh >> 5);"),
-        "QK の kk 分割が無い"
+        ATTN_PF7_SRC.contains("const int r = warp + k * 8;"),
+        "行の割り当てが warp + 8k になっていない"
     );
-    // mask と exp2 の融合、行最大はレジスタ。
     assert!(
-        ATTN_PF7_SRC.contains("m0r[it] = (mx > -INFINITY) ? mx : 0.0f;"),
+        ATTN_PF7_SRC.contains("m0r[k] = (mx > -INFINITY) ? mx : 0.0f;"),
         "行最大をレジスタに持っていない"
     );
     assert!(
         !ATTN_PF7_SRC.contains("m0_sm"),
-        "行最大が smem に残っている (同期が 1 回増える)"
+        "行最大が smem に残っている (バリアが 1 回増える)"
     );
     assert!(
-        ATTN_PF7_SRC.contains("const float p = exp2f((s - m0r[it]) * A7_LOG2E);"),
+        ATTN_PF7_SRC.contains("const float p = exp2f((s - m0r[k]) * A7_LOG2E);"),
         "exp2 が mask と同じパスに無い"
+    );
+    // l は v6 と同じ順の逐次和 (値のビット一致のため)。
+    assert!(
+        ATTN_PF7_SRC.contains("for (int kk = 0; kk < A7_BK; ++kk)")
+            && ATTN_PF7_SRC.contains("l += __bfloat162float(p_sm[tid * A7_PD + kk]);"),
+        "l の足し方が v6 と違う (ビット一致しなくなる)"
     );
     // 書き出しは smem 経由で 1/l を掛ける (global の読み直しをしない)。
     assert!(
@@ -12592,7 +12592,7 @@ fn task4236_pf_attn_v7_uses_16_warps_and_fused_mask() {
     assert_eq!(code.matches(',').count(), 11, "引数の数が v6 と違う");
 }
 
-/// v7 の 16 warp の割り当てが全要素をちょうど 1 回ずつ覆うこと (CPU で数える)。
+/// v7 の 8 warp の割り当てが全要素をちょうど 1 回ずつ覆うこと (CPU で数える)。
 ///
 /// ここが 1 つでも欠けると、その行/キー/次元は 0 のまま出る (テキストが壊れる)。
 /// カーネルの添字の式をそのまま写して数える。
@@ -12601,12 +12601,12 @@ fn task4236_pf_attn_v7_work_cover_is_exact() {
     const BQ: usize = 64;
     const BK: usize = 32;
     const DH: usize = 256;
-    const NW: usize = 16;
-    // (a) mask / exp2 / l: (warp, it, lane) -> (row, key)
+    const NW: usize = 8;
+    // (a) mask / exp2: (warp, k, lane) -> (row, key)
     let mut seen = vec![0u8; BQ * BK];
     for w in 0..NW {
-        for it in 0..4 {
-            let r = w + it * 16;
+        for k in 0..8 {
+            let r = w + k * 8;
             for lane in 0..32 {
                 assert!(r < BQ, "行 {r} が範囲外");
                 seen[r * BK + lane] += 1;
@@ -12617,10 +12617,10 @@ fn task4236_pf_attn_v7_work_cover_is_exact() {
     // (b) K/V の読み: (warp, pass, lane) -> (jl, dd の 8 要素)
     let mut kv = vec![0u8; BK * DH];
     for w in 0..NW {
-        for pass in 0..(BK / 16) {
-            let jl = w + pass * 16;
-            let dd = (0..32).map(|lane| lane * 8);
-            for d0 in dd {
+        for pass in 0..(BK / 8) {
+            let jl = w + pass * 8;
+            for lane in 0..32 {
+                let d0 = lane * 8;
                 for e in 0..8 {
                     kv[jl * DH + d0 + e] += 1;
                 }
@@ -12628,27 +12628,24 @@ fn task4236_pf_attn_v7_work_cover_is_exact() {
         }
     }
     assert!(kv.iter().all(|&c| c == 1), "K/V の被覆が 1 回ずつでない");
-    // (c) QK: 8 タイル x 2 半分 x 8 kk = 128 段。タイルごとに kk 0..16 を 1 回ずつ。
-    let mut kk_seen = vec![0u8; 8 * (DH / 16)];
+    // (c) QK: 8 タイル x 16 kk = 128 段。タイルごとに kk 0..16 を 1 回ずつ。
+    let mut kk_seen = vec![0u8; NW * (DH / 16)];
     for w in 0..NW {
-        let tile = w >> 1;
-        let half = w & 1;
-        let kk0 = half * (DH / 32);
-        for kk in kk0..kk0 + (DH / 32) {
-            kk_seen[tile * (DH / 16) + kk] += 1;
+        for kk in 0..(DH / 16) {
+            kk_seen[w * (DH / 16) + kk] += 1;
         }
     }
     assert!(
         kk_seen.iter().all(|&c| c == 1),
-        "QK の kk 分割が各タイルの kk を 1 回ずつ覆っていない"
+        "QK のタイルが kk を 1 回ずつ覆っていない"
     );
-    // (d) PV: (warp, t) -> (mt, 16 次元タイル)。4 x 16 = 64 タイルを 1 回ずつ。
+    // (d) PV: (warp, t) -> (mt, 次元タイル)。4 行 x 16 次元 = 64 タイルを 1 回ずつ。
     let mut pv = vec![0u8; 4 * (DH / 16)];
     for w in 0..NW {
-        let mt = w >> 2;
-        let nd0 = w & 3;
-        for t in 0..4 {
-            pv[mt * (DH / 16) + nd0 + 4 * t] += 1;
+        let mt = w >> 1;
+        let nd = w & 1;
+        for t in 0..8 {
+            pv[mt * (DH / 16) + (nd * 128 + t * 16) / 16] += 1;
         }
     }
     assert!(pv.iter().all(|&c| c == 1), "PV の次元タイルの被覆が 1 回ずつでない");

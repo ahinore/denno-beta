@@ -1,36 +1,34 @@
-// denno CUDA prefill attention v7 (task 4236) — v6 と同じ値の並び (bf16 mma +
-// 最初のタイルの行最大を基準にする方式) のまま、**占有**と**共有メモリの衝突**を直した版。
+// denno CUDA prefill attention v7 (task 4236) — v6 と**同じ値**を出す版で、
+// タイル内の同期と共有メモリの往復だけを削ったもの。
 //
 // PTX へのコンパイル (build_ptx.sh の `attn_pf7`、compute_90):
 //
 //   nvcc -ptx -arch=compute_90 -O3 -fmad=false kernels_attn_pf7.cu -o kernels_attn_pf7.ptx
 //
 // ---- なぜ v7 が要るか (lab t3916a の ncu、`dno_attention_prefill6` 24x30) -----
-//  占有 16.7% (8 warp/SM、2 warp/scheduler)、レジスタ 136/thread と smem 89.6 KB で
-//  1 block/SM。SM 47.8% / L1 49.7% / DRAM 4.9% で、ncu は「latency 律速、占有で
-//  83% 改善余地」と「共有メモリの余剰 wavefront 15% (推定 14.8%)」を出した。
-//  実行は 4.24 wave で、末尾の半端 wave が最大 20%。
+//  占有 16.7% (8 warp/SM、2 warp/scheduler)、レジスタ 136/thread、smem 89.6 KB で
+//  1 block/SM。SM 47.8% / L1 49.7% / DRAM 4.9% で、ncu は「latency 律速」と
+//  「共有メモリの余剰 wavefront 15% (推定 14.8%)」を出した。
 //
-//  そこで v7 は:
-//   1. **512 スレッド (16 warp)**。1 block/SM のまま warp 数を 2 倍にし、
-//      scheduler あたり 4 warp にする。PV のアキュムレータは 1 warp 4 タイル
-//      (acc[4]) に減らし、`__launch_bounds__(512, 1)` で 128 レジスタに収める。
-//   2. QK^T は 8 タイルを 16 warp で **kk の半分ずつ**受ける (8 段の mma 連鎖)。
-//      部分和は s_sm / s2_sm に分けて書き、mask の段で足す。
-//   3. s_sm の行ストライドを 32 -> 36 float にして mma の store の bank 衝突を
-//      2 行 1 組まで落とす (32 は全行が同じ bank から始まる)。
-//   4. mask と exp2 を 1 パスに融合し、行最大 m0 は smem でなく**レジスタ**に持つ
-//      (行 r の m0 を書く warp と exp を回す warp が同じ = warp + 16k)。同期は
-//      warp 内で足りるので __syncthreads が 1 タイル 6 回 -> 4 回になる。
-//   5. l の加算は warp の butterfly 和 (1 warp が 4 行)。v6 は 64 スレッドが
-//      32 要素を順に足していた。
-//   6. 書き出しは acc を smem (s_sm/s2_sm の領域) に落として 1/l を掛けてから
-//      global へ書く。v6 は global へ書いた後で 64 行 x 全次元を読み直して
+//  ただし lab t4236a で 512 スレッド (16 warp) 版を実測したところ、14k の
+//  `full` 段の gpu_busy が 485.5 -> 506.2 ms (+4.3%) で**負け**だった
+//  (1 block/SM のまま warp だけ増やすと、QK を kk で割った分の部分和 smem と
+//  バリアの費用が勝つ)。そこで v7 は**スレッド数も値も v6 のまま**にして、
+//  タイル内の無駄だけを消す:
+//
+//   1. mask と exp2 を 1 パスに融合する (v6 は s_sm へ書いて読み直していた)。
+//   2. 行最大 m0 を smem でなくレジスタに持つ。行 r の m0 を決める warp と
+//      exp を回す warp が同じ (warp + 8k) なので、__syncthreads ではなく
+//      __syncwarp で足りる。v6 は最初のタイルで 2 回多くバリアを打っていた。
+//   3. 書き出しは acc を smem (s_sm の領域) に落として 1/l を掛けてから
+//      global へ書く。v6 は global へ書いた後に 64 行 x 全次元を読み直して
 //      掛け直していた (block あたり 2 x 64 x 256 x 4 B の往復)。
+//   4. s_sm の行ストライドを 32 -> 36 float にする (32 は全行が同じ bank から
+//      始まり、mma の store が 8 行 1 組で衝突する)。
 //
-//  丸め順は v6 と変わる (QK の kk 分割と l の木和) が、値の作り方
-//  (最初のタイルの行最大を基準、causal は j <= pos0 + i、p は bf16) は同じ。
-//  ゲート `DENNO_PF_ATTN7` で切り戻せる。
+//  値は v6 と 1 ビットも変わらない (行最大は fmax なので順序に依らず、l は
+//  v6 と同じ順の逐次和、1/l は smem 経由で同じ 1 回の丸め)。ゲート
+//  `DENNO_PF_ATTN7` で v6 へ切り戻せる。
 
 #include <mma.h>
 #include <cuda_bf16.h>
@@ -41,8 +39,8 @@
 #define A7_QD 264
 #define A7_PD 40
 #define A7_SS 36
-#define A7_THREADS 512
-#define A7_SMEM_BYTES 91392
+#define A7_THREADS 256
+#define A7_SMEM_BYTES 82176
 #define A7_LOG2E 1.4426950408889634f
 
 // 4 個の f32 を bf16 4 個 (8 B) にして書く (v6 と同じ丸め)。
@@ -55,8 +53,7 @@ __device__ __forceinline__ void dno_a7_store4(__nv_bfloat16 *dst, const float *v
     *reinterpret_cast<uint2 *>(dst) = make_uint2(t0, t1);
 }
 
-extern "C" __global__ void __launch_bounds__(A7_THREADS, 1)
-dno_attention_prefill7(
+extern "C" __global__ void dno_attention_prefill7(
     const float *__restrict__ q,          // [n, heads*dh]
     const __nv_bfloat16 *__restrict__ kc, // [t_total, kv_dim] bf16
     const __nv_bfloat16 *__restrict__ vc, // [t_total, kv_dim] bf16
@@ -69,11 +66,10 @@ dno_attention_prefill7(
     __nv_bfloat16 *k_sm = q_sm + A7_BQ * A7_QD;
     __nv_bfloat16 *v_sm = k_sm + A7_BK * A7_QD;
     float *s_sm = reinterpret_cast<float *>(v_sm + A7_BK * A7_QD);
-    float *s2_sm = s_sm + A7_BQ * A7_SS;
-    __nv_bfloat16 *p_sm = reinterpret_cast<__nv_bfloat16 *>(s2_sm + A7_BQ * A7_SS);
+    __nv_bfloat16 *p_sm = reinterpret_cast<__nv_bfloat16 *>(s_sm + A7_BQ * A7_SS);
     float *lst_sm = reinterpret_cast<float *>(p_sm + A7_BQ * A7_PD);
-    // 書き出し用の staging。ループの後では s_sm / s2_sm は死んでいるので
-    // その領域 (36,864 B) を 16 warp x 256 f32 = 16,384 B で使い回す。
+    // 書き出し用の staging。ループの後では s_sm は死んでいるので
+    // その領域 (9,216 B) を 8 warp x 256 f32 = 8,192 B で使い回す。
     float *stg = s_sm;
 
     const int tid = threadIdx.x;
@@ -88,23 +84,23 @@ dno_attention_prefill7(
     // このブロックが見る必要のある最大キー (行ごとの causal 界の最大)
     const int jend = min(t_total, pos0 + i0 + A7_BQ);
 
-    // ---- Q の bf16 化 (1 回だけ)。1 スレッド = 1 行の 32 次元 ----------------
+    // ---- Q の bf16 化 (1 回だけ) ------------------------------------------
     {
-        const int r = tid >> 3;             // 0..63
-        const int qd0 = (tid & 7) * 32;     // 0, 32, ..., 224
+        const int r = tid >> 2;             // 0..63
+        const int qd0 = (tid & 3) * 64;     // 0, 64, 128, 192
         const int i = i0 + r;
         __nv_bfloat16 *dst = q_sm + r * A7_QD + qd0;
         if (i < n) {
             const float *src = q + (size_t)i * heads * dh + (size_t)h * dh + qd0;
 #pragma unroll
-            for (int blk = 0; blk < 8; ++blk) {
+            for (int blk = 0; blk < 16; ++blk) {
                 const float4 x = *reinterpret_cast<const float4 *>(src + 4 * blk);
                 const float v[4] = {x.x, x.y, x.z, x.w};
                 dno_a7_store4(dst + 4 * blk, v);
             }
         } else {
 #pragma unroll
-            for (int u = 0; u < 16; ++u) {
+            for (int u = 0; u < 32; ++u) {
                 *reinterpret_cast<uint2 *>(dst + 2 * u) = make_uint2(0u, 0u);
             }
         }
@@ -114,28 +110,25 @@ dno_attention_prefill7(
 
     using namespace nvcuda;
 
-    // PV のアキュムレータ: 1 warp が 16 行 (mt) x 4 次元タイル (nd0 + 4t)。
-    const int mt = warp >> 2;          // 0..3
-    const int nd0 = warp & 3;          // 0..3
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+    // PV のアキュムレータ: ワープ w が行 (w>>1)*16 の 16 行 x 次元 (w&1)*128 の
+    // 8 タイル (16x16) を持つ。行ごとの再スケールが無いので mma のまま使える。
+    const int mt = warp >> 1;
+    const int nd = warp & 1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[8];
 #pragma unroll
-    for (int t = 0; t < 4; ++t) wmma::fill_fragment(acc[t], 0.0f);
+    for (int t = 0; t < 8; ++t) wmma::fill_fragment(acc[t], 0.0f);
 
-    // QK^T: 8 タイル (4 行 x 2 キー) を 16 warp で kk の半分ずつ。
-    const int qk_tile = warp >> 1;     // 0..7
-    const int qk_half = warp & 1;      // 0..1
-    const int qk_row = qk_tile >> 1;   // 0..3  (16 行タイル)
-    const int qk_key = qk_tile & 1;    // 0..1  (16 キータイル)
-
-    // 行 r = warp + 16k (k=0..3) の基準最大。最初のタイルで 1 回だけ決める。
-    float m0r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // 行 r = warp + 8k (k=0..7) の基準最大。最初のタイルで 1 回だけ決める。
+    float m0r[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) m0r[k] = 0.0f;
 
     for (int j0 = 0; j0 < jend; j0 += A7_BK) {
         // ---- K (bf16) と V (bf16) のタイルを読む --------------------------
-        // 1 warp = 1 キー行 (32 lane x 8 bf16 = 512 B)。16 warp x 2 回で 32 キー。
+        // 1 warp = 1 キー行 (32 lane x 8 bf16 = 512 B)。8 warp x 4 回で 32 キー。
 #pragma unroll
-        for (int pass = 0; pass < (A7_BK >> 4); ++pass) {
-            const int jl = warp + pass * 16;        // 0..31
+        for (int pass = 0; pass < (A7_BK >> 3); ++pass) {
+            const int jl = warp + pass * 8;         // 0..31
             const int dd = lane * 8;                // 0, 8, ..., 248 (bf16)
             const int j = j0 + jl;
             __nv_bfloat16 *kd = k_sm + jl * A7_QD + dd;
@@ -154,33 +147,32 @@ dno_attention_prefill7(
 
         // ---- スコア: S = Q @ K^T (bf16 mma, FP32 アキュムレート) ------------
         {
+            const int nt = warp & 1;    // 0..1  (16 キータイル)
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> sp;
             wmma::fill_fragment(sp, 0.0f);
-            const int kk0 = qk_half * (dh >> 5);        // dh/32 = 8
-            const int kk1 = kk0 + (dh >> 5);
-            for (int kk = kk0; kk < kk1; ++kk) {
+            for (int kk = 0; kk < (dh >> 4); ++kk) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
-                wmma::load_matrix_sync(af, q_sm + (qk_row * 16) * A7_QD + kk * 16, A7_QD);
-                wmma::load_matrix_sync(bf, k_sm + (qk_key * 16) * A7_QD + kk * 16, A7_QD);
+                wmma::load_matrix_sync(af, q_sm + (mt * 16) * A7_QD + kk * 16, A7_QD);
+                wmma::load_matrix_sync(bf, k_sm + (nt * 16) * A7_QD + kk * 16, A7_QD);
                 wmma::mma_sync(sp, af, bf, sp);
             }
-            float *dst = (qk_half == 0 ? s_sm : s2_sm)
-                       + (qk_row * 16) * A7_SS + qk_key * 16;
-            wmma::store_matrix_sync(dst, sp, A7_SS, wmma::mem_row_major);
+            wmma::store_matrix_sync(
+                s_sm + (mt * 16) * A7_SS + nt * 16, sp, A7_SS, wmma::mem_row_major);
         }
         __syncthreads();
 
-        // ---- mask + scale (+ 最初のタイルだけ行最大) -----------------------
-        // 1 warp は行 warp + 16k (k=0..3) の 32 キーを lane で持つ。
+        // ---- mask + scale + exp2 (行最大は最初のタイルで 1 回だけ) ---------
+        // 1 warp は行 warp + 8k (k=0..7) の 32 キーを lane で持つ。行最大を
+        // 決める warp と exp を回す warp が同じなので、同期は warp 内で足りる。
         if (j0 == 0) {
 #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int r = warp + it * 16;
+            for (int k = 0; k < 8; ++k) {
+                const int r = warp + k * 8;
                 const int i = i0 + r;
                 const int j = j0 + lane;
                 const int si = r * A7_SS + lane;
-                float s = s_sm[si] + s2_sm[si];
+                float s = s_sm[si];
                 if (i < n && j < t_total && j <= pos0 + i) {
                     s = s * scale;
                 } else {
@@ -189,54 +181,51 @@ dno_attention_prefill7(
                 s_sm[si] = s;
             }
             __syncwarp();
-            // 行最大は同じ warp が持っているので shfl だけで足りる。
+            // 行最大 (32 キー) は同じ warp が持っているので shfl だけで足りる。
 #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int r = warp + it * 16;
+            for (int k = 0; k < 8; ++k) {
+                const int r = warp + k * 8;
                 float mx = s_sm[r * A7_SS + lane];
                 for (int off = 16; off > 0; off >>= 1) {
                     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
                 }
                 // 全滅 (行が範囲外) のときは 0 を基準にする (-inf - 0 → exp 0)。
-                m0r[it] = (mx > -INFINITY) ? mx : 0.0f;
+                m0r[k] = (mx > -INFINITY) ? mx : 0.0f;
             }
             __syncwarp();
 #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int r = warp + it * 16;
+            for (int k = 0; k < 8; ++k) {
+                const int r = warp + k * 8;
                 const int si = r * A7_SS + lane;
-                const float p = exp2f((s_sm[si] - m0r[it]) * A7_LOG2E);
+                const float p = exp2f((s_sm[si] - m0r[k]) * A7_LOG2E);
                 p_sm[r * A7_PD + lane] = __float2bfloat16_rn(p);
             }
         } else {
 #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int r = warp + it * 16;
+            for (int k = 0; k < 8; ++k) {
+                const int r = warp + k * 8;
                 const int i = i0 + r;
                 const int j = j0 + lane;
-                const int si = r * A7_SS + lane;
-                float s = s_sm[si] + s2_sm[si];
+                float s = s_sm[r * A7_SS + lane];
                 if (i < n && j < t_total && j <= pos0 + i) {
                     s = s * scale;
                 } else {
                     s = -INFINITY;
                 }
-                const float p = exp2f((s - m0r[it]) * A7_LOG2E);
+                const float p = exp2f((s - m0r[k]) * A7_LOG2E);
                 p_sm[r * A7_PD + lane] = __float2bfloat16_rn(p);
             }
         }
         __syncthreads();
 
-        // ---- l の更新 (warp が 4 行) と PV (bf16 mma) を並べて回す ----------
+        // ---- l の更新 (owner = thread r) と PV (bf16 mma) を並べて回す ------
         {
-#pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int r = warp + it * 16;
-                float x = __bfloat162float(p_sm[r * A7_PD + lane]);
-                for (int off = 16; off > 0; off >>= 1) {
-                    x += __shfl_xor_sync(0xffffffffu, x, off);
+            if (tid < A7_BQ) {
+                float l = lst_sm[tid];
+                for (int kk = 0; kk < A7_BK; ++kk) {
+                    l += __bfloat162float(p_sm[tid * A7_PD + kk]);
                 }
-                if (lane == 0) lst_sm[r] += x;
+                lst_sm[tid] = l;
             }
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> bf;
@@ -244,8 +233,8 @@ dno_attention_prefill7(
             for (int ks = 0; ks < (A7_BK >> 4); ++ks) {
                 wmma::load_matrix_sync(af, p_sm + (mt * 16) * A7_PD + ks * 16, A7_PD);
 #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    const int d0 = (nd0 + 4 * t) * 16;
+                for (int t = 0; t < 8; ++t) {
+                    const int d0 = nd * 128 + t * 16;
                     wmma::load_matrix_sync(bf, v_sm + (ks * 16) * A7_QD + d0, A7_QD);
                     wmma::mma_sync(acc[t], af, bf, acc[t]);
                 }
@@ -262,11 +251,12 @@ dno_attention_prefill7(
     __syncthreads();
 
     // ---- acc を smem に落とし、1/l を掛けて global へ ----------------------
+    // v6 は global へ書いた後で 64 行 x 全次元を読み直して掛け直していた。
     {
         const int r0 = i0 + mt * 16;
         float *st = stg + warp * 256;
-        for (int t = 0; t < 4; ++t) {
-            const int d0 = h * dh + (nd0 + 4 * t) * 16;
+        for (int t = 0; t < 8; ++t) {
+            const int d0 = h * dh + nd * 128 + t * 16;
             wmma::store_matrix_sync(st, acc[t], 16, wmma::mem_row_major);
             __syncwarp();
             for (int e = lane; e < 256; e += 32) {
