@@ -7228,6 +7228,11 @@ pub fn gdn_pf_chain(
             let xo = px + (t0 * e * 4) as CUdeviceptr;
             let qo = pqkv + (t0 * conv_dim * 4) as CUdeviceptr;
             let zo = pz + (t0 * vd * 4) as CUdeviceptr;
+            // task 4271: qkv と z は同じ入力 (xo) なので、int8 量子化を 1 回だけ
+            // 行って 2 本の GEMM で共有する (`DENNO_PF_Q8_I8MMA`、task 4286 で既定 on)。
+            let i8_ready = pf_q8_i8mma_on()
+                && pf_q8_i8mma_eligible(wq.qkv.ty, m, e, conv_dim)
+                && q8_i8mma_prepare(&ctx, xo, m, e).unwrap_or(false);
             for (idx, (w, wty, n_out, o)) in [
                 (
                     wqkv.buf.ptr() + qkv_woff as CUdeviceptr,
@@ -7252,7 +7257,23 @@ pub fn gdn_pf_chain(
                     gdn_pf_kprof::Z_GEMM
                 };
                 gdn_pf_kprof::begin(kp);
-                let r = gguf_gemm_dev_launch(&ctx, wty, w, xo, o, m, e, n_out, gdn_pf_tc1_on());
+                let r = if i8_ready
+                    && pf_q8_i8mma_eligible(wty, m, e, n_out)
+                    && q8_i8mma_gemm(
+                        &ctx,
+                        w,
+                        o,
+                        m,
+                        e,
+                        n_out,
+                        gguf_row_bytes(wty, e).unwrap_or(0),
+                    )
+                    .unwrap_or(false)
+                {
+                    Ok(true)
+                } else {
+                    gguf_gemm_dev_launch(&ctx, wty, w, xo, o, m, e, n_out, gdn_pf_tc1_on())
+                };
                 gdn_pf_kprof::end(kp);
                 match r {
                     Ok(true) => {}
@@ -7474,7 +7495,24 @@ pub fn gdn_pf_chain(
             let yo = py + (t0 * vd * 4) as CUdeviceptr;
             let oo = po + (t0 * e * 4) as CUdeviceptr;
             gdn_pf_kprof::begin(gdn_pf_kprof::OUT_GEMM);
-            let r = gguf_gemm_dev_launch(&ctx, wout.ty, wo.buf.ptr(), yo, oo, m, vd, e, gdn_pf_tc1_on());
+            let r = if pf_q8_i8mma_on()
+                && pf_q8_i8mma_eligible(wout.ty, m, vd, e)
+                && q8_i8mma_prepare(&ctx, yo, m, vd).unwrap_or(false)
+                && q8_i8mma_gemm(
+                    &ctx,
+                    wo.buf.ptr(),
+                    oo,
+                    m,
+                    vd,
+                    e,
+                    gguf_row_bytes(wout.ty, vd).unwrap_or(0),
+                )
+                .unwrap_or(false)
+            {
+                Ok(true)
+            } else {
+                gguf_gemm_dev_launch(&ctx, wout.ty, wo.buf.ptr(), yo, oo, m, vd, e, gdn_pf_tc1_on())
+            };
             gdn_pf_kprof::end(gdn_pf_kprof::OUT_GEMM);
             match r {
                 Ok(true) => {}

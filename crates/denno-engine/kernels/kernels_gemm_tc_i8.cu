@@ -1,0 +1,378 @@
+// denno CUDA prefill の Q8_0 射影 (ssm の qkv / z / out) を int8 tensor core で
+// 回す (task 4271。原型は task 4001 の `kernels_ssm_i8.cu` で、ゲート名と
+// エントリ名を汎用化した)。
+//
+// PTX へのコンパイル (build_ptx.sh の `gemm_tc_i8`、この target だけ compute_90):
+//
+//   nvcc -ptx -arch=compute_90 -O3 kernels_gemm_tc_i8.cu -o kernels_gemm_tc_i8.ptx
+//
+// int8 の mma (`mma.sync.aligned.m16n8k32` s8 x s8 -> s32) と cp.async は
+// sm_80 以降。PTX は前方互換なので実機 (sm_120) で JIT される。
+//
+// # なぜ ssm で int8 か (task 4001)
+//
+// c8000_cold (14,018 トークン) の ssm 段は gpu_busy 855 ms (全体の 27%) で、
+// その最大の単一カーネルが `dno_gemm_tc_q8_0_w` (bf16 wmma、502 ms) である。
+// 既定モデルの ssm 投影の重みは **Q8_0** (int8 + f16 スケール) なので、活性も
+// 32 要素ブロックごとに int8 へ対称量子化すれば、積和を s32 の int8 mma で取れる
+// (sm_120 では int8 mma のピークが bf16 の 2 倍)。
+//
+// # task 1612 との違い (なぜ今度は勝てる見込みがあるか)
+//
+// t1612c は `dno_gemm_tc3_i8_w` を full attention の射影 (pf2_gemm) に配線して
+// 「有意な高速化なし」だった。理由は 2 つ:
+//   (1) ssm の射影 (このタスクの対象) には配線していなかった (ssm は
+//       `gguf_gemm_dev_launch` を通り、tc3 はそこに無かった)。
+//   (2) tc3 は活性の量子化を**出力タイル (grid.x) ごとにやり直す**。
+//       ssm qkv は n_out=10240 で grid.x=160 なので、同じ活性を 160 回
+//       量子化し直す (f32 読み + amax の shfl + パック)。P3946 が experts で
+//       同じ無駄を「タイルの外へ出す」ことで -15% を取った。
+//
+// このカーネルは P3946 と同じ方針で、活性の量子化を **層に 1 回** の別カーネル
+// (`dno_gemm_tc_i8_quant`) へ出し、GEMM (`dno_gemm_tc_i8_w`) は int8 の活性と
+// ブロック別スケールを読むだけにする。GEMM の内側から f32 読み・amax の
+// shfl・パックが消え、活性の読みも int8 (f32 の 1/4) になる。
+//
+// # 数値契約
+//
+// なし (prefill の射影は 2026-10-28 のオペレーター指示でビット一致契約の外)。
+// 量子化の数学は tc3 と 1 命令も変えていない (32 要素の amax、127/amax、
+// round-to-nearest-even、±127 飽和、スケール amax/127)。重みは Q8_0 の q と d を
+// そのまま使うので重み側は厳密。GEMM の加算順も tc3 と同一 (k 昇順、ブロック
+// ごとに dW*dX を f32 へ fma)。したがって出力は tc3 と**ビット一致**する。
+//
+// # 形 (ホスト側 `pf_q8_i8mma_eligible` が同じ条件を検査する)
+//   - w は [n_out][row_bytes] の Q8_0 (34 B / 32 要素)
+//   - x は [nt][n_in] の f32 (行 = トークン)、xq は [nt][n_in] の int8、
+//     xs は [nt][n_in/32] の f16 (ブロック別スケール)
+//     xq の 32 B ブロックの中は素直な k 順ではなく、レーン t が読む
+//     「a0 (k 4t..4t+3) → a2 (k 16+4t..+3)」が 8 B で隣り合う順に並べる
+//     (uint2 1 本 = レーン 4 本で 32 B。語順の置換は quant が行う)
+//   - out は [nt][n_out] の f32
+//   - n_in % 256 == 0 (k ステップ = Q8_0 ブロック 8 個 = 272 B。16 B 整列の
+//     ベクトルコピーが成立する最小の粒度)
+//   - n_out % 64 == 0
+//
+// # ブロック構成
+//   quant: 256 スレッド = 8 warp。1 warp = 1 ブロック (32 要素)。
+//   gemm : 256 スレッド = 8 warp。1 ブロック = 128 トークン x 64 出力行、
+//          k は 256 要素 (Q8_0 ブロック 8 個) ずつ。重みは cp.async の 2 段
+//          パイプライン。ブロック別スケールは smem の sW から sWd へ詰め直す
+//          (グローバル 2 B 読みをしない)。
+
+#include <cuda_fp16.h>
+
+// タイル (1 ブロック = GI_BM トークン × GI_BN 出力行、k は GI_BK ずつ)。
+// 値の行にコメントを付けないこと (kernel_invariants が `#define` の行末までを
+// 値として読む)。
+#define GI_BM 128
+#define GI_BN 64
+#define GI_BK 256
+#define GI_LD 272
+#define GI_THREADS 256
+#define GI_SMEM_BYTES 36864
+#define GI_SWD_BYTES 2048
+#define GI_BLOCKS 8
+
+// ---------------------------------------------------------------------------
+// f16 -> f32 (kernels_gemm_tc3.cu の dno_tc3_f16 と同一。NaN のペイロードだけ
+// 手書きの式で残す)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float dno_gi_f16(const unsigned char* b)
+{
+    const unsigned int h = (unsigned int)b[0] | ((unsigned int)b[1] << 8);
+    if ((h & 0x7c00u) == 0x7c00u) {
+        const unsigned int sign = (h & 0x8000u) << 16;
+        return __int_as_float(sign | 0x7f800000u | ((h & 0x3ffu) << 13));
+    }
+    return __half2float(__ushort_as_half((unsigned short)h));
+}
+
+// ---------------------------------------------------------------------------
+// cp.async (16 B) と 2 段パイプラインの同期
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void dno_gi_cp16(void* dst, const void* src)
+{
+    const unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+}
+
+__device__ __forceinline__ void dno_gi_cp_commit()
+{
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void dno_gi_cp_wait()
+{
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+// 4 B 整列でない位置の 4 バイトを ld.shared.u16 x2 で読む
+// (34 バイトブロックの qs は +2 バイト始まりなので、ブロック番号が偶数だと
+//  4 B 整列にならない)。
+__device__ __forceinline__ unsigned int dno_gi_ldu32(const unsigned char* p)
+{
+    const unsigned short* h = reinterpret_cast<const unsigned short*>(p);
+    return (unsigned int)h[0] | ((unsigned int)h[1] << 16);
+}
+
+// ---------------------------------------------------------------------------
+// int8 mma (m16n8k32, A row-major / B col-major, s32 アキュムレート)
+//
+// フラグメント (PTX ISA の m16n8k32 .s8 の表、kernels_gemm_tc3.cu と同一):
+//   A: a0 = (row g,   k 4t..4t+3)   a1 = (row g+8, k 4t..4t+3)
+//      a2 = (row g,   k 16+4t..+3)  a3 = (row g+8, k 16+4t..+3)
+//   B: b0 = (k 4t..4t+3,  col g)    b1 = (k 16+4t..+3, col g)
+//   C/D: c0,c1 = (row g, col 2t, 2t+1)  c2,c3 = (row g+8, col 2t, 2t+1)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void dno_gi_mma(unsigned int& c0, unsigned int& c1,
+                                           unsigned int& c2, unsigned int& c3,
+                                           unsigned int a0, unsigned int a1,
+                                           unsigned int a2, unsigned int a3,
+                                           unsigned int b0, unsigned int b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// 1 要素を int8 に丸める (round-to-nearest-even、±127 で飽和)。tc3 と同一。
+__device__ __forceinline__ int dno_gi_q1(float v, float inv)
+{
+    int q = __float2int_rn(v * inv);
+    q = max(-127, min(127, q));
+    return q;
+}
+
+// ---------------------------------------------------------------------------
+// 活性の量子化 (1 warp = 1 ブロック = 32 要素)。tc3 の dno_tc3_q8 と同じ数学を
+// タイルの外で 1 回だけ行う。x は f32、xq は int8、xs はブロック別スケール。
+// ---------------------------------------------------------------------------
+extern "C" __global__ void dno_gemm_tc_i8_quant(
+    const float* __restrict__ x,   // [nt][n_in]
+    signed char* __restrict__ xq,  // [nt][n_in]
+    __half* __restrict__ xs,       // [nt][n_in/32]
+    int nt, int n_in)
+{
+    const int tok = (int)blockIdx.x;
+    if (tok >= nt) return;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int kb = (int)blockIdx.y * (GI_THREADS / 32) + warp;  // 32 要素ブロック番号
+    const int nblk = n_in >> 5;
+    if (kb >= nblk) return;
+    const int idx = kb * 32 + lane;
+    const float v = x[(size_t)tok * (size_t)n_in + (size_t)idx];
+    float a = fabsf(v);
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 16));
+    const float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;
+    // task 4271: 32 B ブロックの中の語順を、GEMM のレーン t が読む
+    // 「a0 (k 4t..4t+3) → a2 (k 16+4t..+3)」が 8 B で隣り合うように並べ替える
+    // (レーン 4 本で 32 B = 1 セクタ満杯。ncu t4271b の過剰セクタの主因を消す)。
+    const int wi = lane >> 2;
+    const int pw = (wi < 4) ? (2 * wi) : (2 * (wi - 4) + 1);
+    xq[(size_t)tok * (size_t)n_in + (size_t)kb * 32 + (size_t)pw * 4 + (size_t)(lane & 3)] =
+        (signed char)dno_gi_q1(v, inv);
+    if (lane == 0) xs[(size_t)tok * (size_t)nblk + (size_t)kb] = __float2half(a * (1.0f / 127.0f));
+}
+
+// 1 ステップ (GI_BK 要素 = 272 B) ぶんの重みを smem へ流し込む (tc3 と同一)。
+//   wr = 行 (0..63)、wc = 16 B チャンクの担当 (0..3)。17 チャンクを 4 本で回す。
+//   同じ 16 B チャンクを 4 レーンが連続に読むので、warp は 1 行 64 B の
+//   セクタを満杯で使う (ncu t4271b の「過剰グローバルセクタ」の主因はここでは
+//   なく、下の sWd の 2 B 読みと活性の 4 B 読みだった)。
+__device__ __forceinline__ void dno_gi_fill(unsigned char* sW,
+                                            const unsigned char* __restrict__ w,
+                                            int n0, int row_bytes, int st, int stage,
+                                            int wr, int wc)
+{
+    const unsigned char* src = w + (size_t)(n0 + wr) * row_bytes + (size_t)st * GI_LD;
+    unsigned char* dst = sW + stage * (GI_BN * GI_LD) + wr * GI_LD;
+#pragma unroll
+    for (int c = wc; c < 17; c += 4) {
+        dno_gi_cp16(dst + c * 16, src + c * 16);
+    }
+}
+
+// ブロック別スケール (34 B ブロックの先頭 2 B) を sW から sWd へ転置して置く。
+// task 4271: 以前はグローバルから 2 B ずつ読んでいた。512 本の 2 B 読みは
+// 1 本 1 セクタ (32 B) を引き、重みタイル全体 (544 セクタ) と同じだけの L2
+// セクタを食っていた (ncu t4271b: 過剰グローバルセクタ 57%)。smem から
+// 詰め直せばその分が丸ごと消える。呼ぶ側は cp.async の完了後・使用前に
+// __syncthreads を 1 回はさむ。
+__device__ __forceinline__ void dno_gi_sfill(const unsigned char* sW, unsigned short* sWd,
+                                             int stage, int tid)
+{
+    const unsigned char* src = sW + stage * (GI_BN * GI_LD);
+    unsigned short* sd = sWd + stage * (GI_BLOCKS * GI_BN);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * GI_THREADS;  // 0..511 = 64 行 x 8 ブロック
+        const int r = idx >> 3;
+        const int b = idx & 7;
+        sd[b * GI_BN + r] =
+            *reinterpret_cast<const unsigned short*>(src + r * GI_LD + b * 34);
+    }
+}
+
+// GEMM 本体 (Q8_0 専用)。活性は量子化済み (xq / xs) を読む。
+__device__ __forceinline__ void dno_gi_body(
+    const unsigned char* __restrict__ w,
+    const signed char* __restrict__ xq,
+    const __half* __restrict__ xs,
+    float* __restrict__ out,
+    int nt, int n_in, int n_out, int row_bytes)
+{
+    __shared__ __align__(16) unsigned char sW[2 * GI_BN * GI_LD];
+    __shared__ __align__(16) unsigned short sWd[2 * GI_BLOCKS * GI_BN];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    const int n0 = (int)blockIdx.x * GI_BN;
+    const int m0 = (int)blockIdx.y * GI_BM;
+    const int nstep = (n_in >> 5) / GI_BLOCKS;
+    const int nblk = n_in >> 5;  // 1 行あたりの 32 要素ブロック数
+
+    const int wr = tid >> 2;
+    const int wc = tid & 3;
+
+    const int tok0 = m0 + warp * 16 + g;
+    const int tok1 = tok0 + 8;
+
+    float facc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) facc[j][i] = 0.0f;
+
+    // ---- 先頭ステップを流し込む ----
+    dno_gi_fill(sW, w, n0, row_bytes, 0, 0, wr, wc);
+    dno_gi_cp_commit();
+
+    for (int st = 0; st < nstep; ++st) {
+        const int cur = st & 1;
+        // ---- 次のステップを流し込む (現ステップの計算と重ねる) ----
+        if (st + 1 < nstep) {
+            dno_gi_fill(sW, w, n0, row_bytes, st + 1, (st + 1) & 1, wr, wc);
+            dno_gi_cp_commit();
+            dno_gi_cp_wait<1>();  // 現ステップのグループだけ完了を待つ
+        } else {
+            dno_gi_cp_wait<0>();
+        }
+        __syncthreads();
+
+        // ---- スケールを sW (smem) から sWd へ詰め直す (グローバル 2 B 読みを
+        //      消すための 1 段)。sWd は warp をまたいで読むので sync をはさむ。
+        dno_gi_sfill(sW, sWd, cur, tid);
+        __syncthreads();
+
+        const unsigned char* base = sW + cur * (GI_BN * GI_LD);
+        const unsigned short* db = sWd + cur * (GI_BLOCKS * GI_BN);
+
+// b ループはあえて展開しない (c[8][4] を 8 回ぶん生かすとレジスタが溢れる)。
+#pragma unroll 1
+        for (int b = 0; b < GI_BLOCKS; ++b) {
+            const int k0 = st * GI_BK + b * 32;
+            const int kb = k0 >> 5;
+            unsigned int a0, a1, a2, a3;
+            float dx0, dx1;
+            // 活性は量子化済み (int8 + ブロック別スケール)。shfl は無いので
+            // トークンが nt の外でも分岐してよい。xq は quant が「レーンの
+            // 8 B (a0, a2) が隣り合う」順に並べてあるので uint2 1 本で読める
+            // (4 レーンで 32 B = セクタ満杯)。
+            if (tok0 < nt) {
+                const signed char* p = xq + (size_t)tok0 * (size_t)n_in + (size_t)k0;
+                const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                a0 = v.x;
+                a2 = v.y;
+                dx0 = __half2float(xs[(size_t)tok0 * (size_t)nblk + (size_t)kb]);
+            } else {
+                a0 = 0u;
+                a2 = 0u;
+                dx0 = 0.0f;
+            }
+            if (tok1 < nt) {
+                const signed char* p = xq + (size_t)tok1 * (size_t)n_in + (size_t)k0;
+                const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                a1 = v.x;
+                a3 = v.y;
+                dx1 = __half2float(xs[(size_t)tok1 * (size_t)nblk + (size_t)kb]);
+            } else {
+                a1 = 0u;
+                a3 = 0u;
+                dx1 = 0.0f;
+            }
+
+            unsigned int c[8][4];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned char* wq = base + (j * 8 + g) * GI_LD + b * 34;
+                unsigned int b0, b1;
+                if (b & 1) {
+                    // 34 * 奇数 + 2 は 4 の倍数 = ld.shared.u32 が使える
+                    b0 = *reinterpret_cast<const unsigned int*>(wq + 2 + 4 * t);
+                    b1 = *reinterpret_cast<const unsigned int*>(wq + 2 + 16 + 4 * t);
+                } else {
+                    b0 = dno_gi_ldu32(wq + 2 + 4 * t);
+                    b1 = dno_gi_ldu32(wq + 2 + 16 + 4 * t);
+                }
+                c[j][0] = 0u; c[j][1] = 0u; c[j][2] = 0u; c[j][3] = 0u;
+                dno_gi_mma(c[j][0], c[j][1], c[j][2], c[j][3],
+                           a0, a1, a2, a3, b0, b1);
+            }
+
+            // ---- ブロックのスケール (dW * dX) を掛けて f32 へ ----
+            // D の列は「タイル j の 2t, 2t+1」= 出力行 n0 + j*8 + 2t, +1。
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const __half2 h2 = *reinterpret_cast<const __half2*>(
+                    db + b * GI_BN + j * 8 + 2 * t);
+                const float2 f2 = __half22float2(h2);
+                const float s00 = dx0 * f2.x;
+                const float s01 = dx0 * f2.y;
+                const float s10 = dx1 * f2.x;
+                const float s11 = dx1 * f2.y;
+                facc[j][0] = fmaf((float)(int)c[j][0], s00, facc[j][0]);
+                facc[j][1] = fmaf((float)(int)c[j][1], s01, facc[j][1]);
+                facc[j][2] = fmaf((float)(int)c[j][2], s10, facc[j][2]);
+                facc[j][3] = fmaf((float)(int)c[j][3], s11, facc[j][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---- 書き出し (列 = n0 + j*8 + 2t、行 = tok0 / tok1) ----
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = n0 + j * 8 + 2 * t;
+        if (tok0 < nt) {
+            float* dst = out + (size_t)tok0 * n_out + col;
+            *reinterpret_cast<float2*>(dst) = make_float2(facc[j][0], facc[j][1]);
+        }
+        if (tok1 < nt) {
+            float* dst = out + (size_t)tok1 * n_out + col;
+            *reinterpret_cast<float2*>(dst) = make_float2(facc[j][2], facc[j][3]);
+        }
+    }
+}
+
+extern "C" __global__ void dno_gemm_tc_i8_w(
+    const unsigned char* __restrict__ w,
+    const signed char* __restrict__ xq,
+    const __half* __restrict__ xs,
+    float* __restrict__ out,
+    int nt, int n_in, int n_out, int row_bytes)
+{
+    dno_gi_body(w, xq, xs, out, nt, n_in, n_out, row_bytes);
+}

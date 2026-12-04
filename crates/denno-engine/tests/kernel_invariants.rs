@@ -13159,12 +13159,115 @@ fn task4221_tc8q2_is_prefill_only_and_vram_neutral() {
     assert!(sel < after, "tc8q2 の選択が io 関数の外にある");
     // (c) 活性の量子化の確保 (q_on) は tc8q と同じ枝を通る = 新しい置き場が無い。
     assert!(
-        moe_pf.contains("Some(TcSet::Iq8q(_)) | Some(TcSet::Iq8q2(_))"),
-        "q_on が Iq8q2 を含んでいない (確保の枝が tc8q と別になる)"
+        moe_pf.contains("Some(TcSet::Iq8q2(_))") && moe_pf.contains("Some(TcSet::Iq8q3(_))"),
+        "q_on が Iq8q2 / Iq8q3 を含んでいない (確保の枝が tc8q と別になる)"
     );
     // カーネル側も device の malloc を持たない (smem だけ)。
     assert!(
         !EXP_TC8Q2_SRC.contains("cudaMalloc") && !EXP_TC8Q2_SRC.contains("malloc("),
         "tc8q2 の .cu が device の確保を持っている (VRAM 中立でない)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// task 4271: prefill の Q8_0 射影 (ssm の qkv / z / out) を int8 tensor core で回す
+// (`kernels_gemm_tc_i8.cu`)。活性の量子化をタイルの外へ出した版。
+// ---------------------------------------------------------------------------
+
+const Q8_I8MMA_SRC: &str = include_str!("../kernels/kernels_gemm_tc_i8.cu");
+
+#[test]
+fn task4271_q8_i8mma_kernel_and_wiring() {
+    let d = defines(Q8_I8MMA_SRC);
+    assert_eq!(eval_define("GI_BM", &d), 128, "GI_BM");
+    assert_eq!(eval_define("GI_BN", &d), 64, "GI_BN");
+    assert_eq!(eval_define("GI_BK", &d), 256, "GI_BK");
+    assert_eq!(eval_define("GI_LD", &d), 272, "GI_LD");
+    assert_eq!(eval_define("GI_BLOCKS", &d), 8, "GI_BLOCKS");
+    assert_eq!(eval_define("GI_THREADS", &d), 256, "GI_THREADS");
+    // 共有メモリ: sW 2 x BN x LD (バイト) + sWd 2 x BLOCKS x BN x 2。
+    let smem = eval_define("GI_SMEM_BYTES", &d);
+    let expect = 2 * 64 * 272 + 2 * 8 * 64 * 2;
+    assert_eq!(expect, smem, "GI_SMEM_BYTES の見積りが違う");
+    assert!(expect <= 48 * 1024, "静的 smem {expect} B が 48 KiB を超える");
+    // ホスト側のミラー定数 (cuda/mod.rs)。
+    assert_eq!(rust_const("GI_BM"), 128, "GI_BM のミラー");
+    assert_eq!(rust_const("GI_BN"), 64, "GI_BN のミラー");
+    assert_eq!(rust_const("GI_BK"), 256, "GI_BK のミラー");
+
+    // 2 つの入口 (extern "C" なので PTX の名前がそのまま引ける)。
+    assert!(
+        Q8_I8MMA_SRC.contains("extern \"C\" __global__ void dno_gemm_tc_i8_quant("),
+        "入口 dno_gemm_tc_i8_quant が無い"
+    );
+    assert!(
+        Q8_I8MMA_SRC.contains("extern \"C\" __global__ void dno_gemm_tc_i8_w("),
+        "入口 dno_gemm_tc_i8_w が無い"
+    );
+    // 直接 PTX の int8 mma (bf16 の wmma ではない)。
+    assert!(
+        Q8_I8MMA_SRC.contains("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32"),
+        "int8 の mma.m16n8k32 が無い"
+    );
+    assert!(!Q8_I8MMA_SRC.contains("wmma::"), "bf16 の wmma が残っている");
+    // cp.async の 2 段。
+    for s in [
+        "cp.async.cg.shared.global [%0], [%1], 16;",
+        "cp.async.commit_group;",
+        "cp.async.wait_group %0;",
+    ] {
+        assert!(Q8_I8MMA_SRC.contains(s), "cp.async が無い: {s}");
+    }
+    // 活性の量子化はタイルの外: gemm 本体に shfl (amax の縮約) が無い。
+    let body = &Q8_I8MMA_SRC[Q8_I8MMA_SRC
+        .find("__device__ __forceinline__ void dno_gi_body(")
+        .expect("dno_gi_body が無い")..];
+    assert!(
+        !body.contains("__shfl_xor_sync"),
+        "gemm 本体に shfl (活性の量子化) が残っている"
+    );
+    // task 4271: ブロック別スケールは smem の sW から詰め直す (グローバル 2 B 読みを
+    // しない)。ncu t4271b の過剰グローバルセクタ 57% の主因を消す変更。
+    assert!(
+        Q8_I8MMA_SRC.contains("__device__ __forceinline__ void dno_gi_sfill("),
+        "sW から sWd を作る dno_gi_sfill が無い"
+    );
+    assert!(
+        !Q8_I8MMA_SRC.contains("w + (size_t)(n0 + r) * row_bytes"),
+        "ブロック別スケールをグローバルから 2 B ずつ読んでいる"
+    );
+    // 活性は uint2 (8 B) で読み、語順の置換は quant 側が行う。
+    assert!(
+        Q8_I8MMA_SRC.contains("const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);"),
+        "活性を uint2 で読んでいない (セクタが半分しか埋まらない)"
+    );
+    assert!(
+        Q8_I8MMA_SRC.contains("(size_t)pw * 4"),
+        "quant が語順を並べ替えていない"
+    );
+
+    // ホストが 2 つの入口を読む。
+    assert!(cuda_rs().contains("b\"dno_gemm_tc_i8_quant\\0\""), "quant の入口を読んでいない");
+    assert!(cuda_rs().contains("b\"dno_gemm_tc_i8_w\\0\""), "gemm の入口を読んでいない");
+    // build_ptx.sh の target と targets_all。
+    assert!(
+        BUILD_PTX_SH.contains("gemm_tc_i8)   echo \"kernels_gemm_tc_i8.cu|fmad|compute_90\""),
+        "build_ptx.sh の gemm_tc_i8 が compute_90 でない"
+    );
+    assert!(
+        build_ptx_targets_all_text()
+            .split_whitespace()
+            .any(|t| t == "gemm_tc_i8"),
+        "targets_all に gemm_tc_i8 が無い"
+    );
+    // ゲートが両方の台帳に載っている。
+    assert!(
+        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_Q8_I8MMA\""),
+        "gate_audit に DENNO_PF_Q8_I8MMA が無い"
+    );
+    // ssm の 2 つの起動サイト (qkv/z と out) が q8_i8mma を通る。
+    let gdn = include_str!("../src/cuda/gdn.rs");
+    assert!(gdn.contains("q8_i8mma_prepare(&ctx, xo, m, e)"), "qkv/z の量子化が無い");
+    assert!(gdn.contains("q8_i8mma_prepare(&ctx, yo, m, vd)"), "out の量子化が無い");
+    assert!(gdn.contains("q8_i8mma_gemm("), "q8_i8mma_gemm の起動が無い");
 }

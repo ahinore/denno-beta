@@ -2574,6 +2574,242 @@ pub(crate) fn tc3_gemm_launch(
 }
 
 
+/// `DENNO_PF_Q8_I8MMA` の値の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// task 4286 で既定 on にした (task 4001 では既定 off)。活性を int8 へ量子化する
+/// ので値は bf16 経路から変わるが、lab t4271d で 14k total gpu_busy -3.14% /
+/// ssm 段 -9.9%、`DENNO_PF_Q8_I8MMA=0` で戻せる。
+pub(crate) fn pf_q8_i8mma_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+
+#[cfg(test)]
+pub(crate) static PF_Q8_I8MMA_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+
+#[cfg(test)]
+pub(crate) fn set_pf_q8_i8mma_for_test(v: Option<bool>) {
+    PF_Q8_I8MMA_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+/// ssm int8 GEMM を使うか (**既定 on**。`DENNO_PF_Q8_I8MMA=0` で切り戻し)。
+pub(crate) fn pf_q8_i8mma_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_Q8_I8MMA_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_Q8_I8MMA").ok().as_deref(), true)
+    })
+}
+
+
+/// この形を ssm int8 GEMM で回せるか (純関数。カーネルの前提と同じ)。
+///
+/// Q8_0 専用・`n_in % 256 == 0` (k ステップ = Q8_0 ブロック 8 個)・
+/// `n_out % 64 == 0`。ssm の qkv (2560 -> 10240) / z (2560 -> 6144) /
+/// out (6144 -> 2560) はすべて満たす。
+pub(crate) fn pf_q8_i8mma_eligible(
+    ty: crate::kquant::GgmlType,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+) -> bool {
+    matches!(ty, crate::kquant::GgmlType::Q8_0)
+        && nt >= 1
+        && n_in > 0
+        && n_in % GI_BK == 0
+        && n_out > 0
+        && n_out % GI_BN == 0
+}
+
+
+/// 量子化済み活性の置き場 (thread_local、grow-only)。層ごとに prepare で
+/// 上書きするので、層をまたいだ古い値は残らない (ready は prepare が立てる)。
+struct Q8I8MmaBuf {
+    xq: Option<DevBuffer>,
+    xs: Option<DevBuffer>,
+    nt: usize,
+    n_in: usize,
+    ready: bool,
+}
+
+
+thread_local! {
+    static Q8_I8MMA_BUF: std::cell::RefCell<Q8I8MmaBuf> = const {
+        std::cell::RefCell::new(Q8I8MmaBuf { xq: None, xs: None, nt: 0, n_in: 0, ready: false })
+    };
+}
+
+
+/// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
+pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
+    if Q8_I8MMA_GEMM.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    Q8_I8MMA_GEMM
+        .get_or_init(|| {
+            let path = q8_i8mma_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[pf-ssm-i8] PTX が読めない ({}) : {e} → 従来の GEMM へ",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            image.push(0); // cuModuleLoadData は NUL 終端の PTX を期待する
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-ssm-i8] cuModuleLoadData 失敗 → 従来の GEMM へ");
+                    return None;
+                }
+                // 変数名は kernel_invariants の起動サイト表 (`module_get_function`
+                // と `fns.X` の対応) が読む。
+                let mut quant: CUfunction = std::ptr::null_mut();
+                let mut gemm: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(
+                    &mut quant,
+                    module,
+                    b"dno_gemm_tc_i8_quant\0".as_ptr() as *const c_char,
+                ) != CUDA_SUCCESS
+                    || (lib.module_get_function)(
+                        &mut gemm,
+                        module,
+                        b"dno_gemm_tc_i8_w\0".as_ptr() as *const c_char,
+                    ) != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-ssm-i8] PTX に quant/gemm が無い → 従来の GEMM へ");
+                    return None;
+                }
+                Some(Q8I8MmaGemm { module, quant, gemm })
+            }
+        })
+        .as_ref()
+}
+
+
+/// 活性 `x[nt][n_in]` を int8 (`xq`) とブロック別スケール (`xs`) へ量子化する。
+/// 同じ層・同じ入力で続けて撃つ GEMM (qkv と z) が 1 回の量子化を共有できる。
+/// 撃てない (ゲート off / PTX 無し / 形違い / 確保失敗) ときは false。
+pub(crate) fn q8_i8mma_prepare(
+    ctx: &CudaCtx,
+    xptr: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+) -> Result<bool> {
+    if nt == 0 || n_in == 0 || n_in % GI_BK != 0 {
+        return Ok(false);
+    }
+    let Some(fns) = q8_i8mma_kernels() else {
+        return Ok(false);
+    };
+    let nblk = n_in / 32;
+    let grid_y = nblk.div_ceil(8) as u32;
+    Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
+        let mut b = cell.borrow_mut();
+        b.ready = false;
+        let need_q = nt * n_in;
+        let need_s = nt * nblk * 2; // f16
+        if b.xq.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_q {
+            b.xq = Some(DevBuffer::alloc(need_q.max(1))?);
+        }
+        if b.xs.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_s {
+            b.xs = Some(DevBuffer::alloc(need_s.max(1))?);
+        }
+        b.nt = nt;
+        b.n_in = n_in;
+        let qp = b.xq.as_ref().expect("ensure 済み").ptr();
+        let sp = b.xs.as_ref().expect("ensure 済み").ptr();
+        let (mut px, mut pq, mut ps) = (xptr, qp, sp);
+        let (mut nt_c, mut ni_c) = (nt as c_int, n_in as c_int);
+        let mut args = [
+            &mut px as *mut _ as *mut c_void,
+            &mut pq as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut ni_c as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(fns.quant, (nt as u32, grid_y, 1), (256, 1, 1), 0, &mut args)?;
+        }
+        b.ready = true;
+        Ok(true)
+    })
+}
+
+
+/// [`q8_i8mma_prepare`] が量子化した活性で Q8_0 射影を撃つ。
+/// 直前の prepare が同じ (nt, n_in) で成功していなければ false (= 呼び出し側が
+/// 従来の GEMM へ落ちる)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q8_i8mma_gemm(
+    ctx: &CudaCtx,
+    wptr: CUdeviceptr,
+    optr: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+) -> Result<bool> {
+    let Some(fns) = q8_i8mma_kernels() else {
+        return Ok(false);
+    };
+    Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
+        let b = cell.borrow();
+        if !b.ready || b.nt != nt || b.n_in != n_in {
+            return Ok(false);
+        }
+        let qp = b.xq.as_ref().expect("ready なら確保済み").ptr();
+        let sp = b.xs.as_ref().expect("ready なら確保済み").ptr();
+        let grid_x = (n_out / GI_BN) as u32;
+        let grid_y = nt.div_ceil(GI_BM) as u32;
+        let (mut pw, mut pq, mut ps, mut po) = (wptr, qp, sp, optr);
+        let (mut nt_c, mut ni_c, mut no_c, mut rb_c) = (
+            nt as c_int,
+            n_in as c_int,
+            n_out as c_int,
+            row_bytes as c_int,
+        );
+        let mut args = [
+            &mut pw as *mut _ as *mut c_void,
+            &mut pq as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut po as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut ni_c as *mut _ as *mut c_void,
+            &mut no_c as *mut _ as *mut c_void,
+            &mut rb_c as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(fns.gemm, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;
+        }
+        Ok(true)
+    })
+}
+
+
 /// `DENNO_PF_TC_SMALLN` の値の解釈 (純関数)。明示的な偽値だけが off。
 ///
 /// **既定 on** (lab t181b で採用): 単独で cold prefill 3,826 tok 17.80 → 17.20 s
@@ -4503,6 +4739,165 @@ mod pf_tc_tests {
                     }
                 }
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // task 4001: prefill ssm (GDN) の射影を int8 tensor core で回す
+    // (活性の量子化をタイルの外へ出した版)。ゲートは既定 off。
+    // -----------------------------------------------------------------------
+
+    /// ゲートの真理値表 (task 4286 で既定 on。明示的な偽値だけ off)。
+    #[test]
+    fn task4271_q8_i8mma_gate_truth_table() {
+        assert!(pf_q8_i8mma_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!pf_q8_i8mma_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON ", ""] {
+            assert!(pf_q8_i8mma_from_value(Some(v)), "{v}");
+        }
+    }
+
+    /// ssm の実形状 (qkv / z / out) は eligible、境界と型違いは外れる。
+    #[test]
+    fn task4271_q8_i8mma_eligibility_real_shapes() {
+        use crate::kquant::GgmlType as T;
+        for (k, n) in [(2560usize, 10240usize), (2560, 6144), (6144, 2560)] {
+            assert!(pf_q8_i8mma_eligible(T::Q8_0, 64, k, n), "k={k} n={n}");
+            assert!(pf_q8_i8mma_eligible(T::Q8_0, 1, k, n), "M=1 k={k} n={n}");
+        }
+        // n_in が 256 の倍数でない / n_out が 64 の倍数でない / 型違い / nt=0。
+        assert!(!pf_q8_i8mma_eligible(T::Q8_0, 64, 2400, 10240));
+        assert!(!pf_q8_i8mma_eligible(T::Q8_0, 64, 2560, 10240 + 32));
+        assert!(!pf_q8_i8mma_eligible(T::Q4K, 64, 2560, 10240));
+        assert!(!pf_q8_i8mma_eligible(T::Q8_0, 0, 2560, 10240));
+    }
+
+    /// 活性の量子化の CPU ミラー: 32 要素の amax、127/amax、round-to-nearest-even、
+    /// ±127 飽和、スケール amax/127。量子化誤差が 1 LSB (= amax/127) 以内。
+    #[test]
+    fn task4271_q8_i8mma_quant_matches_reference() {
+        fn q1(v: f32, inv: f32) -> i32 {
+            (v * inv).round_ties_even().clamp(-127.0, 127.0) as i32
+        }
+        for seed in 0..16u32 {
+            let v: Vec<f32> = (0..32)
+                .map(|i| (((seed * 131 + i * 37) % 200) as f32) / 13.0 - 7.0)
+                .collect();
+            let amax = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            let d = amax / 127.0;
+            for &x in &v {
+                let qi = q1(x, inv);
+                assert!((-127..=127).contains(&qi), "x={x} q={qi}");
+                let deq = qi as f32 * d;
+                assert!(
+                    (deq - x).abs() <= d + 1e-6,
+                    "seed={seed} x={x} deq={deq} d={d}"
+                );
+            }
+        }
+    }
+
+    /// GEMM の CPU ミラー: int8 活性 x Q8_0 重みを 32 要素ブロックごとに s32 で
+    /// 積み、dW*dX を掛けて f64 で足す。量子化後の真値 (f64) と一致し、元の
+    /// f32 真値には量子化誤差の範囲で近いこと。
+    #[test]
+    fn task4271_q8_i8mma_gemm_matches_int8_reference() {
+        let (nt, n_in, n_out) = (3usize, 64usize, 8usize);
+        let nblk = n_in / 32;
+        let mut s = 12345u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let x: Vec<f32> = (0..nt * n_in).map(|_| next() * 4.0).collect();
+        let wq: Vec<i8> = (0..n_out * n_in).map(|_| (next() * 100.0) as i8).collect();
+        let wd: Vec<f32> = (0..n_out * nblk)
+            .map(|_| (next().abs() + 0.05) * 0.02)
+            .collect();
+        // 活性の量子化 (カーネルと同じ数学)。
+        let mut xq = vec![0i8; nt * n_in];
+        let mut xd = vec![0f32; nt * nblk];
+        for t in 0..nt {
+            for b in 0..nblk {
+                let base = t * n_in + b * 32;
+                let amax = (0..32).fold(0f32, |a, j| a.max(x[base + j].abs()));
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                xd[t * nblk + b] = amax / 127.0;
+                for j in 0..32 {
+                    xq[base + j] = ((x[base + j] * inv).round_ties_even().clamp(-127.0, 127.0))
+                        as i32 as i8;
+                }
+            }
+        }
+        for t in 0..nt {
+            for o in 0..n_out {
+                // ミラー: ブロックごとに s32 -> dW*dX -> f64 へ。
+                let mut acc = 0f64;
+                for b in 0..nblk {
+                    let mut isum = 0i64;
+                    for j in 0..32 {
+                        isum += xq[t * n_in + b * 32 + j] as i64
+                            * wq[o * n_in + b * 32 + j] as i64;
+                    }
+                    acc += isum as f64 * wd[o * nblk + b] as f64 * xd[t * nblk + b] as f64;
+                }
+                // 量子化後の真値 (要素ごと)。
+                let mut deq = 0f64;
+                for k in 0..n_in {
+                    deq += (xq[t * n_in + k] as f64)
+                        * (xd[t * nblk + k / 32] as f64)
+                        * (wq[o * n_in + k] as f64)
+                        * (wd[o * nblk + k / 32] as f64);
+                }
+                let scale = deq.abs().max(1.0);
+                assert!(
+                    (acc - deq).abs() / scale < 1e-9,
+                    "t={t} o={o} acc={acc} deq={deq}"
+                );
+                // 元の f32 真値との差は量子化誤差の範囲。
+                let mut refv = 0f64;
+                for k in 0..n_in {
+                    refv += x[t * n_in + k] as f64
+                        * wq[o * n_in + k] as f64
+                        * wd[o * nblk + k / 32] as f64;
+                }
+                let rscale = refv.abs().max(1.0);
+                assert!(
+                    (acc - refv).abs() / rscale < 5e-2,
+                    "t={t} o={o} acc={acc} ref={refv}"
+                );
+            }
+        }
+    }
+
+    /// xq の語順 (quant が書く位置 = GEMM のレーンが読む位置) のミラー。
+    ///
+    /// quant は 32 B ブロックの語 wi を位置 pw へ置き、GEMM のレーン t は
+    /// 8*t から 2 語 (a0 = k 4t..4t+3、a2 = k 16+4t..+3) を uint2 で読む。
+    #[test]
+    fn task4271_q8_i8mma_xq_word_permutation() {
+        fn pw(wi: usize) -> usize {
+            if wi < 4 {
+                2 * wi
+            } else {
+                2 * (wi - 4) + 1
+            }
+        }
+        let mut seen = [false; 8];
+        for wi in 0..8 {
+            assert!(!seen[pw(wi)], "語順 {wi} が重複");
+            seen[pw(wi)] = true;
+        }
+        assert!(seen.iter().all(|&x| x), "語順が全単射でない");
+        for t in 0..4 {
+            // a0 は k = 4t..4t+3 (語 wi = t)、a2 は k = 16+4t..+3 (語 wi = t+4)。
+            assert_eq!(pw(t), 2 * t, "a0 の位置が 8*t でない (t={t})");
+            assert_eq!(pw(t + 4), 2 * t + 1, "a2 の位置が 8*t+4 でない (t={t})");
         }
     }
 }
