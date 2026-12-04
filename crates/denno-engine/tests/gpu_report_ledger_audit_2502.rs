@@ -359,6 +359,7 @@ fn diagnostic_lines() -> Vec<(&'static str, Option<String>)> {
         ("mix_nowait", gpu_report::mix_nowait_line()),
         ("mix_nowait_full", gpu_report::mix_nowait_full_line()),
         ("dec_sync_stream", gpu_report::dec_sync_stream_line()),
+        ("dec_ssm_graph", gpu_report::dec_ssm_graph_line()),
         ("pf_pin", gpu_report::pf_pin_line()),
         ("attn_fdec_boot", gpu_report::attn_fdec_boot_line()),
         ("sh_gu", gpu_report::sh_gu_line()),
@@ -377,6 +378,7 @@ fn reset_all() {
     gpu_report::mix_nowait_reset();
     gpu_report::mix_nowait_full_reset();
     gpu_report::dec_sync_stream_reset();
+    gpu_report::dec_ssm_graph_reset();
     gpu_report::pf_pin_reset();
     gpu_report::cuda_pdl_reset();
 }

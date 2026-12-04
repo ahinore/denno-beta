@@ -1010,9 +1010,14 @@ pub fn default_off_gate_probe() -> Vec<(&'static str, bool)> {
 pub const DEFAULT_ON_CUDA_SWITCHES: &[&str] = &[
     "DENNO_CUDA_GEMM",
     "DENNO_CUDA_GDN_DEC_V2",
+    // task 4272: ssm 層 1 本ぶんの起動列 (ba GEMV -> qkv GEMV -> chain3/scan ->
+    // out GEMV) を CUDA Graph 1 発に畳む。PTX を読まない (同じ起動をまとめる
+    // だけ) ので DEFAULT_ON_GATES には載せない。既定 on は
+    // `cuda::dec_graph::DEFAULT_DEC_SSM_GRAPH` と --lib が固定する。
     // task 3515: 起動時の二重構築を除く (PTX を読まないので DEFAULT_ON_GATES には
     // 載せない)。
     "DENNO_CUDA_FAST_INIT",
+    "DENNO_DEC_SSM_GRAPH",
 ];
 
 /// 真偽ではなく値を持つ env (台帳の分類用。既定 off の判定対象外)。

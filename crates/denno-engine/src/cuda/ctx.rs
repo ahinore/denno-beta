@@ -1403,6 +1403,13 @@ impl CudaCtx {
         shmem: u32,
         args: &mut [*mut c_void],
     ) -> Result<()> {
+        // task 4272: グラフ再生の回はカーネルを撃たない (グラフが同じ仕事をする)。
+        if dec_graph::suppressed() {
+            return Ok(());
+        }
+        // task 4272: グラフ捕獲中は起動先を捕獲用ストリームへ差し替える
+        // (捕獲していなければそのまま = 1 命令も変わらない)。
+        let stream = dec_graph::redirect(stream);
         let lib = lib()?;
         // s166 (P5): decode 1 ステップの launch 件数 (DENNO_DECODE_DBG=1・既定 OFF)
         dbg_launch(f);

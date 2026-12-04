@@ -153,6 +153,21 @@ pub fn dec_sync_stream_reset() {
     crate::cuda::dec_sync_stream_reset();
 }
 
+/// task 4272: ssm 層の CUDA Graph の捕獲/再生の行
+/// (`DENNO_DEC_SSM_GRAPH=1` のときだけ。1 回も通らなければ `None`)。
+pub fn dec_ssm_graph_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_graph::stats_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_ssm_graph_line`] の積算を 0 に戻す。
+pub fn dec_ssm_graph_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_graph::stats_reset();
+}
+
 /// prefill の pinned 転送の集計行 (積んでいるときだけ)。
 pub fn pf_pin_line() -> Option<String> {
     #[cfg(feature = "cuda")]

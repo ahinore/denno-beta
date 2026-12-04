@@ -11318,12 +11318,15 @@ fn t2155_cuda_gemm_switch_is_the_only_default_on_switch() {
     let switches = quoted_list_after(GATE_AUDIT_SRC, "pub const DEFAULT_ON_CUDA_SWITCHES");
     // task 3515: 起動時の二重構築を除く DENNO_CUDA_FAST_INIT を足した
     // (PTX を読まないので DEFAULT_ON_GATES ではなくこちら)。
+    // task 4272: ssm 層の起動列を畳む DENNO_DEC_SSM_GRAPH を足した
+    // (lab t4272a/b/c で採った。PTX を読まない)。
     assert_eq!(
         switches,
         vec![
             "DENNO_CUDA_GEMM".to_string(),
             "DENNO_CUDA_GDN_DEC_V2".to_string(),
-            "DENNO_CUDA_FAST_INIT".to_string()
+            "DENNO_CUDA_FAST_INIT".to_string(),
+            "DENNO_DEC_SSM_GRAPH".to_string()
         ]
     );
     assert!(

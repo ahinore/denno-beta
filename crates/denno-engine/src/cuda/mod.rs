@@ -55,6 +55,9 @@ mod ctx;
 mod dec_mt_mcol;
 // task 1650: デバイス側 greedy argmax (`DENNO_CUDA_DEV_ARGMAX`、既定 off)。
 pub(crate) mod dec_argmax;
+// task 4272: ssm (GDN) 層 1 本ぶんの起動列を CUDA Graph で畳む
+// (`DENNO_DEC_SSM_GRAPH`、既定 off)。必要なシンボルが無ければ静かに従来の起動へ。
+pub(crate) mod dec_graph;
 /// task 3025: 多トークン検証の expert 重複除去カーネル (`kernels_exp_mt.ptx`)。
 pub(crate) mod exp_mt;
 pub(crate) mod gdn;
@@ -311,6 +314,14 @@ pub(crate) struct CudaLib {
     launch: FnCuLaunchKernel,
     // task 1377: PDL 用 (CUDA 11.8 以降)。無ければ従来の launch だけを使う。
     launch_ex: Option<FnCuLaunchKernelEx>,
+    // task 4272: CUDA Graph (捕獲 / 実体化 / 再生)。全部任意で、1 本でも
+    // 欠けたら `dec_graph::graph_available()` が false = 従来の起動へ。
+    stream_begin_capture: Option<dec_graph::FnCuStreamBeginCapture>,
+    stream_end_capture: Option<dec_graph::FnCuStreamEndCapture>,
+    graph_instantiate: Option<dec_graph::FnCuGraphInstantiateWithFlags>,
+    graph_launch: Option<dec_graph::FnCuGraphLaunch>,
+    graph_exec_destroy: Option<dec_graph::FnCuGraphExecDestroy>,
+    graph_destroy: Option<dec_graph::FnCuGraphDestroy>,
 }
 
 
@@ -379,6 +390,9 @@ unsafe extern "C" fn ledger_htod_async(
     n: usize,
     st: CUstream,
 ) -> CUresult {
+    // task 4272: グラフ捕獲中はコピーも捕獲用ストリームへ (null へ積むと
+    // 捕獲が失敗する)。捕獲していなければそのまま。
+    let st = dec_graph::redirect(st);
     let t = crate::model::q4ledger::stamp();
     let f: FnCuMemcpyHtoDAsyncV2 = std::mem::transmute(REAL_HTOD_ASYNC.load(Ordering::Relaxed));
     let r = f(d, s, n, st);
@@ -393,6 +407,8 @@ unsafe extern "C" fn ledger_dtoh_async(
     n: usize,
     st: CUstream,
 ) -> CUresult {
+    // task 4272: 捕獲中はコピーも捕獲用ストリームへ。
+    let st = dec_graph::redirect(st);
     let t = crate::model::q4ledger::stamp();
     let f: FnCuMemcpyDtoHAsyncV2 = std::mem::transmute(REAL_DTOH_ASYNC.load(Ordering::Relaxed));
     let r = f(d, s, n, st);
@@ -748,6 +764,26 @@ unsafe fn open_libcuda() -> Result<CudaLib> {
         // task 1377: cuLaunchKernelEx は任意 (古い driver では従来経路)。
         launch_ex: sym_opt(handle, "cuLaunchKernelEx")
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuLaunchKernelEx>(p) }),
+        // task 4272: CUDA Graph の 6 本 (任意)。古い driver では None のまま。
+        stream_begin_capture: sym_opt(handle, "cuStreamBeginCapture").map(|p| unsafe {
+            std::mem::transmute::<*mut c_void, dec_graph::FnCuStreamBeginCapture>(p)
+        }),
+        stream_end_capture: sym_opt(handle, "cuStreamEndCapture").map(|p| unsafe {
+            std::mem::transmute::<*mut c_void, dec_graph::FnCuStreamEndCapture>(p)
+        }),
+        graph_instantiate: sym_opt(handle, "cuGraphInstantiateWithFlags")
+            .or_else(|| sym_opt(handle, "cuGraphInstantiate_v2"))
+            .map(|p| unsafe {
+                std::mem::transmute::<*mut c_void, dec_graph::FnCuGraphInstantiateWithFlags>(p)
+            }),
+        graph_launch: sym_opt(handle, "cuGraphLaunch")
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, dec_graph::FnCuGraphLaunch>(p) }),
+        graph_exec_destroy: sym_opt(handle, "cuGraphExecDestroy").map(|p| unsafe {
+            std::mem::transmute::<*mut c_void, dec_graph::FnCuGraphExecDestroy>(p)
+        }),
+        graph_destroy: sym_opt(handle, "cuGraphDestroy").map(|p| unsafe {
+            std::mem::transmute::<*mut c_void, dec_graph::FnCuGraphDestroy>(p)
+        }),
     })
 }
 
@@ -958,6 +994,12 @@ pub(crate) fn bt_hint() -> String {
     v.join(" < ")
 }
 
+
+/// task 4272: CUDA Graph の捕獲と同居できない計測 (ストリームへイベントを打つ
+/// 台帳) が動いているか。真なら ssm のグラフ化を見送る (既定 env では常に偽)。
+pub(crate) fn dec_profiler_busy() -> bool {
+    dec_kprof::active() || crate::model::q4ledger::tline_active()
+}
 
 pub(crate) fn check(res: CUresult, what: &str) -> Result<()> {
     if res != CUDA_SUCCESS {
@@ -1286,6 +1328,12 @@ pub(crate) mod dec_kprof {
         static AGG: RefCell<Option<BTreeMap<(u8, u8), Group>>> = const { RefCell::new(None) };
         /// 種類ごとの直近の帯 (帯を出たときに未出力の表を流すため)。
         static LAST_BAND: RefCell<BTreeMap<u8, u8>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// task 4272: このスレッドで窓が開いているか (CUDA Graph の捕獲は
+    /// イベント記録と同居できないので、捕獲の可否判定に使う)。
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(|c| c.get())
     }
 
     /// テストが env を立てずに on/off を強制する (panic しても戻すのは呼び出し側)。

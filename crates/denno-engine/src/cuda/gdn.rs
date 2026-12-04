@@ -10611,6 +10611,10 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
         (e.cur, 1 - e.cur)
     };
     let scan_launched = std::cell::Cell::new(false);
+    // task 4272: 捕獲パスではカーネルが 1 発も実行されない。捕獲中に失敗したら
+    // デバイスの状態は**このトークンの前** (conv は `cur_face`) なので、回復の
+    // 読み出し面を切り替える。
+    let g_no_exec = std::cell::Cell::new(false);
     let (dk, dv) = (req.dk, req.dv);
     let sync_dbg = gdn_submit_sync_on();
     // 診断 (`DENNO_GDN_SUBMIT_SYNC=1`): 段ごとに同期し、失敗した段を名前に残す。
@@ -10699,6 +10703,95 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
             Some(p) => p,
             None => e.xba.ptr(),
         };
+        // ---- task 4272: ssm 層 1 本の起動列を CUDA Graph で畳む ------------
+        //
+        // ここから out GEMV の後までが「同期を挟まない連続起動」で、重み・状態・
+        // scratch のポインタは層ごとに固定 (conv 状態だけ 2 面を交互に使うので
+        // スロットは `層 * 2 + cur_face`)。指紋が一致したら 1 発の
+        // `cuGraphLaunch` で置き換え、合わなければ従来の起動のまま。
+        // 再生の回はカーネルだけ撃たない (`SuppressGuard`)。ホスト側の計算・
+        // 計数・D2H はそのまま走る (グラフが同じ値を同じバッファへ書いている)。
+        let g_slot = dec_graph::slot_for(req.nonce, req.li, cur_face);
+        let g_on = dec_graph::usable() && !sync_dbg && !crate::cuda::dec_profiler_busy();
+        // 指紋はスタックの配列に積む (ホットパスで 1 層 1 回なので、Vec の
+        // 確保をしない)。最大 34 + 5 * qkv 単位。
+        let mut g_key = [0u64; 64];
+        let mut g_n = 0usize;
+        macro_rules! kpush {
+            ($v:expr) => {{
+                if g_n < g_key.len() {
+                    g_key[g_n] = $v as u64;
+                    g_n += 1;
+                }
+            }};
+        }
+        if g_on {
+            kpush!(req.li);
+            kpush!(cur_face);
+            kpush!(px);
+            kpush!(e.qkv.ptr());
+            kpush!(e.y.ptr());
+            kpush!(e.out.ptr());
+            kpush!(e.conv[cur_face].ptr());
+            kpush!(e.conv[out_face].ptr());
+            kpush!(e.ssm.ptr());
+            kpush!(e.wconv.ptr());
+            kpush!(e.wa.ptr());
+            kpush!(e.wdt.ptr());
+            kpush!(e.wnorm.ptr());
+            kpush!(e.chain_part.ptr());
+            kpush!(e.chain_cnt.ptr());
+            kpush!(pba);
+            kpush!(pb);
+            kpush!(pa);
+            for (i, (u, row)) in req.qkv_units.iter().enumerate() {
+                kpush!(qw[i].buf.ptr());
+                kpush!(*row);
+                kpush!(u.ty as u32);
+                kpush!(u.k);
+                kpush!(u.n);
+            }
+            kpush!(ow.buf.ptr());
+            kpush!(req.out_unit.ty as u32);
+            kpush!(req.out_unit.k);
+            kpush!(req.out_unit.n);
+            kpush!(req.nv);
+            kpush!(req.dk);
+            kpush!(req.dv);
+            kpush!(req.nk);
+            kpush!(req.conv_dim);
+            kpush!(req.d_conv);
+            kpush!(req.qkv_total);
+            // 分岐の選択 (ゲート) も指紋に入れる (途中で変わったら捕獲し直す)。
+            kpush!(gdn_chain3_on());
+            kpush!(gdn_dec_v2_on());
+            kpush!(gdn_out_dn7_on());
+            kpush!(req.ba_units.len());
+        }
+        let g_key = &g_key[..g_n];
+        let g_action = if g_on {
+            dec_graph::begin(g_slot, g_key)
+        } else {
+            dec_graph::Action::Direct
+        };
+        let mut g_suppress: Option<dec_graph::SuppressGuard> = None;
+        let mut g_cap: Option<dec_graph::Capture> = None;
+        match g_action {
+            dec_graph::Action::Replay => {
+                if dec_graph::launch_slot(g_slot) {
+                    g_suppress = Some(dec_graph::SuppressGuard::new());
+                }
+            }
+            dec_graph::Action::Capture => match dec_graph::Capture::begin() {
+                Ok(c) => {
+                    g_cap = Some(c);
+                    g_no_exec.set(true);
+                }
+                Err(_) => dec_graph::note_fallback(),
+            },
+            dec_graph::Action::Direct => {}
+        }
+        let g_active = g_action != dec_graph::Action::Direct;
         // task 269: beta/alpha の f32 matvec を qkv GEMV より前に積む
         // (scan は最後なので順序は同一ストリームで保証される)。
         //
@@ -10706,7 +10799,10 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
         // qkv GEMV と同じ時間帯に走らせる (ba は x だけで決まる = 独立)。
         // 診断の段同期 (`DENNO_GDN_SUBMIT_SYNC`) が on のときは従来の直列
         // (段ごとの同期の意味を保つ)。
-        let ba_stream = if !sync_dbg && !req.ba_units.is_empty() && gdn_ba_par_on() {
+        // task 4272: グラフの捕獲/再生の回は専用ストリームを使わない
+        // (捕獲に別ストリームの待ちを混ぜない)。
+        let ba_stream = if !sync_dbg && !g_active && !req.ba_units.is_empty() && gdn_ba_par_on()
+        {
             gdn_ba_par_arm()
         } else {
             None
@@ -11010,6 +11106,29 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
         }
         }
         stage_sync!("out_gemv");
+        // ---- task 4272: 捕獲の後始末 ----------------------------------------
+        // 捕獲は実行しないので、成功したらここで 1 回だけ再生する (この回の
+        // 結果をそのまま使う)。失敗したらグラフ無しのまま (本番の起動は
+        // 捕獲中に撃たれていないが、`Capture::end` が失敗したら下の
+        // `to_vec` は古い値を読むので、要求を落とさず CPU 経路へ戻す)。
+        if let Some(c) = g_cap.take() {
+            match c.end() {
+                Ok(exec) => {
+                    if exec.launch().is_ok() {
+                        g_no_exec.set(false);
+                        dec_graph::store(g_slot, g_key, exec);
+                    } else {
+                        dec_graph::note_fallback();
+                        bail!("ssm graph: 捕獲後の初回再生に失敗 (li={})", req.li);
+                    }
+                }
+                Err(e) => {
+                    dec_graph::note_fallback();
+                    bail!("ssm graph: 捕獲の実体化に失敗 (li={}): {e:#}", req.li);
+                }
+            }
+        }
+        drop(g_suppress);
         let out = e.out.to_vec::<f32>(req.n_embd)?;
         // 診断 (DENNO_GDN_GPU_CHECK): scan 後のデバイス状態も読む。
         let state_dev = if check {
@@ -11047,8 +11166,11 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
             // scan 発行後の失敗: 新状態はデバイスの書き込み面にある。回復を
             // 試みて、成功ならホストへ写させる。失敗したら poisoned。
             let (_, e) = &mut store_lock[idx];
+            // task 4272: 捕獲パスで失敗した回はカーネルが 1 発も走っていないので、
+            // デバイスの最新状態は書き込み面ではなく `cur_face` にある。
+            let state_face = if g_no_exec.get() { cur_face } else { out_face };
             match (
-                e.conv[out_face].to_vec::<f32>(e.conv_len),
+                e.conv[state_face].to_vec::<f32>(e.conv_len),
                 e.ssm.to_vec::<f32>(e.ssm_len),
             ) {
                 (Ok(conv), Ok(ssm)) => {
@@ -11056,24 +11178,37 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
                     gdn_note_once(&format!(
                         "submission の後段で失敗 (状態は回復済み) → CPU 経路: {err:#}"
                     ));
-                    gdn_scan_record_failure(GdnDecodeRes {
+                    let res = GdnDecodeRes {
                         out: None,
                         state_back: Some((conv, ssm)),
                         poisoned: false,
                         state_dev: None,
-                    })
+                    };
+                    // task 4272: グラフ捕獲の失敗は GPU 側の失敗ではない (この回の
+                    // カーネルが 1 発も走っていないだけ)。scan 経路をラッチで
+                    // 止めない — 止めると以後このプロセスが 63-74 ms/tok になる。
+                    if g_no_exec.get() {
+                        res
+                    } else {
+                        gdn_scan_record_failure(res)
+                    }
                 }
                 _ => {
                     tracing::error!(
                         "[gdn-gpu-scan] scan 発行後の失敗かつ状態回復も失敗 (li={}) → 要求を落とすこと: {err:#}",
                         req.li
                     );
-                    gdn_scan_record_failure(GdnDecodeRes {
+                    let res = GdnDecodeRes {
                         out: None,
                         state_back: None,
                         poisoned: true,
                         state_dev: None,
-                    })
+                    };
+                    if g_no_exec.get() {
+                        res
+                    } else {
+                        gdn_scan_record_failure(res)
+                    }
                 }
             }
         }
