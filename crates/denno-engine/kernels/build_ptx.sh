@@ -109,7 +109,6 @@ targets_all=(
     mix_dn8
     attn_dec5
     sh_gu
-    sh_gu2
     gdn_scan3
     qkv_post
     attn_dec6
@@ -123,6 +122,7 @@ targets_all=(
     attn_pf5
     attn_pf6
     mix_tcsk
+    sh_gu2
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。

@@ -6968,10 +6968,11 @@ pub(crate) struct Sh2Kernels {
 pub(crate) static SH2_KERNELS: OnceLock<Option<Sh2Kernels>> = OnceLock::new();
 
 
-/// `DENNO_DEC_SH2` の解釈 (純関数)。0 = off (既定)、1 = gate/up、2 = gate/up + down。
+/// `DENNO_DEC_SH2` の解釈 (純関数)。未設定 (既定) は 1 = gate/up だけ。
+/// 0 / off で切り戻し、2 / on で down も 1 warp = 1 行。
 pub fn parse_sh2(raw: Option<&str>) -> u8 {
     match raw {
-        None => 0,
+        None => 1,
         Some(s) => {
             let s = s.trim().to_ascii_lowercase();
             match s.as_str() {
@@ -6990,7 +6991,7 @@ pub(crate) fn parse_sh2_on(raw: Option<&str>) -> bool {
 }
 
 
-/// `DENNO_DEC_SH2` が有効か (既定 off)。
+/// `DENNO_DEC_SH2` が有効か (既定 on = 1)。
 pub(crate) fn sh2_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_sh2_on(std::env::var("DENNO_DEC_SH2").ok().as_deref()))

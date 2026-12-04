@@ -61,7 +61,7 @@ fn task4177_sh2_is_wired_on_the_host() {
     );
     assert!(cuda_rs().contains("std::env::var(\"DENNO_SH_GU2_PTX\")"));
     assert!(cuda_rs().contains("std::env::var(\"DENNO_DEC_SH2\")"));
-    // 既定は off (値は 1 = gate/up、2 = down も)。
+    // 既定は 1 = gate/up (2 = down も、0 = 切り戻し)。
     assert!(cuda_rs().contains("pub fn parse_sh2(raw: Option<&str>) -> u8 {"));
     // 起動形: 1 warp = 1 行は block = warps * 32、grid = ceil(n_out / warps)。
     assert!(cuda_rs().contains("n_out.div_ceil(g.rows) as u32,"));
@@ -75,7 +75,11 @@ fn task4177_sh2_is_wired_on_the_host() {
     assert!(cuda_rs().contains("pub fn sh2_line() -> Option<String> {"));
     assert!(cuda_rs().contains("\"[sh-gu2] mode={mode} gu2={} dn2={} ptx={}\""));
     // build_ptx.sh: --list と target。
-    assert!(BUILD_PTX_SH.contains("    sh_gu2\n"), "build_ptx.sh の一覧に無い");
+    // targets_all の末尾に足す (他ブランチとの衝突を避ける規約)。
+    assert!(
+        BUILD_PTX_SH.contains("    mix_tcsk\n    sh_gu2\n)"),
+        "build_ptx.sh の targets_all の末尾に無い"
+    );
     assert!(
         BUILD_PTX_SH.contains("sh_gu2)       echo \"kernels_sh_gu2.cu|nofmad\" ;;"),
         "build_ptx.sh に target が無い"
@@ -96,26 +100,28 @@ fn task4177_sh2_shape_and_gate() {
         assert!(!sh2_shape_ok(2561, 640, 2), "64 の倍数でない k を通した");
         assert!(!sh2_shape_ok(2560, 640, 64), "block 上限を超えた");
         assert!(!sh2_shape_ok(0, 640, 2));
-        assert_eq!(parse_sh2(None), 0, "未設定は既定 off");
+        assert_eq!(parse_sh2(None), 1, "未設定は既定 1 (gate/up だけ)");
         assert_eq!(parse_sh2(Some("1")), 1);
         assert_eq!(parse_sh2(Some("2")), 2);
         assert_eq!(parse_sh2(Some("on")), 2);
         for v in ["", "0", "off", "false", "3"] {
             assert_eq!(parse_sh2(Some(v)), 0, "raw={v:?}");
         }
-        // 既定 off の台帳に載っている (未設定 = off の固定)。
-        let rows: Vec<_> = denno_engine::gate_audit::DEFAULT_OFF_GATES
+        // 既定 on の台帳に載っている (PTX と 2 エントリを宣言している)。
+        let rows: Vec<_> = denno_engine::gate_audit::DEFAULT_ON_GATES
             .iter()
             .filter(|g| g.env == "DENNO_DEC_SH2")
             .collect();
         assert_eq!(rows.len(), 1, "DENNO_DEC_SH2 の行が台帳に無い/重複");
-        assert!((rows[0].parse)(Some("1")), "台帳の解釈が 1 を on と見ていない");
-        assert!(!(rows[0].parse)(None), "台帳の解釈が未設定を on と見ている");
+        assert_eq!(rows[0].ptx, "kernels_sh_gu2.ptx");
+        assert_eq!(rows[0].path_env, "DENNO_SH_GU2_PTX");
+        assert_eq!(rows[0].entries, &["dno_dec_sh_gu2", "dno_dec_sh_dn2"]);
+        assert!((rows[0].on)(), "DENNO_DEC_SH2 が既定 on でない");
         assert!(
-            !denno_engine::gate_audit::DEFAULT_ON_GATES
+            !denno_engine::gate_audit::DEFAULT_OFF_GATES
                 .iter()
-                .any(|g| g.env == "DENNO_DEC_SH2"),
-            "既定 off のゲートが既定 on の台帳にも載っている"
+                .any(|o| o.env == "DENNO_DEC_SH2"),
+            "既定 on のゲートが既定 off の台帳にも載っている"
         );
     }
 }
