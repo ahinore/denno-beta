@@ -104,6 +104,11 @@ pub fn rope_neox_partial(
     if !(theta > 0.0) {
         return;
     }
+    // 回転次元が head 次元を超える不正形状では、対 (j, j + n_rot/2) の
+    // 後半が head の外 (次 head / バッファ末尾) を読み書きして panic する。
+    // 実形状は n_rot <= dh なので、超えた分だけ dh に丸めて安全に有界に倒す
+    // (正常入力の数値は不変)。
+    let n_rot = n_rot.min(dh);
     // half が表の上限を超える形だけ従来版に落とす (実形状の n_rot は 64 = half 32)。
     if rope_tab_on() && n_rot / 2 <= ROPE_TAB_MAX {
         rope_neox_partial_tab(x, heads, dh, n_rot, pos, theta);
@@ -220,6 +225,9 @@ pub fn rope_mrope_partial(
     if !(theta > 0.0) {
         return;
     }
+    // 回転次元が head 次元を超える不正形状で head の外を触らないよう丸める
+    // (実形状は n_rot <= dh。正常入力の数値は不変)。
+    let n_rot = n_rot.min(dh);
     let half = n_rot / 2;
     let s: [usize; 4] = [
         sections[0] as usize,
