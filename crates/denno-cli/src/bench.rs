@@ -2679,6 +2679,66 @@ mod tests {
         assert_eq!(e.n, 0);
     }
 
+    /// task 4259: パーセンタイル / 集計の境界。空・単一・同値・未ソート・
+    /// f64 極値・範囲外 / NaN の `p` で panic せず決定的であること。
+    #[test]
+    fn stats_percentile_edge_cases_4259() {
+        // 空は 0 (除算しない)。
+        assert_eq!(percentile_sorted(&[], 0.0), 0.0);
+        assert_eq!(percentile_sorted(&[], 0.5), 0.0);
+        assert_eq!(percentile_sorted(&[], 1.0), 0.0);
+        assert_eq!(median_sorted(&[]), 0.0);
+
+        // 単一サンプルは p に依らずその値。
+        for p in [0.0, 0.25, 0.5, 0.9, 0.99, 1.0] {
+            assert_eq!(percentile_sorted(&[7.0], p), 7.0, "p={p}");
+        }
+        assert_eq!(median_sorted(&[7.0]), 7.0);
+
+        // p の範囲外は [0,1] にクランプされる。
+        let v = [10.0, 20.0, 30.0];
+        assert_eq!(percentile_sorted(&v, -1.0), 10.0);
+        assert_eq!(percentile_sorted(&v, 2.0), 30.0);
+
+        // NaN の p でも panic せず、有限値 (先頭) に落ちる。
+        let nan_p = percentile_sorted(&v, f64::NAN);
+        assert!(nan_p.is_finite());
+        assert_eq!(nan_p, 10.0);
+
+        // 全同値は median / p90 / p99 / stddev がすべて同じ値・0 分散。
+        let same = Stats::from_slice(&[4.0; 16]);
+        assert_eq!(same.n, 16);
+        assert_eq!(same.min, 4.0);
+        assert_eq!(same.max, 4.0);
+        assert_eq!(same.mean, 4.0);
+        assert_eq!(same.median, 4.0);
+        assert_eq!(same.p90, 4.0);
+        assert_eq!(same.p99, 4.0);
+        assert_eq!(same.stddev, 0.0);
+
+        // 未ソート入力は内部でソートされる (min/max/median が挿入順に依らない)。
+        let unsorted = Stats::from_slice(&[30.0, 10.0, 20.0, 40.0]);
+        assert_eq!((unsorted.min, unsorted.max), (10.0, 40.0));
+        assert_eq!(unsorted.median, 25.0);
+
+        // f64 極値でも panic しない。単一 MAX は全統計が MAX。
+        let max1 = Stats::from_slice(&[f64::MAX]);
+        assert_eq!(
+            (max1.n, max1.min, max1.max, max1.mean),
+            (1, f64::MAX, f64::MAX, f64::MAX)
+        );
+        // 非正規の最小値もそのまま集計できる。
+        let tiny = Stats::from_slice(&[5e-324, 5e-324]);
+        assert_eq!(tiny.min, 5e-324);
+        assert_eq!(tiny.max, 5e-324);
+        // MAX と -MAX は平均 0 (二乗和は Inf になり得るが panic しない)。
+        let wide = Stats::from_slice(&[f64::MAX, f64::MIN]);
+        assert_eq!(wide.n, 2);
+        assert_eq!(wide.min, f64::MIN);
+        assert_eq!(wide.max, f64::MAX);
+        assert!(wide.mean.is_finite());
+    }
+
     #[test]
     fn nan_report_roundtrips_through_json() {
         let mut r = rep(&[(512, 0, 1000.0)], &[(128, 0, 50.0)], Some(2.0), Some(H1));
