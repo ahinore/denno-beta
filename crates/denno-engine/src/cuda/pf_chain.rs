@@ -5445,7 +5445,13 @@ pub fn pf_full_out(
             };
             // task 3876: v6 (K/V タイルの連結読み) は v4 と同じ行数・同じ smem なので
             // att の行数を丸めない。v5 (80 行) のときだけ BQ 倍数へ丸める。
-            let v6f = if v4kv.is_some() && dh == ATTN_PF6_DH {
+            // task 4236: v7 (16 warp) が撃てるなら最優先。撃てなければ v6 -> v4 へ。
+            let v7f = if v4kv.is_some() && dh == ATTN_PF7_DH {
+                pf_attn_pf7_kernels()
+            } else {
+                None
+            };
+            let v6f = if v7f.is_none() && v4kv.is_some() && dh == ATTN_PF6_DH {
                 pf_attn_pf6_kernels()
             } else {
                 None
@@ -5526,7 +5532,17 @@ pub fn pf_full_out(
                     &mut scale_c as *mut _ as *mut c_void,
                 ];
                 let v4f = if v4kv.is_some() { pf_attn_pf4_kernels() } else { None };
-                if let Some(fns) = v6f {
+                if let Some(fns) = v7f {
+                    unsafe {
+                        ctx.launch_async(
+                            fns.attn7,
+                            (heads as u32, nt.div_ceil(ATTN_PF7_BQ) as u32, 1),
+                            (ATTN_PF7_THREADS as u32, 1, 1),
+                            ATTN_PF7_SMEM_BYTES as u32,
+                            &mut args,
+                        )?;
+                    }
+                } else if let Some(fns) = v6f {
                     unsafe {
                         ctx.launch_async(
                             fns.attn6,

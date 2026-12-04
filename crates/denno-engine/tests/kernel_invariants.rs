@@ -12473,6 +12473,185 @@ fn task3876_pf_attn_v6_coalesces_kv_tiles() {
 }
 
 // ---------------------------------------------------------------------------
+// task 4236: prefill attention v7 (`kernels_attn_pf7.cu` = v6 の同期と往復を削る)
+// ---------------------------------------------------------------------------
+
+const ATTN_PF7_SRC: &str = include_str!("../kernels/kernels_attn_pf7.cu");
+
+/// v7 が v6 と同じ値の作り方 (bf16 mma・最初のタイルの行最大・causal) のまま、
+/// mask と exp2 の融合・行最大のレジスタ化・smem 経由の 1/l 掛けへ変わって
+/// いること、そして配線が揃っていること。
+///
+/// ncu (lab t3916a、`dno_attention_prefill6`) は占有 16.7% (8 warp/SM)、
+/// レジスタ 136/thread、smem 89.6 KB で 1 block/SM、共有メモリの余剰
+/// wavefront 15% を出した。512 スレッド (16 warp) 版は lab t4236a で
+/// 14k の full 段 gpu_busy が +4.3% の負けだったので、v7 は 8 warp のまま
+/// タイル内の同期 (6 -> 4 回) と smem の往復だけを削る。
+#[test]
+fn task4236_pf_attn_v7_fuses_mask_and_drops_smem_roundtrip() {
+    let d = defines(ATTN_PF7_SRC);
+    let bq = eval_define("A7_BQ", &d);
+    let bk = eval_define("A7_BK", &d);
+    let qd = eval_define("A7_QD", &d);
+    let pd = eval_define("A7_PD", &d);
+    let ss = eval_define("A7_SS", &d);
+    let thr = eval_define("A7_THREADS", &d);
+    let smem = eval_define("A7_SMEM_BYTES", &d);
+    assert_eq!(bq, 64, "A7_BQ が v6 と違う (行数は変えない)");
+    assert_eq!(bk, 32, "A7_BK が v6 と違う");
+    assert_eq!(thr, 256, "A7_THREADS が v6 と違う (8 warp のまま)");
+    assert_eq!(qd, 264, "A7_QD が 264 でない");
+    assert_eq!(pd, 40, "A7_PD が 40 でない");
+    assert_eq!(ss, 36, "A7_SS が 36 float でない (32 は全行が同じ bank)");
+    // 内訳: q / k / v / s / p / lst。s2_sm は持たない。
+    let expect = bq * qd * 2 + bk * qd * 2 + bk * qd * 2 + bq * ss * 4 + bq * pd * 2 + bq * 4;
+    assert_eq!(expect, smem, "A7_SMEM_BYTES の見積りが違う");
+    assert!(
+        (8 * 256 * 4) <= bq * ss * 4,
+        "stg (8 warp x 256 f32) が s_sm の領域に収まらない"
+    );
+    assert!(
+        !ATTN_PF7_SRC.contains("__launch_bounds__"),
+        "launch bounds を付けるとレジスタが 128 に切られて v6 (136) と変わる"
+    );
+    // K/V: 1 warp = 1 キー行、8 warp x 4 回。
+    assert!(
+        ATTN_PF7_SRC.contains("const int jl = warp + pass * 8;"),
+        "K/V のキー割り当てが 8 warp x 4 になっていない"
+    );
+    // mask と exp2 の融合、行最大はレジスタ (行 r = warp + 8k を同じ warp が持つ)。
+    assert!(
+        ATTN_PF7_SRC.contains("const int r = warp + k * 8;"),
+        "行の割り当てが warp + 8k になっていない"
+    );
+    assert!(
+        ATTN_PF7_SRC.contains("m0r[k] = (mx > -INFINITY) ? mx : 0.0f;"),
+        "行最大をレジスタに持っていない"
+    );
+    assert!(
+        !ATTN_PF7_SRC.contains("m0_sm"),
+        "行最大が smem に残っている (バリアが 1 回増える)"
+    );
+    assert!(
+        ATTN_PF7_SRC.contains("const float p = exp2f((s - m0r[k]) * A7_LOG2E);"),
+        "exp2 が mask と同じパスに無い"
+    );
+    // l は v6 と同じ順の逐次和 (値のビット一致のため)。
+    assert!(
+        ATTN_PF7_SRC.contains("for (int kk = 0; kk < A7_BK; ++kk)")
+            && ATTN_PF7_SRC.contains("l += __bfloat162float(p_sm[tid * A7_PD + kk]);"),
+        "l の足し方が v6 と違う (ビット一致しなくなる)"
+    );
+    // 書き出しは smem 経由で 1/l を掛ける (global の読み直しをしない)。
+    assert!(
+        ATTN_PF7_SRC.contains("float *stg = s_sm;")
+            && ATTN_PF7_SRC.contains("st[e] * lst_sm[mt * 16 + (e >> 4)]"),
+        "書き出しが staging 経由の 1/l 掛けになっていない"
+    );
+    assert!(
+        !ATTN_PF7_SRC.contains("att[(size_t)i * qd + h * dh + tid] *= inv;"),
+        "v6 の global 読み直しの正規化が残っている"
+    );
+    // 数値の芯 (causal と scale) は v6 と同じ。
+    assert!(
+        ATTN_PF7_SRC.contains("j <= pos0 + i") && ATTN_PF7_SRC.contains("s = s * scale;"),
+        "causal と scale の扱いが v6 と違う"
+    );
+    assert_eq!(rust_const("ATTN_PF7_SMEM_BYTES"), smem, "cuda と不一致");
+    assert_eq!(rust_const("ATTN_PF7_BQ"), bq, "cuda の ATTN_PF7_BQ が不一致");
+    assert_eq!(
+        rust_const("ATTN_PF7_THREADS"),
+        thr,
+        "cuda の ATTN_PF7_THREADS が不一致"
+    );
+    assert_eq!(rust_const("ATTN_PF7_DH"), 256, "ATTN_PF7_DH が 256 でない");
+    assert!(
+        BUILD_PTX_SH.contains("attn_pf7)     echo \"kernels_attn_pf7.cu|nofmad|compute_90\""),
+        "build_ptx.sh の attn_pf7 が compute_90 でない"
+    );
+    let targets = build_ptx_targets_all_text();
+    assert!(targets.contains("attn_pf7"), "targets_all に attn_pf7 が無い");
+    assert!(
+        cuda_rs().contains("b\"dno_attention_prefill7\\0\""),
+        "cuda が dno_attention_prefill7 を読んでいない"
+    );
+    // 引数は v6 と同じ 12 個。
+    let sig = ATTN_PF7_SRC
+        .find("dno_attention_prefill7(")
+        .expect("入口 dno_attention_prefill7 が無い");
+    let head = &ATTN_PF7_SRC[sig..];
+    let head = &head[..head.find(')').expect("引数リストが閉じない")];
+    let code: String = head
+        .lines()
+        .map(|l| match l.find("//") {
+            Some(i) => &l[..i],
+            None => l,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(code.matches(',').count(), 11, "引数の数が v6 と違う");
+}
+
+/// v7 の 8 warp の割り当てが全要素をちょうど 1 回ずつ覆うこと (CPU で数える)。
+///
+/// ここが 1 つでも欠けると、その行/キー/次元は 0 のまま出る (テキストが壊れる)。
+/// カーネルの添字の式をそのまま写して数える。
+#[test]
+fn task4236_pf_attn_v7_work_cover_is_exact() {
+    const BQ: usize = 64;
+    const BK: usize = 32;
+    const DH: usize = 256;
+    const NW: usize = 8;
+    // (a) mask / exp2: (warp, k, lane) -> (row, key)
+    let mut seen = vec![0u8; BQ * BK];
+    for w in 0..NW {
+        for k in 0..8 {
+            let r = w + k * 8;
+            for lane in 0..32 {
+                assert!(r < BQ, "行 {r} が範囲外");
+                seen[r * BK + lane] += 1;
+            }
+        }
+    }
+    assert!(seen.iter().all(|&c| c == 1), "mask/exp の被覆が 1 回ずつでない");
+    // (b) K/V の読み: (warp, pass, lane) -> (jl, dd の 8 要素)
+    let mut kv = vec![0u8; BK * DH];
+    for w in 0..NW {
+        for pass in 0..(BK / 8) {
+            let jl = w + pass * 8;
+            for lane in 0..32 {
+                let d0 = lane * 8;
+                for e in 0..8 {
+                    kv[jl * DH + d0 + e] += 1;
+                }
+            }
+        }
+    }
+    assert!(kv.iter().all(|&c| c == 1), "K/V の被覆が 1 回ずつでない");
+    // (c) QK: 8 タイル x 16 kk = 128 段。タイルごとに kk 0..16 を 1 回ずつ。
+    let mut kk_seen = vec![0u8; NW * (DH / 16)];
+    for w in 0..NW {
+        for kk in 0..(DH / 16) {
+            kk_seen[w * (DH / 16) + kk] += 1;
+        }
+    }
+    assert!(
+        kk_seen.iter().all(|&c| c == 1),
+        "QK のタイルが kk を 1 回ずつ覆っていない"
+    );
+    // (d) PV: (warp, t) -> (mt, 次元タイル)。4 行 x 16 次元 = 64 タイルを 1 回ずつ。
+    let mut pv = vec![0u8; 4 * (DH / 16)];
+    for w in 0..NW {
+        let mt = w >> 1;
+        let nd = w & 1;
+        for t in 0..8 {
+            pv[mt * (DH / 16) + (nd * 128 + t * 16) / 16] += 1;
+        }
+    }
+    assert!(pv.iter().all(|&c| c == 1), "PV の次元タイルの被覆が 1 回ずつでない");
+}
+
+// ---------------------------------------------------------------------------
 // task 3946: 活性の量子化を出力タイルのブロックの外へ出した int8 expert GEMM
 // (`kernels_exp_iq_tc8q.cu`、`DENNO_PF_TC8_AQ`)
 // ---------------------------------------------------------------------------
