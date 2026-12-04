@@ -2665,6 +2665,7 @@ impl CudaCtx {
         if nt <= 1 {
             return Ok(false);
         }
+        super::pf_gemm_log("moe", ty, nt, n_in, n_out);
         let (f, rb, blk) = match ty {
             T::Q8_0 => (fs[0], (n_in / 32) * 34, 32usize),
             T::Q5_1 => (fs[1], (n_in / 32) * 24, 32usize),

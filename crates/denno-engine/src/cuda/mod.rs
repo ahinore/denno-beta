@@ -10296,6 +10296,48 @@ pub(crate) fn fast_reduce_enabled() -> bool {
 }
 
 
+/// task 4206: 従来 SIMT 量子 GEMM に落ちた呼び出しの形を記録する診断
+/// (`DENNO_PF_GEMM_LOG`、**既定 off**。明示的な真値だけ on)。
+///
+/// prefill の Q8_0 射影は `pf2_gemm` / `moe_gemm_dev_x` / `gguf_gemm_dev_launch`
+/// / mix の 4 箇所から撃たれ、どれもテンソルコア経路が不適格なときだけ
+/// `f_gemm_q` (kernels_gemm.ptx の `dno_gemm_q8_0_w` 等) へ落ちる。落ちた
+/// 呼び出しの `(site, ty, nt, k, n)` を出すと、どの射影がなぜ SIMT なのかを
+/// ラボのログ 1 本で確定できる。**値を変えない** (発火の記録だけ)。
+pub(crate) fn pf_gemm_log_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// 診断が on か (プロセスで 1 回だけ読む)。
+pub(crate) fn pf_gemm_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_gemm_log_from_value(std::env::var("DENNO_PF_GEMM_LOG").ok().as_deref())
+    })
+}
+
+/// 従来 SIMT GEMM へ落ちた 1 呼び出しを記録する。`DENNO_PF_GEMM_LOG` が
+/// off のときは何もしない (分岐 1 個ぶんのコストだけ)。
+pub(crate) fn pf_gemm_log(
+    site: &str,
+    ty: crate::kquant::GgmlType,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+) {
+    if !pf_gemm_log_on() {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    let i = N.fetch_add(1, Ordering::Relaxed);
+    if i < 4000 {
+        eprintln!("[pf-gemm] site={site} ty={ty:?} nt={nt} k={n_in} n={n_out}");
+    }
+}
+
 pub(crate) fn gguf_gemm_dev_launch(
     ctx: &CudaCtx,
     ty: crate::kquant::GgmlType,
@@ -10370,6 +10412,7 @@ pub(crate) fn gguf_gemm_dev_launch(
     if nt == 0 || nt > ROWS * NTG_MAX || n_in == 0 || n_out == 0 {
         return Ok(false);
     }
+    pf_gemm_log("gguf", ty, nt, n_in, n_out);
     let (f, blk) = match ty {
         T::Q8_0 => (fs[0], 32usize),
         T::Q5_1 => (fs[1], 32usize),
