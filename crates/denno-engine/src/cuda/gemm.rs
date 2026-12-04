@@ -8012,6 +8012,113 @@ fn ba_gemm_fns(ctx: &CudaCtx) -> Option<&'static BaGemmFns> {
 }
 
 
+/// task 4211: 診断 `DENNO_PF_BA_LOG` (既定 off)。ba2 の大きい呼びの形を出す。
+fn ba_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pf_ba_log_from_value(std::env::var("DENNO_PF_BA_LOG").ok().as_deref()))
+}
+
+
+/// task 4211: `dno_gemm_f32_ba2` の PTX の置き場所 (`DENNO_PF_BA2_PTX` があればそれ)。
+fn ba2_gemm_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_BA2_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gemm_ba2.ptx"),
+    }
+}
+
+
+/// task 4211: `dno_gemm_f32_ba2` を取得する (初回だけ PTX を読む)。
+fn ba2_gemm_fns(ctx: &CudaCtx) -> Option<&'static Ba2GemmFns> {
+    static K: OnceLock<Option<Ba2GemmFns>> = OnceLock::new();
+    K.get_or_init(|| {
+        let path = ba2_gemm_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "[pf4211-ba2] PTX が読めない ({}) : {e} → 従来の ba カーネルへ",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[pf4211-ba2] cuModuleLoadData 失敗 → 従来の ba カーネルへ");
+                return None;
+            }
+            let mut ba2_gemm: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut ba2_gemm,
+                module,
+                b"dno_gemm_f32_ba2\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[pf4211-ba2] PTX に dno_gemm_f32_ba2 が無い → 従来の ba カーネルへ");
+                return None;
+            }
+            let _ = ctx;
+            log_kernel_attr(lib, ba2_gemm, "dno_gemm_f32_ba2");
+            Some(Ba2GemmFns { module, ba2_gemm })
+        }
+    })
+    .as_ref()
+}
+
+
+/// task 4211: `dno_gemm_f32_ba2` を 1 本撃つ。`false` = 撃てなかった (従来へ)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pf_ba2_gemm_dev_launch(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    y: CUdeviceptr,
+    nt: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    if !pf_ba2_on() || !pf_ba_fast_ok(nt, k, n) {
+        return Ok(false);
+    }
+    // float4 の読みは 16 B 境界が前提 (k が 4 の倍数でも先頭ポインタが
+    // ずれていれば撃たない)。撃てないときは従来の ba カーネルへ落ちる。
+    if (w & 15) != 0 || (x & 15) != 0 {
+        return Ok(false);
+    }
+    let Some(fns) = ba2_gemm_fns(ctx) else {
+        return Ok(false);
+    };
+    let (mut pw, mut px, mut py) = (w, x, y);
+    let (mut nt_c, mut k_c, mut n_c) = (nt as c_int, k as c_int, n as c_int);
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut py as *mut _ as *mut c_void,
+        &mut nt_c as *mut _ as *mut c_void,
+        &mut k_c as *mut _ as *mut c_void,
+        &mut n_c as *mut _ as *mut c_void,
+    ];
+    let grid = (
+        nt.div_ceil(BA2_TOKS) as u32,
+        n.div_ceil(BA2_ROWS) as u32,
+        1,
+    );
+    // task 4211: 診断 (既定 off)。大きい nt の呼びだけ形を出す
+    // (どのリクエストが ba を使っているかを lab のログで読むため)。
+    if ba_log_on() && nt > 64 {
+        eprintln!("[pf-ba] nt={nt} k={k} n={n} grid=({}, {}, 1)", grid.0, grid.1);
+    }
+    unsafe { ctx.launch_async(fns.ba2_gemm, grid, (512, 1, 1), 0, &mut args)? };
+    Ok(true)
+}
+
+
 /// 専用 GEMM を 1 本撃つ (beta と alpha で 2 回)。`false` = 撃てなかった。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pf_ba_gemm_dev_launch(
@@ -8025,6 +8132,11 @@ pub(crate) fn pf_ba_gemm_dev_launch(
 ) -> Result<bool> {
     if !pf_ba_fast_ok(nt, k, n) {
         return Ok(false);
+    }
+    // task 4211: 新タイル版 (`DENNO_PF_BA2`) が撃てればそちら。撃てなければ
+    // 従来の 48 x 64 タイルへ (値はどちらもビット一致)。
+    if pf_ba2_gemm_dev_launch(ctx, w, x, y, nt, k, n)? {
+        return Ok(true);
     }
     let Some(fns) = ba_gemm_fns(ctx) else {
         return Ok(false);

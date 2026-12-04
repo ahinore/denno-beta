@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 770 names.
+Total: 773 names.
 
-## PF (255)
+## PF (258)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -60,7 +60,10 @@ Total: 770 names.
 | `DENNO_PF_ATT_INPLACE` | `crates/denno-engine/src/model/qwen35.rs` | on |
 | `DENNO_PF_ATT_PIPE` | `crates/denno-engine/src/cuda/attn.rs` | - |
 | `DENNO_PF_ATT_ROPE_TAB` | `crates/denno-engine/src/model/qwen4exp_attn.rs` | on |
+| `DENNO_PF_BA2` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_PF_BA2_PTX` | `crates/denno-engine/src/cuda/gemm.rs` | - |
 | `DENNO_PF_BA_FAST` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_PF_BA_LOG` | `crates/denno-engine/src/cuda/gemm.rs` | - |
 | `DENNO_PF_BA_PTX` | `crates/denno-engine/src/cuda/gemm.rs` | - |
 | `DENNO_PF_BG_WARM` | `crates/denno-engine/src/model/start_warm.rs` | - |
 | `DENNO_PF_BG_WARM_MB` | `crates/denno-engine/src/model/start_warm.rs` | - |

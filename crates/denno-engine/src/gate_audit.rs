@@ -84,6 +84,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_ATTN6_PTX",
         on: crate::cuda::pf_attn_kvcoal_on,
     },
+    // task 4211: prefill の F32 射影 (beta/alpha と router の logits) の
+    // 128 行 x 32 トークン版。PTX が無い / エントリが無いと従来の 48 x 64 タイルへ
+    // (値はどちらもビット一致)。
+    GatePtx {
+        env: "DENNO_PF_BA2",
+        ptx: "kernels_gemm_ba2.ptx",
+        entries: &["dno_gemm_f32_ba2"],
+        path_env: "DENNO_PF_BA2_PTX",
+        on: crate::cuda::pf_ba2_on,
+    },
     GatePtx {
         env: "DENNO_FULL_DEC_DEV",
         ptx: "kernels_dec_dev.ptx",
@@ -916,6 +926,11 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_DEC_FA_DN8",
         parse: crate::cuda::fa_dn8_gate_from_value,
+    },
+    // task 4211: ba2 の大きい nt の呼びの形を出す診断。**値を変えない**。
+    OffGate {
+        env: "DENNO_PF_BA_LOG",
+        parse: crate::cuda::pf_ba_log_from_value,
     },
     // task 4206: 従来 SIMT 量子 GEMM (`dno_gemm_q8_0_w` 等) に落ちた呼び出しの
     // `(site, nt, k, n)` をラボのログへ出す診断。**値を変えない** (既定 off)。

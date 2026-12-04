@@ -10667,3 +10667,179 @@ mod fa3917_tests {
         assert!(mix_dn8_plan_with(6_144, 2_560, 8, true).is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// task 4211: `dno_gemm_f32_ba2` (128 行 x 32 トークン、k を float4 で読む版)
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod pf4211_tests {
+    use super::*;
+
+    const STRIDE: usize = 36; // BA2_KTILE 32 + 4
+    const KTILE: usize = 32;
+    const TH: usize = 512;
+
+    /// カーネルのタイル算術の写し (添字の取り違えだけを落とす)。
+    ///
+    /// float4 の k 刻み (x, y, z, w の順)、共有メモリのストライド 36、
+    /// トークンの飛び置き (tx + j*16)、k タイル 32、x タイルを先頭 256
+    /// スレッドで読むこと、n の外の行を計算しないことを写す。
+    fn ba2_mirror(w: &[f32], x: &[f32], nt: usize, k: usize, n: usize) -> Vec<f32> {
+        const TX: usize = 16;
+        let mut y = vec![0f32; nt * n];
+        for by in 0..n.div_ceil(BA2_ROWS) {
+            for bx in 0..nt.div_ceil(BA2_TOKS) {
+                let mut acc = vec![0f32; TH * 8];
+                for k0 in (0..k).step_by(KTILE) {
+                    let mut ws = vec![0f32; BA2_ROWS * STRIDE];
+                    let mut xs = vec![0f32; BA2_TOKS * STRIDE];
+                    for j in 0..(BA2_ROWS * KTILE / 4 / TH) {
+                        for tid in 0..TH {
+                            let id = tid + j * TH;
+                            let rr = id / (KTILE / 4);
+                            let kq = (id - rr * (KTILE / 4)) * 4;
+                            let gr = by * BA2_ROWS + rr;
+                            for q in 0..4 {
+                                let gk = k0 + kq + q;
+                                ws[rr * STRIDE + kq + q] =
+                                    if gr < n && gk < k { w[gr * k + gk] } else { 0.0 };
+                            }
+                        }
+                    }
+                    let nf4 = BA2_TOKS * KTILE / 4;
+                    for tid in 0..nf4 {
+                        let tt = tid / (KTILE / 4);
+                        let kq = (tid - tt * (KTILE / 4)) * 4;
+                        let gt = bx * BA2_TOKS + tt;
+                        for q in 0..4 {
+                            let gk = k0 + kq + q;
+                            xs[tt * STRIDE + kq + q] =
+                                if gt < nt && gk < k { x[gt * k + gk] } else { 0.0 };
+                        }
+                    }
+                    for tid in 0..TH {
+                        let (tx, ty) = (tid & (TX - 1), tid / TX);
+                        if by * BA2_ROWS + ty * 4 >= n {
+                            continue;
+                        }
+                        for kk in (0..KTILE).step_by(4) {
+                            for i in 0..4 {
+                                for j in 0..2 {
+                                    let trow = tx + j * TX;
+                                    for q in 0..4 {
+                                        let wv = ws[(ty * 4 + i) * STRIDE + kk + q];
+                                        let xv = xs[trow * STRIDE + kk + q];
+                                        let a = &mut acc[tid * 8 + i * 2 + j];
+                                        *a = wv.mul_add(xv, *a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for tid in 0..TH {
+                    let (tx, ty) = (tid & (TX - 1), tid / TX);
+                    for i in 0..4 {
+                        for j in 0..2 {
+                            let r = by * BA2_ROWS + ty * 4 + i;
+                            let t = bx * BA2_TOKS + tx + j * TX;
+                            if r < n && t < nt {
+                                y[t * n + r] = acc[tid * 8 + i * 2 + j];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        y
+    }
+
+    /// 端数の出る形 (タイルの倍数でない、k が 32 で割れない) で f64 参照と一致。
+    #[test]
+    fn pf4211_ba2_tile_mirror() {
+        for (nt, k, n) in [
+            (70usize, 72usize, 100usize),
+            (33, 2_560, 48),
+            (5, 13, 7),
+            (28, 2_560, 512),
+            (37, 96, 200),
+        ] {
+            let w: Vec<f32> = (0..n * k)
+                .map(|i| ((i * 37 % 101) as f32) * 0.01 - 0.5)
+                .collect();
+            let x: Vec<f32> = (0..nt * k)
+                .map(|i| ((i * 53 % 89) as f32) * 0.02 - 0.9)
+                .collect();
+            let got = ba2_mirror(&w, &x, nt, k, n);
+            for t in 0..nt {
+                for r in 0..n {
+                    let mut s = 0f64;
+                    for kk in 0..k {
+                        s += w[r * k + kk] as f64 * x[t * k + kk] as f64;
+                    }
+                    let e = got[t * n + r];
+                    assert!(
+                        (e as f64 - s).abs() <= 1e-4 + 1e-5 * s.abs(),
+                        "nt={nt} k={k} n={n} t={t} r={r}: kernel {e} vs ref {s}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 旧カーネル (ba225) と同じ積和順 (1 要素 1 アキュムレータ・k 昇順) を
+    /// 写した参照と、ba2 のミラーが同じ値になる (ビット一致の根拠)。
+    #[test]
+    fn pf4211_ba2_matches_k_ascending_fma() {
+        let (nt, k, n) = (37usize, 96usize, 153usize);
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 29 % 71) as f32) * 0.03 - 0.4)
+            .collect();
+        let x: Vec<f32> = (0..nt * k)
+            .map(|i| ((i * 61 % 83) as f32) * 0.01 - 0.3)
+            .collect();
+        let got = ba2_mirror(&w, &x, nt, k, n);
+        for t in 0..nt {
+            for r in 0..n {
+                let mut a = 0f32;
+                for kk in 0..k {
+                    a = w[r * k + kk].mul_add(x[t * k + kk], a);
+                }
+                assert_eq!(got[t * n + r].to_bits(), a.to_bits(), "t={t} r={r}");
+            }
+        }
+    }
+
+    /// ゲートの真理値表と強制スイッチ。
+    #[test]
+    fn pf4211_ba2_gate() {
+        assert_eq!(pf_ba2_from_value(None), true, "既定 on (t4211i で採択)");
+        for v in ["", "0", "off", "false", "no", " off "] {
+            assert!(!pf_ba2_from_value(Some(v)), "{v:?} が on になった");
+        }
+        for v in ["1", "on", "true", "yes", " on "] {
+            assert!(pf_ba2_from_value(Some(v)), "{v:?} が off のまま");
+        }
+        set_pf_ba2_for_test(Some(true));
+        assert!(pf_ba2_on());
+        set_pf_ba2_for_test(Some(false));
+        assert!(!pf_ba2_on());
+        set_pf_ba2_for_test(None);
+        assert_eq!(
+            pf_ba2_on(),
+            pf_ba2_from_value(std::env::var("DENNO_PF_BA2").ok().as_deref()),
+            "強制を外したら env に戻る"
+        );
+    }
+
+    /// 形のゲートは旧カーネルと同じ (ba2 はその中で撃つ)。
+    #[test]
+    fn pf4211_ba2_shape_gate() {
+        assert!(pf_ba_fast_ok(1024, 2560, 48));
+        assert!(pf_ba_fast_ok(28, 2560, 512));
+        assert!(!pf_ba_fast_ok(1024, 2560, 513));
+        // タイル定数が .cu と一致する (起動形状の食い違い防止)。
+        assert_eq!(BA2_ROWS, 128);
+        assert_eq!(BA2_TOKS, 32);
+    }
+}

@@ -10550,6 +10550,81 @@ pub(crate) const BA225_ROWS: usize = 48;
 /// `dno_gemm_f32_ba` の 1 ブロックトークン数 (カーネルの BA225_TOKS)。
 pub(crate) const BA225_TOKS: usize = 64;
 
+// ---------------------------------------------------------------------------
+// task 4211: `dno_gemm_f32_ba2` (32 行 x 32 トークン、k を float4 で読む版)
+// (`DENNO_PF_BA2`、lab の A/B で採否を決める)
+// ---------------------------------------------------------------------------
+//
+// lab t4211a の ncu (`dno_gemm_f32_ba`): grid (1, 11, 1) = 11 ブロック、
+// waves/SM 0.02、Duration 159.8 us で SM 4.6 % / DRAM 2.0 %。旧タイルは
+// 48 行 x 64 トークンなので、n = 48 では grid.y = 1 で 1,024 トークンの
+// チャンクでも 16 ブロックしか立たない。新しいカーネルは 32 x 32 タイルで
+// ブロックを 4 倍にし、共有メモリの読みを 16 B にまとめる。積和の順序は
+// 旧カーネルと同じ (1 要素 1 アキュムレータ・k 昇順の `__fmaf_rn`) なので
+// **値はビット一致**。
+
+/// `dno_gemm_f32_ba2` の 1 ブロック行数 (カーネルの BA2_ROWS)。
+pub(crate) const BA2_ROWS: usize = 128;
+
+/// `dno_gemm_f32_ba2` の 1 ブロックトークン数 (カーネルの BA2_TOKS)。
+pub(crate) const BA2_TOKS: usize = 32;
+
+
+/// `DENNO_PF_BA2` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
+pub(crate) fn pf_ba2_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        // task 4211: lab t4211i で ba の総時間 219.4 -> 139.4 ms (-36.5%)、
+        // 14k gpu_busy -1.6% (b) / -2.0% (b2) = 平均 -1.8%、3.8k -1.7%、
+        // decode と text は同等 (md5 は同じ env 同士でも run 間で動く)、
+        // errors 0、VRAM 増減なし。値は旧カーネルとビット一致なので既定 on。
+        // 切り戻しは `DENNO_PF_BA2=0`。
+        None => true,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+    }
+}
+
+
+/// task 4211: 診断 `DENNO_PF_BA_LOG` の解釈 (純関数)。既定 off。
+pub(crate) fn pf_ba_log_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) if matches!(s.as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => false,
+    }
+}
+
+
+#[cfg(test)]
+static BA2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+/// テスト用にゲートを固定する (`None` で env に戻す)。
+#[cfg(test)]
+pub(crate) fn set_pf_ba2_for_test(v: Option<bool>) {
+    BA2_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+/// `dno_gemm_f32_ba2` を撃つか (task 4211。既定は lab の A/B で決める)。
+pub(crate) fn pf_ba2_on() -> bool {
+    #[cfg(test)]
+    {
+        match BA2_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pf_ba2_from_value(std::env::var("DENNO_PF_BA2").ok().as_deref()))
+}
+
 
 pub(crate) struct BaGemmFns {
     #[allow(dead_code)]
@@ -10558,6 +10633,15 @@ pub(crate) struct BaGemmFns {
     /// `fns.<field>` をカーネル名へ引くので、同名のフィールドが別カーネルを指すと
     /// 表が壊れる (task 225 で `gemm` が mix_pf と衝突した)。
     ba_gemm: CUfunction,
+}
+
+
+/// task 4211: `dno_gemm_f32_ba2` の関数表。
+pub(crate) struct Ba2GemmFns {
+    #[allow(dead_code)]
+    module: CUmodule,
+    /// **フィールド名は他と共有しないこと** (kernel_invariants の起動サイト走査)。
+    ba2_gemm: CUfunction,
 }
 
 

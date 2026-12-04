@@ -74,6 +74,7 @@ targets_all=(
     mix_down
     mix_upmix
     steer
+    gemm_ba2
     gemm_ba225
     router225
     gdn_pf3
@@ -399,6 +400,10 @@ spec() {
         # task 225: prefill の ssm beta/alpha 射影 (F32 重み 2,560 x 48) を
         # 48 行 x 64 トークンのタイルで回す GEMM。出力 1 要素 1 アキュムレータ・
         # k 昇順の明示 __fmaf_rn なので -fmad=false (演算列を読めるようにする)。
+        # task 4211: 旧 gemm_ba225 のタイル (48 x 64) を 32 x 32 に縮めて
+        # ブロック数を増やし、共有メモリの読みを 16 B にまとめた版。積和は
+        # 1 要素 1 アキュムレータ・k 昇順の明示 __fmaf_rn (旧とビット一致)。
+        gemm_ba2)     echo "kernels_gemm_ba2.cu|nofmad" ;;
         gemm_ba225)   echo "kernels_gemm_ba225.cu|nofmad" ;;
         # task 225: prefill の router softmax + top-k を 1 ワープ = 1 トークンで
         # 回す。選択規則と再正規化の加算順はホストと同一 (和の木だけ違う) なので

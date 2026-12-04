@@ -3439,6 +3439,11 @@ unsafe impl Send for BaGemmFns {}
 
 unsafe impl Sync for BaGemmFns {}
 
+// task 4211: `dno_gemm_f32_ba2` の関数表 (BaGemmFns と同じ扱い)。
+unsafe impl Send for Ba2GemmFns {}
+
+unsafe impl Sync for Ba2GemmFns {}
+
 
 impl Default for FcKprof {
     fn default() -> Self {
