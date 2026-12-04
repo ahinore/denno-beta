@@ -362,7 +362,7 @@ fn radix_gate_requires_three_slots() {
     );
     // 既定 on は bool_or(.., true)。読み方が変わると docs の Default 列もずれる。
     assert!(
-        squashed.contains("\"DENNO_KV_RADIX\").ok().as_deref(),true,)&&n_slots>=3;"),
+        squashed.contains("\"DENNO_KV_RADIX\").ok().as_deref(),true)&&n_slots>=3;"),
         "radix の既定 on (bool_or の第 2 引数 true) が変わっている"
     );
     // 既定 off の経路では索引を作らない (then の前が false なら構築されない)。
