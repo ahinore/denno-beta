@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 778 names.
+Total: 779 names.
 
 ## PF (261)
 
@@ -1037,6 +1037,12 @@ Total: 778 names.
 | Variable | Read in | Default |
 | --- | --- | --- |
 | `DENNO_BATCH_SLOTS` | `crates/denno-engine/src/engine.rs` | - |
+
+## CHUNKED (1)
+
+| Variable | Read in | Default |
+| --- | --- | --- |
+| `DENNO_CHUNKED_PREFILL_BUDGET` | `crates/denno-server/src/scheduler.rs` | - |
 
 ## CORS (1)
 

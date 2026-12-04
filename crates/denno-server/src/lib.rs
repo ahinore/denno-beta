@@ -52,8 +52,9 @@ pub use logging::{
     NonBlockingStdout,
 };
 pub use scheduler::{
-    AdmitFailure, AdmitKind, Job, Limits, RunStatsSnapshot, MAX_ACTIVE_SESSIONS,
-    QUEUE_RETRY_AFTER_SECS, QueueFull, Scheduler,
+    chunked_prefill_budget, chunked_prefill_budget_from, AdmitFailure, AdmitKind, Job, Limits,
+    RunStatsSnapshot, MAX_ACTIVE_SESSIONS, QUEUE_RETRY_AFTER_SECS, QueueFull, Scheduler,
+    CHUNKED_PREFILL_BUDGET_ENV, DEFAULT_CHUNKED_PREFILL_BUDGET,
 };
 pub use startup::{
     format_startup_summary, summarize_auth, AuthState, CorsSummary, RateLimitSummary,
