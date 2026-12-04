@@ -4102,10 +4102,15 @@ mod tests {
     /// 各パートから正しいバイト列を返す。
     #[test]
     fn t912_split_baseline_ok() {
+        // P4264: env ゲートを立てる他のテストと同時に走ると、`open_split` の
+        // 自動 validate_layout が有効になり、下の重複オフセットが弾かれる。
+        // env はプロセス全体なので直列化する (t912_env_lock の規約)。
+        let _lock = t912_env_lock();
         let dir = T912Dir::new("split_ok");
         let dims = [64u64, 1];
         let nb = t912_q4_bytes(64, 1) as usize;
-        // パート 0: 2 テンソル (offset 0, 32)、パート 1: 1 テンソル
+        // パート 0: 2 テンソル (offset 0, nb)。Q4_0 64 要素 = 36 B なので
+        // 2 本目は 32 ではなく nb から始める (32 は 4 B 重なり、validate_layout が拒否する)。
         let mut s0 = t912_shard(
             0,
             2,
@@ -4113,7 +4118,7 @@ mod tests {
             &[("general.architecture", T912Val::Str("qwen4exp"))],
             &[
                 T912Tensor { name: "a.weight", dims: &dims, ty: 2, offset: 0 },
-                T912Tensor { name: "b.weight", dims: &dims, ty: 2, offset: 32 },
+                T912Tensor { name: "b.weight", dims: &dims, ty: 2, offset: nb as u64 },
             ],
             2 * nb,
         );

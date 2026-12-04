@@ -133,11 +133,21 @@ impl PrefixCache {
     fn weight_of_parts(&self, kv_len: usize, gdn: &Option<GdnStateSnapshot>) -> usize {
         let gdn_bytes = match gdn {
             None => 0,
+            // P4264: 内側の加算・乗算も飽和にする。旧実装は `(c.len() + s.len())`
+            // と `* 4` が素の演算で、極端な長さではここでラップして重みが
+            // 小さく見えた (外側の saturating_add だけでは防げない)。
             Some(states) => states.iter().flatten().fold(0usize, |acc, (c, s)| {
-                acc.saturating_add((c.len() + s.len()) * std::mem::size_of::<f32>())
+                acc.saturating_add(
+                    c.len()
+                        .saturating_add(s.len())
+                        .saturating_mul(std::mem::size_of::<f32>()),
+                )
             }),
         };
-        kv_len.saturating_add((gdn_bytes + self.bytes_per_token - 1) / self.bytes_per_token)
+        // P4264: 切り上げの `+ bytes_per_token - 1` も飽和にする
+        // (gdn_bytes が usize::MAX に飽和していると素の加算でラップする)。
+        let gdn_tokens = gdn_bytes.saturating_add(self.bytes_per_token - 1) / self.bytes_per_token;
+        kv_len.saturating_add(gdn_tokens)
     }
 
     /// prompt との LCP が最大のエントリを返す (同点は先に見つかった方 =
