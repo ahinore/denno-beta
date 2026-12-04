@@ -2027,11 +2027,17 @@ pub(crate) fn pf_tc_gemm_from_value(v: Option<&str>) -> bool {
 }
 
 
-/// `DENNO_PF_TC_MIN_M` の値の解釈 (純関数)。0 や壊れた値は既定 64。
+/// `DENNO_PF_TC_MIN_M` の値の解釈 (純関数)。0 や壊れた値は既定 16。
+///
+/// task 4206: 既定は 64 だった。ラボ t4206a の `[pf-gemm]` で、short prompt と
+/// next turn の prefill (nt = 19..33) が 36 層 x 6 リクエスト = 216 発の
+/// `dno_gemm_q8_0_w` (199.6 ms、924 us/発、k=2560 / n=16384 の ssm qkv+gate) に
+/// 落ちていた。M=16 以上を TC へ通すと、この段の gpu busy は 46 -> 17 ms
+/// (-62%)。M < 16 は 1 発の仕事が小さすぎるので従来のままにする。
 pub(crate) fn pf_tc_min_m_from_value(v: Option<&str>) -> usize {
     v.and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(64)
+        .unwrap_or(16)
 }
 
 
@@ -2050,10 +2056,12 @@ pub(crate) fn pf_tc_gemm_on() -> bool {
 }
 
 
-/// テンソルコア GEMM を使う最小の行数 (`DENNO_PF_TC_MIN_M`、既定 64)。
+/// テンソルコア GEMM を使う最小の行数 (`DENNO_PF_TC_MIN_M`、既定 16)。
 ///
-/// 19 トークンの next turn prefill のような小さい M は、従来カーネルの方が
-/// 起動もタイル効率も良いので切り替えない (decode と next turn を動かさない)。
+/// task 4206: 既定 64 のとき、19〜33 トークンの next turn / short prompt の
+/// prefill が SIMT の `dno_gemm_q8_0_w` に落ちていた (lab t4206a)。16 以上を
+/// TC へ通す (lab t4206b/c で ssm 段 -62%)。16 未満は 1 発が小さすぎるので
+/// 従来カーネルのままにする。
 pub(crate) fn pf_tc_min_m() -> usize {
     static MIN_M: OnceLock<usize> = OnceLock::new();
     *MIN_M.get_or_init(|| pf_tc_min_m_from_value(std::env::var("DENNO_PF_TC_MIN_M").ok().as_deref()))
@@ -3271,9 +3279,9 @@ mod pf_tc_tests {
         for v in ["1", "on", "true", "yes", " ON "] {
             assert!(pf_tc_gemm_from_value(Some(v)), "{v}");
         }
-        assert_eq!(pf_tc_min_m_from_value(None), 64);
-        assert_eq!(pf_tc_min_m_from_value(Some("0")), 64);
-        assert_eq!(pf_tc_min_m_from_value(Some("abc")), 64);
+        assert_eq!(pf_tc_min_m_from_value(None), 16, "task 4206 で 64 -> 16");
+        assert_eq!(pf_tc_min_m_from_value(Some("0")), 16);
+        assert_eq!(pf_tc_min_m_from_value(Some("abc")), 16);
         assert_eq!(pf_tc_min_m_from_value(Some("1")), 1);
         assert_eq!(pf_tc_min_m_from_value(Some(" 512 ")), 512);
     }
