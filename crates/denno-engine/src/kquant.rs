@@ -299,6 +299,49 @@ pub fn dequant_row(ty: GgmlType, blocks: &[u8], n: usize) -> Vec<f32> {
     out
 }
 
+/// 1 行 `k` 要素のブロック列が占めるバイト数 (`(k / blck_size) * type_size`)。
+///
+/// `k` がブロック長で割り切れない場合と、積が `usize` を溢れる場合は `None`。
+/// [`dequant_row_into`] は契約違反を assert で弾くが、こちらは呼び出し側が
+/// 信頼できない形状を渡す前に**非 panic** で検査するための入口。
+pub fn row_bytes_checked(ty: GgmlType, k: usize) -> Option<usize> {
+    let bs = ty.blck_size();
+    if bs == 0 || k % bs != 0 {
+        return None;
+    }
+    (k / bs).checked_mul(ty.type_size())
+}
+
+/// [`dequant_row`] の非 panic 版。`n` がブロック長の倍数でない・`blocks` の
+/// 長さが期待値と違う・期待バイト数が `usize` を溢れる、のいずれかは `Err`。
+///
+/// `n == 0` は「要素なしの行」として `Ok(Vec::new())` を返す (`blocks` は空で
+/// あること)。正常な行に対する出力は [`dequant_row`] とビット一致する。
+pub fn dequant_row_checked(ty: GgmlType, blocks: &[u8], n: usize) -> Result<Vec<f32>, String> {
+    let bs = ty.blck_size();
+    let ts = ty.type_size();
+    if bs == 0 {
+        return Err(format!("dequant_row: ブロックサイズが 0 の型 {:?}", ty));
+    }
+    if n % bs != 0 {
+        return Err(format!(
+            "dequant_row: 要素数 {n} がブロック長 {bs} の倍数でない"
+        ));
+    }
+    let Some(need) = (n / bs).checked_mul(ts) else {
+        return Err(format!(
+            "dequant_row: 要素数 {n} x ブロック {bs}/{ts} B のバイト数が usize を溢れる"
+        ));
+    };
+    if blocks.len() != need {
+        return Err(format!(
+            "dequant_row: バイト数 {} が期待 {need} (n={n} / ブロック {bs} x {ts}) と違う",
+            blocks.len()
+        ));
+    }
+    Ok(dequant_row(ty, blocks, n))
+}
+
 /// P42: [`dequant_row`] の「出力先は呼び出し側が持つ」版。行長は `out.len()`。
 ///
 /// 本体は 1 つだけ (`dequant_row` はこれに `vec![0f32; n]` を渡すだけ) なので、

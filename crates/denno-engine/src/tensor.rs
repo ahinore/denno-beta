@@ -255,6 +255,15 @@ pub fn matvec_rows_bt_into(a: &[f32], b: &[f32], k: usize, n: usize, m: usize, o
     debug_assert_eq!(out.len(), m * n);
     debug_assert_eq!(a.len(), m * k);
     debug_assert_eq!(b.len(), k * n);
+    // task 4234: k=0 で m>1 のとき `par_chunks_exact(0)` が panic していた。
+    // 要素なしの行はゼロを書いて返す (数値は通常経路と同一)。
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
     if m == 1 {
         matvec_bt_into(a, b, k, n, out);
         return;
@@ -767,7 +776,9 @@ pub fn quantize_row_i8(a: &[f32]) -> (Vec<i8>, f32) {
 /// すなわち k ≤ i32::MAX / 16129 ≒ 133,169 なら中間オーバーフローしない
 /// (本実装の最大 k は Qwen2.5-0.5B の中間層 4864 / GPT-2 の 3072 で十分下)。
 pub fn i8_dot_scalar(a: &[i8], b: &[i8]) -> i32 {
-    debug_assert_eq!(a.len(), b.len());
+    // task 4234: 長さ不一致は release でも添字外参照になるため、常時検査する
+    // (debug_assert だけだと release で b[i] が範囲外 panic する)。
+    assert_eq!(a.len(), b.len(), "i8_dot: 長さ不一致 ({} vs {})", a.len(), b.len());
     let mut s = 0i32;
     for i in 0..a.len() {
         s += a[i] as i32 * b[i] as i32;
@@ -787,7 +798,7 @@ pub fn i8_dot_scalar(a: &[i8], b: &[i8]) -> i32 {
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 pub fn i8_dot(a: &[i8], b: &[i8]) -> i32 {
     use std::arch::aarch64::*;
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), b.len(), "i8_dot: 長さ不一致 ({} vs {})", a.len(), b.len());
     let k = a.len();
     let mut i = 0usize;
     unsafe {
@@ -832,7 +843,7 @@ pub fn i8_dot(a: &[i8], b: &[i8]) -> i32 {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub fn i8_dot(a: &[i8], b: &[i8]) -> i32 {
     use std::arch::x86_64::*;
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), b.len(), "i8_dot: 長さ不一致 ({} vs {})", a.len(), b.len());
     let k = a.len();
     let mut i = 0usize;
     unsafe {
@@ -890,6 +901,15 @@ pub fn i8_dot(a: &[i8], b: &[i8]) -> i32 {
     i8_dot_scalar(a, b)
 }
 
+/// [`i8_dot`] の非 panic 版。長さが違う場合は `None` (release でも添字外参照
+/// しない)。同じ長さなら [`i8_dot`] と同一値を返す。
+pub fn i8_dot_checked(a: &[i8], b: &[i8]) -> Option<i32> {
+    if a.len() != b.len() {
+        return None;
+    }
+    Some(i8_dot(a, b))
+}
+
 /// c[j] = (Σ_d aq[d] * q[j*k+d]) as f32 * ascale * scale[j]
 /// — int8×int8 の整数 SIMD ドット + スケール乗算のみの fused matvec (decode 用)。
 /// q: [n,k] row-major (nn.Linear 形式)、scale: [n] は出力チャネルごとの
@@ -914,10 +934,24 @@ pub fn matvec_bt_i8(a: &[f32], q: &[i8], scale: &[f32], k: usize, n: usize) -> V
 
 /// s63 (T5c): `matvec_bt_i8` の書き込み先指定版 (out: [n])。数値は同一。
 pub fn matvec_bt_i8_into(a: &[f32], q: &[i8], scale: &[f32], k: usize, n: usize, out: &mut [f32]) {
-    debug_assert_eq!(out.len(), n);
-    debug_assert_eq!(q.len(), k * n);
-    debug_assert_eq!(scale.len(), n);
-    let (aq, ascale) = quantize_row_i8(a);
+    // task 4234: 長さ検査を debug_assert から常時検査へ。release で切り詰め
+    // バッファを渡すと `&q[j*k..][..k]` が範囲外 panic していた。
+    let Some(total) = k.checked_mul(n) else {
+        panic!("matvec_bt_i8: k={k} x n={n} が usize を溢れる");
+    };
+    assert_eq!(out.len(), n, "matvec_bt_i8: out の長さが n と違う");
+    assert_eq!(q.len(), total, "matvec_bt_i8: q の長さが k*n と違う");
+    assert_eq!(scale.len(), n, "matvec_bt_i8: scale の長さが n と違う");
+    // 要素なしの行はゼロを書いて返す (`par_iter_mut` は 0 要素でも安全)。
+    if n == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert!(a.len() >= k, "matvec_bt_i8: a が k 要素に満たない");
+    let (aq, ascale) = quantize_row_i8(&a[..k]);
     debug_assert_eq!(aq.len(), k);
     out.par_iter_mut()
         .enumerate()
@@ -960,9 +994,21 @@ pub fn matvec_rows_bt_i8_into(
     m: usize,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(out.len(), m * n);
-    debug_assert_eq!(q.len(), k * n);
-    debug_assert_eq!(scale.len(), n);
+    // task 4234: release でも長さを検査する (切り詰め q は範囲外 panic になる)。
+    let Some(total) = k.checked_mul(n) else {
+        panic!("matvec_rows_bt_i8: k={k} x n={n} が usize を溢れる");
+    };
+    assert_eq!(out.len(), m * n, "matvec_rows_bt_i8: out の長さが m*n と違う");
+    assert_eq!(q.len(), total, "matvec_rows_bt_i8: q の長さが k*n と違う");
+    assert_eq!(scale.len(), n, "matvec_rows_bt_i8: scale の長さが n と違う");
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert!(a.len() >= m * k, "matvec_rows_bt_i8: a が m*k に満たない");
     if m == 1 {
         matvec_bt_i8_into(a, q, scale, k, n, out);
         return;
@@ -1042,9 +1088,21 @@ pub fn matmul_bt_i8_into(
     n: usize,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(out.len(), m * n);
-    debug_assert_eq!(q.len(), k * n);
-    debug_assert_eq!(scale.len(), n);
+    // task 4234: release でも長さを検査する (切り詰め q/a は範囲外 panic になる)。
+    let Some(total) = k.checked_mul(n) else {
+        panic!("matmul_bt_i8: k={k} x n={n} が usize を溢れる");
+    };
+    assert_eq!(out.len(), m * n, "matmul_bt_i8: out の長さが m*n と違う");
+    assert_eq!(q.len(), total, "matmul_bt_i8: q の長さが k*n と違う");
+    assert_eq!(scale.len(), n, "matmul_bt_i8: scale の長さが n と違う");
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert!(a.len() >= m * k, "matmul_bt_i8: a が m*k に満たない");
     // 各トークンを動的量子化 (decode と同一規則 → 行単位でビット一致)。
     // 行独立のため行並列 (書き込み先は non-overlapping な chunks_mut に分割)。
     let mut aq = vec![0i8; m * k];
@@ -1305,11 +1363,25 @@ pub fn matvec_rows_bt_q4_into(
     out: &mut [f32],
 ) {
     use rayon::prelude::*;
-    debug_assert_eq!(out.len(), m * n);
+    // task 4234: release でも長さを検査する。n=0 は `par_chunks_exact_mut(0)`
+    // が panic するので先に返し、rb の積は checked で溢れを弾く。
     assert_eq!(k % 32, 0, "q4: k must be a multiple of 32");
+    let Some(out_len) = m.checked_mul(n) else {
+        panic!("q4: m={m} x n={n} が usize を溢れる");
+    };
+    assert_eq!(out.len(), out_len, "q4: out の長さが m*n と違う");
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert!(a.len() >= m * k, "q4: a が m*k に満たない");
     let nb = k / 32;
-    let rb = nb * 18;
-    debug_assert_eq!(blocks.len(), n * rb);
+    let Some(rb) = nb.checked_mul(18) else {
+        panic!("q4: 1 行のバイト数が usize を溢れる (k={k})");
+    };
+    let Some(want) = n.checked_mul(rb) else {
+        panic!("q4: n={n} x 行バイト {rb} が usize を溢れる");
+    };
+    assert_eq!(blocks.len(), want, "q4: blocks の長さが n*行バイトと違う");
     out.par_chunks_exact_mut(n).enumerate().for_each(|(i, orow)| {
         let mut w = vec![0f32; k];
         let arow = &a[i * k..][..k];
@@ -1333,6 +1405,149 @@ pub fn matvec_rows_bt_q4_into(
             *o = acc;
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// task 4234: 信頼できない形状を非 panic で弾く checked 入口
+// ---------------------------------------------------------------------------
+//
+// 生カーネル (`*_into`) は契約違反を assert で拒否する (release でも範囲外
+// 添字 panic にしない)。呼び出し側が「形状が正しいか分からない」段階では
+// こちらの `*_checked` を使い、`Err` を受けて従来経路へ落とす。
+
+/// [`matvec_bt_i8_into`] の非 panic 版 (形状検査だけを行う)。
+pub fn matvec_bt_i8_into_checked(
+    a: &[f32],
+    q: &[i8],
+    scale: &[f32],
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let Some(total) = k.checked_mul(n) else {
+        return Err(format!("matvec_bt_i8: k={k} x n={n} が usize を溢れる"));
+    };
+    if out.len() != n {
+        return Err(format!("matvec_bt_i8: out {} != n {n}", out.len()));
+    }
+    if q.len() != total {
+        return Err(format!("matvec_bt_i8: q {} != k*n {total}", q.len()));
+    }
+    if scale.len() != n {
+        return Err(format!("matvec_bt_i8: scale {} != n {n}", scale.len()));
+    }
+    if a.len() < k {
+        return Err(format!("matvec_bt_i8: a {} < k {k}", a.len()));
+    }
+    matvec_bt_i8_into(a, q, scale, k, n, out);
+    Ok(())
+}
+
+/// [`matvec_rows_bt_i8_into`] の非 panic 版。
+pub fn matvec_rows_bt_i8_into_checked(
+    a: &[f32],
+    q: &[i8],
+    scale: &[f32],
+    k: usize,
+    n: usize,
+    m: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let Some(total) = k.checked_mul(n) else {
+        return Err(format!("matvec_rows_bt_i8: k={k} x n={n} が usize を溢れる"));
+    };
+    let Some(elems) = m.checked_mul(n) else {
+        return Err(format!("matvec_rows_bt_i8: m={m} x n={n} が usize を溢れる"));
+    };
+    let Some(aelems) = m.checked_mul(k) else {
+        return Err(format!("matvec_rows_bt_i8: m={m} x k={k} が usize を溢れる"));
+    };
+    if out.len() != elems {
+        return Err(format!("matvec_rows_bt_i8: out {} != m*n {elems}", out.len()));
+    }
+    if q.len() != total {
+        return Err(format!("matvec_rows_bt_i8: q {} != k*n {total}", q.len()));
+    }
+    if scale.len() != n {
+        return Err(format!("matvec_rows_bt_i8: scale {} != n {n}", scale.len()));
+    }
+    if a.len() < aelems {
+        return Err(format!("matvec_rows_bt_i8: a {} < m*k {aelems}", a.len()));
+    }
+    matvec_rows_bt_i8_into(a, q, scale, k, n, m, out);
+    Ok(())
+}
+
+/// [`matmul_bt_i8_into`] の非 panic 版。
+pub fn matmul_bt_i8_into_checked(
+    a: &[f32],
+    q: &[i8],
+    scale: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let Some(total) = k.checked_mul(n) else {
+        return Err(format!("matmul_bt_i8: k={k} x n={n} が usize を溢れる"));
+    };
+    let Some(elems) = m.checked_mul(n) else {
+        return Err(format!("matmul_bt_i8: m={m} x n={n} が usize を溢れる"));
+    };
+    let Some(aelems) = m.checked_mul(k) else {
+        return Err(format!("matmul_bt_i8: m={m} x k={k} が usize を溢れる"));
+    };
+    if out.len() != elems {
+        return Err(format!("matmul_bt_i8: out {} != m*n {elems}", out.len()));
+    }
+    if q.len() != total {
+        return Err(format!("matmul_bt_i8: q {} != k*n {total}", q.len()));
+    }
+    if scale.len() != n {
+        return Err(format!("matmul_bt_i8: scale {} != n {n}", scale.len()));
+    }
+    if a.len() < aelems {
+        return Err(format!("matmul_bt_i8: a {} < m*k {aelems}", a.len()));
+    }
+    matmul_bt_i8_into(a, q, scale, m, k, n, out);
+    Ok(())
+}
+
+/// [`matvec_rows_bt_q4_into`] の非 panic 版。
+pub fn matvec_rows_bt_q4_into_checked(
+    a: &[f32],
+    blocks: &[u8],
+    k: usize,
+    n: usize,
+    m: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k % 32 != 0 {
+        return Err(format!("q4: k={k} が 32 の倍数でない"));
+    }
+    let Some(elems) = m.checked_mul(n) else {
+        return Err(format!("q4: m={m} x n={n} が usize を溢れる"));
+    };
+    let Some(aelems) = m.checked_mul(k) else {
+        return Err(format!("q4: m={m} x k={k} が usize を溢れる"));
+    };
+    let Some(rb) = (k / 32).checked_mul(18) else {
+        return Err(format!("q4: 1 行のバイト数が usize を溢れる (k={k})"));
+    };
+    let Some(want) = n.checked_mul(rb) else {
+        return Err(format!("q4: n={n} x 行バイト {rb} が usize を溢れる"));
+    };
+    if out.len() != elems {
+        return Err(format!("q4: out {} != m*n {elems}", out.len()));
+    }
+    if blocks.len() != want {
+        return Err(format!("q4: blocks {} != n*行バイト {want}", blocks.len()));
+    }
+    if a.len() < aelems {
+        return Err(format!("q4: a {} < m*k {aelems}", a.len()));
+    }
+    matvec_rows_bt_q4_into(a, blocks, k, n, m, out);
+    Ok(())
 }
 
 #[cfg(test)]
