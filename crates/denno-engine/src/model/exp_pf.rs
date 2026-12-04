@@ -1916,11 +1916,15 @@ pub fn tc8_aq_on() -> bool {
 ///
 /// # 既定
 ///
-/// off (lab の A/B で採否を決める)。値 `2` は gu の register 上限 3 ブロック版。
+/// **on** (task 4221 の lab t4221a / t4221b で採択: 14k cold の `experts`
+/// gpu_busy は base2 比 -4.9% / -4.6%、gpu_busy 合計 -1.8% / -1.7%、
+/// c2000_cold は `experts` -4.6% / -4.2%、合計 -2.4% / -2.1%。
+/// 出力は md5 一致、errors 0、VRAM 21998-21999 MiB で不変)。
+/// 値 `2` は gu の register 上限 3 ブロック版 (lab で負けたので使わない)。
 pub const TC8Q2_ENV: &str = "DENNO_PF_TC8Q2";
 
-/// 既定値 (off)。
-pub const DEFAULT_TC8Q2_ON: bool = false;
+/// 既定値 (on)。
+pub const DEFAULT_TC8Q2_ON: bool = true;
 
 /// [`TC8Q2_ENV`] の解釈 (純関数)。`2` は「gu の 3 ブロック版」を意味するので
 /// 真。それ以外は通常の真偽値 (`1` / `true` / `yes` / `on` が真、`0` / `false` /
@@ -8813,17 +8817,18 @@ mod tests {
 }
 
 
-/// task 4106: tc8q2 のゲートは既定 off。`2` だけが「gu の 3 ブロック版」を
-/// 意味する特別値で、それ以外は通常の真偽値として読む。
+/// task 4106 / task 4221: tc8q2 のゲートは既定 on (lab t4221a/b で採択)。
+/// `2` だけが「gu の 3 ブロック版」を意味する特別値で、それ以外は通常の
+/// 真偽値として読む。
 #[cfg(test)]
 mod tc8q2_tests {
     use super::*;
 
     #[test]
     fn task4106_tc8q2_gate_truth_table() {
-        assert!(!DEFAULT_TC8Q2_ON, "lab の A/B 前は既定 off");
-        assert!(!tc8q2_from_value(None), "未設定は off");
-        assert!(!tc8q2_from_value(Some("")), "空は未設定 (off)");
+        assert!(DEFAULT_TC8Q2_ON, "lab t4221a/b で採った既定 on が戻っている");
+        assert!(tc8q2_from_value(None), "未設定は既定 (on)");
+        assert!(tc8q2_from_value(Some("")), "空も既定 (on)");
         for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!tc8q2_from_value(Some(v)), "{v} が off でない");
         }
@@ -8831,10 +8836,10 @@ mod tc8q2_tests {
             assert!(tc8q2_from_value(Some(v)), "{v} が on でない");
         }
         // 2 = gu の register 上限 3 ブロック版。真として扱い、
-        // 未知の数値 (3 など) は既定 (off) へ落ちる。
+        // 未知の数値 (3 など) は既定 (on) へ落ちる。
         assert!(tc8q2_from_value(Some("2")));
         assert!(tc8q2_from_value(Some(" 2 ")));
-        assert!(!tc8q2_from_value(Some("3")));
+        assert!(tc8q2_from_value(Some("3")));
     }
 
     /// ゲートの env 名は 1 本だけ (PTX の差し替えは cuda 側の別名)。

@@ -12835,7 +12835,7 @@ fn task4106_tc8q2_is_wired() {
     assert_eq!(sig("dno_exp_tc8q2_quant"), 6, "quant の引数の数が違う");
     assert_eq!(sig("dno_exp_tc8q2_gu_iq2s"), 13, "gu の引数の数が違う");
     assert_eq!(sig("dno_exp_tc8q2_dn_iq4nl"), 11, "down の引数の数が違う");
-    // ゲート台帳: opt-in の PTX 台帳と既定 off の台帳の両方に載る。
+    // ゲート台帳: task 4221 で既定 on の台帳へ移った (PTX とエントリもそこにある)。
     assert!(
         GATE_AUDIT_SRC.contains("env: \"DENNO_PF_TC8Q2\""),
         "gate_audit に DENNO_PF_TC8Q2 が無い"
@@ -12845,11 +12845,11 @@ fn task4106_tc8q2_is_wired() {
         "gate_audit に PTX の差し替え env が無い"
     );
     for n in names {
-        assert!(GATE_AUDIT_SRC.contains(n), "opt-in 台帳に {n} が無い");
+        assert!(GATE_AUDIT_SRC.contains(n), "既定 on の台帳に {n} が無い");
     }
     assert!(
-        GATE_AUDIT_SRC.contains("parse: crate::model::exp_pf::tc8q2_from_value"),
-        "既定 off の台帳に解釈関数が無い"
+        GATE_AUDIT_SRC.contains("on: crate::model::exp_pf::tc8q2_on"),
+        "既定 on の台帳にゲート関数が無い"
     );
 }
 
