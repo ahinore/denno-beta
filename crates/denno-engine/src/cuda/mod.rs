@@ -10839,10 +10839,21 @@ pub fn pf_router_dev_topk(
     rowsum: &mut [f32],
     src_ty: crate::kquant::GgmlType,
 ) -> bool {
-    let bpp = match src_ty {
-        crate::kquant::GgmlType::F32 => 4usize,
-        crate::kquant::GgmlType::Bf16 | crate::kquant::GgmlType::F16 => 2,
-        _ => return false,
+    // task 4265: ルータを Q8_0 に量子化したときは既存の量子 GEMM
+    // (`gguf_gemm_dev_launch`) で logits を作る。他の型は従来どおり。
+    let q8 = src_ty == crate::kquant::GgmlType::Q8_0;
+    let want_bytes = if q8 {
+        match gguf_row_bytes(src_ty, k_in) {
+            Some(rb) => n.saturating_mul(rb),
+            None => return false,
+        }
+    } else {
+        let bpp = match src_ty {
+            crate::kquant::GgmlType::F32 => 4usize,
+            crate::kquant::GgmlType::Bf16 | crate::kquant::GgmlType::F16 => 2,
+            _ => return false,
+        };
+        k_in.saturating_mul(n).saturating_mul(bpp)
     };
     if !cuda_enabled()
         || !pf_router_dev_ok(nt, n, k)
@@ -10850,7 +10861,7 @@ pub fn pf_router_dev_topk(
         || wts.len() != nt * k
         || rowsum.len() != nt
         || k_in == 0
-        || bytes.len() != k_in.saturating_mul(n).saturating_mul(bpp)
+        || bytes.len() != want_bytes
         || match (dev_x, xs) {
             (Some(p), _) => p == 0,
             (None, Some(x)) => x.len() != nt * k_in,
@@ -10866,13 +10877,17 @@ pub fn pf_router_dev_topk(
         return false;
     }
     // logits の GEMM は専用カーネル (`dno_gemm_f32_ba`) が使えればそちら。
-    // 使えないときだけ `dno_gemm_f32_mt` を要求する。
-    let f_gemm = gemm_f32_mt_fn(ctx);
+    // 使えないときだけ `dno_gemm_f32_mt` を要求する (Q8_0 は gguf GEMM)。
+    let f_gemm = if q8 { None } else { gemm_f32_mt_fn(ctx) };
     let Some(f_rt) = router_dev_fns(ctx) else {
         return false;
     };
     let f_rt = f_rt.kernel;
-    let w = match weights_for_gemm_f32(uid, bytes, k_in, n, src_ty) {
+    let w = match if q8 {
+        weights_for_gguf(uid, src_ty, bytes, k_in, n)
+    } else {
+        weights_for_gemm_f32(uid, bytes, k_in, n, src_ty)
+    } {
         Ok(w) => w,
         Err(_) => return false,
     };
@@ -10913,27 +10928,34 @@ pub fn pf_router_dev_topk(
             // 1) logits = W @ x^T (デバイスに残す)。task 225: 専用 GEMM
             // (`dno_gemm_f32_ba`) が使えればそちら (累積順は同じ k 昇順なので値は
             // ビット一致)。使えなければ従来の `dno_gemm_f32_mt`。
-            let fast = pf_ba_gemm_dev_launch(ctx, wp, xp, dlogit.ptr(), nt, k_in, n)?;
-            if !fast {
-                let Some(f_gemm) = f_gemm else {
+            // task 4265: Q8_0 ルータは既存の量子 GEMM (`gguf_gemm_dev_launch`)。
+            if q8 {
+                if !gguf_gemm_dev_launch(ctx, src_ty, wp, xp, dlogit.ptr(), nt, k_in, n, false)? {
                     return Ok(());
-                };
-                let (mut pw, mut px, mut po) = (wp, xp, dlogit.ptr());
-                let (mut nt_c, mut k_c, mut n_c) = (nt as c_int, k_in as c_int, n as c_int);
-                let mut args = [
-                    &mut pw as *mut _ as *mut c_void,
-                    &mut px as *mut _ as *mut c_void,
-                    &mut po as *mut _ as *mut c_void,
-                    &mut nt_c as *mut _ as *mut c_void,
-                    &mut k_c as *mut _ as *mut c_void,
-                    &mut n_c as *mut _ as *mut c_void,
-                ];
-                let grid = (
-                    n.div_ceil(GEMM_MT_ROWS) as u32,
-                    nt.div_ceil(GEMM_MT_TOKS) as u32,
-                    1,
-                );
-                ctx.launch_async(f_gemm, grid, (GEMM_MT_ROWS as u32, 16, 1), 0, &mut args)?;
+                }
+            } else {
+                let fast = pf_ba_gemm_dev_launch(ctx, wp, xp, dlogit.ptr(), nt, k_in, n)?;
+                if !fast {
+                    let Some(f_gemm) = f_gemm else {
+                        return Ok(());
+                    };
+                    let (mut pw, mut px, mut po) = (wp, xp, dlogit.ptr());
+                    let (mut nt_c, mut k_c, mut n_c) = (nt as c_int, k_in as c_int, n as c_int);
+                    let mut args = [
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut px as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut nt_c as *mut _ as *mut c_void,
+                        &mut k_c as *mut _ as *mut c_void,
+                        &mut n_c as *mut _ as *mut c_void,
+                    ];
+                    let grid = (
+                        n.div_ceil(GEMM_MT_ROWS) as u32,
+                        nt.div_ceil(GEMM_MT_TOKS) as u32,
+                        1,
+                    );
+                    ctx.launch_async(f_gemm, grid, (GEMM_MT_ROWS as u32, 16, 1), 0, &mut args)?;
+                }
             }
             // 2) softmax + top-k + 再正規化
             let (mut pl, mut ps, mut pwt, mut prs) =

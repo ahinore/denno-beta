@@ -3415,7 +3415,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
                     xs,
                     nt,
                     &mut pre_logits,
-                    GgmlType::F32,
+                    lw.gate_inp.ty(),
                 );
             #[cfg(not(feature = "cuda"))]
             let gpu_pre = false;
@@ -3494,7 +3494,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
                     &mut sel32,
                     &mut weights,
                     &mut rowsum,
-                    GgmlType::F32,
+                    lw.gate_inp.ty(),
                 ),
                 None => crate::cuda::pf_router_dev_topk(
                     lw.gate_inp.uid(),
@@ -3508,7 +3508,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
                     &mut sel32,
                     &mut weights,
                     &mut rowsum,
-                    GgmlType::F32,
+                    lw.gate_inp.ty(),
                 ),
             };
             if ok {
@@ -3547,7 +3547,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
                     dp,
                     nt,
                     &mut probs,
-                    GgmlType::F32,
+                    lw.gate_inp.ty(),
                 ),
                 None => crate::cuda::maybe_gpu_f32_gemm_batch_into(
                     lw.gate_inp.uid(),
@@ -3557,7 +3557,7 @@ pub(crate) fn moe_ffn_quant_batch_full(
                     xs,
                     nt,
                     &mut probs,
-                    GgmlType::F32,
+                    lw.gate_inp.ty(),
                 ),
             };
         #[cfg(not(feature = "cuda"))]
@@ -4079,7 +4079,7 @@ pub(crate) fn pf_early_route_prefetch(
         &mut sel32,
         &mut wts,
         &mut rowsum,
-        GgmlType::F32,
+        lw.gate_inp.ty(),
     ) {
         return None;
     }
@@ -4559,7 +4559,7 @@ pub(crate) fn moe_ffn_quant_batch_lm_dev_at(
                 &mut sel32,
                 &mut weights,
                 &mut rowsum,
-                GgmlType::F32,
+                lw.gate_inp.ty(),
             ) {
                 for (i, v) in sel32.iter().enumerate() {
                     sels[i] = *v as usize;
@@ -4592,7 +4592,7 @@ pub(crate) fn moe_ffn_quant_batch_lm_dev_at(
             xs_dev,
             nt,
             &mut probs,
-            GgmlType::F32,
+            lw.gate_inp.ty(),
         ) {
             return Ok(lm_decline("router gemm"));
         }

@@ -2475,7 +2475,10 @@ impl LayerW {
             hc_ffn_down: linear(f, &name("hc_ffn_down.weight"))?,
             hc_ffn_up: linear(f, &name("hc_ffn_up.weight"))?,
             hc_ffn_inject: linear(f, &name("hc_ffn_inject.weight"))?,
-            gate_inp: linear(f, &name("ffn_gate_inp.weight"))?.with_router_gpu(true),
+            gate_inp: linear(f, &name("ffn_gate_inp.weight"))?
+                .with_router_gpu(true)
+                .quantize_router_q8()
+                .map_err(|e| one(format!("ffn_gate_inp q8: {e:#}")))?,
             gate_inp_shexp: linear(f, &name("ffn_gate_inp_shexp.weight"))?,
             gate_exps: ExpertW::load(f, &name("ffn_gate_exps.weight"), p)?,
             up_exps: ExpertW::load(f, &name("ffn_up_exps.weight"), p)?,

@@ -879,6 +879,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_EXP_SUM4",
         parse: crate::model::exp_iq::exp_sum4_from_value,
     },
+    // task 4265: ルータ (`ffn_gate_inp`) の F32 重みを読み込み時に Q8_0 へ量子化する
+    // (VRAM 常駐 251.7 MB -> 66.7 MB・decode GEMV は dn6、prefill は既存の量子 GEMM)。
+    OffGate {
+        env: "DENNO_DEC_ROUTER_Q8",
+        parse: crate::model::linear_gguf::router_q8_from_value,
+    },
     OffGate {
         env: "DENNO_CUDA_KV_BF16",
         parse: crate::cuda::parse_kv_bf16,
