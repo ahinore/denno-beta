@@ -850,6 +850,8 @@ pub const KNOWN_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("DENNO_GPU_ATTN", "off"),
     ("DENNO_GPU_W_DBG", "off"),
     ("DENNO_HEAD_PROF", "off"),
+    // task 4276: スロット 3 本以上で前置き優先の追い出しを使う (既定 on)。
+    ("DENNO_KV_RADIX", "on"),
     ("DENNO_MEM_BT", "off"),
     ("DENNO_MEM_DBG", "off"),
     ("DENNO_METRICS", "on"),

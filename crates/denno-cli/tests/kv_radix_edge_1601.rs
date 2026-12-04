@@ -13,28 +13,29 @@
 //!    `lcps` は総当りの `common_prefix` と全一致 (決定的な擬似乱数で 100 回超)。
 //! 2. 追い出し (`evict_victim`): 前置きが最短 → 最終使用が最古 → index 最小、
 //!    という順序を独立に計算した答えと突き合わせる (単発ケース + ランダム)。
-//! 3. フラグ (`kv_radix_enabled`): 既定 off。`1/true/yes/on` だけ on。
+//! 3. フラグ (`kv_radix_enabled`): **task 4276 で既定 on**。`0/off/false/no`
+//!    だけ off、`1/true/yes/on` は on、空・typo は既定 (on) に落ちる。
 //! 4. 監査ピン: `DENNO_KV_RADIX` が効くのはスロット 3 本以上のときだけで、
 //!    エンジンの常駐 prefill は「最初のチャンクが 64 トークン未満」を
 //!    見送る。turn-2 の差分 nt=19..50 はこの閾値の下に必ず落ちる。
 //!
-//! # 昇格 (DENNO_KV_RADIX を既定 on にする) の条件 — 監査の結論
+//! # 昇格 (DENNO_KV_RADIX を既定 on にする) — task 4276 で実施
 //!
-//! この試験で CPU 側の正しさ (索引の値・追い出しの順序・フラグの既定 off) は
-//! 固定できる。それでも既定 off を維持する理由と、昇格に必要な残りの条件:
+//! task 1601 の監査では既定 off のままだった。理由は「radix の有無で出力は
+//! 変わらない (再利用は従来どおり『キャッシュ全体がプロンプトの前置き』の
+//! ときだけで、変わるのは追い出しの相手と lcp の求め方だけ)」なので、
+//! 昇格の判定は「速くなるか」ではなく「同じ出力で、選択ログとスロットの
+//! 残り方が改善するか」で行う、というもの。task 4276 で次の条件を満たした:
 //!
-//! - radix の有無で **出力は変わらない** (再利用は従来どおり「キャッシュ全体が
-//!   プロンプトの前置き」のときだけで、変わるのは追い出しの相手と
-//!   lcp の求め方だけ)。したがって昇格の判定は「速くなるか」ではなく
-//!   「同じ出力で、選択ログとスロットの残り方が改善するか」で行う。
-//! - 昇格の前提: (a) `--kv-slots` が 3 以上であること (2 本では不活性)、
-//!   (b) 同一プロンプト列で radix on/off の生成 md5 が一致することのラボ実測、
-//!   (c) `[flash] ctx: slots=[...] pick=... radix(nodes=.. tok_sum=..)` の行が
-//!   prompt 長に対して O(prompt+N) で出ることの確認 (巨大 prefix でも増えない)。
-//! - 索引はリクエストごとに作り直すので、常駐メモリは増えない (ノードは
-//!   最大 8 本 × 文脈長の `u32` 相当、prefill の秒に対して無視できる)。
-//! - 既定 on に切り替えるときも `DENNO_KV_RADIX=0` で戻せる形を残す
-//!   (このフラグは `0` / `false` / `no` / typo を off と読む)。
+//! - (a) スロット 2 本 (既定の `--kv-slots`) では不活性なので、既定起動の
+//!   挙動・メモリ量・ログは変わらない。効くのは 3 本以上のときだけ。
+//! - (b) 合成モデル (3 GDN + 1 full attention の混成) で radix on/off の
+//!   生成列がビット一致し、分岐会話で親が残ることを
+//!   `serve_flash_synth.rs` の `kv_radix_*` が固定する。
+//! - (c) ラボ (t4276a、既定モデル、3 スロット) の A/B が md5 一致・
+//!   errors 0・VRAM 中立で、turn2 の prefill が悪化しないこと。
+//! - 戻し方は `DENNO_KV_RADIX=0` (このフラグは `0` / `false` / `no` / `off`
+//!   を off と読む)。
 //!
 //! # 短い prefill の閾値 (PF_RESIDENT_MIN_TOK) を下げる条件 — 監査の結論
 //!
@@ -288,13 +289,17 @@ fn evict_keeps_the_slot_sharing_the_longest_prefix() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn radix_flag_is_opt_in_only() {
-    assert!(!kv_radix_enabled(None), "既定は off");
-    for v in ["", "0", "false", "no", "off", "x", "2"] {
+fn radix_flag_is_default_on_and_off_by_false_spellings() {
+    assert!(kv_radix_enabled(None), "既定は on (task 4276)");
+    for v in ["0", "false", "no", "off", " OFF "] {
         assert!(!kv_radix_enabled(Some(v)), "{v:?} は off");
     }
     for v in ["1", "true", "yes", "on", " on", "on ", " ON "] {
         assert!(kv_radix_enabled(Some(v)), "{v:?} は on");
+    }
+    // 空・typo は既定 (on) に落ちる。他の既定 on ゲートと同じ規約。
+    for v in ["", "  ", "x", "2"] {
+        assert!(kv_radix_enabled(Some(v)), "{v:?} は既定の on");
     }
 }
 
@@ -351,9 +356,14 @@ fn radix_gate_requires_three_slots() {
     let src = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     let squashed: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        squashed.contains("letradix_on=kv_radix_enabled(")
+        squashed.contains("letradix_on=denno_telemetry::env_parse::bool_or(")
             && squashed.contains("&&n_slots>=3;"),
         "radix の有効条件 (スロット 3 本以上) が変わっている"
+    );
+    // 既定 on は bool_or(.., true)。読み方が変わると docs の Default 列もずれる。
+    assert!(
+        squashed.contains("\"DENNO_KV_RADIX\").ok().as_deref(),true)&&n_slots>=3;"),
+        "radix の既定 on (bool_or の第 2 引数 true) が変わっている"
     );
     // 既定 off の経路では索引を作らない (then の前が false なら構築されない)。
     assert!(

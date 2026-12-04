@@ -1640,10 +1640,11 @@ impl Flash {
         // 使う (既定 --kv-slots 2 の挙動・メモリ量を変えないため)。3 本以上では
         // LCP 一致 + LRU の汎用経路。
         let n_slots = self.slots.len();
-        // task 866: radix (パス圧縮トライ) 索引。既定 off。スロット 2 本では
-        // 従来の main/aux 経路 (pick_ctx) をそのまま使うので不活性。
-        let radix_on =
-            kv_radix_enabled(std::env::var("DENNO_KV_RADIX").ok().as_deref()) && n_slots >= 3;
+        // task 866 / task 4276: radix (パス圧縮トライ) 索引。既定 on。
+        // スロット 2 本 (既定) では従来の main/aux 経路 (pick_ctx) をそのまま
+        // 使うので不活性。読み方をここでリテラル既定の形に開いておく
+        // (docs/ENV_GATES.md と KNOWN_ENV_DEFAULTS が既定を読めるように)。
+        let radix_on = denno_telemetry::env_parse::bool_or(std::env::var("DENNO_KV_RADIX").ok().as_deref(), true) && n_slots >= 3;
         let legacy_pick = if n_slots <= 2 {
             let lcp_main = self.main_ctx().map(|c| first_mismatch(&c.toks, &prompt));
             let lcp_aux = self.aux_ctx().map(|c| first_mismatch(&c.toks, &prompt));
@@ -4991,13 +4992,16 @@ fn run_inner(cfg: FlashConfig) -> Result<()> {
             cfg.max_ctx
         );
     }
-    // task 866: radix 索引の状態を 1 行だけ出す (既定 off なので既定ログは不変)。
-    if kv_radix_enabled(std::env::var("DENNO_KV_RADIX").ok().as_deref()) {
+    // task 866 / task 4276: radix 索引の状態を 1 行だけ出す。
+    // 既定 on だがスロット 2 本 (既定) では不活性なので、未設定の既定起動では
+    // 何も出さない (既定ログを変えない)。明示的に設定されたときだけ不活性を言う。
+    let radix_env = std::env::var("DENNO_KV_RADIX").ok();
+    if kv_radix_enabled(radix_env.as_deref()) {
         if kv_slots >= 3 {
             eprintln!(
                 "[flash] kv-radix=on: パス圧縮トライ + 前置き優先の追い出し (slots={kv_slots})"
             );
-        } else {
+        } else if radix_env.is_some() {
             eprintln!(
                 "[flash] kv-radix: slots={kv_slots} では不活性 (main/aux 経路のまま。--kv-slots 3 以上で有効)"
             );
