@@ -4887,6 +4887,63 @@ pub(crate) fn exp_tc8q_ptx_path() -> std::path::PathBuf {
     }
 }
 
+// ===========================================================================
+// task 4106: tc8q 版の smem の bank 衝突を消した第 2 版
+// (`kernels_exp_iq_tc8q2.cu`、`DENNO_PF_TC8Q2`)
+// ===========================================================================
+//
+// ncu (t4106a / t4106b、int-auto f771faa2、sm_120) で tc8q 版の gu は
+// register 138/thread で 1 ブロック/SM (占有 16.7%)、gu / dn とも
+// 過剰 smem wavefront 37% (重みタイルの 2-way bank 衝突) だった。
+// tc8q2 は行の 16 B 入れ替えで衝突を消し、gu の epilogue を 32 列ブロックで
+// 閉じて register を減らし、register 上限の違う gu を 2 組持つ。
+// mma の断片・積の順・量子化は tc8q と同一 = 出力はビット一致。
+
+/// gate/up のカーネル名 (2 ブロック版)。index = `exp_pf::slot`。
+pub(crate) const TC8Q2_GU_NAMES: [&str; 2] =
+    ["dno_exp_tc8q2_gu_iq2s", "dno_exp_tc8q2_gu_iq3xxs"];
+
+/// gate/up のカーネル名 (3 ブロック版。`DENNO_PF_TC8Q2=2` で選ぶ)。
+pub(crate) const TC8Q2_GU3_NAMES: [&str; 2] =
+    ["dno_exp_tc8q2_gu_iq2s_o3", "dno_exp_tc8q2_gu_iq3xxs_o3"];
+
+/// down のカーネル名 (4 = IQ4_NL / 5 = Q2_0)。
+pub(crate) const TC8Q2_DN_NAMES: [&str; 2] =
+    ["dno_exp_tc8q2_dn_iq4nl", "dno_exp_tc8q2_dn_q2_0"];
+
+/// 活性の量子化カーネル (tc8q 版と同じ計算)。
+pub(crate) const TC8Q2_QUANT_NAME: &str = "dno_exp_tc8q2_quant";
+
+/// カーネル引数の数 (ABI ゲート)。tc8q 版と同じ。
+pub(crate) const TC8Q2_QUANT_NARGS: usize = 6;
+
+pub(crate) const TC8Q2_GU_NARGS: usize = 13;
+
+pub(crate) const TC8Q2_DN_NARGS: usize = 11;
+
+/// カーネル一式 (PTX を起動時に 1 回だけ読む)。gu は読み込み時に
+/// `DENNO_PF_TC8Q2` の値 (2 = 3 ブロック版) でどちらかを選ぶ。
+pub(crate) struct ExpTc8q2Kernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    quant: CUfunction,
+    gu: [CUfunction; 2],
+    dn: [CUfunction; 2],
+}
+
+pub(crate) static EXP_TC8Q2_KERNELS: OnceLock<Option<ExpTc8q2Kernels>> = OnceLock::new();
+
+/// PTX の置き場所。`DENNO_EXP_TC8Q2_PTX` があればそれ、無ければクレート配下
+/// `kernels/kernels_exp_iq_tc8q2.ptx`。
+pub(crate) fn exp_tc8q2_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_EXP_TC8Q2_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_exp_iq_tc8q2.ptx"),
+    }
+}
+
 
 
 /// task 250: この形を tensor core の grouped GEMM で回せるか (純関数)。
@@ -5011,6 +5068,8 @@ pub(crate) enum TcSet {
     Iq8(&'static ExpTc8Kernels),
     /// task 3946: 活性の量子化をブロックの外へ出した int8 版。
     Iq8q(&'static ExpTc8qKernels),
+    /// task 4106: 同じ tc8q 版から smem の bank 衝突を消した第 2 版。
+    Iq8q2(&'static ExpTc8q2Kernels),
     K(&'static ExpKtcKernels),
 }
 
@@ -5018,7 +5077,7 @@ impl TcSet {
     /// トークン方向のタイル (grid.y の割り算に使う)。
     pub(crate) fn bm(&self) -> usize {
         match self {
-            TcSet::Iq8(_) | TcSet::Iq8q(_) => EXTC8_BM,
+            TcSet::Iq8(_) | TcSet::Iq8q(_) | TcSet::Iq8q2(_) => EXTC8_BM,
             _ => EXTC_BM,
         }
     }
@@ -5026,7 +5085,7 @@ impl TcSet {
     /// 出力行方向のタイル (grid.x の割り算に使う)。
     pub(crate) fn bn(&self) -> usize {
         match self {
-            TcSet::Iq8(_) | TcSet::Iq8q(_) => EXTC8_BN,
+            TcSet::Iq8(_) | TcSet::Iq8q(_) | TcSet::Iq8q2(_) => EXTC8_BN,
             _ => EXTC_BN,
         }
     }

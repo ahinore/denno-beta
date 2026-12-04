@@ -3880,6 +3880,93 @@ pub(crate) fn exp_tc8q_kernels() -> Option<&'static ExpTc8qKernels> {
 }
 
 
+/// task 4106: tc8q 版の smem の bank 衝突を消した第 2 版
+/// (`kernels_exp_iq_tc8q2.cu`、`DENNO_PF_TC8Q2`)。PTX が無い / 引数の数が
+/// 違う回は None を焼き付け、呼び出し側は tc8q 版へ落ちる。
+pub(crate) fn exp_tc8q2_kernels() -> Option<&'static ExpTc8q2Kernels> {
+    if EXP_TC8Q2_KERNELS.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    EXP_TC8Q2_KERNELS
+        .get_or_init(|| {
+            let path = exp_tc8q2_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[pf-tc8q2] PTX が読めない ({}) : {e} → tc8q へ",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            image.push(0);
+            {
+                let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
+                // 名前はリテラルで書く (kernel_invariants の ABI ゲートが
+                // `ptx_entry_params` の第 2 引数を静的に解決する)。
+                if ptx_entry_params(&text, "dno_exp_tc8q2_quant") != Some(TC8Q2_QUANT_NARGS) {
+                    eprintln!("[pf-tc8q2] quant の引数が {TC8Q2_QUANT_NARGS} 個でない → tc8q へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q2_gu_iq2s") != Some(TC8Q2_GU_NARGS) {
+                    eprintln!("[pf-tc8q2] gu_iq2s の引数が {TC8Q2_GU_NARGS} 個でない → tc8q へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q2_gu_iq3xxs") != Some(TC8Q2_GU_NARGS) {
+                    eprintln!("[pf-tc8q2] gu_iq3xxs の引数が {TC8Q2_GU_NARGS} 個でない → tc8q へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q2_dn_iq4nl") != Some(TC8Q2_DN_NARGS) {
+                    eprintln!("[pf-tc8q2] dn_iq4nl の引数が {TC8Q2_DN_NARGS} 個でない → tc8q へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q2_dn_q2_0") != Some(TC8Q2_DN_NARGS) {
+                    eprintln!("[pf-tc8q2] dn_q2_0 の引数が {TC8Q2_DN_NARGS} 個でない → tc8q へ");
+                    return None;
+                }
+            }
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-tc8q2] cuModuleLoadData 失敗 → tc8q へ");
+                    return None;
+                }
+            }
+            let get = |names: &[&str]| -> Option<Vec<CUfunction>> {
+                let mut out: Vec<CUfunction> = vec![std::ptr::null_mut(); names.len()];
+                for (i, f) in out.iter_mut().enumerate() {
+                    let mut cname = names[i].as_bytes().to_vec();
+                    cname.push(0);
+                    unsafe {
+                        if (lib.module_get_function)(f, module, cname.as_ptr() as *const c_char)
+                            != CUDA_SUCCESS
+                        {
+                            eprintln!("[pf-tc8q2] PTX に {} が無い → tc8q へ", names[i]);
+                            return None;
+                        }
+                    }
+                }
+                Some(out)
+            };
+            let quant: CUfunction = get(&[TC8Q2_QUANT_NAME])?.pop()?;
+            // DENNO_PF_TC8Q2=2 のときは register 上限 3 ブロック版の gu を使う。
+            let gu_names: &[&str; 2] = if crate::model::exp_pf::tc8q2_occ3() {
+                &TC8Q2_GU3_NAMES
+            } else {
+                &TC8Q2_GU_NAMES
+            };
+            let gu: [CUfunction; 2] = get(gu_names)?.try_into().ok()?;
+            let dn: [CUfunction; 2] = get(&TC8Q2_DN_NAMES)?.try_into().ok()?;
+            Some(ExpTc8q2Kernels { module, quant, gu, dn })
+        })
+        .as_ref()
+}
+
+
 pub(crate) fn exp_tc_kernels() -> Option<&'static ExpTcKernels> {
     // task 788: current context が無いときは None を焼き付けない (pf_kernels と
     // 同じ規律)。[pf-tc] のログが出ていた経路。
@@ -4557,6 +4644,22 @@ fn moe_experts_iq_pf_layer_stream_io(
             // task 3861: int8 tensor core 版 (`DENNO_PF_IQ3_TC_FUSE`) が先。
             let tc_kernels: Option<TcSet> = if gl {
                 None
+            } else if crate::model::exp_pf::tc8q2_on()
+                && crate::model::exp_pf::tc8_fuse_on()
+                && crate::model::exp_pf::tc8_aq_on()
+                && tc8_shapes_ok(
+                    exp_pf::slot(ty_g),
+                    exp_pf::slot(ty_d),
+                    ty_g == ty_u,
+                    n_in,
+                    ff,
+                    ff,
+                    e,
+                )
+                && exp_tc8q2_kernels().is_some()
+            {
+                // task 4106: smem の bank 衝突を消した第 2 版が先。
+                exp_tc8q2_kernels().map(TcSet::Iq8q2)
             } else if crate::model::exp_pf::tc8_fuse_on()
                 && crate::model::exp_pf::tc8_aq_on()
                 && tc8_shapes_ok(
@@ -4647,7 +4750,7 @@ fn moe_experts_iq_pf_layer_stream_io(
             // 行数ぶん**だけ取る (絶対行番号はカーネルが `ro_base` で引く)。
             // f32 の act 区画はこの経路では使わないので確保しない
             // (14k で 0.29 GB 減る)。
-            let q_on = matches!(tc_kernels, Some(TcSet::Iq8q(_)));
+            let q_on = matches!(tc_kernels, Some(TcSet::Iq8q(_)) | Some(TcSet::Iq8q2(_)));
             let (act, xq, xs, actq, acts) = if q_on {
                 let nbs = (n_in / 32).max(1);
                 let rows_q = exp_pf::max_group_rows(seg, &bounds).unwrap_or(total_rows);

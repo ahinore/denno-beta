@@ -2849,11 +2849,17 @@ unsafe impl Send for ExpTc8qKernels {}
 unsafe impl Sync for ExpTc8qKernels {}
 
 
+unsafe impl Send for ExpTc8q2Kernels {}
+
+unsafe impl Sync for ExpTc8q2Kernels {}
+
+
 impl TcSet {
-    /// task 3946: 活性の量子化カーネル (Iq8q だけが持つ)。
+    /// task 3946: 活性の量子化カーネル (Iq8q / Iq8q2 だけが持つ)。
     pub(crate) fn quant(&self) -> Option<CUfunction> {
         match self {
             TcSet::Iq8q(t) => Some(t.quant),
+            TcSet::Iq8q2(t) => Some(t.quant),
             _ => None,
         }
     }
@@ -2867,6 +2873,8 @@ impl TcSet {
             TcSet::Iq8(t) => (t.gu[slot_gu], t.dn[slot_d - 4]),
             // task 3946: 同じ index の持ち方 (gu 0/1、dn 4/5 -> 0/1)。
             TcSet::Iq8q(t) => (t.gu[slot_gu], t.dn[slot_d - 4]),
+            // task 4106: 同じ index の持ち方。
+            TcSet::Iq8q2(t) => (t.gu[slot_gu], t.dn[slot_d - 4]),
             TcSet::K(t) => {
                 let o = crate::model::exp_pf::K_SLOT0;
                 (t.gu[slot_gu - o], t.dn[slot_d - o])
