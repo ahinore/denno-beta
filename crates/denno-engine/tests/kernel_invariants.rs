@@ -12923,3 +12923,66 @@ fn task4106_tc8q2_matches_tc8q_math() {
         "gu の epilogue が 32 列ブロックで閉じていない"
     );
 }
+
+// ---------------------------------------------------------------------------
+// task 4221: tc8q2 は prefill 専用で、decode 経路に 1 行も触れない
+// ---------------------------------------------------------------------------
+//
+// P4166 の lab で tc8q2 を入れた回だけ decode が +4.2% に見えた。tc8q2 は
+// 層優先 prefill の expert FFN (`moe_experts_iq_pf_layer_stream_io`) だけが
+// 選ぶカーネルで、decode はこの関数を通らない。ここでは
+//   (a) decode 側のモジュールが tc8q2 を参照しないこと、
+//   (b) 選択点が prefill の io 関数 1 箇所だけであること、
+//   (c) VRAM の確保が tc8q (Iq8q) と同じ枝を通ること (新しい置き場が無い)
+// をソースで固定する。数値の一致は lab の decode で読む。
+#[test]
+fn task4221_tc8q2_is_prefill_only_and_vram_neutral() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // (a) decode 側は tc8q2 を 1 度も参照しない。
+    for rel in [
+        "src/cuda/moe_dec.rs",
+        "src/model/qwen4exp/mod.rs",
+        "src/model/qwen4exp/moe.rs",
+        "src/model/qwen4exp/mt_exp.rs",
+    ] {
+        let s = std::fs::read_to_string(manifest.join(rel))
+            .unwrap_or_else(|_| panic!("{rel} が読めない"));
+        assert!(
+            !s.contains("tc8q2"),
+            "{rel} が tc8q2 を参照している (decode 経路に触ってはいけない)"
+        );
+    }
+    // (b) 選択点は 1 箇所だけ。io 関数の中にある。
+    let moe_pf = std::fs::read_to_string(manifest.join("src/cuda/moe_pf.rs"))
+        .expect("src/cuda/moe_pf.rs が読めない");
+    assert_eq!(
+        moe_pf.matches("crate::model::exp_pf::tc8q2_on()").count(),
+        1,
+        "tc8q2 の選択点が 1 箇所でない"
+    );
+    let io_start = moe_pf
+        .find("fn moe_experts_iq_pf_layer_stream_io(")
+        .expect("io 関数が無い");
+    let sel = moe_pf
+        .find("crate::model::exp_pf::tc8q2_on()")
+        .expect("選択点が無い");
+    assert!(
+        sel > io_start,
+        "tc8q2 の選択が層優先 prefill の io 関数より前にある"
+    );
+    let after = moe_pf[io_start..]
+        .find("\nfn ")
+        .map(|i| io_start + i)
+        .unwrap_or(moe_pf.len());
+    assert!(sel < after, "tc8q2 の選択が io 関数の外にある");
+    // (c) 活性の量子化の確保 (q_on) は tc8q と同じ枝を通る = 新しい置き場が無い。
+    assert!(
+        moe_pf.contains("Some(TcSet::Iq8q(_)) | Some(TcSet::Iq8q2(_))"),
+        "q_on が Iq8q2 を含んでいない (確保の枝が tc8q と別になる)"
+    );
+    // カーネル側も device の malloc を持たない (smem だけ)。
+    assert!(
+        !EXP_TC8Q2_SRC.contains("cudaMalloc") && !EXP_TC8Q2_SRC.contains("malloc("),
+        "tc8q2 の .cu が device の確保を持っている (VRAM 中立でない)"
+    );
+}
