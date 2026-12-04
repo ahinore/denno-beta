@@ -195,6 +195,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// task 4206: `DENNO_PF_GEMM_LOG` は診断専用で既定 off。明示的な真値だけ on。
+    #[test]
+    fn pf_gemm_log_gate_truth_table() {
+        assert!(!pf_gemm_log_from_value(None), "未設定は既定 off");
+        for v in ["", "0", "off", "false", "no", "2"] {
+            assert!(!pf_gemm_log_from_value(Some(v)), "raw={v:?}");
+        }
+        for v in ["1", "on", "true", " ON ", " TRUE ", "yes"] {
+            assert!(pf_gemm_log_from_value(Some(v)), "raw={v:?}");
+        }
+    }
+
     /// task 3876: v5 の 80 行ブロックは att の作業域を BQ 倍数へ丸める。
     #[test]
     fn pf_attn_bq80_att_rows_round_up() {

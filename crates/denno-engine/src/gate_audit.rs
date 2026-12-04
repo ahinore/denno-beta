@@ -905,6 +905,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_FA_DN8",
         parse: crate::cuda::fa_dn8_gate_from_value,
     },
+    // task 4206: 従来 SIMT 量子 GEMM (`dno_gemm_q8_0_w` 等) に落ちた呼び出しの
+    // `(site, nt, k, n)` をラボのログへ出す診断。**値を変えない** (既定 off)。
+    OffGate {
+        env: "DENNO_PF_GEMM_LOG",
+        parse: crate::cuda::pf_gemm_log_from_value,
+    },
     // task 3946: tc8 版の活性の量子化を出力タイルのブロックの外へ出す
     // (`kernels_exp_iq_tc8q.cu`)。task 3946 (3/n) で既定 on になったので
     // [`DEFAULT_ON_GATES`] へ移した (ここには残さない)。

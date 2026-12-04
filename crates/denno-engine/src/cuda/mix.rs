@@ -3742,8 +3742,9 @@ pub fn pf_mix(
                             .map_err(|e| format!("gemm launch: {e:#}"))?;
                     }
                 }
-                PfWKind::Quant(_ty, slot, rb, blk) => {
+                PfWKind::Quant(ty, slot, rb, blk) => {
                     // 量子 GEMM は 1 起動 128 トークンまで (`moe_gemm_dev` と同じ)。
+                    super::pf_gemm_log("mix", ty, nt, kk, nn);
                     let f = ctx
                         .f_gemm_q
                         .ok_or_else(|| "量子 GEMM カーネルが無い".to_string())?[slot];

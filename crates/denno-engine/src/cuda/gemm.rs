@@ -5935,6 +5935,7 @@ pub(crate) fn pf2_gemm(
     let fs = ctx
         .f_gemm_q
         .ok_or_else(|| anyhow!("量子 GEMM カーネルが無い"))?;
+    super::pf_gemm_log("pf2", ty, nt, n_in, n_out);
     let f = fs[slot.min(fs.len() - 1)];
     const ROWS: usize = 16;
     const NTG_MAX: usize = 8;
