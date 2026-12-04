@@ -884,6 +884,13 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
+    // task 4272: ssm (GDN) 層 1 本ぶんの起動列 (ba GEMV -> qkv GEMV ->
+    // chain3/scan -> out GEMV) を CUDA Graph 1 発に畳む。カーネル・引数・
+    // 発行順は変えない (同じ起動をまとめるだけ)。lab の A/B で採否を決める。
+    OffGate {
+        env: "DENNO_DEC_SSM_GRAPH",
+        parse: crate::cuda::dec_graph::parse_enabled,
+    },
     // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
     OffGate {
         env: "DENNO_DEC_EXP_SUM4",
