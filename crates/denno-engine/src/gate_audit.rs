@@ -783,6 +783,18 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_q8_i8mma_on,
     },
+    // task 4296: 行スケール版 (quant2 + w3)。活性の量子化の粒度を 32 要素
+    // ブロックから行へ広げ、GEMM の内側から dX の乗算を消した版。
+    // lab t4296b (14k): ssm 段 725.6 -> 542.9 ms (-25.2%)、total gpu_busy
+    // 2,578.2 -> 2,405.1 ms (-6.7%)、3,826 の ssm 198.1 -> 150.6 ms (-24.0%)。
+    // 他の段は不変 (full 475.4 / experts 907 / mix 378)。既定 on (`=0` で戻る)。
+    GatePtx {
+        env: "DENNO_PF_Q8_I8MMA3",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_q8_i8mma3_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -873,6 +885,15 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
     // task 3946 (3/n) で既定 on になったので [`DEFAULT_ON_GATES`] へ移した。
     // task 4106: tc8q 版の smem の bank 衝突を消した第 2 版は task 4221 で
     // 既定 on になったので [`DEFAULT_ON_GATES`] へ移した (ここには残さない)。
+    // task 4296: 行スケール版 (quant2 + w3/w4)。w3 は既定 on になったので
+    // [`DEFAULT_ON_GATES`] へ移した。ここには w4 (BM 128、既定 off) だけ残す。
+    GatePtx {
+        env: "DENNO_PF_Q8_I8MMA4",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w4"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_q8_i8mma4_on,
+    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -1017,6 +1038,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     // task 4106: tc8q 版の smem の bank 衝突を消した第 2 版
     // (`kernels_exp_iq_tc8q2.cu`) は task 4221 で既定 on になったので
     // [`DEFAULT_ON_GATES`] へ移した (ここには残さない)。
+    // task 4296: Q8_0 射影の行スケール版のうち BM 128 の w4。lab t4296b で
+    // w3 (BM 256) に負けたので既定 off のまま残す。
+    OffGate {
+        env: "DENNO_PF_Q8_I8MMA4",
+        parse: crate::cuda::pf_q8_i8mma4_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

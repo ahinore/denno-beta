@@ -2619,6 +2619,75 @@ pub(crate) fn pf_q8_i8mma_on() -> bool {
 }
 
 
+/// `DENNO_PF_Q8_I8MMA3` の値の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// task 4296: 活性のスケールを行 (トークン) 単位へ広げ、GEMM の内側から
+/// ブロック別 dX の乗算を消した版 (`dno_gemm_tc_i8_w3`、1 warp = 32 トークン)。
+/// lab t4296b で 14k ssm 段 725.6 -> 542.9 ms (-25.2%)、total gpu_busy
+/// 2,578.2 -> 2,405.1 ms (-6.7%)。`=0` で旧版 (ブロック別スケール) へ戻る。
+pub(crate) fn pf_q8_i8mma3_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+/// `DENNO_PF_Q8_I8MMA4` の値の解釈 (純関数)。既定 off。
+///
+/// 同じ行スケール版で 1 warp = 16 トークンのもの (`dno_gemm_tc_i8_w4`)。
+pub(crate) fn pf_q8_i8mma4_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// どの版で回すか (純関数)。2 = w3 (BM 256)、1 = w4 (BM 128)、0 = 旧版。
+///
+/// 両方 on のときは w3 を優先する。
+pub(crate) fn pf_q8_i8mma_variant_of(v3: Option<&str>, v4: Option<&str>) -> u8 {
+    if pf_q8_i8mma3_from_value(v3) {
+        2
+    } else if pf_q8_i8mma4_from_value(v4) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `DENNO_PF_Q8_I8MMA3` が on か (**既定 off**)。行スケール版 (w3、BM 256)。
+pub(crate) fn pf_q8_i8mma3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_Q8_I8MMA3").ok().as_deref(), true)
+    })
+}
+
+/// `DENNO_PF_Q8_I8MMA4` が on か (**既定 off**)。行スケール版 (w4、BM 128)。
+pub(crate) fn pf_q8_i8mma4_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_Q8_I8MMA4").ok().as_deref(), false)
+    })
+}
+
+pub(crate) fn pf_q8_i8mma_variant() -> u8 {
+    static V: OnceLock<u8> = OnceLock::new();
+    *V.get_or_init(|| {
+        if pf_q8_i8mma3_on() {
+            2
+        } else if pf_q8_i8mma4_on() {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// 行スケール版の 1 ブロックあたりのトークン数 (純関数。variant と対応)。
+pub(crate) fn pf_q8_i8mma_variant_bm(variant: u8) -> usize {
+    match variant {
+        2 => GI_BM * 2,
+        1 => GI_BM,
+        _ => GI_BM,
+    }
+}
+
+
 /// この形を ssm int8 GEMM で回せるか (純関数。カーネルの前提と同じ)。
 ///
 /// Q8_0 専用・`n_in % 256 == 0` (k ステップ = Q8_0 ブロック 8 個)・
@@ -2646,13 +2715,15 @@ struct Q8I8MmaBuf {
     xs: Option<DevBuffer>,
     nt: usize,
     n_in: usize,
+    /// task 4296: 行スケール版 (quant2) で量子化したか。GEMM 側の選択と一致させる。
+    row_scale: bool,
     ready: bool,
 }
 
 
 thread_local! {
     static Q8_I8MMA_BUF: std::cell::RefCell<Q8I8MmaBuf> = const {
-        std::cell::RefCell::new(Q8I8MmaBuf { xq: None, xs: None, nt: 0, n_in: 0, ready: false })
+        std::cell::RefCell::new(Q8I8MmaBuf { xq: None, xs: None, nt: 0, n_in: 0, row_scale: false, ready: false })
     };
 }
 
@@ -2703,7 +2774,37 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                     eprintln!("[pf-ssm-i8] PTX に quant/gemm が無い → 従来の GEMM へ");
                     return None;
                 }
-                Some(Q8I8MmaGemm { module, quant, gemm })
+                // task 4296: 行スケール版は任意 (古い PTX でも既定経路は動く)。
+                let mut opt = |name: &[u8]| -> Option<CUfunction> {
+                    let mut f: CUfunction = std::ptr::null_mut();
+                    if (lib.module_get_function)(&mut f, module, name.as_ptr() as *const c_char)
+                        == CUDA_SUCCESS
+                    {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                };
+                let quant2 = opt(b"dno_gemm_tc_i8_quant2\0");
+                let w3 = opt(b"dno_gemm_tc_i8_w3\0");
+                let w4 = opt(b"dno_gemm_tc_i8_w4\0");
+                // 診断: DENNO_KERNEL_ATTR=1 のとき JIT 後のレジスタ数とスピル量を出す
+                // (task 4296 の w3 は facc を 2 倍に持つので、2 block/SM に収まるかを
+                //  ここで確かめる)。
+                if let Some(f) = w3 {
+                    log_kernel_attr(&lib, f, "dno_gemm_tc_i8_w3");
+                }
+                if let Some(f) = w4 {
+                    log_kernel_attr(&lib, f, "dno_gemm_tc_i8_w4");
+                }
+                Some(Q8I8MmaGemm {
+                    module,
+                    quant,
+                    gemm,
+                    quant2,
+                    w3,
+                    w4,
+                })
             }
         })
         .as_ref()
@@ -2726,7 +2827,12 @@ pub(crate) fn q8_i8mma_prepare(
         return Ok(false);
     };
     let nblk = n_in / 32;
-    let grid_y = nblk.div_ceil(8) as u32;
+    // task 4296: 行スケール版が選ばれていて PTX に quant2 があるときだけそちら。
+    let variant = pf_q8_i8mma_variant();
+    let quant2 = fns.quant2;
+    let row_scale = variant > 0 && quant2.is_some();
+    let quant = if row_scale { quant2.unwrap() } else { fns.quant };
+    let grid_y = if row_scale { 1 } else { nblk.div_ceil(8) as u32 };
     Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
         let mut b = cell.borrow_mut();
         b.ready = false;
@@ -2752,8 +2858,19 @@ pub(crate) fn q8_i8mma_prepare(
             &mut ni_c as *mut _ as *mut c_void,
         ];
         unsafe {
-            ctx.launch_async(fns.quant, (nt as u32, grid_y, 1), (256, 1, 1), 0, &mut args)?;
+            ctx.launch_async(quant, (nt as u32, grid_y, 1), (256, 1, 1), 0, &mut args)?;
         }
+        if row_scale {
+            // 効いたことの証拠を 1 行だけ出す (lab のログで判別するため)。
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "[pf-ssm-i8] 行スケール版 v={} (quant2) を使う",
+                    pf_q8_i8mma_variant()
+                );
+            });
+        }
+        b.row_scale = row_scale;
         b.ready = true;
         Ok(true)
     })
@@ -2784,7 +2901,19 @@ pub(crate) fn q8_i8mma_gemm(
         let qp = b.xq.as_ref().expect("ready なら確保済み").ptr();
         let sp = b.xs.as_ref().expect("ready なら確保済み").ptr();
         let grid_x = (n_out / GI_BN) as u32;
-        let grid_y = nt.div_ceil(GI_BM) as u32;
+        // task 4296: prepare が行スケール版で量子化したときだけ w3 / w4 を使う。
+        // どちらかのエントリが無ければ false (= 呼び出し側が従来の GEMM へ)。
+        let (f, grid_y) = if b.row_scale {
+            let variant = pf_q8_i8mma_variant();
+            let bm = pf_q8_i8mma_variant_bm(variant);
+            let f = if variant == 2 { fns.w3 } else { fns.w4 };
+            match f {
+                Some(f) => (f, nt.div_ceil(bm) as u32),
+                None => return Ok(false),
+            }
+        } else {
+            (fns.gemm, nt.div_ceil(GI_BM) as u32)
+        };
         let (mut pw, mut pq, mut ps, mut po) = (wptr, qp, sp, optr);
         let (mut nt_c, mut ni_c, mut no_c, mut rb_c) = (
             nt as c_int,
@@ -2803,7 +2932,7 @@ pub(crate) fn q8_i8mma_gemm(
             &mut rb_c as *mut _ as *mut c_void,
         ];
         unsafe {
-            ctx.launch_async(fns.gemm, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;
+            ctx.launch_async(f, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;
         }
         Ok(true)
     })
@@ -4757,6 +4886,35 @@ mod pf_tc_tests {
         for v in ["1", "on", "true", "yes", " ON ", ""] {
             assert!(pf_q8_i8mma_from_value(Some(v)), "{v}");
         }
+    }
+
+    /// task 4296: 行スケール版の 2 ゲート。w3 (`_3`) は lab t4296b で勝ったので
+    /// 既定 on、w4 (`_4`) は既定 off。両方 on のときは w3 を優先する。
+    #[test]
+    fn task4296_q8_i8mma3_gate_truth_table() {
+        assert!(pf_q8_i8mma3_from_value(None), "w3 は既定 on");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!pf_q8_i8mma3_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON ", ""] {
+            assert!(pf_q8_i8mma3_from_value(Some(v)), "{v}");
+        }
+        assert!(!pf_q8_i8mma4_from_value(None), "w4 は既定 off");
+        for v in ["0", "off", "false", "no", "", " OFF "] {
+            assert!(!pf_q8_i8mma4_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_q8_i8mma4_from_value(Some(v)), "{v}");
+        }
+        // 既定は w3 (variant 2)。
+        assert_eq!(pf_q8_i8mma_variant_of(None, None), 2);
+        assert_eq!(pf_q8_i8mma_variant_of(Some("0"), Some("0")), 0);
+        assert_eq!(pf_q8_i8mma_variant_of(Some("1"), None), 2);
+        assert_eq!(pf_q8_i8mma_variant_of(Some("0"), Some("1")), 1);
+        assert_eq!(pf_q8_i8mma_variant_of(Some("1"), Some("1")), 2, "w3 優先");
+        assert_eq!(pf_q8_i8mma_variant_bm(0), GI_BM);
+        assert_eq!(pf_q8_i8mma_variant_bm(1), GI_BM);
+        assert_eq!(pf_q8_i8mma_variant_bm(2), GI_BM * 2);
     }
 
     /// ssm の実形状 (qkv / z / out) は eligible、境界と型違いは外れる。
