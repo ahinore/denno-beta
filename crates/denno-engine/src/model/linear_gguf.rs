@@ -531,7 +531,10 @@ impl GgufLinear {
     /// 呼び出し側は従来の `gemv_label` に落ちればよい。
     pub fn router_gpu_ok(&self) -> bool {
         if !self.router_gpu
-            || !matches!(self.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+            || !matches!(
+                self.ty,
+                GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
+            )
         {
             return false;
         }

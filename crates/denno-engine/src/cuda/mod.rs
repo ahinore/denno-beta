@@ -10894,6 +10894,8 @@ pub fn pf_router_dev_topk(
     let Ok(lib) = lib() else {
         return false;
     };
+    // task 4265: Q8 の GEMM が撃てなかったときは false を返す (garbage を返さない)。
+    let mut gemm_ok = true;
     let r = ROUTER_DEV_SC.with(|cell| -> Result<()> {
         let mut s = cell.borrow_mut();
         let RouterDevSc {
@@ -10931,6 +10933,7 @@ pub fn pf_router_dev_topk(
             // task 4265: Q8_0 ルータは既存の量子 GEMM (`gguf_gemm_dev_launch`)。
             if q8 {
                 if !gguf_gemm_dev_launch(ctx, src_ty, wp, xp, dlogit.ptr(), nt, k_in, n, false)? {
+                    gemm_ok = false;
                     return Ok(());
                 }
             } else {
@@ -10997,7 +11000,7 @@ pub fn pf_router_dev_topk(
         }
         Ok(())
     });
-    r.is_ok()
+    r.is_ok() && gemm_ok
 }
 
 

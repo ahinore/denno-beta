@@ -5328,6 +5328,8 @@ pub(crate) struct RouterArm {
     pub(crate) len: usize,
     pub(crate) k: usize,
     pub(crate) n: usize,
+    /// task 4265: ルータ重みが Q8_0 ブロックか (F32 は false)。
+    pub(crate) q8: bool,
     pub(crate) layer: usize,
     pub(crate) pos: u64,
 }
@@ -5613,6 +5615,29 @@ pub fn maybe_gpu_router_q8_gemv_into(
     }
     if k == 0 || n == 0 || x.len() != k || out.len() != n || k % 32 != 0 {
         return false;
+    }
+    // task 307/4265: mix の鎖が既にこの層の logits を作っている (Q8 も同じ ho に
+    // D2H 済み)。その場合は何も積まずに写すだけ (F32 の begin/finish と同じ規約)。
+    let filled = ROUTER_FILLED.with(|c| c.get());
+    if filled.0 != 0 {
+        if filled == (uid, k, n) {
+            ROUTER_FILLED.with(|c| c.set((0, 0, 0)));
+            let r = ROUTER_SC.with(|cell| -> Result<()> {
+                let s = cell.borrow();
+                let ho = s
+                    .ho
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("router scratch が無い (mix の鎖を飛ばした)"))?;
+                out.copy_from_slice(&ho.as_slice::<f32>()[..n]);
+                Ok(())
+            });
+            if r.is_ok() {
+                set_last_linear_ran_on_gpu(true);
+                return true;
+            }
+            return false;
+        }
+        ROUTER_FILLED.with(|c| c.set((0, 0, 0)));
     }
     let Some((warps, rows)) = crate::cuda::mix::mix_dn6_plan(k, n, 2) else {
         return false;
