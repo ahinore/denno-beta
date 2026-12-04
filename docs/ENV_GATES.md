@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 777 names.
+Total: 778 names.
 
 ## PF (261)
 
@@ -382,7 +382,7 @@ Total: 777 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` | - |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
 
-## DEC (61)
+## DEC (62)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -435,6 +435,7 @@ Total: 777 names.
 | `DENNO_DEC_PREF_TOUCH` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
 | `DENNO_DEC_PRO_ASYNC` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
 | `DENNO_DEC_ROUTER_EARLY` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_ROUTER_Q8` | `crates/denno-engine/src/model/linear_gguf.rs` | - |
 | `DENNO_DEC_ROUTER_TOPK_FAST` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
 | `DENNO_DEC_SH2` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_DEC_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |

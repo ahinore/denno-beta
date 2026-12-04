@@ -362,7 +362,13 @@ pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
     if !router_in_mix_on() {
         return false;
     }
-    if k == 0 || n == 0 || bytes.len() != k.saturating_mul(n).saturating_mul(4) {
+    if k == 0 || n == 0 {
+        return false;
+    }
+    // task 4265: ルータが Q8_0 に量子化されていても鎖に載せる (bytes は Q8 ブロック)。
+    let q8 = bytes.len() == n.saturating_mul(k / 32).saturating_mul(34) && k % 32 == 0;
+    let f32_ok = bytes.len() == k.saturating_mul(n).saturating_mul(4);
+    if !q8 && !f32_ok {
         return false;
     }
     ROUTER_ARM.with(|c| {
@@ -372,6 +378,7 @@ pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
             len: bytes.len(),
             k,
             n,
+            q8,
             layer: dec_kprof::cur_layer(),
             pos: dec_kprof::cur_pos(),
         })
@@ -427,6 +434,60 @@ fn router_in_mix_enqueue(
         return 0;
     }
     let bytes = unsafe { std::slice::from_raw_parts(job.ptr, job.len) };
+    // task 4265: Q8_0 に量子化したルータは dn6 で鎖に載せる (x は鎖の中間バッファ)。
+    if job.q8 {
+        let Ok(l) = lib() else {
+            return 0;
+        };
+        let w = match super::weights_for_gguf(
+            job.uid,
+            crate::kquant::GgmlType::Q8_0,
+            bytes,
+            job.k,
+            job.n,
+        ) {
+            Ok(w) => w,
+            Err(_) => return 0,
+        };
+        let Some((warps, rows)) = mix_dn6_plan(job.k, job.n, 2) else {
+            return 0;
+        };
+        let row_bytes = (job.k / 32) * 34;
+        let r = ROUTER_SC.with(|cell| -> Result<()> {
+            let mut s = cell.borrow_mut();
+            let RouterScratch { out: dout, ho, .. } = &mut *s;
+            Scratch::ensure(dout, job.n * 4)?;
+            Scratch::ensure_pin(ho, job.n * 4)?;
+            let dout = dout.as_ref().expect("ensure 済み");
+            launch_mix_dn6(
+                ctx,
+                w.buf.ptr(),
+                x_dev,
+                dout.ptr(),
+                job.k,
+                job.n,
+                row_bytes,
+                warps,
+                rows,
+            )?;
+            let ho = ho.as_ref().expect("ensure 済み");
+            unsafe {
+                check(
+                    (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
+                    "cuMemcpyDtoHAsync (router in mix q8)",
+                )?;
+            }
+            Ok(())
+        });
+        return match r {
+            Ok(()) => {
+                *w_keep = Some(w);
+                ROUTER_FILLED.with(|c| c.set((job.uid, job.k, job.n)));
+                job.n
+            }
+            Err(_) => 0,
+        };
+    }
     let w = match weights_for_f32(job.uid, bytes, job.k, job.n) {
         Ok(w) => w,
         Err(_) => return 0,

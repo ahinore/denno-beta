@@ -148,6 +148,52 @@ pub(crate) fn set_router_gpu_for_test(v: Option<bool>) {
     }, Ordering::Relaxed);
 }
 
+/// task 4265: `DENNO_DEC_ROUTER_Q8` の値の解釈 (純関数)。
+///
+/// **既定 on** (lab t4265c で採否 yes)。明示的な偽値 (`0` / `off` / `false` /
+/// `no`) だけが off。
+pub(crate) fn router_q8_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+/// ルータを Q8_0 へ量子化して載せるか (`DENNO_DEC_ROUTER_Q8`、既定 on)。
+///
+/// テスト用上書き (0 = env / 1 = 強制 off / 2 = 強制 on) を先に見る。
+static ROUTER_Q8_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// task 4265: ルータの F32 重みを Q8_0 に量子化するか。プロセスで 1 回だけ読む。
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn router_q8_enabled() -> bool {
+    match ROUTER_Q8_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        router_q8_from_value(
+            std::env::var(crate::model::qwen4exp::DEC_ROUTER_Q8_ENV)
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// テスト専用: ルータ Q8 の on/off を強制する (`None` で env に戻す)。
+#[cfg(test)]
+pub(crate) fn set_router_q8_for_test(v: Option<bool>) {
+    use std::sync::atomic::Ordering;
+    ROUTER_Q8_OVERRIDE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
 /// task 72: `DENNO_FUSED_GEMV` の値の解釈 (純関数)。**既定 on**、明示的な偽値だけ無効。
 ///
 /// `FusedLinear::concat` を通る層 (ssm の qkv+gate / beta+alpha、full attention の
@@ -486,7 +532,10 @@ impl GgufLinear {
     /// 呼び出し側は従来の `gemv_label` に落ちればよい。
     pub fn router_gpu_ok(&self) -> bool {
         if !self.router_gpu
-            || !matches!(self.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+            || !matches!(
+                self.ty,
+                GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
+            )
         {
             return false;
         }
@@ -576,6 +625,22 @@ impl GgufLinear {
         });
         GgufLinear::new(GgmlType::Q8_0, k, n, WeightBlocks::from_vec(out))
             .map(|l| l.with_fast_q8(true))
+    }
+
+    /// task 4265: ルータ (`ffn_gate_inp`) の F32 重みを Q8_0 へ量子化する。
+    ///
+    /// `DENNO_DEC_ROUTER_Q8` が on かつ F32 のときだけ作り直す。ルータの印
+    /// (`router_gpu`) はそのまま残す (decode の Q8 専用経路がこれを見る)。
+    /// 1 層 5.24 MB -> 1.39 MB で、48 層ぶんの VRAM 常駐が 251.7 MB -> 66.7 MB
+    /// になる (推定 -185 MB)。量子化は [Self::requant_to_q8_0] と同じ規則
+    /// (32 要素ごとの f16 スケール + 丸め)。
+    pub fn quantize_router_q8(self) -> Result<Self> {
+        if self.ty != GgmlType::F32 || !router_q8_enabled() {
+            return Ok(self);
+        }
+        let router_gpu = self.router_gpu;
+        let l = self.requant_to_q8_0()?;
+        Ok(l.with_router_gpu(router_gpu))
     }
 
     /// 融合カーネルがある型か (Q8_0 / Q5_1 / Q4_K / Q5_K)。
@@ -744,6 +809,21 @@ impl GgufLinear {
                 // `DENNO_HC_MIX_FAST=0` で戻る。
                 #[cfg(feature = "cuda")]
                 {
+                    // task 4265: Q8_0 に量子化したルータは dn6 (rows=2) で撃つ
+                    // (n=512 -> 256 ブロック。汎用の v5 より SM を埋める)。
+                    if self.router_gpu
+                        && router_gpu_enabled()
+                        && crate::cuda::maybe_gpu_router_q8_gemv_into(
+                            self.uid,
+                            self.blocks.as_slice(),
+                            self.k,
+                            self.n,
+                            x,
+                            out,
+                        )
+                    {
+                        return Ok(());
+                    }
                     if !two_row
                         && crate::cuda::maybe_gpu_gguf_gemv_into(
                             self.uid,
@@ -1888,6 +1968,113 @@ mod tests {
         assert!(!lin.router_gpu(), "既定でルータ扱いになっている");
         let lin = lin.with_router_gpu(true);
         assert!(lin.router_gpu());
+    }
+
+    // ---- task 4265: ルータの Q8_0 量子化 (`DENNO_DEC_ROUTER_Q8`) --------------
+
+    /// 上書きを必ず env 読みに戻す。
+    struct RouterQ8Guard;
+    impl RouterQ8Guard {
+        fn new() -> Self {
+            set_router_q8_for_test(None);
+            Self
+        }
+    }
+    impl Drop for RouterQ8Guard {
+        fn drop(&mut self) {
+            set_router_q8_for_test(None);
+        }
+    }
+
+    /// task 4265: `DENNO_DEC_ROUTER_Q8` の真理値表。既定 on、明示的な偽値だけ off。
+    #[test]
+    fn router_q8_gate_defaults() {
+        for v in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("ON"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some(" on "),
+        ] {
+            assert!(router_q8_from_value(v), "value={v:?} は on のはず");
+        }
+        for v in [
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("no"),
+            Some("OFF"),
+            Some("False"),
+        ] {
+            assert!(!router_q8_from_value(v), "value={v:?} は off のはず");
+        }
+        let _g = par_test_lock();
+        let _p = RouterQ8Guard::new();
+        set_router_q8_for_test(Some(false));
+        assert!(!router_q8_enabled(), "off の上書きが効いていない");
+        set_router_q8_for_test(Some(true));
+        assert!(router_q8_enabled(), "on の上書きが効いていない");
+    }
+
+    /// task 4265: gate on で F32 ルータが Q8_0 になり、ルータの印を保ち、
+    /// 重みの常駐バイトが 251.7 MB -> 66.7 MB の比 (34/128) に縮むこと。
+    #[test]
+    fn router_q8_quantize_shrinks_and_keeps_flag() {
+        let _g = par_test_lock();
+        let _p = RouterQ8Guard::new();
+        // k=2560 / n=512 は実モデルのルータ形。
+        let (k, n) = (2560usize, 512usize);
+        let (lin, _x) = f32_lin(k, n, 7);
+        let f32_bytes = lin.weight_bytes();
+        assert_eq!(f32_bytes, k * n * 4);
+
+        // off: 何も変わらない (型・バイト数・ルータ印)。
+        set_router_q8_for_test(Some(false));
+        let off = lin.with_router_gpu(true).quantize_router_q8().expect("off");
+        assert_eq!(off.ty(), GgmlType::F32, "off で型が変わった");
+        assert_eq!(off.weight_bytes(), f32_bytes);
+
+        // on: Q8_0 へ。バイト数は n * (k/32) * 34。
+        set_router_q8_for_test(Some(true));
+        let (lin, _x) = f32_lin(k, n, 7);
+        let on = lin.with_router_gpu(true).quantize_router_q8().expect("on");
+        assert_eq!(on.ty(), GgmlType::Q8_0, "on で Q8_0 になっていない");
+        assert!(on.router_gpu(), "ルータ印が消えた");
+        assert_eq!(on.weight_bytes(), n * (k / 32) * 34);
+        assert!(
+            on.weight_bytes() * 3 < f32_bytes,
+            "Q8 で 1/3 未満になっていない: {} / {}",
+            on.weight_bytes(),
+            f32_bytes
+        );
+    }
+
+    /// task 4265: 量子化しても top-8 の選択が F32 と一致すること (実形 2560x512)。
+    #[test]
+    fn router_q8_top8_matches_f32() {
+        let _g = par_test_lock();
+        let _p = RouterQ8Guard::new();
+        let (k, n, k_top) = (2560usize, 512usize, 8usize);
+        let (lin, x) = f32_lin(k, n, 11);
+        let mut ref_out = vec![0f32; n];
+        lin.gemv(&x, &mut ref_out).expect("f32 gemv");
+        set_router_q8_for_test(Some(true));
+        let (lin, _x) = f32_lin(k, n, 11);
+        let q8 = lin.with_router_gpu(true).quantize_router_q8().expect("q8");
+        let mut q8_out = vec![0f32; n];
+        q8.gemv(&x, &mut q8_out).expect("q8 gemv");
+        let top = |v: &[f32]| {
+            let mut idx: Vec<usize> = (0..v.len()).collect();
+            idx.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap().then(a.cmp(&b)));
+            idx.truncate(k_top);
+            idx.sort_unstable();
+            idx
+        };
+        assert_eq!(top(&ref_out), top(&q8_out), "top-{k_top} が F32 と違う");
     }
 
     /// 実形状 4 本で旧経路と新経路がビット一致し、期待どおりの側に落ちること。

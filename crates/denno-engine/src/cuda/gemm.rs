@@ -5328,6 +5328,8 @@ pub(crate) struct RouterArm {
     pub(crate) len: usize,
     pub(crate) k: usize,
     pub(crate) n: usize,
+    /// task 4265: ルータ重みが Q8_0 ブロックか (F32 は false)。
+    pub(crate) q8: bool,
     pub(crate) layer: usize,
     pub(crate) pos: u64,
 }
@@ -5593,6 +5595,136 @@ pub fn maybe_gpu_router_gemv_into(
 }
 
 
+/// task 4265: Q8_0 ルータ (`ffn_gate_inp`、m=1) の decode GEMV。
+///
+/// 既存の `dno_mix_gemv_q8_0_dn6` (`kernels_mix_dn6.ptx`) を rows=2 で撃つ
+/// (1 ブロック = 2 行、n=512 -> 256 ブロック。1 レーン 1 対で x を 2 行で使い回す)。
+/// 重みは `weights_for_gguf` の常駐表 (uid) を使うので prefill の Q8 GEMM と同じ
+/// 1 本を共有する。`false` = 呼び出し側は Q8 の CPU 経路で計算すること。
+pub fn maybe_gpu_router_q8_gemv_into(
+    uid: u64,
+    blocks: &[u8],
+    k: usize,
+    n: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> bool {
+    use std::sync::atomic::Ordering as AO;
+    if !cuda_enabled() || ROUTER_GPU_BROKEN.load(AO::Relaxed) {
+        return false;
+    }
+    if k == 0 || n == 0 || x.len() != k || out.len() != n || k % 32 != 0 {
+        return false;
+    }
+    // task 307/4265: mix の鎖が既にこの層の logits を作っている (Q8 も同じ ho に
+    // D2H 済み)。その場合は何も積まずに写すだけ (F32 の begin/finish と同じ規約)。
+    let filled = ROUTER_FILLED.with(|c| c.get());
+    if filled.0 != 0 {
+        if filled == (uid, k, n) {
+            ROUTER_FILLED.with(|c| c.set((0, 0, 0)));
+            let r = ROUTER_SC.with(|cell| -> Result<()> {
+                let s = cell.borrow();
+                let ho = s
+                    .ho
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("router scratch が無い (mix の鎖を飛ばした)"))?;
+                out.copy_from_slice(&ho.as_slice::<f32>()[..n]);
+                Ok(())
+            });
+            if r.is_ok() {
+                set_last_linear_ran_on_gpu(true);
+                return true;
+            }
+            return false;
+        }
+        ROUTER_FILLED.with(|c| c.set((0, 0, 0)));
+    }
+    let Some((warps, rows)) = crate::cuda::mix::mix_dn6_plan(k, n, 2) else {
+        return false;
+    };
+    let Some(ctx) = shared_ctx() else {
+        return false;
+    };
+    if ctx.make_current().is_err() {
+        return false;
+    }
+    let w = match super::weights_for_gguf(uid, crate::kquant::GgmlType::Q8_0, blocks, k, n) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!("router q8 weight register failed (uid={uid}), using CPU: {e:#}");
+            return false;
+        }
+    };
+    let lib = match lib() {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("CUDA lib load failed (router q8), using CPU: {e:#}");
+            return false;
+        }
+    };
+    let row_bytes = (k / 32) * 34;
+    let r = ROUTER_SC.with(|cell| -> Result<()> {
+        let mut s = cell.borrow_mut();
+        let RouterScratch {
+            x: dx,
+            out: dout,
+            hx,
+            ho,
+        } = &mut *s;
+        let bytes_x = k * 4;
+        let bytes_out = n * 4;
+        Scratch::ensure(dx, bytes_x)?;
+        Scratch::ensure(dout, bytes_out)?;
+        Scratch::ensure_pin(hx, bytes_x)?;
+        Scratch::ensure_pin(ho, bytes_out)?;
+        let (dx, dout) = (dx.as_ref().unwrap(), dout.as_ref().unwrap());
+        let (hx, ho) = (hx.as_mut().unwrap(), ho.as_mut().unwrap());
+        hx.as_mut_slice::<f32>()[..k].copy_from_slice(x);
+        unsafe {
+            check(
+                (lib.memcpy_htod_async)(
+                    dx.ptr(),
+                    hx.ptr as *const c_void,
+                    bytes_x,
+                    std::ptr::null_mut(),
+                ),
+                "cuMemcpyHtoDAsync (router q8)",
+            )?;
+        }
+        crate::cuda::mix::launch_mix_dn6(
+            ctx,
+            w.buf.ptr(),
+            dx.ptr(),
+            dout.ptr(),
+            k,
+            n,
+            row_bytes,
+            warps,
+            rows,
+        )?;
+        unsafe {
+            check(
+                (lib.memcpy_dtoh_async)(ho.ptr, dout.ptr(), bytes_out, std::ptr::null_mut()),
+                "cuMemcpyDtoHAsync (router q8)",
+            )?;
+        }
+        ctx.sync()?;
+        out.copy_from_slice(&ho.as_slice::<f32>()[..n]);
+        Ok(())
+    });
+    match r {
+        Ok(()) => {
+            set_last_linear_ran_on_gpu(true);
+            true
+        }
+        Err(e) => {
+            tracing::error!("CUDA router q8 gemv failed, using CPU: {e:#}");
+            false
+        }
+    }
+}
+
+
 pub(crate) fn gemm_f32_mt_fn(ctx: &CudaCtx) -> Option<CUfunction> {
     GEMM_F32_MT_FNS
         .get_or_init(|| {
@@ -5721,6 +5853,14 @@ pub(crate) fn f32_gemm_batch_run(
     if !cuda_enabled() {
         return false;
     }
+    // task 4265: ルータを Q8_0 に量子化したときは既存の量子 GEMM へ委譲する
+    // (host 入力は `maybe_gpu_gguf_gemm_into`、device 入力は `gguf_gemm_dev_launch`)。
+    if src_ty == crate::kquant::GgmlType::Q8_0 {
+        return match src {
+            BatchIn::Host(xs) => maybe_gpu_gguf_gemm_into(uid, src_ty, bytes, k, n, xs, nt, out),
+            BatchIn::Dev(dp) => q8_gemm_dev_run(uid, bytes, k, n, dp, nt, out),
+        };
+    }
     let bpp = match src_ty {
         crate::kquant::GgmlType::F32 => 4usize,
         crate::kquant::GgmlType::Bf16 | crate::kquant::GgmlType::F16 => 2,
@@ -5821,6 +5961,81 @@ pub(crate) fn f32_gemm_batch_run(
         Ok(())
     });
     r.is_ok()
+}
+
+
+/// task 4265: Q8_0 重み × デバイス入力 (`[nt][k]` f32) の GEMM を回してホストへ。
+///
+/// `f32_gemm_batch_run` の `BatchIn::Dev` を Q8_0 で受けたときの本体。重みは
+/// `weights_for_gguf` の常駐表 (uid) を使い、GEMM は既存の `gguf_gemm_dev_launch`
+/// (`kernels_gemm.ptx` / tc 系) に任せる。出力は f32_gemm_batch_run と同じ
+/// `F32_GEMM_BATCH_SC` の作業域に置いてからホストへ降ろす。
+fn q8_gemm_dev_run(
+    uid: u64,
+    blocks: &[u8],
+    k: usize,
+    n: usize,
+    dev_x: CUdeviceptr,
+    nt: usize,
+    out: &mut [f32],
+) -> bool {
+    if !cuda_enabled() || !gpu_gemm_enabled() {
+        return false;
+    }
+    if k == 0 || n == 0 || nt < 2 || dev_x == 0 || out.len() != nt * n {
+        return false;
+    }
+    let Some(ctx) = shared_ctx() else {
+        return false;
+    };
+    if ctx.make_current().is_err() {
+        return false;
+    }
+    let w = match super::weights_for_gguf(uid, crate::kquant::GgmlType::Q8_0, blocks, k, n) {
+        Ok(w) => w,
+        Err(_) => return false,
+    };
+    let lib = match lib() {
+        Ok(l) => l,
+        Err(_) => return false,
+    };
+    let mut done = false;
+    let r = F32_GEMM_BATCH_SC.with(|cell| -> Result<()> {
+        let mut s = cell.borrow_mut();
+        let F32GemmBatchSc { out: dout, .. } = &mut *s;
+        Scratch::ensure(dout, nt * n * 4)?;
+        let dout = dout.as_ref().unwrap();
+        let ok = super::gguf_gemm_dev_launch(
+            ctx,
+            crate::kquant::GgmlType::Q8_0,
+            w.buf.ptr(),
+            dev_x,
+            dout.ptr(),
+            nt,
+            k,
+            n,
+            false,
+        )?;
+        if !ok {
+            return Ok(());
+        }
+        ctx.sync()?;
+        let bytes = nt * n * 4;
+        unsafe {
+            check(
+                (lib.memcpy_dtoh)(
+                    out.as_mut_ptr() as *mut c_void,
+                    dout.ptr(),
+                    bytes,
+                ),
+                "cuMemcpyDtoH (q8 gemm batch)",
+            )?;
+        }
+        crate::prof::mark_d2h_src(crate::prof::D2H_SRC_LINEAR);
+        done = true;
+        Ok(())
+    });
+    r.is_ok() && done
 }
 
 

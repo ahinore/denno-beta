@@ -68,6 +68,16 @@ pub struct GatePtx {
 /// feature の有無によらずリポジトリには残る。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_ON_GATES: &[GatePtx] = &[
+    // task 4265: ルータ (`ffn_gate_inp`) の F32 重みを読み込み時に Q8_0 へ量子化する
+    // (VRAM 常駐 240 -> 64 MiB・decode は mix の鎖に dn6 を載せ、prefill は既存の
+    // 量子 GEMM)。lab t4265c で採否 yes。`DENNO_DEC_ROUTER_Q8=0` で切り戻し。
+    GatePtx {
+        env: "DENNO_DEC_ROUTER_Q8",
+        ptx: "kernels_mix_dn6.ptx",
+        entries: &["dno_mix_gemv_q8_0_dn6"],
+        path_env: "DENNO_MIX_DN6_PTX",
+        on: || crate::model::linear_gguf::router_q8_enabled(),
+    },
     GatePtx {
         env: "DENNO_PF_ATTN_KVBF16",
         ptx: "kernels_attn_pf4.ptx",
