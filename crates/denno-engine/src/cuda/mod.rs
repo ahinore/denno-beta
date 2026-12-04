@@ -7663,6 +7663,55 @@ pub(crate) fn tc3_ptx_path() -> std::path::PathBuf {
 
 
 // ===========================================================================
+// task 4271: prefill の Q8_0 射影 (ssm の qkv / z / out) を int8 tensor core で回す
+// (原型は task 4001 の `kernels_ssm_i8.cu`。ゲートとエントリを汎用化した)
+// ===========================================================================
+//
+// ssm の qkv (2560 -> 10240) / z (2560 -> 6144) / out (6144 -> 2560) は既定
+// モデルで Q8_0。現行は bf16 wmma の `dno_gemm_tc_q8_0_w` (c8000_cold で 502 ms、
+// 最大の単一 prefill カーネル) で、重みを bf16 に展開して積む。int8 mma
+// (`mma.sync.aligned.m16n8k32` s8 x s8 -> s32) は sm_120 で bf16 の 2 倍のピーク。
+//
+// tc3 (task 1612) との違いは、活性の量子化を**タイルの外** (層に 1 回) へ出すこと。
+// ssm qkv は n_out=10240 で grid.x=160 なので、tc3 の「出力タイルごとに活性を
+// 量子化し直す」設計だと同じ活性を 160 回量子化する。P3946 が experts で同じ
+// 無駄を外へ出して -15% を取った。
+//
+// ゲートは `DENNO_PF_Q8_I8MMA` (task 4286 で既定 on)。PTX は `bash build_ptx.sh q8_i8mma`。
+
+/// 1 ブロックのタイル (`kernels_gemm_tc_i8.cu` の GI_BM / GI_BN / GI_BK と一致)。
+pub(crate) const GI_BM: usize = 128;
+
+pub(crate) const GI_BN: usize = 64;
+
+pub(crate) const GI_BK: usize = 256;
+
+/// int8 mma のカーネル (PTX は実行時読み込み)。quant と gemm の 2 エントリ。
+pub(crate) struct Q8I8MmaGemm {
+    /// モジュールは生かしておく必要がある (関数ハンドルの持ち主)。
+    #[allow(dead_code)]
+    module: CUmodule,
+    quant: CUfunction,
+    gemm: CUfunction,
+}
+
+
+pub(crate) static Q8_I8MMA_GEMM: OnceLock<Option<Q8I8MmaGemm>> = OnceLock::new();
+
+
+/// PTX の置き場所。`DENNO_PF_Q8_I8MMA_PTX` があればそれ、無ければクレートの
+/// `kernels/kernels_gemm_tc_i8.ptx`。
+pub(crate) fn q8_i8mma_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_Q8_I8MMA_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gemm_tc_i8.ptx"),
+    }
+}
+
+
+// ===========================================================================
 // task 181: prefill の **N が小さい** 射影を BF16 テンソルコア GEMM で回す
 // ===========================================================================
 //

@@ -3385,6 +3385,11 @@ unsafe impl Send for Tc3Gemm {}
 unsafe impl Sync for Tc3Gemm {}
 
 
+unsafe impl Send for Q8I8MmaGemm {}
+
+unsafe impl Sync for Q8I8MmaGemm {}
+
+
 unsafe impl Send for SnGemm {}
 
 unsafe impl Sync for SnGemm {}
