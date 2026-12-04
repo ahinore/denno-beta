@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 768 names.
+Total: 770 names.
 
 ## PF (255)
 
@@ -376,7 +376,7 @@ Total: 768 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` | - |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
 
-## DEC (60)
+## DEC (61)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -430,6 +430,7 @@ Total: 768 names.
 | `DENNO_DEC_PRO_ASYNC` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
 | `DENNO_DEC_ROUTER_EARLY` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_DEC_ROUTER_TOPK_FAST` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
+| `DENNO_DEC_SH2` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_DEC_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
 | `DENNO_DEC_SH_GU` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
 | `DENNO_DEC_SH_PREBIND` | `crates/denno-engine/src/cuda/mod.rs` | - |
@@ -898,6 +899,14 @@ Total: 768 names.
 | `DENNO_SCRATCH_ARENA_DBG` | `crates/denno-engine/src/cuda/mod.rs` | off |
 | `DENNO_SCRATCH_FREE` | `crates/denno-engine/src/cuda/mod.rs` | - |
 
+## SH (3)
+
+| Variable | Read in | Default |
+| --- | --- | --- |
+| `DENNO_SH_BEGIN_CACHE` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_SH_GU2_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
+| `DENNO_SH_GU_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
+
 ## VRAM (3)
 
 | Variable | Read in | Default |
@@ -982,13 +991,6 @@ Total: 768 names.
 | --- | --- | --- |
 | `DENNO_RATE_LIMIT_BURST` | `crates/denno-server/src/ratelimit.rs` | - |
 | `DENNO_RATE_LIMIT_RPM` | `crates/denno-server/src/ratelimit.rs` | - |
-
-## SH (2)
-
-| Variable | Read in | Default |
-| --- | --- | --- |
-| `DENNO_SH_BEGIN_CACHE` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_SH_GU_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
 
 ## SHARED (2)
 

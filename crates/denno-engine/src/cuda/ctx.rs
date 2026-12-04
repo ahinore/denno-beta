@@ -3350,6 +3350,11 @@ unsafe impl Send for ShGuKernels {}
 unsafe impl Sync for ShGuKernels {}
 
 
+unsafe impl Send for Sh2Kernels {}
+
+unsafe impl Sync for Sh2Kernels {}
+
+
 unsafe impl Send for TcGemm {}
 
 unsafe impl Sync for TcGemm {}

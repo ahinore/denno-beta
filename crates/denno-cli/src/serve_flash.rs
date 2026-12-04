@@ -1093,6 +1093,10 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     if let Some(line) = denno_engine::gpu_report::sh_gu_line() {
         eprintln!("{line}");
     }
+    // task 4177: shared expert の 1 warp = 1 行版 (`DENNO_DEC_SH2` のときだけ 1 行)。
+    if let Some(line) = denno_engine::gpu_report::sh2_line() {
+        eprintln!("{line}");
+    }
     // task 4080: down 側 (IQ4_NL) の 2 行 / warp 版が撃たれた回数
     // (`DENNO_DEC_EXP_DN2` のときだけ 1 行)。
     if let Some(line) = denno_engine::gpu_report::exp_dn2_line() {

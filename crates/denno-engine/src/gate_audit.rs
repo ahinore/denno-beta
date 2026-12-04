@@ -306,6 +306,18 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_SH_GU_PTX",
         on: crate::cuda::sh_gu_on,
     },
+    // task 4177: shared expert (Q8_0) を 1 warp = 1 行で回す版 (既定 on = gate/up だけ。
+    // `DENNO_DEC_SH2=2` で down も、`=0` で切り戻し)。ncu で grid 80 x 64 =
+    // 170 SM に 80 ブロック (waves/SM 0.02、occupancy 4.1%) だったので、行を warp に
+    // 割り当てて k を 32 レーンで分担させた。nsys (t4177d): 17.11 -> 5.90 us/call。
+    // PTX が欠けると静かに `dno_dec_sh_gateup_silu` (旧形) へ落ちる。
+    GatePtx {
+        env: "DENNO_DEC_SH2",
+        ptx: "kernels_sh_gu2.ptx",
+        entries: &["dno_dec_sh_gu2", "dno_dec_sh_dn2"],
+        path_env: "DENNO_SH_GU2_PTX",
+        on: crate::cuda::sh2_on,
+    },
     // task 3610: 共有 expert の層ごとの束 (既定 on)。使う PTX は
     // `DENNO_DEC_SH_GU` の融合 1 発と v5 GEMV で、束が on でも融合の PTX が
     // 欠ければ従来の 2 発 + silu に落ちる (遅い)。同じ WARN が出るよう台帳に載せる。
