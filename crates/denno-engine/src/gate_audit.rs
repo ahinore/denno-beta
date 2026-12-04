@@ -753,6 +753,18 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_TC8Q2_PTX",
         on: crate::model::exp_pf::tc8q2_on,
     },
+    // task 4271 / 4286: prefill の Q8_0 射影 (ssm の qkv / z / out) を int8 mma で
+    // 回す (活性の量子化をタイルの外へ出した版)。task 4286 で既定 on へ移した
+    // (`DENNO_PF_Q8_I8MMA=0` で切り戻し)。PTX が無いと従来の GEMM へ。
+    // lab t4271d (14k): total gpu_busy 2,716.2 -> 2,630.9 ms (-3.14%)、
+    // ssm 段 817.9 -> 737.2 ms (-9.9%)、Q8_0 射影カーネル全体 783.9 -> 673.5 ms。
+    GatePtx {
+        env: "DENNO_PF_Q8_I8MMA",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant", "dno_gemm_tc_i8_w"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_q8_i8mma_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -910,6 +922,8 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_CUDA_MMA_I8",
         parse: crate::cuda::mma_i8_from_value,
     },
+    // task 4271 の prefill Q8_0 int8 射影は task 4286 で既定 on になったので
+    // [`DEFAULT_ON_GATES`] へ移した (ここには残さない)。
     OffGate {
         env: "DENNO_CUDA_IQ3_LUT_OPT",
         parse: crate::model::exp_iq::iq_lut_from_value,

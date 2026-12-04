@@ -51,6 +51,7 @@ targets_all=(
     gemm_tc
     gemm_tc2
     gemm_tc3
+    gemm_tc_i8
     dec_dev
     pf2
     pf3
@@ -278,6 +279,10 @@ spec() {
         # 回す試作 (`DENNO_CUDA_MMA_I8` は既定 off)。int8 の mma と cp.async は
         # sm_80 以降なので arch は gemm_tc2 と同じ compute_90。
         gemm_tc3)     echo "kernels_gemm_tc3.cu|fmad|compute_90" ;;
+        # task 4271: prefill の Q8_0 射影 (ssm の qkv/z/out) を int8 mma で回す
+        # (活性の量子化をタイルの外へ出した版)。int8 mma と cp.async は sm_80 以降
+        # なので arch は gemm_tc3 と同じ compute_90。
+        gemm_tc_i8)   echo "kernels_gemm_tc_i8.cu|fmad|compute_90" ;;
         # task 181: prefill の N が小さい射影 (shared expert 640 / out 2560) 用の
         # BN=64 タイル。tc2 と同じ bf16 wmma なので arch も同じ compute_90。
         # 数値契約は無し (prefill の射影はビット一致契約の外)。
