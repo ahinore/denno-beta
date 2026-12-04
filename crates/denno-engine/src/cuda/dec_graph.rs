@@ -37,12 +37,16 @@ pub(crate) type FnCuGraphLaunch = unsafe extern "C" fn(CUgraphExec, CUstream) ->
 pub(crate) type FnCuGraphExecDestroy = unsafe extern "C" fn(CUgraphExec) -> CUresult;
 pub(crate) type FnCuGraphDestroy = unsafe extern "C" fn(CUgraph) -> CUresult;
 
-/// env の解釈 (純関数。`1/on/true/yes` だけ真)。
+/// 既定 (lab t4272a/t4272b/t4272c で採った)。`DENNO_DEC_SSM_GRAPH=0` で切れる。
+pub(crate) const DEFAULT_DEC_SSM_GRAPH: bool = true;
+
+/// env の解釈 (純関数)。**未設定・空は既定 (on)**、明示的な偽値だけ off。
 pub(crate) fn parse_enabled(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1") | Some("on") | Some("true") | Some("yes")
-    )
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => DEFAULT_DEC_SSM_GRAPH,
+        Some("1") | Some("on") | Some("true") | Some("yes") => true,
+        _ => false,
+    }
 }
 
 /// ゲートが on か (プロセスで 1 回だけ env を読む)。
@@ -322,9 +326,34 @@ struct Slot {
 }
 
 thread_local! {
+    /// 捕獲/再生に 1 回でも失敗したら立てる。以後このスレッドでは Direct
+    /// (捕獲パスはカーネルを実行しないので、毎トークン試すと全部 CPU 経路になる)。
+    static FAILED: Cell<bool> = const { Cell::new(false) };
     static SLOTS: RefCell<Vec<Option<Slot>>> = const { RefCell::new(Vec::new()) };
     /// スロットごとの「これまでに通った回数」(捕獲を 2 回目以降に許すため)。
     static SEEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// スロットの添字。`層 * 2 + cur_face` に、系列 (nonce) ごとの小さい番号を
+/// 前置する。同じスレッドで 2 本の系列が交互に来ても、同じスロットを取り合って
+/// 捕獲と破棄を繰り返さないようにするため (8 本まで。溢れたら 0 に畳む)。
+pub(crate) fn slot_for(nonce: u64, li: usize, cur_face: usize) -> usize {
+    const SERIES_MAX: usize = 8;
+    thread_local! {
+        static SERIES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+    let id = SERIES.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(i) = s.iter().position(|&n| n == nonce) {
+            return i;
+        }
+        if s.len() >= SERIES_MAX {
+            return 0;
+        }
+        s.push(nonce);
+        s.len() - 1
+    });
+    id * 2 * 64 + li * 2 + cur_face
 }
 
 /// スロットの通し回数を 1 増やして、増やす前の値を返す。
@@ -361,7 +390,7 @@ pub(crate) enum Action {
 
 /// スロット `idx` のこの回の動作を決める (GPU に触れない)。
 pub(crate) fn begin(idx: usize, key: &[u64]) -> Action {
-    if !usable() {
+    if !usable() || FAILED.with(|c| c.get()) {
         return Action::Direct;
     }
     // 0 = グラフ無し / 1 = 指紋一致 / 2 = 指紋不一致 (古いグラフは捨てる)。
@@ -435,9 +464,10 @@ pub(crate) fn store(idx: usize, key: &[u64], exec: GraphExec) {
     CAPTURES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 捕獲に失敗した回を数える。
+/// 捕獲/再生に失敗した回を数え、このスレッドではもう試さない (Direct 固定)。
 pub(crate) fn note_fallback() {
     FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    FAILED.with(|c| c.set(true));
 }
 
 /// 積算を 0 に戻す。
@@ -471,6 +501,19 @@ mod tests {
     fn clear() {
         SLOTS.with(|s| s.borrow_mut().clear());
         SEEN.with(|s| s.borrow_mut().clear());
+        FAILED.with(|c| c.set(false));
+    }
+
+    #[test]
+    fn one_fallback_latches_the_slot_machine_to_direct() {
+        clear();
+        assert!(!FAILED.with(|c| c.get()));
+        note_fallback();
+        assert!(FAILED.with(|c| c.get()), "失敗のラッチが立っていない");
+        // ラッチ後は、スロットが無くても捕獲に行かない (Direct)。
+        assert_eq!(plan(0, 9), Action::Capture, "純関数側は変わらない");
+        clear();
+        assert!(!FAILED.with(|c| c.get()));
     }
 
     #[test]
@@ -478,10 +521,18 @@ mod tests {
         for v in ["1", "on", "ON", " true ", "yes"] {
             assert!(parse_enabled(Some(v)), "{v} を on と読んでいない");
         }
-        for v in ["0", "off", "", "2", "no", "false", "graph"] {
+        for v in ["0", "off", "2", "no", "false", "graph"] {
             assert!(!parse_enabled(Some(v)), "{v} を off と読んでいない");
         }
-        assert!(!parse_enabled(None));
+    }
+
+    /// 既定は on (lab t4272a/b/c で採った)。未設定・空は既定へ落ちる。
+    #[test]
+    fn default_is_on_and_empty_falls_back_to_it() {
+        assert!(DEFAULT_DEC_SSM_GRAPH, "既定が on でない");
+        assert!(parse_enabled(None), "未設定が既定へ落ちていない");
+        assert!(parse_enabled(Some("")), "空が既定へ落ちていない");
+        assert!(!parse_enabled(Some("0")), "明示的な 0 で切れない");
     }
 
     #[test]
@@ -557,6 +608,18 @@ mod tests {
         assert_eq!(plan(1, 7), Action::Replay);
         // 指紋不一致 (捨てた直後) は数え直しで Direct。
         assert_eq!(plan(2, 0), Action::Direct);
+    }
+
+    #[test]
+    fn slot_for_separates_series_and_faces() {
+        let a = slot_for(0xAA, 3, 0);
+        let b = slot_for(0xAA, 3, 1);
+        let c = slot_for(0xBB, 3, 0);
+        assert_ne!(a, b, "面が同じスロットになった");
+        assert_ne!(a, c, "系列が同じスロットになった");
+        assert_eq!(a, slot_for(0xAA, 3, 0), "同じ入力で添字が変わった");
+        // 層は 0..64 の範囲で衝突しない。
+        assert_ne!(slot_for(0xAA, 0, 0), slot_for(0xAA, 1, 0));
     }
 
     #[test]

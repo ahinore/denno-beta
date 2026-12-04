@@ -10711,7 +10711,7 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
         // `cuGraphLaunch` で置き換え、合わなければ従来の起動のまま。
         // 再生の回はカーネルだけ撃たない (`SuppressGuard`)。ホスト側の計算・
         // 計数・D2H はそのまま走る (グラフが同じ値を同じバッファへ書いている)。
-        let g_slot = req.li * 2 + cur_face;
+        let g_slot = dec_graph::slot_for(req.nonce, req.li, cur_face);
         let g_on = dec_graph::usable() && !sync_dbg && !crate::cuda::dec_profiler_busy();
         // 指紋はスタックの配列に積む (ホットパスで 1 層 1 回なので、Vec の
         // 確保をしない)。最大 34 + 5 * qkv 単位。
@@ -11178,24 +11178,37 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
                     gdn_note_once(&format!(
                         "submission の後段で失敗 (状態は回復済み) → CPU 経路: {err:#}"
                     ));
-                    gdn_scan_record_failure(GdnDecodeRes {
+                    let res = GdnDecodeRes {
                         out: None,
                         state_back: Some((conv, ssm)),
                         poisoned: false,
                         state_dev: None,
-                    })
+                    };
+                    // task 4272: グラフ捕獲の失敗は GPU 側の失敗ではない (この回の
+                    // カーネルが 1 発も走っていないだけ)。scan 経路をラッチで
+                    // 止めない — 止めると以後このプロセスが 63-74 ms/tok になる。
+                    if g_no_exec.get() {
+                        res
+                    } else {
+                        gdn_scan_record_failure(res)
+                    }
                 }
                 _ => {
                     tracing::error!(
                         "[gdn-gpu-scan] scan 発行後の失敗かつ状態回復も失敗 (li={}) → 要求を落とすこと: {err:#}",
                         req.li
                     );
-                    gdn_scan_record_failure(GdnDecodeRes {
+                    let res = GdnDecodeRes {
                         out: None,
                         state_back: None,
                         poisoned: true,
                         state_dev: None,
-                    })
+                    };
+                    if g_no_exec.get() {
+                        res
+                    } else {
+                        gdn_scan_record_failure(res)
+                    }
                 }
             }
         }
