@@ -35,6 +35,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+/// task 4265: ルータ (`ffn_gate_inp`) を Q8_0 に量子化するゲートの env 名。
+///
+/// 実体 (`router_q8_from_value` / `router_q8_enabled`) は
+/// [`crate::model::linear_gguf`] に置く。ここに定数として置くのは、
+/// `kernel_invariants::task213_gate_envs_are_real` が既定 on ゲートの env 名を
+/// `src/model/qwen4exp/**` か `src/cuda/**` から探すため (この定数で満たす)。
+pub(crate) const DEC_ROUTER_Q8_ENV: &str = "DENNO_DEC_ROUTER_Q8";
+
 use crate::gguf::{GgufFile, GgufTensorInfo, GgufValue, TensorRef};
 use crate::kquant::GgmlType;
 use crate::model::expert_cache::{self, CacheSpec, ExpertCacheSet, ExpertKey, ExpertMatrix, RamSpec};

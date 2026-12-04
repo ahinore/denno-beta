@@ -150,18 +150,13 @@ pub(crate) fn set_router_gpu_for_test(v: Option<bool>) {
 
 /// task 4265: `DENNO_DEC_ROUTER_Q8` の値の解釈 (純関数)。
 ///
-/// `1` / `on` / `true` / `yes` だけが on。既定 off (lab の A/B で採否を決める)。
+/// **既定 on** (lab t4265c で採否 yes)。明示的な偽値 (`0` / `off` / `false` /
+/// `no`) だけが off。
 pub(crate) fn router_q8_from_value(v: Option<&str>) -> bool {
-    match v {
-        Some(s) => matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
-        None => false,
-    }
+    denno_telemetry::env_parse::bool_or(v, true)
 }
 
-/// ルータを Q8_0 へ量子化して載せるか (`DENNO_DEC_ROUTER_Q8`、既定 off)。
+/// ルータを Q8_0 へ量子化して載せるか (`DENNO_DEC_ROUTER_Q8`、既定 on)。
 ///
 /// テスト用上書き (0 = env / 1 = 強制 off / 2 = 強制 on) を先に見る。
 static ROUTER_Q8_OVERRIDE: std::sync::atomic::AtomicU8 =
@@ -176,7 +171,13 @@ pub(crate) fn router_q8_enabled() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| router_q8_from_value(std::env::var("DENNO_DEC_ROUTER_Q8").ok().as_deref()))
+    *ON.get_or_init(|| {
+        router_q8_from_value(
+            std::env::var(crate::model::qwen4exp::DEC_ROUTER_Q8_ENV)
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// テスト専用: ルータ Q8 の on/off を強制する (`None` で env に戻す)。
@@ -1985,10 +1986,12 @@ mod tests {
         }
     }
 
-    /// task 4265: `DENNO_DEC_ROUTER_Q8` の真理値表。既定 off、明示的な真値だけ on。
+    /// task 4265: `DENNO_DEC_ROUTER_Q8` の真理値表。既定 on、明示的な偽値だけ off。
     #[test]
     fn router_q8_gate_defaults() {
         for v in [
+            None,
+            Some(""),
             Some("1"),
             Some("on"),
             Some("ON"),
@@ -2000,8 +2003,6 @@ mod tests {
             assert!(router_q8_from_value(v), "value={v:?} は on のはず");
         }
         for v in [
-            None,
-            Some(""),
             Some("0"),
             Some("off"),
             Some("false"),
