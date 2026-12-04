@@ -285,6 +285,10 @@ pub struct ChatSession {
     prompt_ids: Vec<u32>,
     /// prefill で再利用した prefix 長 (KV に既にある先頭トークン数)
     lcp: usize,
+    /// task 4280: 次に forward へ渡すプロンプト位置 (チャンク prefill のカーソル)。
+    /// `install_session` で `lcp` に初期化し、prefill が進むたびに前進する。
+    /// 通常の (チャンクしない) prefill では `lcp` から 1 回で末尾まで進む。
+    prefill_pos: usize,
     prefill_done: bool,
     /// 直近の forward の logits (最終位置)
     logits: Vec<f32>,
@@ -367,6 +371,12 @@ impl ChatSession {
     /// (ストリーミングの `message_start.usage` を組み立てるために使う)
     pub fn reused_prefix_tokens(&self) -> usize {
         self.lcp
+    }
+
+    /// task 4280: 直近の forward の logits (最終位置)。読み取り専用で、数値経路には
+    /// 触れない (チャンク prefill のビット一致検証と計測用)。
+    pub fn logits(&self) -> &[f32] {
+        &self.logits
     }
 
     /// P869: 生成トークンの logprobs 記録を有効化する (`top_n` = top_logprobs 件数)。
@@ -795,6 +805,7 @@ impl Engine {
             );
         }
         sess.lcp = lcp;
+        sess.prefill_pos = lcp;
         self.last_prefix_hit = hit;
         Ok(())
     }
@@ -913,6 +924,12 @@ impl Engine {
     /// P58-4: slot の予約トークン数 (観測用の読み取りのみ)。
     pub fn slot_reserved(&self, slot: usize) -> usize {
         self.slot_reserved[slot]
+    }
+
+    /// task 4280: スロットが現在保持している KV 行数 (観測用の読み取りのみ)。
+    /// チャンク prefill が 1 回で進めたトークン数の検証に使う。
+    pub fn slot_kv_len(&self, slot: usize) -> usize {
+        self.caches[slot].len()
     }
 
     /// P805: プロンプトのトークン数を数えるだけ (prefill / KV には触れない)。
@@ -1055,6 +1072,7 @@ impl Engine {
             input_tokens: prompt_ids.len(),
             prompt_ids,
             lcp: 0,
+            prefill_pos: 0,
             prefill_done: false,
             logits: Vec::new(),
             generated: Vec::new(),
@@ -1158,6 +1176,23 @@ impl Engine {
         sess: &mut ChatSession,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<bool> {
+        // chunk = 0 は従来どおり「残りプロンプト全部を 1 forward」= 挙動不変。
+        self.step_chat_budget(sess, 0, on_delta)
+    }
+
+    /// task 4280: チャンク prefill 対応のステッパ。prefill を最大 `chunk`
+    /// トークンずつ進める (`chunk == 0` は [`step_chat`] と完全に同一)。
+    ///
+    /// `chunk > 0` で prefill が途中なら `Ok(false)` を返し、`prefill_done()` は
+    /// まだ false のまま。スケジューラが decode を挟んで次のチャンクを進める。
+    /// forward を分割しても出力は分割しない場合とビット一致する (GEMM は行独立の
+    /// i32 累積、GDN/attention はトークン逐次 = split prefill の契約と同じ理由)。
+    pub fn step_chat_budget(
+        &mut self,
+        sess: &mut ChatSession,
+        chunk: usize,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<bool> {
         // s148 (Task B10・計測のみ): scheduler は prefill を `step_chat` で、decode を
         // `step_chat_batch` で 1 歩ずつ進める。片方だけに `sl_step` を置くと
         // 「steps = サンプル」が片経路で崩れるので、**両方**の入口で 1 サンプル積む
@@ -1166,7 +1201,7 @@ impl Engine {
         // P58-4: このセッションがスロットを握っているなら、Err で抜けるときに
         // 予約と KV 行を解放する (ガードは `Drop` で走る)。
         let lease = sess.slot.map(|s| (s, sess.lease));
-        let r = self.step_chat_inner(sess, on_delta);
+        let r = self.step_chat_inner(sess, chunk, on_delta);
         self.release_slot_on_err(lease, "prefill/decode step failed", r.is_err());
         crate::prof::step_end(st);
         if matches!(&r, Ok(true)) {
@@ -1187,9 +1222,13 @@ impl Engine {
     }
 
     /// s148: [`step_chat`] の本体 (表 C の step 計測を外したもの)。
+    ///
+    /// task 4280: `chunk` は 1 回の呼び出しで prefill する最大トークン数
+    /// (`0` = 残り全部 = 従来経路)。
     fn step_chat_inner(
         &mut self,
         sess: &mut ChatSession,
+        chunk: usize,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<bool> {
         if !sess.prefill_done {
@@ -1216,41 +1255,70 @@ impl Engine {
                 }
                 _ => None,
             };
-            let logits = if let Some(b) = split_base {
-                // (1) base 部分: 復元済み lcp から base 境界まで (lcp == b なら skip。
-                //     エントリ復元で KV+GDN 状態が既に base 境界にあるため)
-                if b > sess.lcp {
-                    let _ = self
-                        .model
-                        .forward(&sess.prompt_ids[sess.lcp..b], &mut self.caches[slot])?;
-                }
-                // (2) base 境界でスナップショット退避 (A4 と同一の KV+GDN ペア保存。
-                //     kv_len = cache.len() == b: (1) 完了直後 or lcp == b の復元直後)
-                debug_assert_eq!(self.caches[slot].len(), b);
-                {
-                    let kv_len = self.caches[slot].len();
-                    let gdn = self.model.is_recurrent().then(|| {
-                        self.caches[slot].flush_gdn_device_state();
-                        self.caches[slot].gdn_snapshot()
-                    });
-                    let (k, v) = self.caches[slot].snapshot(kv_len);
-                    self.prefix_cache.insert_snapshot(
-                        sess.prompt_ids[..b].to_vec(),
-                        k,
-                        v,
-                        kv_len,
-                        gdn,
-                    );
-                }
-                // (3) generation prompt 部分: base 境界から prompt 末尾まで。
-                //     logits は最終位置の forward から得る
-                self.model
-                    .forward(&sess.prompt_ids[b..], &mut self.caches[slot])?
+            // task 4280: チャンク prefill。`chunk == 0` は残り全部 (= 従来と同一)、
+            // `chunk > 0` は [prefill_pos, prefill_pos + chunk) まで進めて一旦返る。
+            // 途中で返るときは prefill_done を立てず、テレメトリの Prefill フレームも
+            // 出さない (従来と同じ 1 リクエスト 1 行を保つ)。
+            let end = sess.prompt_ids.len();
+            let stop = if chunk == 0 {
+                end
             } else {
-                self.model
-                    .forward(&sess.prompt_ids[sess.lcp..], &mut self.caches[slot])?
+                sess.prefill_pos.saturating_add(chunk).min(end)
+            };
+            let mut cursor = sess.prefill_pos;
+            let mut logits: Option<Vec<f32>> = None;
+            loop {
+                // base 境界 b を跨ぐチャンクは b で切ってスナップショットを取る。
+                let next_stop = match split_base {
+                    Some(b) if cursor < b => b.min(stop),
+                    _ => stop,
+                };
+                if next_stop <= cursor {
+                    break;
+                }
+                let lg = self
+                    .model
+                    .forward(&sess.prompt_ids[cursor..next_stop], &mut self.caches[slot])?;
+                logits = Some(lg);
+                cursor = next_stop;
+                sess.prefill_pos = cursor;
+                if let Some(b) = split_base {
+                    if cursor == b {
+                        // (2) base 境界でスナップショット退避 (A4 と同一の KV+GDN ペア保存。
+                        //     kv_len = cache.len() == b: 直前に b まで forward 済み)
+                        debug_assert_eq!(self.caches[slot].len(), b);
+                        let kv_len = self.caches[slot].len();
+                        let gdn = self.model.is_recurrent().then(|| {
+                            self.caches[slot].flush_gdn_device_state();
+                            self.caches[slot].gdn_snapshot()
+                        });
+                        let (k, v) = self.caches[slot].snapshot(kv_len);
+                        self.prefix_cache.insert_snapshot(
+                            sess.prompt_ids[..b].to_vec(),
+                            k,
+                            v,
+                            kv_len,
+                            gdn,
+                        );
+                    }
+                }
+            }
+            if cursor < end {
+                // チャンクの途中で返る (decode を挟んで次の step で続きを進める)。
+                return Ok(false);
+            }
+            let logits = match logits {
+                Some(l) => l,
+                None => {
+                    // 残り 0 トークン (prompt 全体が prefix cache にあった)。
+                    // 従来経路と同じ空 forward で logits を得る。
+                    self.model
+                        .forward(&sess.prompt_ids[sess.lcp..], &mut self.caches[slot])?
+                }
             };
             if let Some(t0) = t0 {
+                // 注: チャンク経路では ns は最後のチャンクの所要時間になる
+                // (フレームの体裁は従来と同じ 1 リクエスト 1 行を優先)。
                 telem::emit(Frame::Prefill {
                     session: sess.id,
                     prompt_tokens: (sess.prompt_ids.len() - sess.lcp) as u32,

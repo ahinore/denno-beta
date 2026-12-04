@@ -139,6 +139,39 @@ use crate::stream_asm::StreamAssembler;
 /// スロット数と一致させる)。キュー (`max_queue`) とは別の上限。
 pub const MAX_ACTIVE_SESSIONS: usize = 4;
 
+/// task 4280: チャンク prefill の 1 step あたりのトークン予算の env 名。
+///
+/// 未設定の既定は [`DEFAULT_CHUNKED_PREFILL_BUDGET`] (512)。`0` で無効 =
+/// 従来どおり prefill を 1 forward で完走する。decode 中のセッションが 1 本も
+/// 無いとき (単独リクエスト) は値に関係なく従来経路なので、単独の cold prefill に
+/// 追加コストは無い。
+pub const CHUNKED_PREFILL_BUDGET_ENV: &str = "DENNO_CHUNKED_PREFILL_BUDGET";
+
+/// task 4280: 既定のトークン予算。`DENNO_PREFILL_BATCH_CHUNK` の既定 (512) と
+/// 同じ値にしてある (prefill 側の expert 読み直しの効率がその粒度で最良)。
+pub const DEFAULT_CHUNKED_PREFILL_BUDGET: usize = 512;
+
+/// task 4280: 予算の上限 (typo で 1 step が極端に重くならないための防御)。
+const CHUNKED_PREFILL_BUDGET_MAX: usize = 65536;
+
+/// task 4280: `DENNO_CHUNKED_PREFILL_BUDGET` の値の解釈 (純関数)。
+///
+/// - 未設定 / 空 / 数値でない → [`DEFAULT_CHUNKED_PREFILL_BUDGET`]
+/// - `0` → 0 (チャンク prefill 無効)
+/// - 上限は [`CHUNKED_PREFILL_BUDGET_MAX`]
+pub fn chunked_prefill_budget_from(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CHUNKED_PREFILL_BUDGET)
+        .min(CHUNKED_PREFILL_BUDGET_MAX)
+}
+
+/// task 4280: 現在の予算 (毎ステップ読む。A/B を同一プロセスで取れるように
+/// プロセスキャッシュはしない — getenv 1 回は decode 1 step の 1e-4 程度)。
+pub fn chunked_prefill_budget() -> usize {
+    chunked_prefill_budget_from(std::env::var(CHUNKED_PREFILL_BUDGET_ENV).ok().as_deref())
+}
+
+
 /// P57: 待ちに上限を入れるための値。**上限が無いと「1 リクエストの失敗」が
 /// 「サーバ全体の永久無応答」に化ける** (2026-10-25 本番障害: VRAM 枯渇 →
 /// `cuMemAlloc` 失敗 → 残差チェーン失敗 → GPU_BROKEN ラッチ → 以降の prefill は
@@ -779,41 +812,40 @@ fn worker(
         // --- prefill (優先): 未 prefill のセッションを 1 つ進める ---
         // (prefill はプロンプト全体の 1 forward — バッチ化せず個別実行。
         //  decode の合間に割り込ませることで新規リクエストの TTFT を抑える)
-        if let Some(i) = active.iter().position(|r| {
+        //
+        // task 4280: decode 中のセッションが居るときだけ、prefill を予算付きで
+        // 分割する (チャンク prefill)。1 step = 「decode 1 トークン x 本数」+
+        // 「残り予算ぶんの prefill」にして、prefill 完走まで decode が待たされる
+        // 時間 (= ITL p99) を予算で上限付ける。decode が 1 本も居ない
+        // (単独リクエスト) か予算 0 なら従来の 1 forward 経路 (追加コスト 0)。
+        let pending = active.iter().position(|r| {
             !r.sess
                 .as_ref()
                 .expect("active の run は admit 済みなので sess は必ず Some")
                 .prefill_done()
-        }) {
-            let step = {
-                let mut g = crate::lock_recover(&engine);
-                g.step_chat(
-                    active[i]
-                        .sess
-                        .as_mut()
-                        .expect("active の run は admit 済みなので sess は必ず Some"),
-                    &mut |_| {},
-                )
-            };
-            match step {
-                Ok(_) => {
-                    let now = Instant::now();
-                    active[i].last_progress = now;
-                    // P877: prefill が終わった = 最初のトークンが用意できた時点。
-                    // TTFT の終端として 1 回だけ記録する (decode は次の周回から)。
-                    if active[i].first_token_at.is_none() {
-                        active[i].first_token_at = Some(now);
-                    }
-                }
-                Err(e) => {
+        });
+        let decoding = active
+            .iter()
+            .filter(|r| {
+                r.sess
+                    .as_ref()
+                    .expect("active の run は admit 済みなので sess は必ず Some")
+                    .prefill_done()
+            })
+            .count();
+        let budget = chunked_prefill_budget();
+        let chunked = pending.is_some() && decoding > 0 && budget > 0;
+        if let Some(i) = pending {
+            if !chunked {
+                if let Err(e) = step_prefill(&engine, &mut active[i], 0) {
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                     stats.aborted_error.fetch_add(1, Ordering::Relaxed);
                     let mut run = active.remove(i);
                     release_run(&engine, &mut run);
                     send_error(&mut run, e, limits.send);
                 }
+                continue;
             }
-            continue;
         }
 
         // --- decode: 全セッションを 1 ステップまとめて進める ---
@@ -823,15 +855,33 @@ fn worker(
         //  ためには engine 側の Box<dyn FnMut + '_> 寿命拡張が必要。第27)
         let mut asms: Vec<Option<StreamAssembler>> =
             active.iter_mut().map(|r| r.asm.take()).collect();
+        // task 4280: チャンク prefill の途中 (prefill_done == false) のセッションは
+        // decode バッチに入れない。入れると prefill 途中の logits でサンプルし、
+        // ゴミのトークンを 1 本 forward して KV を汚す (チャンク prefill 以前は
+        // prefill が 1 step で必ず終わっていたので起き得なかった)。
+        let decode_sel: Vec<bool> = active
+            .iter()
+            .map(|r| {
+                r.sess
+                    .as_ref()
+                    .expect("active の run は admit 済みなので sess は必ず Some")
+                    .prefill_done()
+            })
+            .collect();
+        let n_decode = decode_sel.iter().filter(|b| **b).count();
         // コールバック (asms への &mut 借用を保持する) はこの block 内で drop させる
         // — ステップ完了後に asms を Run へ move し戻す必要があるため、借用と
         // move の区間を重ねない (E0505 対策)
         let send_timeout = limits.send;
-        let step = {
+        let step = if n_decode == 0 {
+            Ok(Vec::new())
+        } else {
             let mut boxed_cbs: Vec<StepCallback<'_>> = asms
                 .iter_mut()
-                .zip(active.iter())
-                .map(|(asm, run)| -> Box<dyn FnMut(&str) + '_> {
+                .enumerate()
+                .filter(|(i, _)| decode_sel[*i])
+                .map(|(i, asm)| -> Box<dyn FnMut(&str) + '_> {
+                    let run = &active[i];
                     let events = run.events.clone();
                     // P57: 読み手が止まったクライアントで**エンジンロックを握ったまま**
                     // `blocking_send` が永久ブロックしないよう、有界送信にして
@@ -874,7 +924,9 @@ fn worker(
             let mut g = crate::lock_recover(&engine);
             let mut sess_refs: Vec<&mut ChatSession> = active
                 .iter_mut()
-                .map(|r| {
+                .enumerate()
+                .filter(|(i, _)| decode_sel[*i])
+                .map(|(_, r)| {
                     r.sess
                         .as_mut()
                         .expect("active の run は admit 済みなので sess は必ず Some")
@@ -882,8 +934,19 @@ fn worker(
                 .collect();
             g.step_chat_batch(&mut sess_refs, &mut boxed_cbs)
         };
+        // decode バッチの戻り (decode 列の順) を active の添字へ戻す。
+        let mut done_full = vec![false; active.len()];
         match step {
             Ok(done) => {
+                let mut k = 0usize;
+                for (i, sel) in decode_sel.iter().enumerate() {
+                    if *sel {
+                        if let Some(&d) = done.get(k) {
+                            done_full[i] = d;
+                        }
+                        k += 1;
+                    }
+                }
                 // アセンブラを Run へ戻す (done 判定の添字は active の並びと一致)
                 let now = Instant::now();
                 for (run, asm) in active.iter_mut().zip(asms) {
@@ -896,10 +959,10 @@ fn worker(
                 for run in active.iter_mut() {
                     flush_raw_logprobs(run, limits.send);
                 }
-                let mut i = done.len();
+                let mut i = done_full.len();
                 while i > 0 {
                     i -= 1;
-                    if done[i] {
+                    if done_full[i] {
                         in_flight.fetch_sub(1, Ordering::SeqCst);
                         stats.completed.fetch_add(1, Ordering::Relaxed);
                         let mut run = active.remove(i);
@@ -921,7 +984,7 @@ fn worker(
                 // (旧: active が空なら毎 tick 出力 — ワーカーループはブロックなしで
                 // 回るためアイドル時に空 PROFILE ブロックを秒間数十万回ログし、
                 // /tmp ログが数時間で数百 GB に膨らむ事故の原因だった)
-                if done.iter().any(|&d| d) && active.is_empty() && prof::enabled() {
+                if done_full.iter().any(|&d| d) && active.is_empty() && prof::enabled() {
                     tracing::info!("{}", prof::summary());
                 }
             }
@@ -940,7 +1003,57 @@ fn worker(
                 }
             }
         }
+
+        // --- task 4280: チャンク prefill (decode の後) ---
+        // 予算は「decode 1 トークン x セッション数」を先に引いた残り。decode を
+        // 1 step 進めた後に回すので、decode の ITL は prefill のチャンク長では
+        // なく 1 step の decode 分だけになる。decode ブロックが Run を
+        // 除去した可能性があるので pending を引き直す。
+        if chunked {
+            let remaining = budget.saturating_sub(decoding);
+            if remaining > 0 {
+                let next = active.iter().position(|r| {
+                    !r.sess
+                        .as_ref()
+                        .expect("active の run は admit 済みなので sess は必ず Some")
+                        .prefill_done()
+                });
+                if let Some(i) = next {
+                    if let Err(e) = step_prefill(&engine, &mut active[i], remaining) {
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        stats.aborted_error.fetch_add(1, Ordering::Relaxed);
+                        let mut run = active.remove(i);
+                        release_run(&engine, &mut run);
+                        send_error(&mut run, e, limits.send);
+                    }
+                }
+            }
+        }
     }
+}
+
+/// task 4280: 未 prefill の Run を最大 `chunk` トークン進める
+/// (`chunk == 0` は残り全部 = 従来の 1 forward)。
+///
+/// 進捗 (`last_progress`) は毎チャンク更新する。TTFT (`first_token_at`) は
+/// prefill が**完了した**チャンクでだけ記録する (チャンク途中で記録すると
+/// TTFT が prefill の途中経過を指してしまう)。
+fn step_prefill(engine: &Arc<Mutex<Engine>>, run: &mut Run, chunk: usize) -> anyhow::Result<()> {
+    let mut g = crate::lock_recover(engine);
+    let sess = run
+        .sess
+        .as_mut()
+        .expect("active の run は admit 済みなので sess は必ず Some");
+    let r = g.step_chat_budget(sess, chunk, &mut |_| {});
+    let done = run.sess.as_ref().is_some_and(|s| s.prefill_done());
+    drop(g);
+    r?;
+    let now = Instant::now();
+    run.last_progress = now;
+    if done && run.first_token_at.is_none() {
+        run.first_token_at = Some(now);
+    }
+    Ok(())
 }
 
 /// P57: 打ち切り理由 (上限を超えていなければ None)。
