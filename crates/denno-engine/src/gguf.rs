@@ -1323,10 +1323,21 @@ fn rd_value(b: &[u8], p: &mut usize) -> Result<GgufValue, GgufError> {
             // 常に成功し挙動は変わらない。task 912 の「as usize で黙って切らない」方針)。
             let count = usize::try_from(rd_u64(b, p)?)
                 .map_err(|_| GgufError("EOF (array) 要素数が usize に収まらない".into()))?;
-            // 2026-11-26 (task 912): 宣言数は信頼しない。要素は最低 1 B を消費する
-            // ので、バッファ長でも上限を切る (4 B の入力から数十 MB を確保しない)。
-            let cap = count.min(1 << 20).min(b.len());
-            let mut v = Vec::with_capacity(cap);
+            // 2026-12-04 (task 4249): 要素は最低 1 B を消費する (u8/i8/bool が最小)。
+            // 宣言数が残りバイト数を超えるなら 1 個も読めないので、確保する前に
+            // EOF で落とす (小さな入力から数十 MB の Vec を確保しない)。
+            // メッセージは要素型の EOF と同じ形にして、既存の契約
+            // (`EOF (<型>)` で始まる) を保つ。
+            let remaining = b.len() - *p;
+            if count > remaining {
+                return err(format!(
+                    "EOF ({}) 宣言数 {count} が残り {remaining} B を超える",
+                    scalar_ty_name(elem_ty)
+                ));
+            }
+            // ここまでで `count <= 残りバイト数` が保証されているので、
+            // 確保量は入力長に比例する (宣言数だけを根拠にした確保はしない)。
+            let mut v = Vec::with_capacity(count);
             for _ in 0..count {
                 v.push(rd_value_of(b, p, elem_ty)?);
             }
@@ -1359,6 +1370,25 @@ fn is_scalar_value_ty(ty: u32) -> bool {
             | GT_I64
             | GT_F64
     )
+}
+
+/// スカラー値型のエラー表記 (EOF メッセージ用)。`is_scalar_value_ty` の真の型だけ。
+fn scalar_ty_name(ty: u32) -> &'static str {
+    match ty {
+        GT_U8 => "u8",
+        GT_I8 => "i8",
+        GT_U16 => "u16",
+        GT_I16 => "i16",
+        GT_U32 => "u32",
+        GT_I32 => "i32",
+        GT_F32 => "f32",
+        GT_BOOL => "bool",
+        GT_STRING => "string",
+        GT_U64 => "u64",
+        GT_I64 => "i64",
+        GT_F64 => "f64",
+        _ => "value",
+    }
 }
 
 /// 配列要素用 (型を外から与える)
