@@ -84,6 +84,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_ATTN6_PTX",
         on: crate::cuda::pf_attn_kvcoal_on,
     },
+    // task 4236: prefill attention v7 (mask と exp2 の融合、行最大をレジスタ、
+    // smem 経由の 1/l 掛け)。値は v6 と 1 ビット一致。v6 の上に重ねるので、
+    // v4 の PTX が読めていることが前提 (読めなければ v6 -> v4 へ落ちる)。
+    GatePtx {
+        env: "DENNO_PF_ATTN7",
+        ptx: "kernels_attn_pf7.ptx",
+        entries: &["dno_attention_prefill7"],
+        path_env: "DENNO_PF_ATTN7_PTX",
+        on: crate::cuda::pf_attn_pf7_on,
+    },
     // task 4211: prefill の F32 射影 (beta/alpha と router の logits) の
     // 128 行 x 32 トークン版。PTX が無い / エントリが無いと従来の 48 x 64 タイルへ
     // (値はどちらもビット一致)。
@@ -916,13 +926,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_ATTN_BQ80",
         parse: crate::cuda::pf_attn_bq80_from_value,
-    },
-    // task 4236: prefill attention v7 (v6 を 512 スレッド = 16 warp にし、
-    // s_sm の行ストライドを 36 float に、mask と exp2 を融合する)。
-    // 既定 off (lab の A/B で採否を決める)。PTX が無ければ v6 へ落ちる。
-    OffGate {
-        env: "DENNO_PF_ATTN7",
-        parse: crate::cuda::pf_attn_pf7_from_value,
     },
     // task 3941 の `DENNO_PF_UP_RING` は **既定 on** にした (lab t3941a /
     // t3941b)。PTX を読まないゲートなので `DEFAULT_ON_GATES` には載せない

@@ -3631,16 +3631,25 @@ pub(crate) const ATTN_PF7_BQ: usize = 64;
 pub(crate) const ATTN_PF7_THREADS: usize = 256;
 
 
-/// `DENNO_PF_ATTN7` の解釈 (純関数)。**既定 off** (lab で採否を決める)。
+/// `DENNO_PF_ATTN7` の解釈 (純関数)。**既定 on** (lab t4236b / t4236c で採択)。
 ///
 /// v7 は v6 と 1 ビット同じ値のまま、mask と exp2 を融合し、行最大をレジスタに
 /// 持ち (同じ warp が m0 と exp を持つので warp 内同期で足りる)、s_sm の行
 /// ストライドを 36 float にし、書き出しを smem 経由の 1/l 掛けにする。
 /// 512 スレッド版は lab t4236a で 14k の full 段 gpu_busy +4.3% の負けだった。
+/// 切り戻しは `DENNO_PF_ATTN7=0` (v6 へ戻る)。
+///
+/// 実測 (lab t4236b の nsys、14k を含む depth8k、3 COND):
+/// `dno_attention_prefill6` 329.32 / 329.14 ms (base / base2、108 calls) に対し
+/// `dno_attention_prefill7` 320.05 ms = **-2.8%**。base と base2 の差は 0.06%
+/// なのでノイズではない。`full` 段の gpu_busy は 14k で 486.9 / 484.6 ->
+/// 477.7 ms (-1.9% / -1.4%)、3.8k で 75.1 -> 73.5 ms (-2.1%)。c2000_cold と
+/// c8000_cold の md5 は 3 COND とも同じ (v6 と 1 ビット一致)。
 pub(crate) fn pf_attn_pf7_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
+        // 未設定は既定 on。明示的な偽値だけ v6 へ戻す。
         Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-        None => false,
+        None => true,
     }
 }
 
@@ -3649,7 +3658,7 @@ pub(crate) fn pf_attn_pf7_from_value(v: Option<&str>) -> bool {
 static PF_ATTN_PF7_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 
-/// prefill の attention で 16 warp 版 (v7) を使うか (**既定 off**)。
+/// prefill の attention で v7 (融合 mask・smem 経由の 1/l) を使うか (**既定 on**)。
 pub(crate) fn pf_attn_pf7_on() -> bool {
     #[cfg(test)]
     {
