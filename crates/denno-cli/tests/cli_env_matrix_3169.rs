@@ -5,8 +5,8 @@
 //!
 //! 1. **真偽値** (`1` / `0` / `true` / `false` / `yes` / `no` / 空 / 空白) の
 //!    解釈が純関数ごとに決まっていること。既定 on のフラグは `0` / `false` /
-//!    `no` だけ off、opt-in の `DENNO_KV_RADIX` は `1` / `true` / `yes` / `on`
-//!    だけ on。空白・大文字・桁あふれは「その他」= 既定に落ちる。
+//!    `no` / `off` だけ off (task 4276 で `DENNO_KV_RADIX` もこの群に入った)。
+//!    空白・大文字・桁あふれは「その他」= 既定に落ちる。
 //! 2. **数値** の解釈が `config::resolve` と serve-flash の純関数で一致すること
 //!    (前後の空白と先頭 `+` は読み、負・非数・桁あふれは既定 / エラー)。
 //! 3. **診断** が同じであること: 同じ env に対して
@@ -172,15 +172,17 @@ fn default_on_flags_only_turn_off_on_0_false_no() {
 }
 
 #[test]
-fn opt_in_radix_flag_accepts_only_explicit_true_spellings() {
+fn default_on_radix_flag_is_off_only_by_false_spellings() {
+    // task 4276: 既定 on。`0` / `false` / `no` / `off` だけ off。
     let cases: &[(Option<&str>, bool)] = &[
-        (None, false),
-        (Some(""), false),
-        (Some("  "), false),
+        (None, true),
+        (Some(""), true),
+        (Some("  "), true),
         (Some("0"), false),
         (Some("false"), false),
         (Some("no"), false),
         (Some("off"), false),
+        (Some(" OFF "), false),
         (Some("TRUE"), true),
         (Some("Yes"), true),
         (Some(" 1 "), true),
@@ -188,7 +190,9 @@ fn opt_in_radix_flag_accepts_only_explicit_true_spellings() {
         (Some("true"), true),
         (Some("yes"), true),
         (Some("on"), true),
-        (Some("2"), false),
+        // typo は既定 (on) に落ちる。
+        (Some("2"), true),
+        (Some("x"), true),
     ];
     for &(input, want) in cases {
         assert_eq!(kv_radix::kv_radix_enabled(input), want, "{input:?}");

@@ -2920,6 +2920,9 @@ fn kv_slots_evicts_least_recently_used() {
     env.unset("DENNO_FLASH_MODEL_REUSE");
     env.unset("DENNO_FLASH_PREFIX_SPLICE");
     env.unset("DENNO_KV_SLOT_TOK");
+    // task 4276: この試験は従来の LRU の規約を固定する (radix は前置き優先なので
+    // 明示的に 0 で切る)。
+    env.set("DENNO_KV_RADIX", "0");
 
     let dir = TempDir::new("flash-kv4-lru");
     let mut flash = build_flash_n(&dir, 4);
@@ -2992,14 +2995,17 @@ fn kv_slots_default_two_keeps_legacy_shape() {
 // task 866: radix (パス圧縮トライ) prefix cache
 // ---------------------------------------------------------------------------
 
-/// task 866: `DENNO_KV_RADIX` の読み方 (既定 off。他のフラグと違い opt-in)。
+/// task 866 / task 4276: `DENNO_KV_RADIX` の読み方 (既定 on。`0/off/false/no`
+/// だけ off)。昇格は task 4276 (ラボ t4276a)。
 #[test]
 fn kv_radix_truth_table() {
-    assert!(!kv_radix_enabled(None), "既定は off");
-    assert!(!kv_radix_enabled(Some("")), "空は off");
+    assert!(kv_radix_enabled(None), "既定は on");
+    assert!(kv_radix_enabled(Some("")), "空は既定 (on)");
     assert!(!kv_radix_enabled(Some("0")));
     assert!(!kv_radix_enabled(Some("off")));
-    assert!(!kv_radix_enabled(Some("x")), "typo は off");
+    assert!(!kv_radix_enabled(Some("false")));
+    assert!(!kv_radix_enabled(Some("no")));
+    assert!(kv_radix_enabled(Some("x")), "typo は既定 (on)");
     assert!(kv_radix_enabled(Some("1")));
     assert!(kv_radix_enabled(Some("true")));
     assert!(kv_radix_enabled(Some("yes")));
@@ -3174,7 +3180,8 @@ fn kv_radix_off_evicts_parent_lru() {
     env.unset("DENNO_FLASH_PREFIX_SPLICE");
     env.unset("DENNO_KV_SLOT_TOK");
     env.unset("DENNO_FLASH_AUX_CTX");
-    env.unset("DENNO_KV_RADIX");
+    // task 4276: 既定 on なので、LRU 経路を固定するには明示的に 0。
+    env.set("DENNO_KV_RADIX", "0");
 
     let dir = TempDir::new("flash-kv-radix-off-branch");
     let mut flash = build_flash_n(&dir, 4);
@@ -3204,6 +3211,129 @@ fn kv_radix_off_evicts_parent_lru() {
         .any(|s| s.ctx.as_ref().is_some_and(|c| c.toks == parent_toks));
     assert!(!kept, "radix off で親が残った (LRU の規約が変わっている)");
     let _ = g;
+}
+
+/// task 4276: 混成 (3 GDN + 1 full attention) の合成モデルで、radix on/off の
+/// 生成列と reuse が完全一致すること、分岐で親が残り無関係が追い出されること、
+/// 保存した GDN 状態が「保存したトークン列ちょうど」に対応することを 1 本で固定する。
+///
+/// 合成モデルは `full_attention_interval = 4` / 4 層なので、層 0..2 が GDN、
+/// 層 3 が full attention。状態は `Cached` に丸ごと (KV + GDN conv/ssm) 入る。
+/// 再利用は「キャッシュ全体がプロンプトの前置き」のときだけなので、cutpoint は
+/// `toks.len()` そのもので、部分一致からの巻き戻しは起きない。
+#[test]
+fn kv_radix_hybrid_on_off_bit_identical_and_keeps_parent() {
+    let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    /// radix の値 (`"1"` / `"0"`) を固定して同じ会話列を流す。
+    /// 返り値は (生成列, reuse 列, 分岐の直後に親が残ったか, 層種別)。
+    fn run(radix: &str) -> (Vec<String>, Vec<usize>, bool, Vec<&'static str>) {
+        let mut env = EnvScope::new();
+        env.unset("DENNO_FLASH_MODEL_REUSE");
+        env.unset("DENNO_FLASH_PREFIX_SPLICE");
+        env.unset("DENNO_KV_SLOT_TOK");
+        env.unset("DENNO_FLASH_AUX_CTX");
+        env.set("DENNO_KV_RADIX", radix);
+
+        let dir = TempDir::new("flash-kv-radix-hybrid");
+        let mut flash = build_flash_n(&dir, 4);
+        flash.max_ctx = 512;
+
+        let mut texts: Vec<String> = Vec::new();
+        let mut reuses: Vec<usize> = Vec::new();
+        let mut gen = |flash: &mut Flash, req: &GenReq| {
+            let g = flash.generate(req, no_emit).expect("generate");
+            texts.push(g.text.clone());
+            reuses.push(TEST_LAST_REUSE.load(Ordering::Relaxed));
+            g
+        };
+
+        // 1. 親 (共有 system + 1 ターン)。
+        let parent_hist = vec![("user".to_string(), "c1q1".to_string())];
+        let g1 = gen(&mut flash, &conv_req("shared sys", &parent_hist));
+        let parent_toks = flash
+            .slots
+            .iter()
+            .filter_map(|s| s.ctx.as_ref())
+            .map(|c| c.toks.clone())
+            .find(|t| !t.is_empty())
+            .expect("親の文脈が保存されていない");
+
+        // 2. 同じ system の別会話 (前置きを共有する分岐の兄弟)。
+        let sib = vec![("user".to_string(), "c2q1".to_string())];
+        gen(&mut flash, &conv_req("shared sys", &sib));
+
+        // 3-4. 無関係な会話 2 本で 4 スロットを埋める。
+        for i in 0..2 {
+            let h = vec![("user".to_string(), format!("oq{i}"))];
+            gen(&mut flash, &conv_req(&format!("other sys{i}"), &h));
+        }
+
+        // 5. 分岐: 親の assistant を別内容に差し替える。
+        let branch = vec![
+            ("user".to_string(), "c1q1".to_string()),
+            ("assistant".to_string(), "a different reply".to_string()),
+            ("user".to_string(), "c1q2 branch".to_string()),
+        ];
+        gen(&mut flash, &conv_req("shared sys", &branch));
+        let kept = flash
+            .slots
+            .iter()
+            .any(|s| s.ctx.as_ref().is_some_and(|c| c.toks == parent_toks));
+
+        // 6. 親の続き (分岐とは別の枝)。
+        let mut cont = parent_hist.clone();
+        cont.push(("assistant".to_string(), g1.text.clone()));
+        cont.push(("user".to_string(), "c1q2 own".to_string()));
+        gen(&mut flash, &conv_req("shared sys", &cont));
+
+        // GDN/full の混成と、状態の cutpoint 不変 (state.tokens() == toks)。
+        // 合成モデルは `full_attention_interval = INTERVAL` なので、
+        // `(il + 1) % INTERVAL == 0` の層だけ full attention (残りは GDN)。
+        let dec = flash.dec.as_ref().expect("decoder が残っていない");
+        assert_eq!(dec.n_layer(), DEFAULT_LAYERS, "層数が変わっている");
+        let kinds: Vec<&'static str> = (0..dec.n_layer())
+            .map(|il| {
+                if (il + 1) % INTERVAL as usize == 0 {
+                    "full"
+                } else {
+                    "ssm"
+                }
+            })
+            .collect();
+        for s in &flash.slots {
+            if let Some(c) = s.ctx.as_ref() {
+                assert_eq!(
+                    c.state.tokens(),
+                    c.toks.as_slice(),
+                    "GDN/KV 状態が保存したトークン列とずれている (cutpoint 不一致)"
+                );
+            }
+        }
+        (texts, reuses, kept, kinds)
+    }
+
+    let (t_on, r_on, kept_on, kinds) = run("1");
+    let (t_off, r_off, kept_off, _) = run("0");
+
+    // 出力は radix の有無で完全一致 (ビット同一)。reuse は追い出しの違いで
+    // 変わる (それが radix の目的) ので、一致ではなく親の続きで差が出ることを見る。
+    assert_eq!(t_on, t_off, "radix on/off で生成列が違う");
+    // 分岐: radix は親を残し、off (LRU) は最古の親を捨てる。
+    assert!(kept_on, "radix on で分岐が親を追い出した");
+    assert!(
+        !kept_off,
+        "radix off で親が残った (LRU の規約が変わっている)"
+    );
+    // 親の続き (最後のリクエスト) は radix だけが全長再利用する。
+    assert_eq!(r_off.last(), Some(&0), "off で親の続きを再利用した: {r_off:?}");
+    assert!(
+        r_on.last() > r_off.last(),
+        "radix on が親の続きを再利用していない: on={r_on:?} off={r_off:?}"
+    );
+    // 混成であること (3 GDN + 1 full attention)。
+    assert_eq!(kinds.iter().filter(|k| **k == "ssm").count(), 3, "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| **k == "full").count(), 1, "{kinds:?}");
 }
 
 
