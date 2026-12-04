@@ -7693,6 +7693,10 @@ pub(crate) struct Q8I8MmaGemm {
     module: CUmodule,
     quant: CUfunction,
     gemm: CUfunction,
+    /// task 4296: 行スケール版 (quant2 + w3/w4)。PTX に無ければ None。
+    quant2: Option<CUfunction>,
+    w3: Option<CUfunction>,
+    w4: Option<CUfunction>,
 }
 
 

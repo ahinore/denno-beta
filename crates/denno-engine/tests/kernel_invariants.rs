@@ -13219,9 +13219,14 @@ fn task4271_q8_i8mma_kernel_and_wiring() {
         assert!(Q8_I8MMA_SRC.contains(s), "cp.async が無い: {s}");
     }
     // 活性の量子化はタイルの外: gemm 本体に shfl (amax の縮約) が無い。
-    let body = &Q8_I8MMA_SRC[Q8_I8MMA_SRC
+    // (task 4296 の第 3 版より前 = dno_gi_body の範囲だけを見る)
+    let body_start = Q8_I8MMA_SRC
         .find("__device__ __forceinline__ void dno_gi_body(")
-        .expect("dno_gi_body が無い")..];
+        .expect("dno_gi_body が無い");
+    let body_tail = &Q8_I8MMA_SRC[body_start..];
+    let body = &body_tail[..body_tail
+        .find("// task 4296: 同じ Q8_0 射影の第 3 版")
+        .expect("task 4296 の区切りが無い")];
     assert!(
         !body.contains("__shfl_xor_sync"),
         "gemm 本体に shfl (活性の量子化) が残っている"
@@ -13270,4 +13275,136 @@ fn task4271_q8_i8mma_kernel_and_wiring() {
     assert!(gdn.contains("q8_i8mma_prepare(&ctx, xo, m, e)"), "qkv/z の量子化が無い");
     assert!(gdn.contains("q8_i8mma_prepare(&ctx, yo, m, vd)"), "out の量子化が無い");
     assert!(gdn.contains("q8_i8mma_gemm("), "q8_i8mma_gemm の起動が無い");
+}
+
+// ---------------------------------------------------------------------------
+// task 4296: Q8_0 射影の行スケール版 (quant2 + w3/w4)。
+//
+// 旧版は b ループ (32 要素ブロック) ごとに dX を読み、c*dx*dW の 4 乗算を
+// 払っていた。行スケール版は dX を行で 1 回だけ読み、内側は c*dW の 4 fma
+// だけにする。w3 はさらに 1 warp = 32 トークンにして B 断片の読みを 2 本の
+// mma で共有する (w4 は 16 トークンのまま)。
+// ---------------------------------------------------------------------------
+#[test]
+fn task4296_q8_i8mma_row_scale_kernels_and_wiring() {
+    // 3 つの入口が PTX の名前で引ける形で存在する。
+    for name in [
+        "dno_gemm_tc_i8_quant2",
+        "dno_gemm_tc_i8_w3",
+        "dno_gemm_tc_i8_w4",
+    ] {
+        assert!(
+            Q8_I8MMA_SRC.contains(&format!("extern \"C\" __global__ void {name}(")),
+            "入口 {name} が無い"
+        );
+    }
+    // w3 は 32 トークン、w4 は 16 トークンの本体を呼ぶ。
+    assert!(
+        Q8_I8MMA_SRC.contains("dno_gi_body2<32>(w, xq, xs, out, nt, n_in, n_out, row_bytes);"),
+        "w3 が 32 トークン版を呼んでいない"
+    );
+    assert!(
+        Q8_I8MMA_SRC.contains("dno_gi_body2<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes);"),
+        "w4 が 16 トークン版を呼んでいない"
+    );
+
+    // 本体 (dno_gi_body2) は活性のスケールを b ループの外で読む = xs の読みが
+    // 2 本 (tok[r][0] / tok[r][1]) だけ。旧版は b ごとに読んでいた。
+    let start = Q8_I8MMA_SRC
+        .find("void dno_gi_body2(")
+        .expect("dno_gi_body2 が無い");
+    let body2 = &Q8_I8MMA_SRC[start..];
+    let body2 = &body2[..body2.find("// w3: 1 warp").unwrap_or(body2.len())];
+    assert_eq!(
+        body2.matches("__half2float(xs[").count(),
+        2,
+        "行スケール版の本体が活性スケールを b ループの中で読んでいる"
+    );
+    assert!(
+        !body2.contains("dx0"),
+        "行スケール版の本体に旧版の dx0 (ブロック別スケール) が残っている"
+    );
+    // 1 ブロックのトークン数は GI_BM * NTOK (16 -> 128、32 -> 256)。
+    assert!(
+        body2.contains("blockIdx.y * (GI_BM * NTOK)"),
+        "ブロックのトークン数が GI_BM * NTOK でない"
+    );
+    // 量子化は行の amax を 1 回だけ取り、語順の置換は quant と同じ。
+    let q2 = Q8_I8MMA_SRC
+        .find("void dno_gemm_tc_i8_quant2(")
+        .expect("quant2 が無い");
+    let q2 = &Q8_I8MMA_SRC[q2..];
+    let q2 = &q2[..q2.find("template <int TPW>").unwrap_or(q2.len())];
+    assert_eq!(
+        q2.matches("__shfl_xor_sync").count(),
+        5,
+        "quant2 の amax 縮約が 5 段でない"
+    );
+    assert!(
+        q2.contains("(pw << 2) + (li & 3)"),
+        "quant2 が quant と同じ語順の置換をしていない"
+    );
+
+    // ホスト: 任意ロード (古い PTX でも既定経路は動く) と variant の選択。
+    let cuda = cuda_rs();
+    let gemm = include_str!("../src/cuda/gemm.rs");
+    for e in ["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3", "dno_gemm_tc_i8_w4"] {
+        assert!(
+            gemm.contains(&format!("b\"{e}\\0\"")),
+            "ホストが {e} を読んでいない"
+        );
+    }
+    assert!(
+        cuda.contains("quant2: Option<CUfunction>"),
+        "Q8I8MmaGemm に quant2 の器が無い"
+    );
+    assert!(
+        gemm.contains("let (f, grid_y) = if b.row_scale {"),
+        "q8_i8mma_gemm が row_scale でカーネルを選んでいない"
+    );
+    assert!(
+        gemm.contains("pf_q8_i8mma_variant_bm(variant)"),
+        "grid.y が variant のトークン数を使っていない"
+    );
+    assert!(
+        gemm.contains("b.row_scale = row_scale;"),
+        "prepare が row_scale を記録していない"
+    );
+
+    // ゲートの台帳: 既定 off、PTX のエントリも両方の台帳に載っている。
+    assert!(
+        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_Q8_I8MMA3\""),
+        "gate_audit に DENNO_PF_Q8_I8MMA3 が無い"
+    );
+    assert!(
+        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_Q8_I8MMA4\""),
+        "gate_audit に DENNO_PF_Q8_I8MMA4 が無い"
+    );
+    let env_gates = include_str!("../src/env_gates.rs");
+    assert!(
+        env_gates.contains("(\"DENNO_PF_Q8_I8MMA3\", \"on\")"),
+        "KNOWN_ENV_DEFAULTS で DENNO_PF_Q8_I8MMA3 が既定 on でない"
+    );
+    assert!(
+        env_gates.contains("(\"DENNO_PF_Q8_I8MMA4\", \"off\")"),
+        "KNOWN_ENV_DEFAULTS に DENNO_PF_Q8_I8MMA4 が無い"
+    );
+    // w3 は既定 on なので DEFAULT_ON_GATES、w4 は opt-in。
+    let on_at = GATE_AUDIT_SRC
+        .find("pub const DEFAULT_ON_GATES")
+        .expect("DEFAULT_ON_GATES が無い");
+    let opt_at = GATE_AUDIT_SRC
+        .find("pub const OPT_IN_PTX_GATES")
+        .expect("OPT_IN_PTX_GATES が無い");
+    let i3 = GATE_AUDIT_SRC
+        .find("env: \"DENNO_PF_Q8_I8MMA3\"")
+        .expect("DENNO_PF_Q8_I8MMA3 が無い");
+    let i4 = GATE_AUDIT_SRC
+        .find("env: \"DENNO_PF_Q8_I8MMA4\"")
+        .expect("DENNO_PF_Q8_I8MMA4 が無い");
+    assert!(
+        on_at < i3 && i3 < opt_at,
+        "DENNO_PF_Q8_I8MMA3 が DEFAULT_ON_GATES に無い"
+    );
+    assert!(i4 > opt_at, "DENNO_PF_Q8_I8MMA4 が OPT_IN に無い");
 }
