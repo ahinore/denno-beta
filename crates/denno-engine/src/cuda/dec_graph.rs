@@ -51,6 +51,13 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| parse_enabled(std::env::var(GRAPH_ENV).ok().as_deref()))
 }
 
+/// ゲート on かつ driver に必要なシンボルが揃っているか (プロセスで 1 回だけ)。
+/// ホットパスはここを 1 回通るだけ。
+pub(crate) fn usable() -> bool {
+    static USABLE: OnceLock<bool> = OnceLock::new();
+    *USABLE.get_or_init(|| enabled() && graph_available())
+}
+
 /// このビルド + driver でグラフが使えるか (必要なシンボルが全部あるか)。
 pub(crate) fn graph_available() -> bool {
     let Ok(lib) = lib() else {
@@ -354,7 +361,7 @@ pub(crate) enum Action {
 
 /// スロット `idx` のこの回の動作を決める (GPU に触れない)。
 pub(crate) fn begin(idx: usize, key: &[u64]) -> Action {
-    if !enabled() || !graph_available() {
+    if !usable() {
         return Action::Direct;
     }
     // 0 = グラフ無し / 1 = 指紋一致 / 2 = 指紋不一致 (古いグラフは捨てる)。
@@ -395,17 +402,15 @@ pub(crate) fn plan(state: u8, seen: u32) -> Action {
     }
 }
 
-/// 指紋が一致するグラフを再生する (`true` = 本体を飛ばしてよい)。
-pub(crate) fn replay(idx: usize, key: &[u64]) -> bool {
+/// [`begin`] が `Replay` を返した回に、そのスロットのグラフを 1 発撃つ
+/// (`true` = 本体を飛ばしてよい)。指紋は `begin` で見済みなので比べ直さない。
+pub(crate) fn launch_slot(idx: usize) -> bool {
     let ok = SLOTS.with(|s| {
         let s = s.borrow();
-        let Some(Some(slot)) = s.get(idx) else {
-            return false;
-        };
-        if slot.key != key {
-            return false;
+        match s.get(idx) {
+            Some(Some(slot)) => slot.exec.launch().is_ok(),
+            _ => false,
         }
-        slot.exec.launch().is_ok()
     });
     if ok {
         REPLAYS.fetch_add(1, Ordering::Relaxed);
@@ -416,13 +421,16 @@ pub(crate) fn replay(idx: usize, key: &[u64]) -> bool {
 }
 
 /// 捕獲したグラフをスロット `idx` へ入れる (古いものは Drop で壊れる)。
-pub(crate) fn store(idx: usize, key: Vec<u64>, exec: GraphExec) {
+pub(crate) fn store(idx: usize, key: &[u64], exec: GraphExec) {
     SLOTS.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() <= idx {
             s.resize_with(idx + 1, || None);
         }
-        s[idx] = Some(Slot { exec, key });
+        s[idx] = Some(Slot {
+            exec,
+            key: key.to_vec(),
+        });
     });
     CAPTURES.fetch_add(1, Ordering::Relaxed);
 }

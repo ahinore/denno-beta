@@ -10712,56 +10712,65 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
         // 再生の回はカーネルだけ撃たない (`SuppressGuard`)。ホスト側の計算・
         // 計数・D2H はそのまま走る (グラフが同じ値を同じバッファへ書いている)。
         let g_slot = req.li * 2 + cur_face;
-        let g_on = dec_graph::enabled()
-            && dec_graph::graph_available()
-            && !sync_dbg
-            && !crate::cuda::dec_profiler_busy();
-        let mut g_key: Vec<u64> = Vec::with_capacity(32 + req.qkv_units.len() * 5);
-        if g_on {
-            g_key.push(req.li as u64);
-            g_key.push(cur_face as u64);
-            g_key.push(px);
-            g_key.push(e.qkv.ptr());
-            g_key.push(e.y.ptr());
-            g_key.push(e.out.ptr());
-            g_key.push(e.conv[cur_face].ptr());
-            g_key.push(e.conv[out_face].ptr());
-            g_key.push(e.ssm.ptr());
-            g_key.push(e.wconv.ptr());
-            g_key.push(e.wa.ptr());
-            g_key.push(e.wdt.ptr());
-            g_key.push(e.wnorm.ptr());
-            g_key.push(e.chain_part.ptr());
-            g_key.push(e.chain_cnt.ptr());
-            g_key.push(pba);
-            g_key.push(pb);
-            g_key.push(pa);
-            for (i, (u, row)) in req.qkv_units.iter().enumerate() {
-                g_key.push(qw[i].buf.ptr());
-                g_key.push(*row as u64);
-                g_key.push(u.ty as u64);
-                g_key.push(u.k as u64);
-                g_key.push(u.n as u64);
-            }
-            g_key.push(ow.buf.ptr());
-            g_key.push(req.out_unit.ty as u64);
-            g_key.push(req.out_unit.k as u64);
-            g_key.push(req.out_unit.n as u64);
-            g_key.push(req.nv as u64);
-            g_key.push(req.dk as u64);
-            g_key.push(req.dv as u64);
-            g_key.push(req.nk as u64);
-            g_key.push(req.conv_dim as u64);
-            g_key.push(req.d_conv as u64);
-            g_key.push(req.qkv_total as u64);
-            // 分岐の選択 (ゲート) も指紋に入れる (途中で変わったら捕獲し直す)。
-            g_key.push(gdn_chain3_on() as u64);
-            g_key.push(gdn_dec_v2_on() as u64);
-            g_key.push(gdn_out_dn7_on() as u64);
-            g_key.push(req.ba_units.len() as u64);
+        let g_on = dec_graph::usable() && !sync_dbg && !crate::cuda::dec_profiler_busy();
+        // 指紋はスタックの配列に積む (ホットパスで 1 層 1 回なので、Vec の
+        // 確保をしない)。最大 34 + 5 * qkv 単位。
+        let mut g_key = [0u64; 64];
+        let mut g_n = 0usize;
+        macro_rules! kpush {
+            ($v:expr) => {{
+                if g_n < g_key.len() {
+                    g_key[g_n] = $v as u64;
+                    g_n += 1;
+                }
+            }};
         }
+        if g_on {
+            kpush!(req.li);
+            kpush!(cur_face);
+            kpush!(px);
+            kpush!(e.qkv.ptr());
+            kpush!(e.y.ptr());
+            kpush!(e.out.ptr());
+            kpush!(e.conv[cur_face].ptr());
+            kpush!(e.conv[out_face].ptr());
+            kpush!(e.ssm.ptr());
+            kpush!(e.wconv.ptr());
+            kpush!(e.wa.ptr());
+            kpush!(e.wdt.ptr());
+            kpush!(e.wnorm.ptr());
+            kpush!(e.chain_part.ptr());
+            kpush!(e.chain_cnt.ptr());
+            kpush!(pba);
+            kpush!(pb);
+            kpush!(pa);
+            for (i, (u, row)) in req.qkv_units.iter().enumerate() {
+                kpush!(qw[i].buf.ptr());
+                kpush!(*row);
+                kpush!(u.ty as u32);
+                kpush!(u.k);
+                kpush!(u.n);
+            }
+            kpush!(ow.buf.ptr());
+            kpush!(req.out_unit.ty as u32);
+            kpush!(req.out_unit.k);
+            kpush!(req.out_unit.n);
+            kpush!(req.nv);
+            kpush!(req.dk);
+            kpush!(req.dv);
+            kpush!(req.nk);
+            kpush!(req.conv_dim);
+            kpush!(req.d_conv);
+            kpush!(req.qkv_total);
+            // 分岐の選択 (ゲート) も指紋に入れる (途中で変わったら捕獲し直す)。
+            kpush!(gdn_chain3_on());
+            kpush!(gdn_dec_v2_on());
+            kpush!(gdn_out_dn7_on());
+            kpush!(req.ba_units.len());
+        }
+        let g_key = &g_key[..g_n];
         let g_action = if g_on {
-            dec_graph::begin(g_slot, &g_key)
+            dec_graph::begin(g_slot, g_key)
         } else {
             dec_graph::Action::Direct
         };
@@ -10769,7 +10778,7 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
         let mut g_cap: Option<dec_graph::Capture> = None;
         match g_action {
             dec_graph::Action::Replay => {
-                if dec_graph::replay(g_slot, &g_key) {
+                if dec_graph::launch_slot(g_slot) {
                     g_suppress = Some(dec_graph::SuppressGuard::new());
                 }
             }
@@ -11107,7 +11116,7 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
                 Ok(exec) => {
                     if exec.launch().is_ok() {
                         g_no_exec.set(false);
-                        dec_graph::store(g_slot, g_key.clone(), exec);
+                        dec_graph::store(g_slot, g_key, exec);
                     } else {
                         dec_graph::note_fallback();
                         bail!("ssm graph: 捕獲後の初回再生に失敗 (li={})", req.li);
