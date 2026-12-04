@@ -85,6 +85,7 @@ targets_all=(
     exp_iq_tc8
     exp_iq_tc8q
     exp_iq_tc8q2
+    exp_iq_tc8q3
     exp_iq_v3
     exp_iq_lut
     mix_dev3
@@ -181,6 +182,10 @@ spec() {
         # 量子化は tc8q と同一なので出力はビット一致。register 上限の違う
         # gu を 2 組持つ (ホストが DENNO_PF_TC8Q2 の値で選ぶ)。
         exp_iq_tc8q2) echo "kernels_exp_iq_tc8q2.cu|fmad|compute_90" ;;
+        # task 4261: tc8q2 の gu (IQ2_S) だけ、重みの生ブロックを cp.async で
+        # smem へ先読みしてから smem 上でデコードする版。mma の断片・積の順・
+        # 量子化は tc8q2 と同一なので出力はビット一致。
+        exp_iq_tc8q3) echo "kernels_exp_iq_tc8q3.cu|fmad|compute_90" ;;
         # task 416: 同じ形の **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) 版。
         # 数値契約は無し (bf16 に丸める) ので FMA 可。bf16 の mma なので
         # compute_90 (IQ 版と同じ)。

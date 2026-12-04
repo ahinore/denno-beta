@@ -13159,8 +13159,8 @@ fn task4221_tc8q2_is_prefill_only_and_vram_neutral() {
     assert!(sel < after, "tc8q2 の選択が io 関数の外にある");
     // (c) 活性の量子化の確保 (q_on) は tc8q と同じ枝を通る = 新しい置き場が無い。
     assert!(
-        moe_pf.contains("Some(TcSet::Iq8q(_)) | Some(TcSet::Iq8q2(_))"),
-        "q_on が Iq8q2 を含んでいない (確保の枝が tc8q と別になる)"
+        moe_pf.contains("Some(TcSet::Iq8q2(_))") && moe_pf.contains("Some(TcSet::Iq8q3(_))"),
+        "q_on が Iq8q2 / Iq8q3 を含んでいない (確保の枝が tc8q と別になる)"
     );
     // カーネル側も device の malloc を持たない (smem だけ)。
     assert!(

@@ -3967,6 +3967,85 @@ pub(crate) fn exp_tc8q2_kernels() -> Option<&'static ExpTc8q2Kernels> {
 }
 
 
+/// task 4261: tc8q2 の gu (IQ2_S) だけ cp.async で重みを smem へ先読みする版
+/// (`kernels_exp_iq_tc8q3.cu`、`DENNO_PF_TC8Q_V3`)。PTX が無い / 引数の数が
+/// 違う回は None を焼き付け、呼び出し側は tc8q2 へ落ちる。
+pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
+    if EXP_TC8Q3_KERNELS.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    EXP_TC8Q3_KERNELS
+        .get_or_init(|| {
+            let path = exp_tc8q3_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "[pf-tc8q3] PTX が読めない ({}) : {e} → tc8q2 へ",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            image.push(0);
+            {
+                let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
+                if ptx_entry_params(&text, "dno_exp_tc8q3_quant") != Some(TC8Q3_QUANT_NARGS) {
+                    eprintln!("[pf-tc8q3] quant の引数が {TC8Q3_QUANT_NARGS} 個でない → tc8q2 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq2s") != Some(TC8Q3_GU_NARGS) {
+                    eprintln!("[pf-tc8q3] gu_iq2s の引数が {TC8Q3_GU_NARGS} 個でない → tc8q2 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq3xxs") != Some(TC8Q3_GU_NARGS) {
+                    eprintln!("[pf-tc8q3] gu_iq3xxs の引数が {TC8Q3_GU_NARGS} 個でない → tc8q2 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q3_dn_iq4nl") != Some(TC8Q3_DN_NARGS) {
+                    eprintln!("[pf-tc8q3] dn_iq4nl の引数が {TC8Q3_DN_NARGS} 個でない → tc8q2 へ");
+                    return None;
+                }
+                if ptx_entry_params(&text, "dno_exp_tc8q3_dn_q2_0") != Some(TC8Q3_DN_NARGS) {
+                    eprintln!("[pf-tc8q3] dn_q2_0 の引数が {TC8Q3_DN_NARGS} 個でない → tc8q2 へ");
+                    return None;
+                }
+            }
+            let lib = lib().ok()?;
+            let mut module: CUmodule = std::ptr::null_mut();
+            unsafe {
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[pf-tc8q3] cuModuleLoadData 失敗 → tc8q2 へ");
+                    return None;
+                }
+            }
+            let get = |names: &[&str]| -> Option<Vec<CUfunction>> {
+                let mut out: Vec<CUfunction> = vec![std::ptr::null_mut(); names.len()];
+                for (i, f) in out.iter_mut().enumerate() {
+                    let mut cname = names[i].as_bytes().to_vec();
+                    cname.push(0);
+                    unsafe {
+                        if (lib.module_get_function)(f, module, cname.as_ptr() as *const c_char)
+                            != CUDA_SUCCESS
+                        {
+                            eprintln!("[pf-tc8q3] PTX に {} が無い → tc8q2 へ", names[i]);
+                            return None;
+                        }
+                    }
+                }
+                Some(out)
+            };
+            let quant: CUfunction = get(&[TC8Q3_QUANT_NAME])?.pop()?;
+            let gu: [CUfunction; 2] = get(&TC8Q3_GU_NAMES)?.try_into().ok()?;
+            let dn: [CUfunction; 2] = get(&TC8Q3_DN_NAMES)?.try_into().ok()?;
+            Some(ExpTc8q3Kernels { module, quant, gu, dn })
+        })
+        .as_ref()
+}
+
+
 pub(crate) fn exp_tc_kernels() -> Option<&'static ExpTcKernels> {
     // task 788: current context が無いときは None を焼き付けない (pf_kernels と
     // 同じ規律)。[pf-tc] のログが出ていた経路。
@@ -4644,6 +4723,22 @@ fn moe_experts_iq_pf_layer_stream_io(
             // task 3861: int8 tensor core 版 (`DENNO_PF_IQ3_TC_FUSE`) が先。
             let tc_kernels: Option<TcSet> = if gl {
                 None
+            } else if crate::model::exp_pf::tc8q_v3_on()
+                && crate::model::exp_pf::tc8_fuse_on()
+                && crate::model::exp_pf::tc8_aq_on()
+                && tc8_shapes_ok(
+                    exp_pf::slot(ty_g),
+                    exp_pf::slot(ty_d),
+                    ty_g == ty_u,
+                    n_in,
+                    ff,
+                    ff,
+                    e,
+                )
+                && exp_tc8q3_kernels().is_some()
+            {
+                // task 4261: gu (IQ2_S) を cp.async で smem へ先読みする版が先。
+                exp_tc8q3_kernels().map(TcSet::Iq8q3)
             } else if crate::model::exp_pf::tc8q2_on()
                 && crate::model::exp_pf::tc8_fuse_on()
                 && crate::model::exp_pf::tc8_aq_on()
@@ -4750,7 +4845,10 @@ fn moe_experts_iq_pf_layer_stream_io(
             // 行数ぶん**だけ取る (絶対行番号はカーネルが `ro_base` で引く)。
             // f32 の act 区画はこの経路では使わないので確保しない
             // (14k で 0.29 GB 減る)。
-            let q_on = matches!(tc_kernels, Some(TcSet::Iq8q(_)) | Some(TcSet::Iq8q2(_)));
+            let q_on = matches!(
+                tc_kernels,
+                Some(TcSet::Iq8q(_)) | Some(TcSet::Iq8q2(_)) | Some(TcSet::Iq8q3(_))
+            );
             let (act, xq, xs, actq, acts) = if q_on {
                 let nbs = (n_in / 32).max(1);
                 let rows_q = exp_pf::max_group_rows(seg, &bounds).unwrap_or(total_rows);

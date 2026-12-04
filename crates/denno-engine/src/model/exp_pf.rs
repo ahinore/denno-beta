@@ -1954,6 +1954,39 @@ pub fn tc8q2_occ3() -> bool {
     })
 }
 
+/// `DENNO_PF_TC8Q_V3`: tc8q2 の gu (IQ2_S) だけ、重みの量子化ブロックを
+/// `cp.async` で smem へ先読みしてから smem 上でデコードする版
+/// (`kernels_exp_iq_tc8q3.cu`、task 4261)。
+///
+/// # 何が変わるか
+///
+/// ncu (t4261ncu、int-auto 7bd97774、depth、sm_120) で gu の IQ2_S
+/// (`dno_exp_tc8q2_gu_iq2s`、572 us) は **lg_throttle が全ストールの 64.9%**
+/// (L1 の LG 命令キューが詰まる) で、グローバル読みの 32 B あたり有効 16 B
+/// (過剰セクタ 78%) だった。デコードが d / qh / sc / qs / sg を 1 バイトずつ
+/// 4 レーン x 8 k ステップぶん読むため。v3 は生ブロック (82 B / 256 要素) を
+/// 4 B の cp.async で 1 スーパーブロック先まで smem へ積み、デコードは smem から
+/// 読む。mma の断片・積の順・量子化の集合と丸めは tc8q2 と同一。
+///
+/// # 既定
+///
+/// on (task 4292: gu-only 版を lab で採択。`DENNO_PF_TC8Q_V3=0` で tc8q2 へ戻る)。
+pub const TC8Q3_ENV: &str = "DENNO_PF_TC8Q_V3";
+
+/// 既定値 (on)。
+pub const DEFAULT_TC8Q3_ON: bool = true;
+
+/// [`TC8Q3_ENV`] の解釈 (純関数)。未知 / 空は [`DEFAULT_TC8Q3_ON`]。
+pub fn tc8q3_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_TC8Q3_ON)
+}
+
+/// cp.async 版の gu (v3) を使うか (プロセスで 1 回だけ env を読む)。
+pub fn tc8q_v3_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tc8q3_from_value(std::env::var(TC8Q3_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
 /// expert グループも tensor core の grouped GEMM (`kernels_exp_k_tc.cu`) で回す
 /// (task 416、**既定 on** = lab t416b で採用)。
@@ -8846,5 +8879,32 @@ mod tc8q2_tests {
     #[test]
     fn task4106_tc8q2_env_names() {
         assert_eq!(TC8Q2_ENV, "DENNO_PF_TC8Q2");
+    }
+}
+
+/// task 4261: tc8q v3 (cp.async で重みを先読みする gu) のゲート。
+#[cfg(test)]
+mod tc8q3_tests {
+    use super::*;
+
+    #[test]
+    fn task4261_tc8q3_gate_truth_table() {
+        assert!(
+            DEFAULT_TC8Q3_ON,
+            "task 4292 で既定 on (lab で採択済み)"
+        );
+        assert!(tc8q3_from_value(None), "未設定は既定 (on)");
+        assert!(tc8q3_from_value(Some("")), "空も既定 (on)");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!tc8q3_from_value(Some(v)), "{v} が off でない");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(tc8q3_from_value(Some(v)), "{v} が on でない");
+        }
+    }
+
+    #[test]
+    fn task4261_tc8q3_env_names() {
+        assert_eq!(TC8Q3_ENV, "DENNO_PF_TC8Q_V3");
     }
 }

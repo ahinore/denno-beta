@@ -68,6 +68,24 @@ pub struct GatePtx {
 /// feature の有無によらずリポジトリには残る。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_ON_GATES: &[GatePtx] = &[
+    // task 4292: prefill の gu (IQ2_S / IQ3_XXS) の重みを cp.async で smem へ
+    // 1 スーパーブロック先読みしてから smem 上でデコードする版
+    // (`kernels_exp_iq_tc8q3.cu`、task 4261 の gu-only 版を lab t4292 で採択)。
+    // PTX が無い / エントリが 5 本でない回は tc8q2 へ落ちる (値は同じ)。
+    // `DENNO_PF_TC8Q_V3=0` で切り戻し。
+    GatePtx {
+        env: "DENNO_PF_TC8Q_V3",
+        ptx: "kernels_exp_iq_tc8q3.ptx",
+        entries: &[
+            "dno_exp_tc8q3_quant",
+            "dno_exp_tc8q3_gu_iq2s",
+            "dno_exp_tc8q3_gu_iq3xxs",
+            "dno_exp_tc8q3_dn_iq4nl",
+            "dno_exp_tc8q3_dn_q2_0",
+        ],
+        path_env: "DENNO_EXP_TC8Q3_PTX",
+        on: crate::model::exp_pf::tc8q_v3_on,
+    },
     // task 4265: ルータ (`ffn_gate_inp`) の F32 重みを読み込み時に Q8_0 へ量子化する
     // (VRAM 常駐 240 -> 64 MiB・decode は mix の鎖に dn6 を載せ、prefill は既存の
     // 量子 GEMM)。lab t4265c で採否 yes。`DENNO_DEC_ROUTER_Q8=0` で切り戻し。
