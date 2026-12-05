@@ -1080,6 +1080,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_EXP_BG_DMA",
         parse: crate::cuda::bg_dma_from_value,
     },
+    // task 4416: prefill expert の gu (IQ2_S / IQ3_XXS) を BM=256 / 512 スレッドで
+    // 回し、重みタイルのデコードを半分にする版 (`kernels_exp_iq_tc8q3.cu` の
+    // `dno_exp_tc8q3_gu_*_bm256`)。**既定 off** (lab の A/B 待ち)。
+    OffGate {
+        env: "DENNO_PF_EXP_BM256",
+        parse: crate::model::exp_pf::pf_exp_bm256_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

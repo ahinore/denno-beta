@@ -909,6 +909,19 @@ pub(crate) unsafe fn pf_launch_group_tc(
 }
 
 
+/// task 4416: gu の (トークンタイル, 起動スレッド数) を決める純関数。
+///
+/// BM=256 版のカーネル (`dno_exp_tc8q3_gu_*_bm256`) が取れて、グループの最大
+/// 行数が 256 以上のときだけ BM=256 / 512 スレッドにする。それ以外は従来の
+/// BM=128 / 256 スレッド (小さいグループで 256 行を無駄に回さない)。
+pub(crate) fn tc8q_gu_tile(bm2: bool, max_m: usize, bm: usize) -> (usize, u32) {
+    if bm2 && max_m >= EXTC8_BM2 {
+        (EXTC8_BM2, EXTC8_THREADS2 as u32)
+    } else {
+        (bm, EXTC_THREADS as u32)
+    }
+}
+
 /// task 3946: 量子化カーネルへ渡すポインタの**グループ局所**の規約。
 ///
 /// 置き場 (xq / xs) はグループ先頭から書くので 0 起点、`rows` の表だけを
@@ -959,6 +972,7 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
     ro_end: usize,
     bm: usize,
     bn: usize,
+    gu_tile: (usize, u32),
 ) -> Result<()> {
     if nseg == 0 || max_m == 0 {
         return Ok(());
@@ -994,6 +1008,8 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
     }
     let tiles = max_m.div_ceil(bm) as u32;
     let threads = EXTC_THREADS as u32;
+    // task 4416: gu は BM=256 / 512 スレッドの版があればそちらで回す。
+    let tiles_gu = max_m.div_ceil(gu_tile.0) as u32;
     // 量子化の置き場はグループの行数ぶんしかないので、カーネルには
     // 「絶対行番号 - ro_base」で引かせる。
     let mut rbase = ro_start as c_int;
@@ -1030,8 +1046,8 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
         ];
         ctx.launch_async(
             gu_fn,
-            ((ff / bn) as u32, tiles, nseg as u32),
-            (threads, 1, 1),
+            ((ff / bn) as u32, tiles_gu, nseg as u32),
+            (gu_tile.1, 1, 1),
             0,
             &mut args,
         )?;
@@ -1083,6 +1099,24 @@ mod grouped_tests {
     /// task 3946: 量子化カーネルの置き場はグループ先頭が 0 でないときも 0 起点で、
     /// 進めるのは `rows` の表だけ。絶対行でずらすと置き場 (グループ 1 個ぶん) の
     /// 外へ書く (lab t3946b/t3946c の aq が空出力になった)。
+    /// task 4416: gu の BM の選び方 (分岐が実際に発火することを数える)。
+    #[test]
+    fn tc8q_gu_tile_switches_at_256_rows() {
+        // BM=256 版が無い / ゲート off のときは従来どおり。
+        assert_eq!(tc8q_gu_tile(false, 14_018, EXTC8_BM), (128, 256));
+        assert_eq!(tc8q_gu_tile(false, 256, EXTC8_BM), (128, 256));
+        // 256 行未満は BM=128 のまま (小さいグループを 256 行で回さない)。
+        assert_eq!(tc8q_gu_tile(true, 0, EXTC8_BM), (128, 256));
+        assert_eq!(tc8q_gu_tile(true, 1, EXTC8_BM), (128, 256));
+        assert_eq!(tc8q_gu_tile(true, 255, EXTC8_BM), (128, 256));
+        // 256 行から BM=256 / 512 スレッド。
+        assert_eq!(tc8q_gu_tile(true, 256, EXTC8_BM), (256, 512));
+        assert_eq!(tc8q_gu_tile(true, 700, EXTC8_BM), (256, 512));
+        // 14k の実測形 (expert あたり ~700 行) でタイル数が半分になること。
+        assert_eq!(700usize.div_ceil(tc8q_gu_tile(true, 700, EXTC8_BM).0), 3);
+        assert_eq!(700usize.div_ceil(tc8q_gu_tile(false, 700, EXTC8_BM).0), 6);
+    }
+
     #[test]
     fn tc8q_quant_offsets_are_group_local() {
         for ro_start in [0usize, 1, 127, 3826, 14016] {

@@ -1987,6 +1987,40 @@ pub fn tc8q_v3_on() -> bool {
     *ON.get_or_init(|| tc8q3_from_value(std::env::var(TC8Q3_ENV).ok().as_deref()))
 }
 
+/// `DENNO_PF_EXP_BM256`: prefill expert の gu (IQ2_S / IQ3_XXS) を
+/// **BM=256 / 512 スレッド**で回す版 (`kernels_exp_iq_tc8q3.cu`、task 4416)。
+///
+/// # 何が変わるか
+///
+/// tc8q3 (v3) は 1 ブロック = 128 トークン (8 warp x 16 行) で、重みタイルの
+/// デコードを 1 スレッドが gate と up の 2 枚ぶん行う。14k では expert あたり
+/// ~700 行あるので同じ重みが 5-6 回デコードされる (P4371 の #1 残件)。
+/// この版は 1 ブロック = 256 トークン (16 warp x 16 行) にし、デコードを
+/// 前半 256 スレッド = gate、後半 256 スレッド = up の 1 枚ずつに分ける。
+/// 重み 1 枚あたりのデコード回数が半減し、1 スレッドあたりのデコードも半分。
+/// mma の断片・積の順・量子化の集合と丸め・epilogue は v3 と同一 (出力は
+/// ビット一致)。smem は v3 と同じ 2 段 x 64 行で、device の確保は増やさない。
+/// グループの最大行数が 256 未満のときは BM=128 の v3 で回す。
+///
+/// # 既定
+///
+/// off (lab で採るまで production の経路は 1 バイトも変わらない)。
+pub const PF_EXP_BM256_ENV: &str = "DENNO_PF_EXP_BM256";
+
+/// 既定値 (off)。
+pub const DEFAULT_PF_EXP_BM256: bool = false;
+
+/// [`PF_EXP_BM256_ENV`] の解釈 (純関数)。未知 / 空は [`DEFAULT_PF_EXP_BM256`]。
+pub fn pf_exp_bm256_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_PF_EXP_BM256)
+}
+
+/// BM=256 版の gu を使うか (プロセスで 1 回だけ env を読む)。
+pub fn pf_exp_bm256_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pf_exp_bm256_from_value(std::env::var(PF_EXP_BM256_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
 /// expert グループも tensor core の grouped GEMM (`kernels_exp_k_tc.cu`) で回す
 /// (task 416、**既定 on** = lab t416b で採用)。
@@ -8900,6 +8934,22 @@ mod tc8q3_tests {
         }
         for v in ["1", "on", "true", "yes", " ON "] {
             assert!(tc8q3_from_value(Some(v)), "{v} が on でない");
+        }
+    }
+
+    /// task 4416: `DENNO_PF_EXP_BM256` の真理値表 (既定 off)。
+    #[test]
+    fn task4416_bm256_gate_truth_table() {
+        use super::{pf_exp_bm256_from_value, DEFAULT_PF_EXP_BM256, PF_EXP_BM256_ENV};
+        assert_eq!(PF_EXP_BM256_ENV, "DENNO_PF_EXP_BM256");
+        assert!(!DEFAULT_PF_EXP_BM256, "既定は off");
+        assert!(!pf_exp_bm256_from_value(None), "未設定は off");
+        assert!(!pf_exp_bm256_from_value(Some("")), "空も off");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!pf_exp_bm256_from_value(Some(v)), "{v} が off でない");
+        }
+        for v in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(pf_exp_bm256_from_value(Some(v)), "{v} が on でない");
         }
     }
 

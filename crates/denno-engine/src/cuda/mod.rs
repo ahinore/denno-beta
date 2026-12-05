@@ -5016,6 +5016,17 @@ pub(crate) const TC8Q3_DN_NAMES: [&str; 2] =
 /// 活性の量子化カーネル (tc8q2 と同じ計算)。
 pub(crate) const TC8Q3_QUANT_NAME: &str = "dno_exp_tc8q3_quant";
 
+/// task 4416: BM=256 / 512 スレッドの gu のカーネル名 (`DENNO_PF_EXP_BM256`)。
+/// index は [`TC8Q3_GU_NAMES`] と同じ (0 = IQ2_S / 1 = IQ3_XXS)。
+pub(crate) const TC8Q3_GU256_NAMES: [&str; 2] =
+    ["dno_exp_tc8q3_gu_iq2s_bm256", "dno_exp_tc8q3_gu_iq3xxs_bm256"];
+
+/// task 4416: BM=256 版の gu のトークンタイル (`.cu` の `T8Q2_BM2`)。
+pub(crate) const EXTC8_BM2: usize = 256;
+
+/// task 4416: BM=256 版の gu の起動スレッド数 (`.cu` の `T8Q2_THREADS2`)。
+pub(crate) const EXTC8_THREADS2: usize = 512;
+
 /// カーネル引数の数 (ABI ゲート)。tc8q2 と同じ。
 pub(crate) const TC8Q3_QUANT_NARGS: usize = 6;
 
@@ -5030,6 +5041,9 @@ pub(crate) struct ExpTc8q3Kernels {
     quant: CUfunction,
     gu: [CUfunction; 2],
     dn: [CUfunction; 2],
+    /// task 4416: BM=256 版の gu。旧い PTX (この版より前) には入っていないので
+    /// `None` を許す (ゲートが on でも BM=128 の gu で回る)。
+    gu256: Option<[CUfunction; 2]>,
 }
 
 pub(crate) static EXP_TC8Q3_KERNELS: OnceLock<Option<ExpTc8q3Kernels>> = OnceLock::new();

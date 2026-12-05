@@ -41,6 +41,11 @@
 #define T8Q2_BN 64
 #define T8Q2_LD 32
 #define T8Q2_THREADS 256
+// task 4416: BM=256 / 512 スレッドの gu 版 (`DENNO_PF_EXP_BM256`)。
+// 1 ブロック = 256 トークン (16 warp x 16 行) で、重みのデコードは
+// 前半 256 スレッド = gate、後半 256 スレッド = up の 1 枚ずつ。
+#define T8Q2_BM2 256
+#define T8Q2_THREADS2 512
 
 // ---------------------------------------------------------------------------
 // f16 -> f32 (kernels_exp_iq_tc.cu の dno_tcq_f16 と同一。NaN だけ手書き)
@@ -312,6 +317,29 @@ __device__ __forceinline__ void t8q2_stage_w(unsigned char* sg, unsigned char* s
     for (int w = half; w < nw; w += 2) t8q2_cp4(dst + 4 * w, src + 4 * w);
 }
 
+// task 4416: 512 スレッド版の生ブロック積み。128 行 (gate 64 + up 64) を
+// 4 分割 (half = tid & 3) で分担する。中身は t8q2_stage_w と同一。
+template <int TY>
+__device__ __forceinline__ void t8q2_stage_w4(unsigned char* sg, unsigned char* su,
+                                              const unsigned char* wg, const unsigned char* wu,
+                                              int n0, int row_bytes, int sb, int stage, int tid)
+{
+    constexpr int RB = (TY == 0) ? T8Q2_RAW_BYTES : T8Q2_RAW_BYTES3;  // 1 ブロックのバイト数
+    constexpr int LD = (TY == 0) ? T8Q2_RAW_LD : T8Q2_RAW_LD3;        // smem の行長
+    const int rc = tid >> 2; // 0..127 (0..63 = gate, 64..127 = up)
+    const int half = tid & 3;
+    const int mat = rc >> 6;
+    const int r = rc & 63;
+    const unsigned char* rowbase = (mat ? wu : wg) + (size_t)(n0 + r) * (size_t)row_bytes;
+    const unsigned char* src0 = rowbase + (size_t)sb * (size_t)RB;
+    const unsigned int al = (unsigned int)((unsigned long long)(size_t)src0 & 3ull);
+    const unsigned char* src = src0 - al;
+    unsigned char* dst = (mat ? su : sg) + (size_t)stage * (64u * (unsigned int)LD)
+                         + (size_t)r * (unsigned int)LD;
+    const int nw = (int)((al + (unsigned int)RB + 3u) >> 2);
+    for (int w = half; w < nw; w += 4) t8q2_cp4(dst + 4 * w, src + 4 * w);
+}
+
 // smem 上の 82 B ブロックから IQ2_S の 8 値をデコードする (中身は
 // t8q2_w8_iq2s と同一。blk を smem から読み、sub を直接受ける)。
 __device__ __forceinline__ void t8q2_w8_iq2s_s(const unsigned char* blk, int sub, int j,
@@ -406,6 +434,68 @@ extern "C" __global__ void dno_exp_tc8q3_quant(
     for (int i = 0; i < 8; ++i) {
         const float4 t = v[i];
         dst[i] = t8q2_pack4(t.x, t.y, t.z, t.w, inv);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// task 4416: gu の epilogue (silu(g) * u を 32 列ブロックごとに int8 + f32
+// スケールへ)。v3 と BM=256 版で 1 行も変えないために関数へ出した。
+//   act8[(ro+t)*n_out + ncol]、act_s[(ro+t)*(n_out/32) + ncol/32]
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void t8q2_epilogue_gu(
+    const float ag[8][4], const float au[8][4], int n0, int n_out, int nb_out,
+    signed char* __restrict__ act8, float* __restrict__ act_s, int rb, int tok0, int tok1, bool v0,
+    bool v1, int t)
+{
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        float p[4][4];
+#pragma unroll
+        for (int j = 4 * b; j < 4 * b + 4; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float gv = ag[j][i];
+                p[j - 4 * b][i] = (gv / (1.0f + expf(-gv))) * au[j][i];
+            }
+        }
+        float m0 = 0.0f;
+        float m1 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            m0 = fmaxf(m0, fabsf(p[j][0]));
+            m0 = fmaxf(m0, fabsf(p[j][1]));
+            m1 = fmaxf(m1, fabsf(p[j][2]));
+            m1 = fmaxf(m1, fabsf(p[j][3]));
+        }
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
+        const float inv0 = (m0 > 0.0f) ? (127.0f / m0) : 0.0f;
+        const float inv1 = (m1 > 0.0f) ? (127.0f / m1) : 0.0f;
+        const int sblk = (n0 >> 5) + b;
+        if (t == 0) {
+            if (v0) act_s[(size_t)(rb + tok0) * (size_t)nb_out + (size_t)sblk] =
+                (m0 > 0.0f) ? (m0 * (1.0f / 127.0f)) : 0.0f;
+            if (v1) act_s[(size_t)(rb + tok1) * (size_t)nb_out + (size_t)sblk] =
+                (m1 > 0.0f) ? (m1 * (1.0f / 127.0f)) : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = n0 + (4 * b + j) * 8 + 2 * t;
+            const unsigned int q0 = (unsigned int)t8q2_q1(p[j][0], inv0) & 0xffu
+                                    | (((unsigned int)t8q2_q1(p[j][1], inv0) & 0xffu) << 8);
+            const unsigned int q1 = (unsigned int)t8q2_q1(p[j][2], inv1) & 0xffu
+                                    | (((unsigned int)t8q2_q1(p[j][3], inv1) & 0xffu) << 8);
+            if (v0) {
+                signed char* o = act8 + (size_t)(rb + tok0) * (size_t)n_out + (size_t)col;
+                *reinterpret_cast<unsigned short*>(o) = (unsigned short)q0;
+            }
+            if (v1) {
+                signed char* o = act8 + (size_t)(rb + tok1) * (size_t)n_out + (size_t)col;
+                *reinterpret_cast<unsigned short*>(o) = (unsigned short)q1;
+            }
+        }
     }
 }
 
@@ -791,56 +881,189 @@ __device__ __forceinline__ void t8q2_body_gu_v3(
 
     // silu(g) * u を 32 列ブロックごとに int8 + f32 スケールへ落とす
     // (t8q2_body_gu_glob と同一)。
+    t8q2_epilogue_gu(ag, au, n0, n_out, nb_out, act8, act_s, rb, tok0, tok1, v0, v1, t);
+}
+
+// ---------------------------------------------------------------------------
+// task 4416: gu を BM=256 / 512 スレッドで回す版 (`DENNO_PF_EXP_BM256`)。
+//
+// v3 は 1 ブロック = 128 トークン (8 warp x 16 行) で、重みタイルのデコードを
+// 1 スレッドが gate と up の 2 枚ぶん行っていた。14k では expert あたり
+// ~700 行あるので、同じ重みが 5-6 回デコードされる (P4371)。
+// この版は 1 ブロック = 256 トークン (16 warp x 16 行) にして、デコードは
+// 前半 256 スレッド = gate、後半 256 スレッド = up の 1 枚ずつに分ける。
+// 重み 1 枚あたりのデコード回数が半減し、1 スレッドあたりのデコードも半分に
+// なる。mma の断片・積の順・量子化の集合と丸め・epilogue は v3 と同一 =
+// 出力はビット一致する。smem は v3 と同じ大きさ (2 段 x 64 行) で足りる。
+// device 側の確保は無い (VRAM 中立)。
+// ---------------------------------------------------------------------------
+template <int TY>
+__device__ __forceinline__ void t8q2_body_gu_v3m2(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    __shared__ __align__(16) unsigned char sWG[2 * T8Q2_BN * T8Q2_LD];
+    __shared__ __align__(16) unsigned char sWU[2 * T8Q2_BN * T8Q2_LD];
+    __shared__ __align__(16) __half sSG[2 * T8Q2_BN];
+    __shared__ __align__(16) __half sSU[2 * T8Q2_BN];
+    __shared__ __align__(16) unsigned char sRG[2 * 64 * ((TY == 0) ? T8Q2_RAW_LD : T8Q2_RAW_LD3)];
+    __shared__ __align__(16) unsigned char sRU[2 * 64 * ((TY == 0) ? T8Q2_RAW_LD : T8Q2_RAW_LD3)];
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    const int n0 = (int)blockIdx.x * T8Q2_BN;
+    const int m0 = (int)blockIdx.y * T8Q2_BM2;
+    T8Q2Seg s;
+    if (!t8q2_seg(seg, nseg, m0, &s)) return;
+    const unsigned char* wg = reinterpret_cast<const unsigned char*>(wgtab[blockIdx.z]);
+    const unsigned char* wu = reinterpret_cast<const unsigned char*>(wutab[blockIdx.z]);
+
+    const int nstep = n_in >> 5;
+    const int nsup = n_in >> 8;
+    constexpr int RB = (TY == 0) ? T8Q2_RAW_BYTES : T8Q2_RAW_BYTES3;
+    constexpr int LD = (TY == 0) ? T8Q2_RAW_LD : T8Q2_RAW_LD3;
+    // 重みのデコードは 1 スレッド 1 枚: 前半 256 = gate、後半 256 = up。
+    const int mi = tid >> 8;
+    const int lt = tid & 255;
+    const int wr = lt >> 2;
+    const int wc = lt & 3;
+    const unsigned char* wmat = mi ? wu : wg;
+    const unsigned char* smat = mi ? sRU : sRG;
+    unsigned char* sWt = mi ? sWU : sWG;
+    __half* sSt = mi ? sSU : sSG;
+    const size_t row_off = (size_t)wr * (size_t)LD;
+    const unsigned char* wrow = wmat + (size_t)(n0 + wr) * (size_t)row_bytes;
+    const int nbs = n_in >> 5;
+    const int nb_out = n_out >> 5;
+
+    const int tok0 = m0 + warp * 16 + g;
+    const int tok1 = tok0 + 8;
+    const bool v0 = tok0 < s.m;
+    const bool v1 = tok1 < s.m;
+    const int rb = s.ro - ro_base;
+    const size_t xr0 = v0 ? (size_t)(rb + tok0) : 0u;
+    const size_t xr1 = v1 ? (size_t)(rb + tok1) : 0u;
+    const size_t xo0 = xr0 * (size_t)n_in;
+    const size_t xo1 = xr1 * (size_t)n_in;
+    const size_t so0 = xr0 * (size_t)nbs;
+    const size_t so1 = xr1 * (size_t)nbs;
+
+    float ag[8][4];
+    float au[8][4];
 #pragma unroll
-    for (int b = 0; b < 2; ++b) {
-        float p[4][4];
+    for (int j = 0; j < 8; ++j) {
 #pragma unroll
-        for (int j = 4 * b; j < 4 * b + 4; ++j) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float gv = ag[j][i];
-                p[j - 4 * b][i] = (gv / (1.0f + expf(-gv))) * au[j][i];
-            }
-        }
-        float m0 = 0.0f;
-        float m1 = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            m0 = fmaxf(m0, fabsf(p[j][0]));
-            m0 = fmaxf(m0, fabsf(p[j][1]));
-            m1 = fmaxf(m1, fabsf(p[j][2]));
-            m1 = fmaxf(m1, fabsf(p[j][3]));
-        }
-        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
-        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
-        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
-        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
-        const float inv0 = (m0 > 0.0f) ? (127.0f / m0) : 0.0f;
-        const float inv1 = (m1 > 0.0f) ? (127.0f / m1) : 0.0f;
-        const int sblk = (n0 >> 5) + b;
-        if (t == 0) {
-            if (v0) act_s[(size_t)(rb + tok0) * (size_t)nb_out + (size_t)sblk] =
-                (m0 > 0.0f) ? (m0 * (1.0f / 127.0f)) : 0.0f;
-            if (v1) act_s[(size_t)(rb + tok1) * (size_t)nb_out + (size_t)sblk] =
-                (m1 > 0.0f) ? (m1 * (1.0f / 127.0f)) : 0.0f;
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int col = n0 + (4 * b + j) * 8 + 2 * t;
-            const unsigned int q0 = (unsigned int)t8q2_q1(p[j][0], inv0) & 0xffu
-                                    | (((unsigned int)t8q2_q1(p[j][1], inv0) & 0xffu) << 8);
-            const unsigned int q1 = (unsigned int)t8q2_q1(p[j][2], inv1) & 0xffu
-                                    | (((unsigned int)t8q2_q1(p[j][3], inv1) & 0xffu) << 8);
-            if (v0) {
-                signed char* o = act8 + (size_t)(rb + tok0) * (size_t)n_out + (size_t)col;
-                *reinterpret_cast<unsigned short*>(o) = (unsigned short)q0;
-            }
-            if (v1) {
-                signed char* o = act8 + (size_t)(rb + tok1) * (size_t)n_out + (size_t)col;
-                *reinterpret_cast<unsigned short*>(o) = (unsigned short)q1;
-            }
+        for (int i = 0; i < 4; ++i) {
+            ag[j][i] = 0.0f;
+            au[j][i] = 0.0f;
         }
     }
+
+    // スーパーブロック 0 を積む。
+    t8q2_stage_w4<TY>(sRG, sRU, wg, wu, n0, row_bytes, 0, 0, tid);
+    t8q2_cp_commit();
+    t8q2_cp_wait<0>();
+    __syncthreads();
+
+    // タイル 0 (スーパーブロック 0 の sub 0) を int8 へ。
+    {
+        const unsigned int al0 =
+            (unsigned int)((unsigned long long)(size_t)wrow & 3ull);
+        T8Q2W a;
+        t8q2_w8_s<TY>(smat + row_off + al0, 0, wc, &a);
+        t8q2_store_w(sWt, sSt, 0, &a, wr, wc);
+    }
+    __syncthreads();
+
+    for (int sb = 0; sb < nsup; ++sb) {
+        // 次のスーパーブロックを積む (計算の裏で転送する)。
+        if (sb + 1 < nsup) {
+            t8q2_stage_w4<TY>(sRG, sRU, wg, wu, n0, row_bytes, sb + 1, (sb + 1) & 1, tid);
+            t8q2_cp_commit();
+        }
+        const int stage = sb & 1;
+        const unsigned int al =
+            (unsigned int)((unsigned long long)(size_t)(wrow + (size_t)sb * (size_t)RB) & 3ull);
+        const unsigned char* r = smat + (size_t)stage * (64u * LD) + row_off + al;
+
+        for (int sub = 0; sub < 8; ++sub) {
+            const int st = sb * 8 + sub;
+            const int cur = st & 1;
+            const int nxt = (st + 1) & 1;
+            const bool more = (sub + 1) < 8; // スーパーブロックをまたぐ先読みはしない
+            T8Q2W a;
+            if (more) t8q2_w8_s<TY>(r, sub + 1, wc, &a);
+
+            const int k0 = st << 5;
+            const unsigned int a0 =
+                v0 ? *reinterpret_cast<const unsigned int*>(xq + xo0 + k0 + 4 * t) : 0u;
+            const unsigned int a2 =
+                v0 ? *reinterpret_cast<const unsigned int*>(xq + xo0 + k0 + 16 + 4 * t) : 0u;
+            const unsigned int a1 =
+                v1 ? *reinterpret_cast<const unsigned int*>(xq + xo1 + k0 + 4 * t) : 0u;
+            const unsigned int a3 =
+                v1 ? *reinterpret_cast<const unsigned int*>(xq + xo1 + k0 + 16 + 4 * t) : 0u;
+            const float dx0 = v0 ? xs[so0 + (size_t)st] : 0.0f;
+            const float dx1 = v1 ? xs[so1 + (size_t)st] : 0.0f;
+
+            const unsigned char* bg = sWG + cur * (T8Q2_BN * T8Q2_LD);
+            const unsigned char* bu = sWU + cur * (T8Q2_BN * T8Q2_LD);
+            const __half* sg2 = sSG + cur * T8Q2_BN;
+            const __half* su2 = sSU + cur * T8Q2_BN;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = j * 8 + g;
+                const unsigned int gb0 =
+                    *reinterpret_cast<const unsigned int*>(bg + t8q2_swz(row, 4 * t));
+                const unsigned int gb1 =
+                    *reinterpret_cast<const unsigned int*>(bg + t8q2_swz(row, 16 + 4 * t));
+                const unsigned int ub0 =
+                    *reinterpret_cast<const unsigned int*>(bu + t8q2_swz(row, 4 * t));
+                const unsigned int ub1 =
+                    *reinterpret_cast<const unsigned int*>(bu + t8q2_swz(row, 16 + 4 * t));
+                unsigned int cg[4] = {0u, 0u, 0u, 0u};
+                unsigned int cu[4] = {0u, 0u, 0u, 0u};
+                t8q2_mma(cg[0], cg[1], cg[2], cg[3], a0, a1, a2, a3, gb0, gb1);
+                t8q2_mma(cu[0], cu[1], cu[2], cu[3], a0, a1, a2, a3, ub0, ub1);
+                const float2 fg = __half22float2(*reinterpret_cast<const __half2*>(sg2 + j * 8 + 2 * t));
+                const float2 fu = __half22float2(*reinterpret_cast<const __half2*>(su2 + j * 8 + 2 * t));
+                ag[j][0] = fmaf((float)(int)cg[0], dx0 * fg.x, ag[j][0]);
+                ag[j][1] = fmaf((float)(int)cg[1], dx0 * fg.y, ag[j][1]);
+                ag[j][2] = fmaf((float)(int)cg[2], dx1 * fg.x, ag[j][2]);
+                ag[j][3] = fmaf((float)(int)cg[3], dx1 * fg.y, ag[j][3]);
+                au[j][0] = fmaf((float)(int)cu[0], dx0 * fu.x, au[j][0]);
+                au[j][1] = fmaf((float)(int)cu[1], dx0 * fu.y, au[j][1]);
+                au[j][2] = fmaf((float)(int)cu[2], dx1 * fu.x, au[j][2]);
+                au[j][3] = fmaf((float)(int)cu[3], dx1 * fu.y, au[j][3]);
+            }
+            if (more) t8q2_store_w(sWt, sSt, nxt, &a, wr, wc);
+            __syncthreads();
+        }
+
+        // 次のスーパーブロックのタイル先頭を先に int8 へ落としておく。
+        if (sb + 1 < nsup) {
+            t8q2_cp_wait<0>();
+            __syncthreads();
+            const int nsb = sb + 1;
+            const unsigned int al2 = (unsigned int)((unsigned long long)(size_t)(
+                                                        wrow + (size_t)nsb * (size_t)RB) &
+                                                    3ull);
+            const unsigned char* r2 = smat + (size_t)(nsb & 1) * (64u * LD) + row_off + al2;
+            T8Q2W a;
+            t8q2_w8_s<TY>(r2, 0, wc, &a);
+            t8q2_store_w(sWt, sSt, ((nsb * 8) & 1), &a, wr, wc);
+            __syncthreads();
+        }
+    }
+
+    t8q2_epilogue_gu(ag, au, n0, n_out, nb_out, act8, act_s, rb, tok0, tok1, v0, v1, t);
 }
 
 // ---------------------------------------------------------------------------
@@ -979,6 +1202,33 @@ dno_exp_tc8q3_gu_iq3xxs(
 {
     t8q2_body_gu_v3<1>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes,
                          ro_base);
+}
+
+// task 4416: BM=256 / 512 スレッドの gu (`DENNO_PF_EXP_BM256`、既定 off)。
+// 引数は BM=128 版と同一 (ABI も同じ 13 本) なので、ホストは grid.y と
+// blockDim.x だけを変えて起動する。
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS2, 1)
+dno_exp_tc8q3_gu_iq2s_bm256(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3m2<0>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+                         row_bytes, ro_base);
+}
+
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS2, 1)
+dno_exp_tc8q3_gu_iq3xxs_bm256(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3m2<1>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+                         row_bytes, ro_base);
 }
 
 extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 3)

@@ -4018,6 +4018,9 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                 }
             };
             image.push(0);
+            // task 4416: BM=256 版の gu が PTX に入っているか (旧い PTX でも
+            // tc8q3 自体は使いたいので、無いことは失敗にしない)。
+            let has_gu256;
             {
                 let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
                 if ptx_entry_params(&text, "dno_exp_tc8q3_quant") != Some(TC8Q3_QUANT_NARGS) {
@@ -4040,6 +4043,10 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                     eprintln!("[pf-tc8q3] dn_q2_0 の引数が {TC8Q3_DN_NARGS} 個でない → tc8q2 へ");
                     return None;
                 }
+                // task 4416: BM=256 版の gu は、両方が 13 引数で入っているときだけ使う。
+                has_gu256 = TC8Q3_GU256_NAMES
+                    .iter()
+                    .all(|n| ptx_entry_params(&text, n) == Some(TC8Q3_GU_NARGS));
             }
             let lib = lib().ok()?;
             let mut module: CUmodule = std::ptr::null_mut();
@@ -4070,7 +4077,19 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             let quant: CUfunction = get(&[TC8Q3_QUANT_NAME])?.pop()?;
             let gu: [CUfunction; 2] = get(&TC8Q3_GU_NAMES)?.try_into().ok()?;
             let dn: [CUfunction; 2] = get(&TC8Q3_DN_NAMES)?.try_into().ok()?;
-            Some(ExpTc8q3Kernels { module, quant, gu, dn })
+            // task 4416: BM=256 版の gu (無ければゲートが on でも BM=128 で回す)。
+            let gu256: Option<[CUfunction; 2]> = if has_gu256 {
+                get(&TC8Q3_GU256_NAMES).and_then(|v| v.try_into().ok())
+            } else {
+                None
+            };
+            Some(ExpTc8q3Kernels {
+                module,
+                quant,
+                gu,
+                dn,
+                gu256,
+            })
         })
         .as_ref()
 }
@@ -5152,11 +5171,19 @@ fn moe_experts_iq_pf_layer_stream_io(
                         // task 416: IQ 版 / K 版でモジュールが違うので、ここで関数を引く。
                         let (gu_fn, dn_fn) = tc.pair(slot_g, slot_d);
                         if let Some(qf) = tc.quant() {
+                            // task 4416: BM=256 / 512 スレッドの gu が取れて、
+                            // グループの最大行数が 256 以上のときだけそちらで回す。
+                            let gu2 = if crate::model::exp_pf::pf_exp_bm256_on() {
+                                tc.gu_bm256(slot_g)
+                            } else {
+                                None
+                            };
+                            let gu_tile = tc8q_gu_tile(gu2.is_some(), max_m, tc.bm());
                             // task 3946: 活性の量子化をブロックの外へ出した版。
                             pf_launch_group_tc8q(
                                 ctx,
                                 qf,
-                                gu_fn,
+                                gu2.unwrap_or(gu_fn),
                                 dn_fn,
                                 pg_tab.ptr() + (a * 8) as u64,
                                 pu_tab.ptr() + (a * 8) as u64,
@@ -5181,6 +5208,7 @@ fn moe_experts_iq_pf_layer_stream_io(
                                 ro_end,
                                 tc.bm(),
                                 tc.bn(),
+                                gu_tile,
                             )?;
                         } else {
                             pf_launch_group_tc(

@@ -2896,6 +2896,15 @@ impl TcSet {
             }
         }
     }
+
+    /// task 4416: BM=256 / 512 スレッドの gu (`DENNO_PF_EXP_BM256`)。
+    /// この版を持たないカーネル一式 / 旧い PTX では `None`。
+    pub(crate) fn gu_bm256(&self, slot_gu: usize) -> Option<CUfunction> {
+        match self {
+            TcSet::Iq8q3(t) => t.gu256.map(|f| f[slot_gu]),
+            _ => None,
+        }
+    }
 }
 
 
