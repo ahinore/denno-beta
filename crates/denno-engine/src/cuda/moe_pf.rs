@@ -1235,7 +1235,11 @@ pub(crate) fn iq_layer_run<F>(
     // task 4300: `Some((sh_ptr, sgw))` のとき、和のカーネルに shared expert の
     // down 出力 (デバイス) と係数を渡し、`out = sum_t w_t h_t + sgw * sh` を
     // **1 回の起動**で作る。`None` / 0 は従来どおり (shared は呼び出し側が足す)。
-    comb_sh: Option<(u64, f32)>,
+    //
+    // task 4312: 係数は関数で受ける。expert のカーネルを全部積んだ**後**、
+    // 和を撃つ直前に呼ぶので、1 行 GEMV (`gate_inp_shexp`) が GPU の
+    // expert GEMV と重なる (従来は積む前にホストで回していた)。
+    comb_sh: Option<(u64, &mut dyn FnMut() -> Result<f32>)>,
     // 合成を実際にデバイスで行ったか (呼び出し側は shared のホスト加算を省く)。
     comb_done: &mut bool,
     overlap: bool,
@@ -1823,10 +1827,13 @@ where
                 // null ストリームに shared の完了を待たせてから撃つ (ホストは止まらない)。
                 let mut comb_ptr = 0u64;
                 let mut comb_w = 0.0f32;
-                if let Some((sh_ptr, sgw)) = comb_sh {
+                if let Some((sh_ptr, sgw_fn)) = comb_sh {
+                    // task 4312: 待たせるのは shared の down の完了だけ
+                    // (`ev_down`)。その間に 1 行 GEMV をホストで回す =
+                    // expert のカーネルと重なる。
                     if sh_ptr != 0 && sum_e == e && crate::cuda::shared_dev_wait_on_null() {
+                        comb_w = sgw_fn()?;
                         comb_ptr = sh_ptr;
-                        comb_w = sgw;
                         comb_hit.set(true);
                     }
                 }

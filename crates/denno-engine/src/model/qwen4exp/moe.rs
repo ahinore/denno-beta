@@ -3142,18 +3142,28 @@ pub(crate) fn moe_experts_iq_gpu_batched(
         let miss = &mut fast.miss;
         // task 4300: shared expert の down 出力 (デバイス) を同じ和に足す。
         // ミスのある層は従来どおりホストで足す (足し込み順を変えない)。
-        let mut comb_sh: Option<(u64, f32)> = None;
+        //
+        // task 4312: 係数 sigmoid(gate_inp_shexp @ x) はここでは作らない。
+        // expert のカーネルを全部積んだ**後** (和を撃つ直前) に呼ばれる関数に
+        // しておく = 1 行 GEMV が GPU の expert GEMV と重なる。
+        let mut comb_sgw_fn = {
+            let sgw_out: &mut f32 = comb_sgw;
+            let il = lw.il;
+            let gi = &lw.gate_inp_shexp;
+            move || -> anyhow::Result<f32> {
+                let mut sg = [0.0f32; 1];
+                gi.gemv(x, &mut sg)
+                    .map_err(|err| anyhow::anyhow!("層 {il}: ffn_gate_inp_shexp: {err}"))?;
+                let sgw = hyper::sigmoid(sg[0]);
+                *sgw_out = sgw;
+                Ok(sgw)
+            }
+        };
+        let mut comb_sh: Option<(u64, &mut dyn FnMut() -> anyhow::Result<f32>)> = None;
         if comb_ready && fast.miss_pos.is_empty() {
             if let Some(dev) = crate::cuda::shared_dev_out() {
                 if dev.n == e && lw.gate_inp_shexp.n() == 1 {
-                    // 係数 sigmoid(gate_inp_shexp @ x) は GPU の gate/up/down の裏で作る。
-                    let mut sg = [0.0f32; 1];
-                    lw.gate_inp_shexp
-                        .gemv(x, &mut sg)
-                        .map_err(|err| one(format!("層 {}: ffn_gate_inp_shexp: {err}", lw.il)))?;
-                    let sgw = hyper::sigmoid(sg[0]);
-                    *comb_sgw = sgw;
-                    comb_sh = Some((dev.ptr, sgw));
+                    comb_sh = Some((dev.ptr, &mut comb_sgw_fn));
                 }
             }
         }

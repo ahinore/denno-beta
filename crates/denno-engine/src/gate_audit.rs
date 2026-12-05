@@ -336,6 +336,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_DEC_EPI_PTX",
         on: crate::model::qwen4exp::dec_exp_sumdev_enabled,
     },
+    // task 4312: expert の重み付き和に shared expert の down 出力 (デバイス) を
+    // 同じ 1 発で足す (task 4300 の経路 + 係数 GEMV を GPU の裏へ + down の
+    // 完了だけを待つ)。lab t4312a で採択。`DENNO_DEC_EXP_COMB_DEV=0` で切り戻し。
+    GatePtx {
+        env: "DENNO_DEC_EXP_COMB_DEV",
+        ptx: "kernels_dec_epi.ptx",
+        entries: &["dno_dec_exp_sum"],
+        path_env: "DENNO_DEC_EPI_PTX",
+        on: crate::model::exp_iq::exp_comb_dev_enabled,
+    },
     GatePtx {
         env: "DENNO_DEC_SHARED_DEV",
         ptx: "kernels_dec_epi.ptx",
@@ -1247,6 +1257,26 @@ mod tests {
         assert_eq!(g.path_env, "DENNO_SH_GU_PTX");
         assert!((g.on)(), "DENNO_DEC_SH_GU が既定 on でない");
         // 起動ログの WARN が出ないこと (PTX が実在し、エントリ名も一致する)。
+        let warn = check_gate(g);
+        assert!(warn.is_none(), "{warn:?}");
+    }
+
+    /// task 4312: expert の和への shared 合成 (既定 on) が台帳に載っていること。
+    ///
+    /// 台帳から消すと、`kernels_dec_epi.ptx` が欠けた木で WARN が出ないまま
+    /// 合成が外れ、層あたりの同期が 2 回に戻る (値は同じ)。
+    #[test]
+    fn exp_comb_dev_is_listed() {
+        let rows: Vec<&GatePtx> = DEFAULT_ON_GATES
+            .iter()
+            .filter(|g| g.env == "DENNO_DEC_EXP_COMB_DEV")
+            .collect();
+        assert_eq!(rows.len(), 1, "DENNO_DEC_EXP_COMB_DEV の行が台帳に無い/重複");
+        let g = rows[0];
+        assert_eq!(g.ptx, "kernels_dec_epi.ptx");
+        assert_eq!(g.entries, &["dno_dec_exp_sum"]);
+        assert_eq!(g.path_env, "DENNO_DEC_EPI_PTX");
+        assert!((g.on)(), "DENNO_DEC_EXP_COMB_DEV が既定 on でない");
         let warn = check_gate(g);
         assert!(warn.is_none(), "{warn:?}");
     }

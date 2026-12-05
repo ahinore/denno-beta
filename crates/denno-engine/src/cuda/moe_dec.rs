@@ -1218,7 +1218,8 @@ pub fn moe_experts_iq_layer_sum_overlap<F>(
     w: &[f32],
     out: &mut [f32],
     // task 4300: shared expert の down 出力 (デバイス) を同じ和に足す。
-    comb_sh: Option<(u64, f32)>,
+    // task 4312: 係数は和を撃つ直前に呼ぶ関数で受ける (GPU の裏で作る)。
+    comb_sh: Option<(u64, &mut dyn FnMut() -> Result<f32>)>,
     comb_done: &mut bool,
     // task 3570: `cpu_miss` にやることがあるか (無ければ spawn しない)。
     cpu_work: bool,
@@ -2350,6 +2351,13 @@ pub(crate) struct SharedOverlapState {
     ev_ready: Option<CopyEvent>,
     /// 積んだ 1 群の完了
     ev_done: Option<CopyEvent>,
+    /// task 4312: 4 発経路の down が書き終わった時点のイベント。
+    ///
+    /// `ev_done` は down の **D2H の後**に記録するので、和のカーネルに
+    /// デバイスの出力をそのまま渡すだけの層 (`DENNO_DEC_EXP_COMB_DEV`) まで
+    /// コピーの完了を待たせてしまう。down の直後 (コピーの前) にも記録し、
+    /// 合成経路はこちらだけを待つ。
+    ev_down: Option<CopyEvent>,
     dx: Option<DevBuffer>,
     pin_x: Option<PinMem>,
     /// task 187: gate / up の出力と silu*up をデバイスに残すための作業域。
@@ -2373,6 +2381,7 @@ impl SharedOverlapState {
             stream: None,
             ev_ready: None,
             ev_done: None,
+            ev_down: None,
             dx: None,
             pin_x: None,
             dg: None,
@@ -2535,9 +2544,24 @@ fn shared_overlap_ensure_stream(s: &mut SharedOverlapState, l: &CudaLib) -> Resu
         }
         bail!("cuEventCreate (done) が失敗");
     }
+    // task 4312: down の直後 (D2H の前) のイベント。
+    let mut ev_down: CUevent = std::ptr::null_mut();
+    if unsafe { event_create(&mut ev_down, CU_EVENT_DISABLE_TIMING) } != CUDA_SUCCESS {
+        unsafe {
+            if let Some(f) = l.stream_destroy {
+                let _ = f(st);
+            }
+            if let Some(f) = l.event_destroy {
+                let _ = f(ev_ready);
+                let _ = f(ev_done);
+            }
+        }
+        bail!("cuEventCreate (down) が失敗");
+    }
     s.stream = Some(CopyStream(st));
     s.ev_ready = Some(CopyEvent(ev_ready));
     s.ev_done = Some(CopyEvent(ev_done));
+    s.ev_down = Some(CopyEvent(ev_down));
     Ok(())
 }
 
@@ -3425,6 +3449,8 @@ fn shared_expert_enqueue(
     let stream = s.stream.as_ref().expect("作成済み").0;
     let ev_ready = s.ev_ready.as_ref().expect("作成済み").0;
     let ev_done = s.ev_done.as_ref().expect("作成済み").0;
+    // task 4312: down の直後に記録するイベント (D2H を待たない合成経路用)。
+    let ev_down = s.ev_down.as_ref().expect("作成済み").0;
     {
         let px = s.pin_x.as_mut().expect("ensure 済み");
         px.as_mut_slice::<f32>()[..x.len()].copy_from_slice(x);
@@ -3524,6 +3550,11 @@ fn shared_expert_enqueue(
     }
     if !dn_fused {
         ctx.launch_moe_gemv_on(&plans[2], wptrs[2], dact, dout, down.k, down.n, stream)?;
+    }
+    // task 4312: down が書き終わった時点を記録する (この後ろの D2H は
+    // `DENNO_DEC_EXP_COMB_DEV` の層では読まない)。
+    if unsafe { event_record(ev_down, stream) } != CUDA_SUCCESS {
+        bail!("cuEventRecord (down) が失敗");
     }
     if unsafe { (l.memcpy_dtoh_async)(po, dout, down.n * 4, stream) } != CUDA_SUCCESS {
         bail!("cuMemcpyDtoHAsync (shared down) が失敗");
@@ -3718,6 +3749,11 @@ pub fn shared_dev_out() -> Option<SharedDevOut> {
 
 /// 和のカーネルを撃つ前に、null ストリームへ shared の完了を待たせる。
 ///
+/// task 4312: 待つのは **down が書き終わった時点** (`ev_down`) のイベント。
+/// `ev_done` は down の D2H の後に記録するので、デバイスの出力をそのまま
+/// 和に読ませるだけの層まで 20 KB のコピーの完了を待たせてしまう。
+/// `ev_down` が無い (古い状態) ときだけ `ev_done` へ落ちる。
+///
 /// `false` = 待たせられない (イベント / API が無い)。呼び出し側は合成を諦めて
 /// 従来のホスト加算へ落ちる。**カーネルはまだ 1 本も撃っていない**前提で呼ぶ。
 pub fn shared_dev_wait_on_null() -> bool {
@@ -3729,7 +3765,7 @@ pub fn shared_dev_wait_on_null() -> bool {
     };
     SHARED_OVERLAP.with(|cell| {
         let s = cell.borrow();
-        let Some(ev) = s.ev_done.as_ref().map(|e| e.0) else {
+        let Some(ev) = s.ev_down.as_ref().or(s.ev_done.as_ref()).map(|e| e.0) else {
             return false;
         };
         unsafe { stream_wait_event(std::ptr::null_mut(), ev, 0) == CUDA_SUCCESS }
@@ -3739,7 +3775,9 @@ pub fn shared_dev_wait_on_null() -> bool {
 /// デバイス側で足し込み済みの shared 出力を「回収済み」にする (待たない・写さない)。
 ///
 /// 呼ぶ前に、この層の null ストリーム同期が終わっていること (和のカーネルが
-/// `ev_done` を待ってから走っているので、層の同期 = shared の完了)。
+/// `ev_down` を待ってから走っているので、層の同期 = shared の down の完了)。
+/// task 4312: この時点でサイドストリームの D2H がまだ走っていてもよい。バッファは
+/// 同じストリームの次の層の仕事より前には再利用されない (ストリーム内で順序が付く)。
 /// `false` = in-flight が 4 発経路ではなかった (何もしない)。
 pub fn shared_dev_consumed() -> bool {
     SHARED_OVERLAP.with(|cell| {

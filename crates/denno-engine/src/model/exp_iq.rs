@@ -573,15 +573,16 @@ pub fn sum_zc_reset() {
 // (どちらも `dno_dec_exp_sum` の 1 アキュムレータの最後に `sgw * sh` を足す)。
 pub const EXP_COMB_DEV_ENV: &str = "DENNO_DEC_EXP_COMB_DEV";
 
-/// [`EXP_COMB_DEV_ENV`] の解釈 (純関数)。**既定 off** (lab の結果で決める)。
-/// 明示的な真値 (`1` / `on` / `true` / `yes`) だけ on にする。
+/// [`EXP_COMB_DEV_ENV`] の解釈 (純関数)。**既定 on** (task 4312: lab t4312a で
+/// 交互 3 ラウンドすべて勝ち、md5 SAME・errors 0)。明示的な偽値
+/// (`0` / `off` / `false` / `no`) だけ切る。
 pub fn exp_comb_dev_from_value(v: Option<&str>) -> bool {
     match v.map(str::trim) {
-        Some(s) => matches!(
+        None => true,
+        Some(s) => !matches!(
             s.to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
+            "0" | "off" | "false" | "no"
         ),
-        None => false,
     }
 }
 
@@ -1546,13 +1547,13 @@ mod tests {
         assert!(sum_zc_line_with(true).is_none(), "0 に戻したら行を出さない");
     }
 
-    /// task 4300: `DENNO_DEC_EXP_COMB_DEV` は**既定 off** (明示的な真値だけ on)。
+    /// task 4312: `DENNO_DEC_EXP_COMB_DEV` は**既定 on** (明示的な偽値だけ off)。
     /// 分岐が発火した層数を 1 行で出す (ゲート on でも 0 層なら出さない)。
     #[test]
     fn comb_dev_gate_and_line() {
-        assert!(!exp_comb_dev_from_value(None), "既定 off");
-        assert!(!exp_comb_dev_from_value(Some("")), "空は off");
-        for v in ["0", "off", "false", "no", " OFF ", "False", "abc"] {
+        assert!(exp_comb_dev_from_value(None), "既定 on");
+        assert!(exp_comb_dev_from_value(Some("")), "空は既定 (on)");
+        for v in ["0", "off", "false", "no", " OFF ", "False"] {
             assert!(!exp_comb_dev_from_value(Some(v)), "{v:?} は off");
         }
         for v in ["1", "on", "true", "yes", " ON ", "TRUE"] {
