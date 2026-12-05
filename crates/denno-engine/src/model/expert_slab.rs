@@ -129,11 +129,15 @@ pub fn slack_pct() -> usize {
 ///   余りを要求に対して比例で縛れば、潰す量は常に「その expert の 1 本未満 + α」に収まる。
 ///
 /// `pct = 0` は完全一致だけを許す (使い回し無しと同じ)。
+///
+/// task 4274: 余りの上限は 128 bit で計算する。`need.saturating_mul(pct)` は
+/// `need > usize::MAX / pct` で飽和し、`pct = 100` でも「余り = 要求」を
+/// 過小評価して、入るはずのスロットを拒否していた。
 pub fn slack_ok_with(capacity: usize, need: usize, pct: usize) -> bool {
     if capacity < need || need == 0 {
         return false;
     }
-    let room = need.saturating_mul(pct) / 100;
+    let room = ((need as u128) * (pct as u128) / 100).min(usize::MAX as u128) as usize;
     capacity - need <= room
 }
 
@@ -420,12 +424,17 @@ impl<H> Slab<H> {
     }
 
     /// 確保済みバイト数 (`slot_bytes * n_slots` の合計)。
+    ///
+    /// task 4274: 合計は飽和加算で取る。`Iterator::sum` は `usize` で桁溢れ
+    /// すると wrap するため、`usize::MAX` 近傍のスロットを 2 本以上持つと
+    /// 確保量を過小に報告していた (`usage()` の `allocated` と食い違う)。
     pub fn allocated_bytes(&self) -> usize {
         match self.chunks.lock() {
             Ok(c) => c
                 .iter()
-                .map(|c| c.slot_bytes.saturating_mul(c.n_slots))
-                .sum(),
+                .fold(0usize, |acc, c| {
+                    acc.saturating_add(c.slot_bytes.saturating_mul(c.n_slots))
+                }),
             Err(_) => 0,
         }
     }

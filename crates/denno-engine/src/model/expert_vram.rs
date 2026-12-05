@@ -727,7 +727,7 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
                 cand_freq = self.freq.estimate(h);
             }
         }
-        if self.policy == CachePolicy::TinyLfu && self.over_cap(bytes) {
+        if self.policy == CachePolicy::TinyLfu && key.is_some() && self.over_cap(bytes) {
             if let Some(victim) = self.victim() {
                 let victim_freq = self.freq_of(&victim);
                 if cand_freq < victim_freq {
