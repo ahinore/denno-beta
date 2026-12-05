@@ -848,6 +848,16 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PTX",
         on: crate::cuda::gdn_pf_c64_opt3_on,
     },
+    // task 4441: GDN prefill のパス 2 (wy) を Rdec の行 stride 65 版で撃つ。
+    // 既定 off。`=1` のときだけ PTX に `dno_gdn_c64_wy_opt4` が要る
+    // (パス 3 の opt3 は同じゲートで一緒に選ぶが、entry の要求は OPT3 側で見る)。
+    GatePtx {
+        env: "DENNO_PF_GDN_OPT4",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_wy_opt4"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_opt4_on,
+    },
     // 1602: decode の KV ミラーを bf16 で持つ。PTX が無いと f32 の第 3 版へ。
     GatePtx {
         env: "DENNO_CUDA_KV_BF16",
@@ -1048,6 +1058,14 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_GDN_OPT3",
         parse: crate::cuda::gdn_pf_c64_opt3_from_value,
+    },
+    // task 4441: GDN prefill のパス 2 (wy) の Rdec 行 stride を 64 -> 65 にして
+    // 32-way の共有メモリバンク衝突を消す版 (`dno_gdn_c64_wy_opt4`)。同じゲートで
+    // パス 3 も v 列 1/8 版 (`dno_gdn_c64_scan_opt3`) にする。値はどちらも
+    // ビット一致 (置き場所と列の分割だけ)。既定 off。採否は lab の A/B で決める。
+    OffGate {
+        env: "DENNO_PF_GDN_OPT4",
+        parse: crate::cuda::gdn_pf_c64_opt4_from_value,
     },
     // task 3941 の `DENNO_PF_UP_RING` は **既定 on** にした (lab t3941a /
     // t3941b)。PTX を読まないゲートなので `DEFAULT_ON_GATES` には載せない

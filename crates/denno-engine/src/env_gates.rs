@@ -517,6 +517,7 @@ pub const KNOWN_ENV_GATES: &[&str] = &[
     "DENNO_PF_GDN_NORM2",
     "DENNO_PF_GDN_NORM2_PTX",
     "DENNO_PF_GDN_OPT3",
+    "DENNO_PF_GDN_OPT4",
     "DENNO_PF_GDN_SUB",
     "DENNO_PF_GDN_TC1",
     "DENNO_PF_GDN_WB_ASYNC",

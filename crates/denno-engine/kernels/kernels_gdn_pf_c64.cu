@@ -56,6 +56,9 @@
 #define C64_SCAN_THREADS 256
 // パス 2 の動的共有メモリ。ホストの c64_wy_smem_bytes と一致。
 #define C64_WY_SMEM_C64 99072
+// task 4441: sK / sQ の行 stride を +8 した版の動的共有メモリ
+// (ホストの c64_wy_smem_bytes_opt4 と一致)。
+#define C64_WY_SMEM_C64_OPT4 101120
 // パス 3 の動的共有メモリ。ホストの c64_scan_smem_bytes と一致。
 #define C64_SCAN_SMEM_C64 98816
 // task 3541: パス 3 のパディング版の動的共有メモリ (ホストの
@@ -298,9 +301,27 @@ dno_gdn_c64_pre(
 // grid = (nv, nchunks), block = 256 スレッド (8 ワープ)。
 // 共有メモリの並びはホストの `c64_wy_smem_bytes` と一致させること
 // (`C64_WY_SMEM_C64` = 99,072 B)。
+//
+// task 4441: Rdec の行 stride を**テンプレート引数**にした。旧は `sRdec[i * C + j]`
+// (C = 64 float = 256 B = 64 バンク分) で、1 ワープ 32 スレッドが同じ行に
+// 落ちて **32-way のバンク衝突**になっていた (lab t4387b の ncu:
+// `dno_gdn_c64_wy` の shared 余剰ウェーブフロント 33.2M / 58.2M = 57%)。
+// `dno_gdn_c64_wy_opt4` は stride を 65 (= C + 1) にして行ごとにバンクを
+// 1 本ずらす (バンク = (i + j) % 32 で 32 スレッドが全部別バンク)。
+// **値は 1 ビットも変えない** (置き場所だけ)。sRdec は sXb の先頭を
+// 使い回すので、65 * 64 * 4 = 16,640 B <= sXb の 32,768 B で
+// 動的 smem は 99,072 B のまま (2 block/SM にはならない。下の注記)。
 // ---------------------------------------------------------------------------
-extern "C" __global__ void
-dno_gdn_c64_wy(
+#define C64_WY_RDEC_STRIDE 64
+#define C64_WY_RDEC_STRIDE_OPT4 65
+// task 4441: mma のオペランド (sK / sQ) の行 stride。旧は C64_DK = 128 bf16 =
+// 256 B = 64 バンク分で、16 行のタイルを読む mma の load_matrix_sync が
+// 行ごとに同じバンクへ落ちる (scan の sST / sDT と同じ形。task 3541 が
+// lite 版で +8 して 32-way -> 4-way にしたのと同じ手)。
+#define C64_WY_LDK_OPT4 136
+
+template <int RDEC_STRIDE, int LDK>
+__device__ __forceinline__ void c64_wy_body(
     const __nv_bfloat16* __restrict__ qn,
     const __nv_bfloat16* __restrict__ kn,
     const __nv_bfloat16* __restrict__ vn,
@@ -310,20 +331,21 @@ dno_gdn_c64_wy(
     __nv_bfloat16* __restrict__ wout,
     __nv_bfloat16* __restrict__ uout,
     __nv_bfloat16* __restrict__ gout,
-    int n, int nk, int nv, int chunk, int nchunks)
+    int n, int nk, int nv, int chunk, int nchunks,
+    unsigned char* smem)
 {
     using namespace nvcuda;
-    extern __shared__ unsigned char smem[];
     const int C = chunk;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     // 置き場は C = C64_MAXC の寸法で固定 (C = 32 でも同じ大きさを確保する。
-    // 行の stride だけが C)。合計 99,072 B = 1 ブロックの上限 101,376 B の内側。
+    // 行の stride だけが C)。合計は LDK = 128 で 99,072 B、LDK = 136 で
+    // 101,120 B (どちらも 1 ブロックの上限 101,376 B の内側)。
     //   sAd は最初 G の dot、次に A (係数込み) を持つ。sQ は G の後で sXf に
     //   使い回す (solve は Q を使わない)。
-    __nv_bfloat16* sK = (__nv_bfloat16*)smem;                  // C64_MAXC*128
-    __nv_bfloat16* sQ = sK + C64_MAXC * C64_DK;                // C64_MAXC*128
-    float* sAd = (float*)(sQ + C64_MAXC * C64_DK);             // C64_MAXC^2
+    __nv_bfloat16* sK = (__nv_bfloat16*)smem;                  // C64_MAXC*LDK
+    __nv_bfloat16* sQ = sK + C64_MAXC * LDK;                   // C64_MAXC*LDK
+    float* sAd = (float*)(sQ + C64_MAXC * LDK);                // C64_MAXC^2
     __nv_bfloat16* sAb = (__nv_bfloat16*)(sAd + C64_MAXC * C64_MAXC);
     __nv_bfloat16* sGb = sAb + C64_MAXC * C64_MAXC;
     __nv_bfloat16* sXb = sGb + C64_MAXC * C64_MAXC;            // C64_MAXC*256
@@ -344,8 +366,10 @@ dno_gdn_c64_wy(
     {
         const long long qbase = ((long long)(kh * nchunks + ci) * C) * C64_DK;
         for (int e = tid; e < C * C64_DK; e += C64_WY_THREADS) {
-            sK[e] = kn[qbase + e];
-            sQ[e] = qn[qbase + e];
+            const int row = e / C64_DK;
+            const int c = e - row * C64_DK;
+            sK[row * LDK + c] = kn[qbase + e];
+            sQ[row * LDK + c] = qn[qbase + e];
         }
         for (int e = tid; e < C; e += C64_WY_THREADS) {
             sLam[e] = lam_g[(long long)h * n + t0 + e];
@@ -357,10 +381,10 @@ dno_gdn_c64_wy(
     // ---- 減衰の比 Rdec (1 スレッド = 1 行の積) ----
     if (tid < C) {
         float r = 1.0f;
-        sRdec[tid * C + tid] = 1.0f;
+        sRdec[tid * RDEC_STRIDE + tid] = 1.0f;
         for (int j = tid - 1; j >= 0; --j) {
             r *= sEg[j + 1];
-            sRdec[tid * C + j] = r;
+            sRdec[tid * RDEC_STRIDE + j] = r;
         }
     }
     __syncthreads();
@@ -376,8 +400,8 @@ dno_gdn_c64_wy(
             for (int kk = 0; kk < C64_DK / 16; ++kk) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
-                wmma::load_matrix_sync(af, sQ + (mi * 16) * C64_DK + kk * 16, C64_DK);
-                wmma::load_matrix_sync(bf, sK + (ni * 16) * C64_DK + kk * 16, C64_DK);
+                wmma::load_matrix_sync(af, sQ + (mi * 16) * LDK + kk * 16, LDK);
+                wmma::load_matrix_sync(bf, sK + (ni * 16) * LDK + kk * 16, LDK);
                 wmma::mma_sync(acc, af, bf, acc);
             }
             wmma::store_matrix_sync(sAd + (mi * 16) * C + ni * 16, acc, C, wmma::mem_row_major);
@@ -387,7 +411,7 @@ dno_gdn_c64_wy(
     for (int e = tid; e < C * C; e += C64_WY_THREADS) {
         const int i = e / C;
         const int j = e - i * C;
-        sGb[e] = (j <= i) ? c64_bf(sAd[e] * sRdec[e]) : c64_bf(0.0f);
+        sGb[e] = (j <= i) ? c64_bf(sAd[e] * sRdec[i * RDEC_STRIDE + j]) : c64_bf(0.0f);
     }
     __syncthreads();
 
@@ -402,8 +426,8 @@ dno_gdn_c64_wy(
             for (int kk = 0; kk < C64_DK / 16; ++kk) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
-                wmma::load_matrix_sync(af, sK + (mi * 16) * C64_DK + kk * 16, C64_DK);
-                wmma::load_matrix_sync(bf, sK + (ni * 16) * C64_DK + kk * 16, C64_DK);
+                wmma::load_matrix_sync(af, sK + (mi * 16) * LDK + kk * 16, LDK);
+                wmma::load_matrix_sync(bf, sK + (ni * 16) * LDK + kk * 16, LDK);
                 wmma::mma_sync(acc, af, bf, acc);
             }
             wmma::store_matrix_sync(sAd + (mi * 16) * C + ni * 16, acc, C, wmma::mem_row_major);
@@ -414,7 +438,7 @@ dno_gdn_c64_wy(
         const int i = e / C;
         const int j = e - i * C;
         if (j < i) {
-            const float a = sAd[e] * sRdec[e] * sB[i];
+            const float a = sAd[e] * sRdec[i * RDEC_STRIDE + j] * sB[i];
             sAd[e] = a;
             sAb[e] = c64_bf(-a); // 前進代入で acc から引くので符号を反転
         } else {
@@ -438,7 +462,7 @@ dno_gdn_c64_wy(
                     const int row = m0 + i;
                     float v;
                     if (c < C64_DK) {
-                        v = sB[row] * sLam[row] * __bfloat162float(sK[row * C64_DK + c]);
+                        v = sB[row] * sLam[row] * __bfloat162float(sK[row * LDK + c]);
                     } else {
                         v = sB[row]
                             * __bfloat162float(vn[vbase + (long long)row * C64_DK + (c - C64_DK)]);
@@ -502,6 +526,45 @@ dno_gdn_c64_wy(
             gout[gbase + e] = sGb[e];
         }
     }
+}
+
+// task 4441: 旧版 (Rdec の行 stride = C = 64。値も置き場も今までどおり)。
+extern "C" __global__ void
+dno_gdn_c64_wy(
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    const __nv_bfloat16* __restrict__ vn,
+    const float* __restrict__ lam_g,
+    const float* __restrict__ b_g,
+    const float* __restrict__ eg_g,
+    __nv_bfloat16* __restrict__ wout,
+    __nv_bfloat16* __restrict__ uout,
+    __nv_bfloat16* __restrict__ gout,
+    int n, int nk, int nv, int chunk, int nchunks)
+{
+    extern __shared__ unsigned char smem[];
+    c64_wy_body<C64_WY_RDEC_STRIDE, C64_DK>(qn, kn, vn, lam_g, b_g, eg_g, wout, uout, gout, n,
+                                           nk, nv, chunk, nchunks, smem);
+}
+
+// task 4441: Rdec の行 stride を 65 にした版 (`DENNO_PF_GDN_OPT4`、既定 off)。
+// 値は上の版とビット一致 (置き場所だけ)。動的 smem も同じ 99,072 B。
+extern "C" __global__ void
+dno_gdn_c64_wy_opt4(
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    const __nv_bfloat16* __restrict__ vn,
+    const float* __restrict__ lam_g,
+    const float* __restrict__ b_g,
+    const float* __restrict__ eg_g,
+    __nv_bfloat16* __restrict__ wout,
+    __nv_bfloat16* __restrict__ uout,
+    __nv_bfloat16* __restrict__ gout,
+    int n, int nk, int nv, int chunk, int nchunks)
+{
+    extern __shared__ unsigned char smem[];
+    c64_wy_body<C64_WY_RDEC_STRIDE_OPT4, C64_WY_LDK_OPT4>(qn, kn, vn, lam_g, b_g, eg_g, wout, uout,
+                                                         gout, n, nk, nv, chunk, nchunks, smem);
 }
 
 // ---------------------------------------------------------------------------
