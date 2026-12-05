@@ -2517,10 +2517,11 @@ pub(crate) fn iq_pf_stream_layer(
         crate::cuda::pf_dma_probe(lw.gate_exps.full());
     }
     // task 254: entries の組み立て + plan + 行表 (層ごとのホスト仕事)。
-    let t_plan = crate::model::pf_host::stamp();
     // task 4306: この層の expert を位相 1 の裏で arena へ積んであれば、
     // 転送の完了をここで待ってから entries を組む (以降は「常駐」として飛ばす)。
+    // 待ちは plan の内側に入れない (台帳で plan が膨らんで見える)。
     crate::cuda::pf_preup_ready(lw.il);
+    let t_plan = crate::model::pf_host::stamp();
     // 行のある expert を **expert 昇順**に並べる (plan と同じ順)。
     let mut pick = vec![false; ne];
     // task 260: RAM tier に載っている expert は mmap ではなく tier の区間から
