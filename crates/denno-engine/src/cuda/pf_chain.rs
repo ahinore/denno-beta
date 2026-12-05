@@ -5580,6 +5580,52 @@ pub fn pf_full_out(
                             eprintln!(
                                 "[pf-attn9-check] nt={nt} qd={qd} max_abs={mx:.3e} nan={nan} inf={inf} bad(>1e-3)={bad}"
                             );
+                            // task 4432: `DENNO_PF_ATTN9_DUMP=<dir>` のときは最初の
+                            // 1 回だけ、q / K/V の bf16 ミラー / v7 と v9 の出力を
+                            // そのまま置く (オフラインで参照と突き合わせるため)。
+                            if let Ok(dir) = std::env::var("DENNO_PF_ATTN9_DUMP") {
+                                static DUMPED: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if !dir.is_empty()
+                                    && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let as_bytes = |v: &[f32]| -> Vec<u8> {
+                                        let mut b = Vec::with_capacity(v.len() * 4);
+                                        for x in v {
+                                            b.extend_from_slice(&x.to_le_bytes());
+                                        }
+                                        b
+                                    };
+                                    let qv: Vec<f32> = qb.to_vec(nt * qd).unwrap_or_default();
+                                    let _ = std::fs::write(format!("{dir}/q.f32"), as_bytes(&qv));
+                                    let _ = std::fs::write(
+                                        format!("{dir}/ref.f32"),
+                                        as_bytes(&refv),
+                                    );
+                                    let _ = std::fs::write(
+                                        format!("{dir}/got.f32"),
+                                        as_bytes(&gotv),
+                                    );
+                                    let kb = pf_attn_dump_dev_bytes(
+                                        kptr,
+                                        t_total * kv_dim * 2,
+                                    )
+                                    .unwrap_or_default();
+                                    let vb = pf_attn_dump_dev_bytes(
+                                        vptr,
+                                        t_total * kv_dim * 2,
+                                    )
+                                    .unwrap_or_default();
+                                    let _ = std::fs::write(format!("{dir}/k.u16"), kb);
+                                    let _ = std::fs::write(format!("{dir}/v.u16"), vb);
+                                    let meta = format!(
+                                        "nt={nt}\nqd={qd}\nheads={heads}\ngroup={group}\ndh={dh}\nkv_dim={kv_dim}\nt_total={t_total}\npos0={pos0}\nscale={scale:?}\nmax_abs={mx:?}\n"
+                                    );
+                                    let _ = std::fs::write(format!("{dir}/meta.txt"), meta);
+                                    eprintln!("[pf-attn9-check] dumped {dir}");
+                                }
+                            }
                             done = true;
                         }
                     }

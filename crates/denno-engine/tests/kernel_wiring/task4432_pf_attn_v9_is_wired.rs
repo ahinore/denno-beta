@@ -141,12 +141,14 @@ fn task4432_pf_attn_v9_gate_defaults_off_and_chain_order() {
     let i = cuda_rs()
         .find("let v9f = if v4kv.is_some() && pf_attn_pf9_shape_ok(heads, group, dh)")
         .expect("v9 の選択が無い");
-    let tail: String = cuda_rs()[i..].chars().take(9000).collect();
-    assert!(
-        tail.find("if let Some(fns) = v9f {").unwrap_or(usize::MAX)
-            < tail.find("} else if let Some(fns) = v7f {").unwrap_or(0),
-        "v9 が v7 より先に撃たれていない"
-    );
+    let j = cuda_rs()
+        .find("if let Some(fns) = v9f {")
+        .expect("v9 の起動が無い");
+    let k = cuda_rs()
+        .find("} else if let Some(fns) = v7f {")
+        .expect("v7 への切り戻しが無い");
+    assert!(i < j && j < k, "v9 が v7 より先に撃たれていない");
+    let tail: String = cuda_rs()[j..].chars().take(12000).collect();
     assert!(
         tail.contains("(heads / ATTN_PF9_G) as u32")
             && tail.contains("nt.div_ceil(ATTN_PF9_BQ) as u32"),

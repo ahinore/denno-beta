@@ -71,29 +71,36 @@ __device__ __forceinline__ unsigned int dno_a9_saddr(const void *p)
 }
 
 // 8x8 を 4 枚 (16 行 x 16 要素) 読む。行列 i の 8 行は lane 8i..8i+7 の住所。
-__device__ __forceinline__ void dno_a9_ldm4(unsigned int *r, unsigned int a)
+// 配列のポインタを渡すと local へ落ちるので、必ず参照で受ける。
+__device__ __forceinline__ void dno_a9_ldm4(unsigned int &r0, unsigned int &r1,
+                                            unsigned int &r2, unsigned int &r3,
+                                            unsigned int a)
 {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(a));
 }
 
-__device__ __forceinline__ void dno_a9_ldm4t(unsigned int *r, unsigned int a)
+__device__ __forceinline__ void dno_a9_ldm4t(unsigned int &r0, unsigned int &r1,
+                                             unsigned int &r2, unsigned int &r3,
+                                             unsigned int a)
 {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(a));
 }
 
 // D = A(16x16, row) * B(16x8, col) + D
-__device__ __forceinline__ void dno_a9_mma(float *d, const unsigned int *a,
+__device__ __forceinline__ void dno_a9_mma(float &d0, float &d1, float &d2, float &d3,
+                                           unsigned int a0, unsigned int a1,
+                                           unsigned int a2, unsigned int a3,
                                            unsigned int b0, unsigned int b1)
 {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 // 16 B のコピー。bytes = 0 のときは 0 埋め (範囲外のキー)。
@@ -251,14 +258,17 @@ extern "C" __global__ void dno_attention_prefill9(
                 for (int t = 0; t < 4; ++t) s[hf][kt][t] = 0.0f;
 #pragma unroll 2
         for (int kk = 0; kk < (A9_DH >> 4); ++kk) {
-            unsigned int qa[4];
-            dno_a9_ldm4(qa, qa_base + kk * 32);
+            unsigned int q0, q1, q2, q3;
+            dno_a9_ldm4(q0, q1, q2, q3, qa_base + kk * 32);
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                unsigned int kf[4];
-                dno_a9_ldm4(kf, kb_base + hf * (A9_BK * A9_QD * 2) + kk * 32);
-                dno_a9_mma(s[hf][0], qa, kf[0], kf[2]);
-                dno_a9_mma(s[hf][1], qa, kf[1], kf[3]);
+                unsigned int f0, f1, f2, f3;
+                dno_a9_ldm4(f0, f1, f2, f3,
+                            kb_base + hf * (A9_BK * A9_QD * 2) + kk * 32);
+                dno_a9_mma(s[hf][0][0], s[hf][0][1], s[hf][0][2], s[hf][0][3],
+                           q0, q1, q2, q3, f0, f2);
+                dno_a9_mma(s[hf][1][0], s[hf][1][1], s[hf][1][2], s[hf][1][3],
+                           q0, q1, q2, q3, f1, f3);
             }
         }
         __syncthreads();
@@ -327,14 +337,22 @@ extern "C" __global__ void dno_attention_prefill9(
         }
 
         // ---- O += P @ V (32 キー x 256 次元) ------------------------------
-#pragma unroll 4
+        // acc をレジスタに保つため、dt は**全展開**する (部分展開だと
+        // acc[32][4] が local memory へ落ちる。lab t4432a の PTX に 512 B の
+        // __local_depot が出ていた)。
+#pragma unroll
         for (int dt = 0; dt < (A9_DH >> 4); ++dt) {
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                unsigned int vf[4];
-                dno_a9_ldm4t(vf, vb_base + hf * (A9_BK * A9_QD * 2) + dt * 32);
-                dno_a9_mma(acc[2 * dt], pa[hf], vf[0], vf[1]);
-                dno_a9_mma(acc[2 * dt + 1], pa[hf], vf[2], vf[3]);
+                unsigned int v0, v1, v2, v3;
+                dno_a9_ldm4t(v0, v1, v2, v3,
+                             vb_base + hf * (A9_BK * A9_QD * 2) + dt * 32);
+                dno_a9_mma(acc[2 * dt][0], acc[2 * dt][1], acc[2 * dt][2],
+                           acc[2 * dt][3], pa[hf][0], pa[hf][1], pa[hf][2],
+                           pa[hf][3], v0, v1);
+                dno_a9_mma(acc[2 * dt + 1][0], acc[2 * dt + 1][1],
+                           acc[2 * dt + 1][2], acc[2 * dt + 1][3], pa[hf][0],
+                           pa[hf][1], pa[hf][2], pa[hf][3], v2, v3);
             }
         }
         __syncthreads();
@@ -358,7 +376,7 @@ extern "C" __global__ void dno_attention_prefill9(
 
     float *oa = (row_a < n) ? (att + (size_t)row_a * qd + (size_t)h * dh) : att;
     float *ob = (row_b < n) ? (att + (size_t)row_b * qd + (size_t)h * dh) : att;
-#pragma unroll 4
+#pragma unroll
     for (int t = 0; t < 32; ++t) {
         const int d0 = t * 8 + tq * 2;
         if (row_a < n) {

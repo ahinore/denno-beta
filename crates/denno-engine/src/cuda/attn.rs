@@ -4014,6 +4014,19 @@ pub(crate) fn pf_attn_pf9_check_from_value(v: Option<&str>) -> bool {
 }
 
 
+/// 診断用: デバイスの生バイト列をホストへ写す (`DENNO_PF_ATTN9_DUMP`)。
+pub(crate) fn pf_attn_dump_dev_bytes(ptr: CUdeviceptr, bytes: usize) -> Option<Vec<u8>> {
+    let l = lib().ok()?;
+    let mut out = vec![0u8; bytes];
+    unsafe {
+        if (l.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, ptr, bytes) != CUDA_SUCCESS {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+
 /// 診断用の差 (最大絶対値, NaN の数, Inf の数, 不一致 (>1e-3) の数)。
 pub(crate) fn pf_attn_pf9_diff(a: &[f32], b: &[f32]) -> (f32, usize, usize, usize) {
     let mut max_abs = 0.0f32;
