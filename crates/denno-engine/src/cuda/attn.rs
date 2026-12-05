@@ -6102,6 +6102,17 @@ fn q4_attn_mirror_sync(
         }
     }
     let have = q4_mirror_have(&m.state, layer, len, gen);
+    // task 4332 診断 (DENNO_PF_T2DIAG=1 のときだけ): ミラー台帳と要求行数を出す。
+    // 一時的な計器なので採否確定までに削除する。
+    if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
+        eprintln!(
+            "[t2diag] layer={layer} gen={gen} len={len} have={have} \
+             st_len={} st_gen={} cap={} pf={pf}",
+            m.state.len.get(layer).copied().unwrap_or(usize::MAX),
+            m.state.gen.get(layer).copied().unwrap_or(u64::MAX),
+            m.state.cap
+        );
+    }
     if have < len {
         let off = have * kv_dim;
         let end = len * kv_dim;
