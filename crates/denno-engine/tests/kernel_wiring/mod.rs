@@ -22,6 +22,7 @@
 //! 「自分の新しいファイル」と「この一覧の 1 行」だけで済む。
 
 mod dec_argmax_kernel_is_wired;
+mod dec_full_graph_is_wired;
 mod dec_kv_bf16_only_wiring;
 mod exp_iq_ld2_gate_is_wired;
 mod exp_iq_ld2_kernels_are_wired;

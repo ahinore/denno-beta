@@ -99,6 +99,7 @@ pub const KNOWN_ENV_GATES: &[&str] = &[
     "DENNO_DEC_FA_DN8",
     "DENNO_DEC_FA_LONG",
     "DENNO_DEC_FA_SHORT",
+    "DENNO_DEC_FULL_GRAPH",
     "DENNO_DEC_FUSE_MOE",
     "DENNO_DEC_FUSE_MOE_PTX",
     "DENNO_DEC_GDN_V3",

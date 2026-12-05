@@ -58,6 +58,10 @@ pub(crate) mod dec_argmax;
 // task 4272: ssm (GDN) 層 1 本ぶんの起動列を CUDA Graph で畳む
 // (`DENNO_DEC_SSM_GRAPH`、既定 off)。必要なシンボルが無ければ静かに従来の起動へ。
 pub(crate) mod dec_graph;
+// task 4385: decode の full attention 12 層の起動列を 2 つの区間に分けて
+// CUDA Graph にする (`DENNO_DEC_FULL_GRAPH`、既定 off)。動的な引数 (pos/len) は
+// 再生のたびに `cuGraphExecKernelNodeSetParams` で差し替える。
+pub(crate) mod dec_full_graph;
 /// task 3025: 多トークン検証の expert 重複除去カーネル (`kernels_exp_mt.ptx`)。
 pub(crate) mod exp_mt;
 pub(crate) mod gdn;
@@ -325,6 +329,11 @@ pub(crate) struct CudaLib {
     graph_launch: Option<dec_graph::FnCuGraphLaunch>,
     graph_exec_destroy: Option<dec_graph::FnCuGraphExecDestroy>,
     graph_destroy: Option<dec_graph::FnCuGraphDestroy>,
+    // task 4385: グラフのノードを読んで引数だけ差し替える 3 本 (任意)。
+    // 1 本でも欠けたら `dec_full_graph::graph_available()` が false = 従来の起動へ。
+    graph_get_nodes: Option<dec_full_graph::FnCuGraphGetNodes>,
+    graph_kernel_node_get_params: Option<dec_full_graph::FnCuGraphKernelNodeGetParams>,
+    graph_exec_kernel_node_set_params: Option<dec_full_graph::FnCuGraphExecKernelNodeSetParams>,
 }
 
 
@@ -787,6 +796,16 @@ unsafe fn open_libcuda() -> Result<CudaLib> {
         graph_destroy: sym_opt(handle, "cuGraphDestroy").map(|p| unsafe {
             std::mem::transmute::<*mut c_void, dec_graph::FnCuGraphDestroy>(p)
         }),
+        // task 4385: ノードの列挙と引数の差し替え (任意。無ければ従来の起動へ)。
+        graph_get_nodes: sym_opt(handle, "cuGraphGetNodes")
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, dec_full_graph::FnCuGraphGetNodes>(p) }),
+        graph_kernel_node_get_params: sym_opt(handle, "cuGraphKernelNodeGetParams").map(|p| unsafe {
+            std::mem::transmute::<*mut c_void, dec_full_graph::FnCuGraphKernelNodeGetParams>(p)
+        }),
+        graph_exec_kernel_node_set_params: sym_opt(handle, "cuGraphExecKernelNodeSetParams")
+            .map(|p| unsafe {
+                std::mem::transmute::<*mut c_void, dec_full_graph::FnCuGraphExecKernelNodeSetParams>(p)
+            }),
     })
 }
 

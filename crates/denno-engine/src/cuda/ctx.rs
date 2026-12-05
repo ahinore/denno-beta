@@ -1407,6 +1407,13 @@ impl CudaCtx {
         if dec_graph::suppressed() {
             return Ok(());
         }
+        // task 4385: full attention の区間では、捕獲中は署名を記録し、
+        // 再生中はグラフの該当ノードの引数だけ差し替えて起動を握りつぶす
+        // (どちらのモードでもなければ 2 回の判定だけで従来どおり)。
+        if super::dec_full_graph::replay_launch(f, grid, block, shmem, args)? {
+            return Ok(());
+        }
+        super::dec_full_graph::note_capture_launch(f, grid, block, shmem);
         // task 4272: グラフ捕獲中は起動先を捕獲用ストリームへ差し替える
         // (捕獲していなければそのまま = 1 命令も変わらない)。
         let stream = dec_graph::redirect(stream);

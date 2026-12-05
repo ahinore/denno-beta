@@ -1066,6 +1066,10 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     denno_engine::gpu_report::dec_sync_stream_reset();
     // task 4272: ssm 層の CUDA Graph の捕獲/再生
     // (`DENNO_DEC_SSM_GRAPH=1` のときだけ 1 行 = 分岐が発火した証拠)。
+    if let Some(line) = denno_engine::gpu_report::dec_full_graph_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_full_graph_reset();
     if let Some(line) = denno_engine::gpu_report::dec_ssm_graph_line() {
         eprintln!("{line}");
     }
