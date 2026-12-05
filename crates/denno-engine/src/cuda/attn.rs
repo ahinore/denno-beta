@@ -3834,6 +3834,213 @@ pub(crate) fn pf_attn_pf7_kernels() -> Option<&'static PfAttnV7> {
     .as_ref()
 }
 
+
+// ---------------------------------------------------------------------------
+// task 4432: prefill attention v9 (`mma.sync.m16n8k16` + `ldmatrix` + `cp.async`)
+// ---------------------------------------------------------------------------
+//
+// v7 は 14k の `full` 段 407 ms のうち 304 ms を占め、その中に
+// 「S を smem に落として読み直す」「P を smem に落として PV で読み直す」
+// 「K/V の読みが同期」「GQA の 12 head が同じ K/V を 12 回読む」が残っていた。
+// v9 は S/P をレジスタのまま PV の A フラグメントへ詰め替え、K/V を `cp.async`
+// の 2 段で先読みし、1 ブロックで同じ GQA グループの 2 head を回す。
+// 値は v7 と同じ (行最大は先頭 32 キーで 1 回、p は bf16、causal と scale も同じ)。
+
+/// v9 カーネルの動的共有メモリ (q 96x264 + k 2x16x264 + v 2x16x264 の bf16)。
+pub(crate) const ATTN_PF9_SMEM_BYTES: usize = 84_480;
+
+/// v9 カーネルが前提にする head 次元。
+pub(crate) const ATTN_PF9_DH: usize = 256;
+
+/// v9 カーネルが 1 head あたり 1 ブロックで扱うクエリ行数。
+pub(crate) const ATTN_PF9_BQ: usize = 48;
+
+/// v9 カーネルのスレッド数 (6 warp)。
+pub(crate) const ATTN_PF9_THREADS: usize = 192;
+
+/// v9 が 1 ブロックで共有する head 数 (同じ GQA グループの隣り合う head)。
+pub(crate) const ATTN_PF9_G: usize = 2;
+
+
+/// `DENNO_PF_ATTN9` の解釈 (純関数)。**既定 off** (lab で採否を決めるまで)。
+pub(crate) fn pf_attn_pf9_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+#[cfg(test)]
+static PF_ATTN_PF9_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+
+/// prefill の attention で v9 (直接 mma.sync の FA2) を使うか (**既定 off**)。
+pub(crate) fn pf_attn_pf9_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_ATTN_PF9_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_attn_pf9_from_value(std::env::var("DENNO_PF_ATTN9").ok().as_deref())
+    })
+}
+
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_pf_attn_pf9_for_test(v: Option<bool>) {
+    PF_ATTN_PF9_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+fn pf_attn_pf9_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_ATTN9_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_attn_pf9.ptx"),
+    }
+}
+
+
+/// v9 の入口 (attention 本体だけ。K/V の bf16 ミラーは v4 のものを使う)。
+pub(crate) struct PfAttnV9 {
+    pub(crate) attn9: CUfunction,
+}
+
+
+unsafe impl Send for PfAttnV9 {}
+
+unsafe impl Sync for PfAttnV9 {}
+
+
+/// v9 カーネルのハンドル (ゲート off / PTX 無し / opt-in 失敗は `None`)。
+pub(crate) fn pf_attn_pf9_kernels() -> Option<&'static PfAttnV9> {
+    static K: OnceLock<Option<PfAttnV9>> = OnceLock::new();
+    K.get_or_init(|| {
+        if !pf_attn_pf9_on() {
+            return None;
+        }
+        let path = pf_attn_pf9_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[pf-attn9] PTX が無い ({}) : {e} → v7 へ", path.display());
+                return None;
+            }
+        };
+        image.push(0);
+        let ctx = shared_ctx()?;
+        let _ = ctx;
+        let l = lib().ok()?;
+        unsafe {
+            let mut module: CUmodule = std::ptr::null_mut();
+            if (l.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[pf-attn9] PTX を読めない → v7 へ");
+                return None;
+            }
+            let mut attn9: CUfunction = std::ptr::null_mut();
+            if (l.module_get_function)(
+                &mut attn9,
+                module,
+                b"dno_attention_prefill9\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[pf-attn9] 入口 dno_attention_prefill9 が無い → v7 へ");
+                return None;
+            }
+            let ok = match l.func_set_attribute {
+                Some(fn_attr) => {
+                    (fn_attr)(
+                        attn9,
+                        CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        ATTN_PF9_SMEM_BYTES as c_int,
+                    ) == 0
+                }
+                None => false,
+            };
+            if !ok {
+                eprintln!("[pf-attn9] 動的 smem の opt-in に失敗 → v7 へ");
+                return None;
+            }
+            log_kernel_attr(l, attn9, "dno_attention_prefill9");
+            eprintln!(
+                "[pf-attn9] mma.sync の FA2 prefill attention を使う (smem {} B, 2 head/block)",
+                ATTN_PF9_SMEM_BYTES
+            );
+            Some(PfAttnV9 { attn9 })
+        }
+    })
+    .as_ref()
+}
+
+
+/// v9 が使える形か (2 head が同じ GQA グループに入ること)。
+///
+/// ホスト側の条件: `heads % 2 == 0`、`group % 2 == 0` (→ 2b, 2b+1 は同じ group)、
+/// `dh == 256`。1 つでも崩れたら v7 へ落とす。
+pub(crate) fn pf_attn_pf9_shape_ok(heads: usize, group: usize, dh: usize) -> bool {
+    dh == ATTN_PF9_DH
+        && heads % ATTN_PF9_G == 0
+        && group % ATTN_PF9_G == 0
+        && heads / group >= 1
+        && heads >= ATTN_PF9_G
+}
+
+
+/// `DENNO_PF_ATTN9_CHECK` の解釈 (純関数)。**既定 off**。
+///
+/// on のとき、v9 を撃つ前に同じ入力で v7 を撃って attention の出力をホストへ
+/// 取り出し、v9 の出力との差 (最大絶対値・NaN/Inf の数) を 1 行だけ出す。
+/// 層ごと・チャンクごとに 2 回 D2H するので**測定用** (timing は取らない)。
+pub(crate) fn pf_attn_pf9_check_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
+/// 診断用の差 (最大絶対値, NaN の数, Inf の数, 不一致 (>1e-3) の数)。
+pub(crate) fn pf_attn_pf9_diff(a: &[f32], b: &[f32]) -> (f32, usize, usize, usize) {
+    let mut max_abs = 0.0f32;
+    let mut nan = 0usize;
+    let mut inf = 0usize;
+    let mut bad = 0usize;
+    for (x, y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            if x.is_nan() || y.is_nan() {
+                nan += 1;
+            } else {
+                inf += 1;
+            }
+            continue;
+        }
+        let d = (x - y).abs();
+        if d > max_abs {
+            max_abs = d;
+        }
+        if d > 1e-3 {
+            bad += 1;
+        }
+    }
+    (max_abs, nan, inf, bad)
+}
+
+
 pub(crate) struct PfAttnV4Kv {
     k: Option<DevBuffer>,
     v: Option<DevBuffer>,

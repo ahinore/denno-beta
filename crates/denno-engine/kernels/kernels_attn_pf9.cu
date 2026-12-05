@@ -1,0 +1,373 @@
+// denno CUDA prefill attention v9 (task 4432) — FlashAttention-2 を
+// `mma.sync.aligned.m16n8k16` + `ldmatrix` + `cp.async` で直接書いた版。
+//
+// PTX へのコンパイル (build_ptx.sh の `attn_pf9`、compute_90):
+//
+//   nvcc -ptx -arch=compute_90 -O3 -fmad=false kernels_attn_pf9.cu -o kernels_attn_pf9.ptx
+//
+// ---- なぜ v9 が要るか ------------------------------------------------------
+// v7 (REPORT_P4376) の 14k `full` 段は 407 ms、うち `dno_attention_prefill7` が
+// 304 ms (75%)。v7 には次の 4 つの往復が残っている:
+//   1. スコア S を smem に落として mask/exp2 のパスで読み直す (64 行 x 32 キー f32)
+//   2. P (bf16) を smem に落として PV の ldmatrix で読み直す
+//   3. K/V タイルの読みが同期 (cp.async でない) なので読み終わるまで mma が止まる
+//   4. grid.x = head なので GQA の 12 head が同じ K/V タイルを 12 回読む
+// v9 はこの 4 つを消す:
+//   - S は mma のアキュムレータ (m16n8 f32) のままレジスタで softmax し、
+//     **そのまま PV の A フラグメントへ詰め替える** (S の m16n8 x 2 が A の
+//     m16n8k16 の 4 レジスタに一致する)。S と P の smem 往復は 0。
+//   - K/V は `cp.async` で 2 段ずつ先読みし、`cp.async.wait_group` で
+//     1 ペア分の遅れを許す。
+//   - 1 ブロックが **同じ GQA グループの 2 head** を持ち、K/V タイルを共有する
+//     (クエリ行あたりの K/V 読みが 1/3)。
+//
+// ---- 値の契約 --------------------------------------------------------------
+// v7 と同じ値になるように作る:
+//   - 行最大 m0 は**先頭 32 キー**の最大で 1 回だけ決め、以後は再スケールしない
+//     (v6/v7 の契約)。そのため 16 キーのタイルを 2 枚ずつ組で処理する。
+//   - mask (`j <= pos0 + i`)・scale・-INFINITY・1/l は v7 と同じ。
+//   - p は bf16 に丸めて PV の A にする (v7 の p_sm と同じ丸め)。
+//   残る差は l と acc の足す順だけ (f32 の丸め)。
+// ゲート `DENNO_PF_ATTN9` (既定 off)。撃てなければ v7 へ落ちる。
+//
+// ---- スレッド配置 ----------------------------------------------------------
+// 6 warp (192 スレッド)。ブロック = 2 head x 48 行。
+//   warp w: head 内 index gh = w / 3 (0..1)、行タイル mt = w % 3 (行 16mt..+15)
+//   warp は 16 行 x 256 次元ぶんの PV アキュムレータ (m16n8 x 32 = 128 f32) を持つ。
+//   lane: gid = lane >> 2 (行 0..7 / 8..15)、tq = lane & 3 (列 2tq, 2tq+1)。
+//
+// ---- smem ------------------------------------------------------------------
+//   q: 96 行 x 264 bf16 = 50,688 B  (行ストライド 528 B = 16 B の倍数、
+//      8 行で bank が 4 ずつずれるので ldmatrix が衝突しない)
+//   k: 2 段 x 16 キー x 264 bf16 = 16,896 B
+//   v: 2 段 x 16 キー x 264 bf16 = 16,896 B
+//   合計 84,480 B (sm_120 の opt-in 上限 99 KiB = 101,376 B の内側)
+
+#include <math.h>
+
+#define A9_BQ 48
+#define A9_G 2
+#define A9_R 96
+#define A9_BK 16
+#define A9_QD 264
+#define A9_DH 256
+#define A9_THREADS 192
+#define A9_SMEM_BYTES 84480
+#define A9_LOG2E 1.4426950408889634f
+
+// f32 x2 -> bf16x2 (1 回の丸め、lo が下位)。cvt.rn.bf16.f32 は sm_80+。
+__device__ __forceinline__ unsigned int dno_a9_bf16x2(float lo, float hi)
+{
+    unsigned short l;
+    unsigned short h;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(l) : "f"(lo));
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(hi));
+    return (unsigned int)l | ((unsigned int)h << 16);
+}
+
+__device__ __forceinline__ unsigned int dno_a9_saddr(const void *p)
+{
+    return (unsigned int)__cvta_generic_to_shared(p);
+}
+
+// 8x8 を 4 枚 (16 行 x 16 要素) 読む。行列 i の 8 行は lane 8i..8i+7 の住所。
+__device__ __forceinline__ void dno_a9_ldm4(unsigned int *r, unsigned int a)
+{
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+
+__device__ __forceinline__ void dno_a9_ldm4t(unsigned int *r, unsigned int a)
+{
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+
+// D = A(16x16, row) * B(16x8, col) + D
+__device__ __forceinline__ void dno_a9_mma(float *d, const unsigned int *a,
+                                           unsigned int b0, unsigned int b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// 16 B のコピー。bytes = 0 のときは 0 埋め (範囲外のキー)。
+__device__ __forceinline__ void dno_a9_cp(unsigned int dst, const void *src,
+                                          unsigned int bytes)
+{
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                 :
+                 : "r"(dst), "l"(src), "r"(bytes));
+}
+
+__device__ __forceinline__ void dno_a9_commit()
+{
+    asm volatile("cp.async.commit_group;");
+}
+
+// 残り N グループまで待つ (即値)。
+__device__ __forceinline__ void dno_a9_wait2()
+{
+    asm volatile("cp.async.wait_group 2;");
+}
+
+// 16 キー x 256 次元 (8,192 B) を 192 スレッドで流し込む。
+// src は K/V の先頭 (head 端は呼び出し側が足しておく)。
+// 512 チャンクを 192 本なので、最後の 128 本は 3 周目を 1 本だけ持つ。
+__device__ __forceinline__ void dno_a9_ld_tile(unsigned short *dst,
+                                              const unsigned short *src,
+                                              int j0, int t_total, int kv_dim,
+                                              int tid)
+{
+#pragma unroll
+    for (int rep = 0; rep < 3; ++rep) {
+        const int c = tid + rep * A9_THREADS;   // 0..575
+        if (c >= 512) break;
+        const int row = c >> 5;                 // キー 0..15
+        const int off = (c & 31) * 8;           // 次元 0, 8, ..., 248
+        const int j = j0 + row;
+        const bool ok = (j < t_total);
+        const int jj = ok ? j : 0;
+        const unsigned short *s = src + (size_t)jj * kv_dim + off;
+        dno_a9_cp(dno_a9_saddr(dst + row * A9_QD + off), s, ok ? 16u : 0u);
+    }
+}
+
+extern "C" __global__ void dno_attention_prefill9(
+    const float *__restrict__ q,             // [n, heads*dh]
+    const unsigned short *__restrict__ kc,   // [t_total, kv_dim] bf16
+    const unsigned short *__restrict__ vc,   // [t_total, kv_dim] bf16
+    float *__restrict__ att,                 // [n, heads*dh]
+    int heads, int n, int pos0, int kv_dim, int t_total, int group, int dh,
+    float scale)
+{
+    extern __shared__ __align__(32) unsigned char sh_raw[];
+    unsigned short *q_sm = reinterpret_cast<unsigned short *>(sh_raw);
+    unsigned short *k_sm = q_sm + A9_R * A9_QD;
+    unsigned short *v_sm = k_sm + 2 * A9_BK * A9_QD;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tq = lane & 3;
+
+    const int gh = warp / 3;       // 0..1 (ブロック内の head)
+    const int mt = warp % 3;       // 行タイル
+    const int h0 = (int)blockIdx.x * A9_G;
+    const int h = h0 + gh;
+    const int nb = (int)gridDim.y;
+    const int i0 = (nb - 1 - (int)blockIdx.y) * A9_BQ;
+    const int qd = heads * dh;
+    // 2 head は同じ GQA グループ (ホストが保証する) なので K/V の head 端は同じ。
+    const int kh_off = (h0 / group) * dh;
+    const int jend = min(t_total, pos0 + i0 + A9_BQ);
+
+    const unsigned short *ksrc = kc + kh_off;
+    const unsigned short *vsrc = vc + kh_off;
+
+    // ---- Q の bf16 化 (96 行 x 256 次元、1 スレッド = 1 行の半分) ----------
+    {
+        const int r = tid >> 1;                 // 0..95
+        const int half = (tid & 1) * 128;       // 0 / 128
+        const int i = i0 + (r % A9_BQ);
+        const int hh = h0 + (r / A9_BQ);        // 0..47 -> head0, 48..95 -> head1
+        unsigned short *dst = q_sm + r * A9_QD + half;
+        if (i < n) {
+            const float *src = q + (size_t)i * qd + (size_t)hh * dh + half;
+#pragma unroll 4
+            for (int b = 0; b < 32; ++b) {
+                const float4 x = *reinterpret_cast<const float4 *>(src + 4 * b);
+                *reinterpret_cast<uint2 *>(dst + 4 * b) = make_uint2(
+                    dno_a9_bf16x2(x.x, x.y), dno_a9_bf16x2(x.z, x.w));
+            }
+        } else {
+#pragma unroll 4
+            for (int b = 0; b < 32; ++b)
+                *reinterpret_cast<uint2 *>(dst + 4 * b) = make_uint2(0u, 0u);
+        }
+    }
+    __syncthreads();
+
+    if (jend <= 0) return;
+
+    // ---- 先頭ペア (キー 0..31) の流し込み --------------------------------
+    // グループは K0, K1, V0, V1 の順 (wait_group の数え方を固定するため)。
+    dno_a9_ld_tile(k_sm, ksrc, 0, t_total, kv_dim, tid);
+    dno_a9_commit();
+    dno_a9_ld_tile(k_sm + A9_BK * A9_QD, ksrc, A9_BK, t_total, kv_dim, tid);
+    dno_a9_commit();
+    dno_a9_ld_tile(v_sm, vsrc, 0, t_total, kv_dim, tid);
+    dno_a9_commit();
+    dno_a9_ld_tile(v_sm + A9_BK * A9_QD, vsrc, A9_BK, t_total, kv_dim, tid);
+    dno_a9_commit();
+
+    const int row_a = i0 + mt * 16 + gid;
+    const int row_b = row_a + 8;
+    const int ca = pos0 + row_a;
+    const int cb = pos0 + row_b;
+    const int npair = (jend + 31) / 32;
+
+    // PV のアキュムレータ (m16n8 x 32 = 次元 8t..8t+7)
+    float acc[32][4];
+#pragma unroll
+    for (int t = 0; t < 32; ++t) {
+        acc[t][0] = 0.0f;
+        acc[t][1] = 0.0f;
+        acc[t][2] = 0.0f;
+        acc[t][3] = 0.0f;
+    }
+    float m0a = 0.0f;
+    float m0b = 0.0f;
+    float l0 = 0.0f;
+    float l1 = 0.0f;
+
+    // ldmatrix の住所はループで変わらない (段と列オフセットだけ足す)。
+    const unsigned int qa_base = dno_a9_saddr(
+        q_sm + (gh * A9_BQ + mt * 16 + (lane & 15)) * A9_QD + ((lane >> 4) & 1) * 8);
+    const int krow = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int dcol = ((lane >> 4) & 1) * 8;
+    const unsigned int kb_base = dno_a9_saddr(k_sm + krow * A9_QD + dcol);
+    const unsigned int vb_base = dno_a9_saddr(v_sm + krow * A9_QD + dcol);
+
+    for (int pr = 0; pr < npair; ++pr) {
+        const int j0 = pr * 32;
+        // K(このペア) は待つ。V(このペア) は QK の後に待つ (読みを QK と重ねる)。
+        dno_a9_wait2();
+        __syncthreads();
+
+        // ---- S = Q @ K^T (16 キー x 2 枚 = 32 キー) -----------------------
+        float s[2][2][4];   // [半分][キータイル][4]
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf)
+#pragma unroll
+            for (int kt = 0; kt < 2; ++kt)
+#pragma unroll
+                for (int t = 0; t < 4; ++t) s[hf][kt][t] = 0.0f;
+#pragma unroll 2
+        for (int kk = 0; kk < (A9_DH >> 4); ++kk) {
+            unsigned int qa[4];
+            dno_a9_ldm4(qa, qa_base + kk * 32);
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                unsigned int kf[4];
+                dno_a9_ldm4(kf, kb_base + hf * (A9_BK * A9_QD * 2) + kk * 32);
+                dno_a9_mma(s[hf][0], qa, kf[0], kf[2]);
+                dno_a9_mma(s[hf][1], qa, kf[1], kf[3]);
+            }
+        }
+        __syncthreads();
+
+        // ---- 次のペアの K を流す (K の 2 段はもう空いている) ---------------
+        if (pr + 1 < npair) {
+            dno_a9_ld_tile(k_sm, ksrc, j0 + 32, t_total, kv_dim, tid);
+            dno_a9_ld_tile(k_sm + A9_BK * A9_QD, ksrc, j0 + 32 + A9_BK, t_total,
+                           kv_dim, tid);
+        }
+        dno_a9_commit();
+        dno_a9_commit();
+        // ここで残っているのは今のペアの V 2 グループ (+ 上の K 2 グループ)。
+        dno_a9_wait2();
+        __syncthreads();
+
+        // ---- mask + scale + exp2 (行最大は先頭ペアで 1 回だけ) -------------
+        float sv[2][2][4];
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const int ja = j0 + hf * A9_BK + tq * 2;
+#pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                const int j = ja + kt * 8;
+                sv[hf][kt][0] = (row_a < n && j < t_total && j <= ca) ? s[hf][kt][0] * scale : -INFINITY;
+                sv[hf][kt][1] = (row_a < n && j + 1 < t_total && j + 1 <= ca) ? s[hf][kt][1] * scale : -INFINITY;
+                sv[hf][kt][2] = (row_b < n && j < t_total && j <= cb) ? s[hf][kt][2] * scale : -INFINITY;
+                sv[hf][kt][3] = (row_b < n && j + 1 < t_total && j + 1 <= cb) ? s[hf][kt][3] * scale : -INFINITY;
+            }
+        }
+        if (pr == 0) {
+            float ma = sv[0][0][0];
+            float mb = sv[0][0][2];
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf)
+#pragma unroll
+                for (int kt = 0; kt < 2; ++kt) {
+                    ma = fmaxf(ma, fmaxf(sv[hf][kt][0], sv[hf][kt][1]));
+                    mb = fmaxf(mb, fmaxf(sv[hf][kt][2], sv[hf][kt][3]));
+                }
+            ma = fmaxf(ma, __shfl_xor_sync(0xffffffffu, ma, 1));
+            ma = fmaxf(ma, __shfl_xor_sync(0xffffffffu, ma, 2));
+            mb = fmaxf(mb, __shfl_xor_sync(0xffffffffu, mb, 1));
+            mb = fmaxf(mb, __shfl_xor_sync(0xffffffffu, mb, 2));
+            m0a = (ma > -INFINITY) ? ma : 0.0f;
+            m0b = (mb > -INFINITY) ? mb : 0.0f;
+        }
+        unsigned int pa[2][4];
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            float p[2][4];
+#pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                p[kt][0] = exp2f((sv[hf][kt][0] - m0a) * A9_LOG2E);
+                p[kt][1] = exp2f((sv[hf][kt][1] - m0a) * A9_LOG2E);
+                p[kt][2] = exp2f((sv[hf][kt][2] - m0b) * A9_LOG2E);
+                p[kt][3] = exp2f((sv[hf][kt][3] - m0b) * A9_LOG2E);
+            }
+            l0 += (p[0][0] + p[0][1]) + (p[1][0] + p[1][1]);
+            l1 += (p[0][2] + p[0][3]) + (p[1][2] + p[1][3]);
+            // S の m16n8 x 2 はそのまま PV の A (m16n8k16) の 4 レジスタになる。
+            pa[hf][0] = dno_a9_bf16x2(p[0][0], p[0][1]);
+            pa[hf][1] = dno_a9_bf16x2(p[0][2], p[0][3]);
+            pa[hf][2] = dno_a9_bf16x2(p[1][0], p[1][1]);
+            pa[hf][3] = dno_a9_bf16x2(p[1][2], p[1][3]);
+        }
+
+        // ---- O += P @ V (32 キー x 256 次元) ------------------------------
+#pragma unroll 4
+        for (int dt = 0; dt < (A9_DH >> 4); ++dt) {
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                unsigned int vf[4];
+                dno_a9_ldm4t(vf, vb_base + hf * (A9_BK * A9_QD * 2) + dt * 32);
+                dno_a9_mma(acc[2 * dt], pa[hf], vf[0], vf[1]);
+                dno_a9_mma(acc[2 * dt + 1], pa[hf], vf[2], vf[3]);
+            }
+        }
+        __syncthreads();
+        // V の 2 段は空いたので次のペアを流す。
+        if (pr + 1 < npair) {
+            dno_a9_ld_tile(v_sm, vsrc, j0 + 32, t_total, kv_dim, tid);
+            dno_a9_ld_tile(v_sm + A9_BK * A9_QD, vsrc, j0 + 32 + A9_BK, t_total,
+                           kv_dim, tid);
+        }
+        dno_a9_commit();
+        dno_a9_commit();
+    }
+
+    // ---- l の quad 合計と 1/l ---------------------------------------------
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+
+    float *oa = (row_a < n) ? (att + (size_t)row_a * qd + (size_t)h * dh) : att;
+    float *ob = (row_b < n) ? (att + (size_t)row_b * qd + (size_t)h * dh) : att;
+#pragma unroll 4
+    for (int t = 0; t < 32; ++t) {
+        const int d0 = t * 8 + tq * 2;
+        if (row_a < n) {
+            oa[d0] = acc[t][0] * inv0;
+            oa[d0 + 1] = acc[t][1] * inv0;
+        }
+        if (row_b < n) {
+            ob[d0] = acc[t][2] * inv1;
+            ob[d0 + 1] = acc[t][3] * inv1;
+        }
+    }
+}
