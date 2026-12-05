@@ -6002,12 +6002,11 @@ pub fn dec_out_coal_from_value(v: Option<&str>) -> bool {
 /// リテラル既定と台帳 [`crate::env_gates::KNOWN_ENV_DEFAULTS`] の一致を見る)。
 pub fn dec_out_coal_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        denno_telemetry::env_parse::bool_or(
-            std::env::var("DENNO_DEC_OUT_COAL").ok().as_deref(),
-            false,
-        )
-    })
+    // 1 行のまま (env_gate_defaults_3654 が読み取りサイトのリテラル既定を
+    // 行単位で読む)。
+    #[rustfmt::skip]
+    let f = || denno_telemetry::env_parse::bool_or(std::env::var("DENNO_DEC_OUT_COAL").ok().as_deref(), false);
+    *ON.get_or_init(f)
 }
 
 /// dn7 系のどちらで撃ったか (`[mix-qchain]` の `o7=` / `f7=` の内訳)。
