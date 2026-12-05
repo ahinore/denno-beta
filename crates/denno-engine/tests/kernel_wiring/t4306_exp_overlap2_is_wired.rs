@@ -14,7 +14,7 @@ fn t4306_exp_overlap2_is_wired() {
     for k in [
         "pub const OVERLAP2_ENV: &str = \"DENNO_PF_EXP_OVERLAP2\"",
         "pub const OVERLAP2_MB_ENV: &str = \"DENNO_PF_EXP_OVERLAP2_MB\"",
-        "pub const DEFAULT_OVERLAP2: bool",
+        "pub const DEFAULT_OVERLAP2: bool = true",
         "pub fn overlap2_on(",
         "pub(crate) fn pf_preup_submit(",
         "pub(crate) fn pf_preup_ready(",

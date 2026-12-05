@@ -51,8 +51,9 @@ const ARENA_RESERVE_MB: usize = 384;
 /// **既定 off** (lab で Target を満たしたら on にする)。
 pub const OVERLAP2_ENV: &str = "DENNO_PF_EXP_OVERLAP2";
 
-/// [`OVERLAP2_ENV`] の既定。lab の結果で切り替える。
-pub const DEFAULT_OVERLAP2: bool = false;
+/// [`OVERLAP2_ENV`] の既定 (lab t4306b で 14k cold -5.5%、up_wait -45%、
+/// md5 SAME だったので on)。`DENNO_PF_EXP_OVERLAP2=0` で切り戻す。
+pub const DEFAULT_OVERLAP2: bool = true;
 
 /// `DENNO_PF_EXP_OVERLAP2_MB`: 1 層ぶんに前倒しする上限 (MiB、0 = 自動)。
 pub const OVERLAP2_MB_ENV: &str = "DENNO_PF_EXP_OVERLAP2_MB";
@@ -596,7 +597,11 @@ mod tests {
 
     #[test]
     fn gate_parses_values() {
-        assert!(!overlap2_from_value(None) || DEFAULT_OVERLAP2);
+        assert_eq!(overlap2_from_value(None), DEFAULT_OVERLAP2);
+        assert!(
+            DEFAULT_OVERLAP2,
+            "既定 off に戻っている (lab t4306b で採った)"
+        );
         assert!(!overlap2_from_value(Some("0")));
         assert!(!overlap2_from_value(Some("off")));
         assert!(overlap2_from_value(Some("1")));
