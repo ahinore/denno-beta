@@ -9776,6 +9776,42 @@ pub(crate) fn note_dn7_out_hit() {
 }
 
 
+/// task 4425: 協調ロード版 (dn7c) で full 層の wo を撃った回数
+/// (`[mix-qchain]` の `c7=` に出る)。
+static DN7C_FULL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// task 4425: 協調ロード版で GDN の out を撃った回数。
+static DN7C_OUT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+/// task 4425: 協調ロード版で撃った回数 `(full, out)` (発火の証拠)。
+pub fn dn7c_dec_hits() -> (u64, u64) {
+    (
+        DN7C_FULL_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        DN7C_OUT_HITS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+
+/// task 4425: 集計を 0 に戻す。
+pub fn dn7c_dec_reset() {
+    DN7C_FULL_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    DN7C_OUT_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+/// task 4425: 協調ロード版で full 層の wo を撃ったことを数える。
+pub(crate) fn note_dn7c_full_hit() {
+    DN7C_FULL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+/// task 4425: 協調ロード版で GDN の out を撃ったことを数える。
+pub(crate) fn note_dn7c_out_hit() {
+    DN7C_OUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+
 /// task 504: head を dn7 で撃った回数 (`[mix-qchain]` の `o7=` に含めず、
 /// `h7=` で出す。head は 1 トークン 1 回)。
 static DN7_HEAD_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

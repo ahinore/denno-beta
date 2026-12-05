@@ -128,6 +128,7 @@ targets_all=(
     attn_pf7
     mix_tcsk
     sh_gu2
+    mix_dn7c
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
@@ -491,6 +492,10 @@ spec() {
         # K/V だけ bf16 で読む版 (`dno_attn_flashdec_t2b`) と、f32 -> bf16 の
         # 変換 (`dno_kv_f32_to_bf16_d`)。演算列は第 3 版と同一なので -fmad=false。
         attn_dec6)    echo "kernels_attn_dec6.cu|nofmad|compute_90" ;;
+        # task 4425: dn7 の協調ロード版 (重み 1 行を 4 バイトで coalesced に
+        # shared へ置いてから 4 レーンで読む)。積和と縮約は dn7 と同一なので
+        # 値はビット一致 (-fmad=false で 1 積和 1 丸めを保つ)。
+        mix_dn7c)     echo "kernels_mix_dn7c.cu|nofmad" ;;
         *)            return 1 ;;
     esac
 }

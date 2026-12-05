@@ -115,6 +115,7 @@ mod task431_dn7_down_four_lanes_per_pair_is_wired;
 mod task431_mix_zc_out_with_fused_up_and_side_stream_h2d_are_wired;
 mod task437_up4_four_lanes_per_pair_up_is_wired;
 mod task4420_dec_exp_hit2_is_wired;
+mod task4425_dec_out_coal_gemv_is_wired;
 mod task448_flashdec_tile_kernel_and_wiring;
 mod task457_pf_elem_kernel_and_wiring;
 mod task460_flashdec_combine_gate_kernel_and_wiring;

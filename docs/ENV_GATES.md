@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 793 names.
+Total: 795 names.
 
 ## PF (270)
 
@@ -391,7 +391,7 @@ Total: 793 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` | - |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
 
-## DEC (66)
+## DEC (67)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -437,6 +437,7 @@ Total: 793 names.
 | `DENNO_DEC_MIX_UPMIX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_DEC_MIX_UPW` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_DEC_ONEVNT` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_OUT_COAL` | `crates/denno-engine/src/cuda/mix.rs` | off |
 | `DENNO_DEC_OVERLAP` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_DEC_PIN_SMALL` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_DEC_PLE_PAR` | `crates/denno-engine/src/ple.rs` | - |
@@ -462,7 +463,7 @@ Total: 793 names.
 | `DENNO_DEC_UP_WORKER` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
 | `DENNO_DEC_UP_WORKER_MAX` | `crates/denno-engine/src/model/exp_markov.rs` | - |
 
-## MIX (39)
+## MIX (40)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -476,6 +477,7 @@ Total: 793 names.
 | `DENNO_MIX_DEV_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN5_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN6_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_MIX_DN7C_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN7_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN8_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DOWN_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |

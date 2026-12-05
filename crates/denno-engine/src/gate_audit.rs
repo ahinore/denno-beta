@@ -966,6 +966,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_EXP_SUM4",
         parse: crate::model::exp_iq::exp_sum4_from_value,
     },
+    // task 4425: ssm の out / full の wo 投影を、重み 1 行を 4 バイトで協調ロード
+    // してから 4 レーンで読む版 (dn7c) で撃つ (VRAM 0 追加、値は dn7 とビット一致)。
+    OffGate {
+        env: "DENNO_DEC_OUT_COAL",
+        parse: crate::cuda::dec_out_coal_from_value,
+    },
     OffGate {
         env: "DENNO_CUDA_KV_BF16",
         parse: crate::cuda::parse_kv_bf16,

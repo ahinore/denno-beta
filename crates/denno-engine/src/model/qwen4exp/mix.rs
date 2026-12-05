@@ -292,6 +292,12 @@ pub fn mix_qchain_line() -> Option<String> {
     let (f7, o7) = crate::cuda::dn7_dec_hits();
     #[cfg(not(feature = "cuda"))]
     let (f7, o7) = (0u64, 0u64);
+    // task 4425: 協調ロード版 (dn7c) で full の wo / GDN の out を撃った回数
+    // (`DENNO_DEC_OUT_COAL=1` の発火の証拠。0 なら dn7 のまま)。
+    #[cfg(feature = "cuda")]
+    let (c7f, c7o) = crate::cuda::dn7c_dec_hits();
+    #[cfg(not(feature = "cuda"))]
+    let (c7f, c7o) = (0u64, 0u64);
     // task 504: head を dn7 で撃った回数。
     #[cfg(feature = "cuda")]
     let h7 = crate::cuda::dn7_head_hits();
@@ -307,7 +313,7 @@ pub fn mix_qchain_line() -> Option<String> {
     // (`DENNO_MIX_INJ_R4`)。0 なら従来の 1 行ずつの逐次和。
     let inj4 = mix_inj_r4_hits();
     Some(format!(
-        "[mix-qchain] on calls={calls} hits={n} frac={:.3} qk={qk} rtr={rtr} dn5={dn5} dn6={dn6} dn7={dn7} dn8={dn8} f6={f6} h6={h6} f7={f7} o7={o7} h7={h7} h2s={h2s} inj4={inj4}",
+        "[mix-qchain] on calls={calls} hits={n} frac={:.3} qk={qk} rtr={rtr} dn5={dn5} dn6={dn6} dn7={dn7} dn8={dn8} f6={f6} h6={h6} f7={f7} o7={o7} h7={h7} c7f={c7f} c7o={c7o} h2s={h2s} inj4={inj4}",
         if calls > 0 { n as f64 / calls as f64 } else { 0.0 }
     ))
 }
@@ -343,6 +349,9 @@ pub fn mix_qchain_reset() {
     // task 504: dn7 を full 層 / GDN の out で撃った計数も 0 に戻す。
     #[cfg(feature = "cuda")]
     crate::cuda::dn7_dec_reset();
+    // task 4425: 協調ロード版 (dn7c) の計数も 0 に戻す。
+    #[cfg(feature = "cuda")]
+    crate::cuda::dn7c_dec_reset();
     // task 484: inject の 4 行 FMA 経路の計数も同じ区切りで 0 に戻す。
     mix_inj_r4_reset();
 }

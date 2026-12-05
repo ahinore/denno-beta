@@ -9750,11 +9750,13 @@ fn task504_dn7_reused_for_out_head_and_gate_audit() {
     ] {
         assert!(cuda_rs().contains(s), "無い: {s}");
     }
-    // 起動 (定義 1 + mix down 1 + GDN の out 1 + full の qkv 1 + full の wo 1 + head 1)。
+    // 起動 (定義 1 + mix down 1 + full の qkv 1 + head 1 + task 4425 の
+    // out 投影ヘルパ 1)。out / wo の 2 か所は task 4425 で
+    // `launch_dn7_out_proj` に畳んだ (dn7 / dn7c を選ぶ 1 本)。
     assert_eq!(
         cuda_rs().matches("launch_mix_dn7(").count(),
-        6,
-        "launch_mix_dn7 の呼び出し点が 6 か所 (定義 1 + 起動 5) でない"
+        5,
+        "launch_mix_dn7 の呼び出し点が 5 か所 (定義 1 + 起動 4) でない"
     );
     // 発火の計数。
     assert!(cuda_rs().contains("pub(crate) fn note_dn7_out_hit()"));

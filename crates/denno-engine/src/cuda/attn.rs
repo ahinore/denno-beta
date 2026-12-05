@@ -1002,29 +1002,34 @@ pub(crate) mod dec_full_dev {
         }
         // task 427: dn6 経路 (既定は v5)。形が合わなければ下の v5 / v4 へ落ちる。
         // task 504: `DENNO_FULL_DEC_FAST=dn7` なら先に dn7 (1 対 = 4 レーン)。
+        // task 4425: `DENNO_DEC_OUT_COAL=1` なら同じ形を協調ロード版 (dn7c) で
+        // 撃つ (値は dn7 とビット一致)。PTX か形が無ければ dn7 へ落ちる。
         let dn6_wo = if wo_done {
             None
         } else if full_dec_dn7_on() {
-            let dn7_wo = dn7_dec_plan(a.wo_ty, a.wo_k, a.wo_n);
-            if let (Some((rows7, thr7)), Some(rb)) = (dn7_wo, gguf_row_bytes(a.wo_ty, a.wo_k)) {
+            if let Some(rb) = gguf_row_bytes(a.wo_ty, a.wo_k) {
                 if w_wo.buf.bytes() != a.wo_n * rb {
                     bail!("出力投影の重みのバイト数が合わない");
                 }
-                launch_mix_dn7(
-                    ctx,
-                    w_wo.buf.ptr(),
-                    aptr,
-                    optr,
-                    a.wo_k,
-                    a.wo_n,
-                    rb,
-                    rows7,
-                    thr7,
-                )?;
-                note_dn7_full_hit();
-                None
-            } else {
-                dn6_gemv_plan(a.wo_ty, a.wo_k, a.wo_n, dn6_rows())
+            }
+            match launch_dn7_out_proj(
+                ctx,
+                w_wo.buf.ptr(),
+                aptr,
+                optr,
+                a.wo_ty,
+                a.wo_k,
+                a.wo_n,
+            )? {
+                Some(Dn7Flavor::Dn7c) => {
+                    note_dn7c_full_hit();
+                    None
+                }
+                Some(Dn7Flavor::Dn7) => {
+                    note_dn7_full_hit();
+                    None
+                }
+                None => dn6_gemv_plan(a.wo_ty, a.wo_k, a.wo_n, dn6_rows()),
             }
         } else {
             dn6_gemv_plan(a.wo_ty, a.wo_k, a.wo_n, dn6_rows())
@@ -1141,6 +1146,8 @@ pub(crate) mod dec_full_dev {
         k.push(dn6_rows() as u64);
         k.push(fa_dn8_qkv() as u64);
         k.push(full_dec_dn7_on() as u64);
+        // task 4425: out 投影の dn7 / dn7c の切り替えも指紋に入れる。
+        k.push(dec_out_coal_on() as u64);
         k.push(a.qkv_units.len() as u64);
         for u in a.qkv_units {
             k.push(u.uid);
@@ -1203,6 +1210,8 @@ pub(crate) mod dec_full_dev {
         k.push(dn6_rows() as u64);
         k.push(fa_dn8_wo() as u64);
         k.push(full_dec_dn7_on() as u64);
+        // task 4425: wo 投影の dn7 / dn7c の切り替えも指紋に入れる。
+        k.push(dec_out_coal_on() as u64);
         // 出力投影の重み (uid から同じポインタが決まる) と形。
         k.push(a.wo_uid);
         k.push(a.wo_ty as u32 as u64);

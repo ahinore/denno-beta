@@ -5992,6 +5992,278 @@ pub fn mix_dn7_reset() {
 
 
 // ===========================================================================
+// task 4425: dn7 の協調ロード版 (`DENNO_DEC_OUT_COAL`、既定 off)
+// ===========================================================================
+//
+// REPORT_P4355 の ncu t4355b: `dno_mix_gemv_q8_0_dn7` は ssm の out 投影
+// (k=6144 / n=2560、1 層 16.7 MB) を 14.0 us/層で撃ち、DRAM 1.01-1.19 TB/s
+// (57.7%) で **global load sector の 71% が無駄**だった。Q8_0 の 1 ブロックは
+// 34 バイトなので、4 レーン分割の各レーンは 2 バイトロード x 8 本で 16 バイトを
+// 読む (warp 1 命令が 544 バイトに散る)。dn8 (1 レーン) は 4 バイトで読めるが
+// スレッド数が 1/4 になり P4355 で +17.2% 負けた。
+//
+// `kernels_mix_dn7c.cu` は**読み方だけ**を変える: 重み 1 行をブロックの全
+// スレッドが 4 バイトずつ協調ロードして shared へ置き (warp 1 命令 = 128 バイト
+// 連続 = 無駄セクタ 0)、そのあと各レーンが shared から 16 バイト読む。
+// 積和・縮約・部分和の足し方は dn7 と同一なので **値は dn7 とビット一致**。
+// VRAM は 0 追加 (既存の重みをその場で読むだけ。shared は 1 ブロック
+// row_bytes + 1 KB)。
+//
+// ゲート `DENNO_DEC_OUT_COAL` は既定 off。on でも形 (Q8_0 / np が 8 の倍数 /
+// row_bytes % 4 == 0 / threads <= 1024) か PTX が無ければ dn7 へ落ちる。
+
+/// 協調ロード版のカーネル名 (`kernels_mix_dn7c.cu`)。
+const MIX_DN7C_KERNEL_NAME: &str = "dno_gemv_q8_0_dn7c";
+
+/// 引数の数 (w, x, out, n_in, n_out, row_bytes, rows)。
+const MIX_DN7C_NARGS: usize = 7;
+
+/// 1 ブロックのスレッド上限。
+const MIX_DN7C_MAX_THREADS: usize = 1024;
+
+/// 1 ブロックの行数上限 (`.cu` の `part[8][32]`)。
+const MIX_DN7C_MAX_ROWS: usize = 8;
+
+/// warp 数の上限 (`.cu` の `part[8][32]` の第 2 次元)。
+const MIX_DN7C_MAX_WARPS: usize = 32;
+
+/// shared の上限 (staging + 部分和)。
+const MIX_DN7C_MAX_SHMEM: usize = 48 * 1024;
+
+/// 1 レーンが担当する要素数 (`.cu` の `16 * sub`)。dn7 と同じ。
+const MIX_DN7C_LANES: usize = 4;
+
+
+pub(crate) struct MixDn7cKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    f: CUfunction,
+}
+
+
+unsafe impl Send for MixDn7cKernels {}
+
+unsafe impl Sync for MixDn7cKernels {}
+
+
+static MIX_DN7C_KERNELS: OnceLock<Option<MixDn7cKernels>> = OnceLock::new();
+
+
+fn mix_dn7c_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_MIX_DN7C_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_mix_dn7c.ptx"),
+    }
+}
+
+
+/// 協調ロード版を取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
+pub(crate) fn mix_dn7c_kernels() -> Option<&'static MixDn7cKernels> {
+    MIX_DN7C_KERNELS
+        .get_or_init(|| {
+            let path = mix_dn7c_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let text = String::from_utf8_lossy(&image).to_string();
+            if ptx_entry_params(&text, MIX_DN7C_KERNEL_NAME) != Some(MIX_DN7C_NARGS) {
+                eprintln!(
+                    "[mix-dn7c] PTX の引数が {MIX_DN7C_NARGS} 本でない → dn7 へ。\
+                     `bash build_ptx.sh mix_dn7c` で再生成する"
+                );
+                return None;
+            }
+            image.push(0);
+            let lib = lib().ok()?;
+            unsafe {
+                let mut module: CUmodule = std::ptr::null_mut();
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut cname = MIX_DN7C_KERNEL_NAME.as_bytes().to_vec();
+                cname.push(0);
+                let mut f: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(&mut f, module, cname.as_ptr() as *const c_char)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[mix-dn7c] PTX に {MIX_DN7C_KERNEL_NAME} が無い → dn7 へ");
+                    return None;
+                }
+                Some(MixDn7cKernels { module, f })
+            }
+        })
+        .as_ref()
+}
+
+
+/// 協調ロード版が載っているか (テスト / 診断用)。
+pub fn mix_dn7c_loaded() -> bool {
+    mix_dn7c_kernels().is_some()
+}
+
+
+/// 起動形 (純関数)。`Some((rows, threads, shmem))` なら撃てる。
+///
+/// `.cu` の前提は「Q8_0 / n_in % 64 == 0 / np = n_in/64 が 8 の倍数
+/// (1 行 np*4 スレッドが 32 の倍数) / row_bytes = np*68 が 4 の倍数 /
+/// rows*per_row <= 1024 / warp 数 <= 32 / rows*row_bytes <= 48 KiB」。
+/// 実形 (n_in = 6,144) は np = 96 で 1 行 384 スレッド・12 warp・6,528 B。
+pub fn mix_dn7c_plan(n_in: usize, n_out: usize, want_rows: usize) -> Option<(usize, usize, usize)> {
+    if n_in == 0 || n_out == 0 || n_in % 64 != 0 {
+        return None;
+    }
+    let np = n_in / 64;
+    if np == 0 || np % 8 != 0 {
+        return None;
+    }
+    let per_row = np * MIX_DN7C_LANES;
+    let row_bytes = np * 68;
+    // 4 バイト読み (協調ロード) の前提。np が 8 の倍数なら自動的に満たす。
+    if row_bytes % 4 != 0 {
+        return None;
+    }
+    let rows = want_rows.clamp(1, MIX_DN7C_MAX_ROWS);
+    let threads = per_row * rows;
+    if threads > MIX_DN7C_MAX_THREADS || per_row / 32 > MIX_DN7C_MAX_WARPS {
+        return None;
+    }
+    let shmem = row_bytes * rows;
+    if shmem > MIX_DN7C_MAX_SHMEM {
+        return None;
+    }
+    if n_out.div_ceil(rows) > u32::MAX as usize {
+        return None;
+    }
+    Some((rows, threads, shmem))
+}
+
+
+/// 協調ロード版を 1 本積む (grid = ceil(n_out / rows)、block = rows * np * 4)。
+pub(crate) fn launch_mix_dn7c(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    o: CUdeviceptr,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    rows: usize,
+    threads: usize,
+    shmem: usize,
+) -> Result<()> {
+    let k = mix_dn7c_kernels().ok_or_else(|| anyhow!("dn7c のカーネルが無い"))?;
+    let (mut pw, mut px, mut po) = (w, x, o);
+    let (mut ni, mut no, mut rb) = (n_in as c_int, n_out as c_int, row_bytes as c_int);
+    let mut rw = rows as c_int;
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut po as *mut _ as *mut c_void,
+        &mut ni as *mut _ as *mut c_void,
+        &mut no as *mut _ as *mut c_void,
+        &mut rb as *mut _ as *mut c_void,
+        &mut rw as *mut _ as *mut c_void,
+    ];
+    unsafe {
+        ctx.launch_async(
+            k.f,
+            (n_out.div_ceil(rows) as u32, 1, 1),
+            (threads as u32, 1, 1),
+            shmem as u32,
+            &mut args,
+        )
+    }
+}
+
+
+/// `DENNO_DEC_OUT_COAL` の解釈 (純関数。未設定 / 未知は false = 既定 off)。
+pub fn dec_out_coal_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+
+/// 協調ロード版を使うか (プロセスで 1 回だけ env を読む)。
+///
+/// 既定はリテラル `false` (env_gate_defaults_3654 が読み取りサイトの
+/// リテラル既定と台帳 [`crate::env_gates::KNOWN_ENV_DEFAULTS`] の一致を見る)。
+pub fn dec_out_coal_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_DEC_OUT_COAL").ok().as_deref(), false)
+    })
+}
+
+
+/// dn7 系のどちらで撃ったか (`[mix-qchain]` の `o7=` / `f7=` の内訳)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Dn7Flavor {
+    /// 従来の dn7 (`dno_mix_gemv_q8_0_dn7`)。
+    Dn7,
+    /// 協調ロード版 (`dno_gemv_q8_0_dn7c`、`DENNO_DEC_OUT_COAL=1`)。
+    Dn7c,
+}
+
+
+/// task 4425: out 投影 (ssm の out / full 層の wo) を dn7 系で 1 発撃つ。
+///
+/// `DENNO_DEC_OUT_COAL` が on で協調ロード版の形と PTX が揃っていれば dn7c、
+/// 無ければ dn7。撃てたら種別を返す (呼び出し側が計数を分けて付ける)。
+pub(crate) fn launch_dn7_out_proj(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    o: CUdeviceptr,
+    ty: crate::kquant::GgmlType,
+    k: usize,
+    n: usize,
+) -> Result<Option<Dn7Flavor>> {
+    if ty != crate::kquant::GgmlType::Q8_0 {
+        return Ok(None);
+    }
+    let Some(rb) = gguf_row_bytes(ty, k) else {
+        return Ok(None);
+    };
+    if dec_out_coal_on() {
+        if let Some((rows, threads, shmem)) = mix_dn7c_plan(k, n, 1) {
+            if mix_dn7c_kernels().is_some() {
+                launch_mix_dn7c(ctx, w, x, o, k, n, rb, rows, threads, shmem)?;
+                MIX_DN7C_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Some(Dn7Flavor::Dn7c));
+            }
+        }
+    }
+    if let Some((rows, threads)) = mix_dn7_plan(k, n) {
+        if mix_dn7_kernels().is_some() {
+            launch_mix_dn7(ctx, w, x, o, k, n, rb, rows, threads)?;
+            return Ok(Some(Dn7Flavor::Dn7));
+        }
+    }
+    Ok(None)
+}
+
+
+/// 協調ロード版を撃った回数 (発火の証拠)。
+static MIX_DN7C_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+/// 協調ロード版を撃った回数。
+pub fn mix_dn7c_hits() -> u64 {
+    MIX_DN7C_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+/// 集計を 0 に戻す。
+pub fn mix_dn7c_reset() {
+    MIX_DN7C_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+// ===========================================================================
 // task 437: mix の up を 1 対 = 4 レーンで回す (`DENNO_MIX_UPQ8=u4` / `u4f` / `u4w`)
 // ===========================================================================
 //
