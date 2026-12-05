@@ -4083,6 +4083,16 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             } else {
                 None
             };
+            // task 4416: `DENNO_KERNEL_ATTR=1` のとき JIT 後の regs / local_bytes を
+            // 出す (BM=256 版が 1 ブロック/SM に収まるか、スピルが出ていないか)。
+            for (i, name) in TC8Q3_GU_NAMES.iter().enumerate() {
+                log_kernel_attr(&lib, gu[i], name);
+            }
+            if let Some(f) = gu256.as_ref() {
+                for (i, name) in TC8Q3_GU256_NAMES.iter().enumerate() {
+                    log_kernel_attr(&lib, f[i], name);
+                }
+            }
             Some(ExpTc8q3Kernels {
                 module,
                 quant,
