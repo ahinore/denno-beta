@@ -4261,8 +4261,10 @@ fn kernel_source_4byte_smem_casts_are_aligned_on_all_kernels() {
     // 実カーネルに「間接キャスト」は無い (増えたら判定を通すこと)。
     // task 657: 3 パス版の f32 ビュー 4 本 (`float* sAd = (float*)(sQ + ...)` 等)。
     // task 3611: 2 block/SM 版の sTmpO (`float* sTmpO = (float*)(sDhat + ...)`) が +1。
+    // task 4387: v 列 1/8 版の sTmpO (`float* sTmpO = (float*)(sDhat + ...)`) が +1
+    // (基点 8,704 B / 4 の倍数)。
     assert_eq!(
-        sc.indirect_seen, 5,
+        sc.indirect_seen, 6,
         "smem への間接キャスト (`int *p = (int*)&sA[..]`) を {} 件検出した: 判定は \
          classify_cast が行うので、期待値を更新して緑を確認すること",
         sc.indirect_seen

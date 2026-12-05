@@ -113,6 +113,7 @@ mod task4316_full_i8mma_is_wired;
 mod task431_dn7_down_four_lanes_per_pair_is_wired;
 mod task431_mix_zc_out_with_fused_up_and_side_stream_h2d_are_wired;
 mod task437_up4_four_lanes_per_pair_up_is_wired;
+mod task4387_gdn_pf_c64_scan_opt3_is_wired;
 mod task4396_q8_i8mma5_pack5_scratch_is_wired;
 mod task4411_bg_dma_is_wired;
 mod task4416_bm256_is_wired;

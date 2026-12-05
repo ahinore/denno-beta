@@ -839,6 +839,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 //   - `DENNO_CUDA_FAST_INIT` (起動時の構築を 1 回にするだけ)
 #[cfg(feature = "cuda")]
 pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
+    // task 4387: GDN prefill のパス 3 を v 列 1/8 版 (`dno_gdn_c64_scan_opt3`、
+    // 384 ブロック / smem 25.6 KB) で撃つ。既定 off。
+    GatePtx {
+        env: "DENNO_PF_GDN_OPT3",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_scan_opt3"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_opt3_on,
+    },
     // 1602: decode の KV ミラーを bf16 で持つ。PTX が無いと f32 の第 3 版へ。
     GatePtx {
         env: "DENNO_CUDA_KV_BF16",
@@ -1030,6 +1039,15 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_ATTN_BQ80",
         parse: crate::cuda::pf_attn_bq80_from_value,
+    },
+    // task 4387: GDN prefill のパス 3 を v 列 1/8 版 (`dno_gdn_c64_scan_opt3`) で
+    // 撃つ。lab t4387b の ncu で scan_lite が「grid 192 = 0.56 ウェーブ /
+    // 達成占有 19% / shared の余剰ウェーブフロント 52%」だったため、v 列を
+    // 16 に割って 384 ブロック・smem 25.6 KB にする。値は scan_lite と
+    // ビット一致 (列の分割だけ)。既定 off。採否は lab の A/B で決める。
+    OffGate {
+        env: "DENNO_PF_GDN_OPT3",
+        parse: crate::cuda::gdn_pf_c64_opt3_from_value,
     },
     // task 3941 の `DENNO_PF_UP_RING` は **既定 on** にした (lab t3941a /
     // t3941b)。PTX を読まないゲートなので `DEFAULT_ON_GATES` には載せない

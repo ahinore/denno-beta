@@ -118,6 +118,7 @@ Total: 796 names.
 | `DENNO_PF_GDN_C64_SMEM2` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_NORM2` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_NORM2_PTX` | `crates/denno-engine/src/cuda/gdn.rs` | - |
+| `DENNO_PF_GDN_OPT3` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_SUB` | `crates/denno-engine/src/cuda/gdn.rs` | 1024 |
 | `DENNO_PF_GDN_TC1` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_WB_ASYNC` | `crates/denno-engine/src/model/exp_pf.rs` | - |
