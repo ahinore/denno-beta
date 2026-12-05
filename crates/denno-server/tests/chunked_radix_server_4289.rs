@@ -1,0 +1,317 @@
+//! task 4289: チャンク prefill (task 4280) のキャンセルとスロット / prefix 状態の
+//! サーバ統合契約。
+//!
+//! radix 索引 (`crates/denno-cli/src/kv_radix.rs`) は CLI の `serve_flash` 専用で
+//! サーバのスケジューラからは見えない。サーバ側で同じ役割を果たすのは engine の
+//! スロット残留 KV (`cached_prompts`) と `prefix_cache` なので、本ファイルは
+//! 「チャンク prefill の途中で切断されたリクエストが、別スロットで decode 中の
+//! セッションと共存しても、残留 KV を別プロンプトの接頭辞として再利用しない」
+//! ことを HTTP 経由で固定する。
+//!
+//! 固定する契約:
+//!
+//! 1. 3 スロットで、完了済みリクエスト A のスロットに、A と共通接頭辞を持つ
+//!    リクエスト B がチャンク prefill の途中で切断される。
+//! 2. その間、別スロットの D は decode 中 (チャンク prefill の前提)。
+//! 3. B の切断後、A の接頭辞を共有する C が 200 を返し、その本文が
+//!    「何も流していない新規サーバ」の C と完全一致する (残留 KV の silent
+//!    corruption が無い)。スロット / 予約 / in-flight は 0 に戻る。
+//!
+//! CPU のみ・決定的。時間依存はゲートの待ち合わせだけで、出力比較は文字列一致。
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use denno_engine::kv_cache::KvCache;
+use denno_engine::model::Model;
+use denno_engine::testutil::{dummy_tokenizer, KvSensitiveModel};
+use denno_engine::Engine;
+use denno_server::{AppState, EngineInfo, Limits, Scheduler, CHUNKED_PREFILL_BUDGET_ENV};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const WAIT: Duration = Duration::from_secs(60);
+const GATE_WAIT: Duration = Duration::from_secs(20);
+const SLOTS_ENV: &str = "DENNO_BATCH_SLOTS";
+
+/// プロセス env を触るのでテストを直列化する (このバイナリには 1 本しかないが、
+/// 将来の追加に備えて既存テストと同じ形にしておく)。
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// prefill forward を入口で止めるゲート。`armed` が立ってから `tokens.len() > 1`
+/// の forward を 1 回止める。テストが `release` するまで待つ。
+#[derive(Default)]
+struct Gate {
+    armed: AtomicBool,
+    entered: AtomicUsize,
+    released: AtomicBool,
+    pair: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+    fn enter_and_wait(&self) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + GATE_WAIT;
+        let mut g = self.pair.lock().unwrap();
+        while !self.released.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (g2, _) = self.cv.wait_timeout(g, deadline - now).unwrap();
+            g = g2;
+        }
+    }
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+}
+
+/// `KvSensitiveModel` をそのまま使い、decode を遅くして「別スロットが decode 中」
+/// の窓を作る。EOS を返さないので生成長は max_tokens で決まる。
+struct GateModel {
+    inner: KvSensitiveModel,
+    gate: Arc<Gate>,
+}
+
+impl Model for GateModel {
+    fn context(&self) -> usize {
+        self.inner.context()
+    }
+    fn eos_ids(&self) -> &[u32] {
+        &[]
+    }
+    fn is_recurrent(&self) -> bool {
+        false
+    }
+    fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> anyhow::Result<Vec<f32>> {
+        if tokens.len() > 1 {
+            self.gate.enter_and_wait();
+        } else {
+            // decode 1 トークンは 10ms かける (D が B の間に生きている窓を作る)。
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.inner.forward(tokens, cache)
+    }
+    fn new_cache(&self) -> KvCache {
+        self.inner.new_cache()
+    }
+}
+
+fn state_with(model: Box<dyn Model>) -> Arc<AppState> {
+    let engine = Arc::new(Mutex::new(Engine::from_parts(
+        model,
+        dummy_tokenizer().unwrap(),
+        "denno-test",
+        None,
+    )));
+    let info = EngineInfo::from_engine(&engine.lock().unwrap());
+    let scheduler = Scheduler::spawn_with_limits(engine.clone(), 8, Limits::default());
+    Arc::new(AppState {
+        engine,
+        info,
+        api_key: None,
+        scheduler,
+        model_name: "denno-test".to_string(),
+        model_id: "Qwen/Qwen2.5-0.5B-Instruct".to_string(),
+        default_repetition_penalty: None,
+        temperature_cap: None,
+    })
+}
+
+fn anthropic_body(content: &str, max_tokens: usize) -> Value {
+    json!({
+        "model": "denno-test",
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": false,
+        "messages": [{"role": "user", "content": content}]
+    })
+}
+
+async fn send(app: &Router, body: Value) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = tokio::time::timeout(WAIT, app.clone().oneshot(req))
+        .await
+        .expect("応答ヘッダが返らない")
+        .unwrap();
+    let status = resp.status();
+    let bytes = tokio::time::timeout(WAIT, resp.into_body().collect())
+        .await
+        .expect("ボディが終わらない")
+        .unwrap()
+        .to_bytes();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn reply_text(body: &str) -> String {
+    let v: Value =
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("JSON でない: {e}: {body}"));
+    v["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("content[0].text が無い: {body}"))
+        .to_string()
+}
+
+fn wait_until(mut cond: impl FnMut() -> bool, d: Duration) -> bool {
+    let deadline = Instant::now() + d;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cond()
+}
+
+fn wait_idle(sched: &Scheduler) -> bool {
+    wait_until(
+        || sched.in_flight() == 0 && sched.pending() == 0,
+        Duration::from_secs(30),
+    )
+}
+
+fn long_prompt(n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("t{}", i % 20));
+    }
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_chunk_disconnect_does_not_corrupt_next_prefix_reuse() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var(CHUNKED_PREFILL_BUDGET_ENV, "4");
+    std::env::set_var(SLOTS_ENV, "3");
+
+    // 3 スロットで、完了 A / decode 中 D / 切断 B / 後続 C を同じプロセスで流す。
+    let gate = Gate::new();
+    let state = state_with(Box::new(GateModel {
+        inner: KvSensitiveModel::new(),
+        gate: gate.clone(),
+    }));
+    let app = denno_server::router(state.clone());
+    {
+        let e = state.engine.lock().unwrap();
+        assert_eq!(e.slot_count(), 3, "前提: 3 スロット");
+    }
+
+    // A と B は先頭 2 トークンだけ共有して分岐する (B の残り prefill が複数
+    // チャンクになる長さ)。C は A の内容をそのまま接頭辞に含む。
+    let a_prompt = "t0 t1 t2 t3 t4 t5".to_string();
+    let b_prompt = "t0 t1 t7 t8 t9 t10 t11 t12 t13".to_string();
+    let c_prompt = "t0 t1 t2 t3 t4 t5 t14".to_string();
+
+    // D: 長い decode を先に走らせる。最初の空きスロット (0) を取る。
+    let d_app = app.clone();
+    let d_prompt = long_prompt(3);
+    let d = tokio::spawn(async move { send(&d_app, anthropic_body(&d_prompt, 300)).await });
+    assert!(
+        wait_until(|| state.scheduler.in_flight() >= 1, Duration::from_secs(10)),
+        "D が実行を開始しない"
+    );
+
+    // A: D が decode 中の間に短く完了させ、空いている slot 1 に A の KV と
+    // cached_prompts を残す (slot 0 は D が使用中)。
+    let (sa, ba) = send(&app, anthropic_body(&a_prompt, 1)).await;
+    assert_eq!(sa, StatusCode::OK, "A が 200 でない: {ba}");
+    {
+        let e = state.engine.lock().unwrap();
+        assert_eq!(e.slot_busy_count(), 1, "前提: D だけが busy");
+        assert!(e.slot_kv_len(1) > 0, "前提: A の KV は slot 1 に残る");
+    }
+
+    // B: A と共通接頭辞を持つ。空いた slot 1 を live 再利用し、チャンク prefill の
+    // 最初の forward でゲートに止まる。
+    gate.arm();
+    let b_app = app.clone();
+    let b = tokio::spawn(async move { send(&b_app, anthropic_body(&b_prompt, 5)).await });
+    assert!(
+        wait_until(
+            || gate.entered.load(Ordering::SeqCst) >= 1,
+            Duration::from_secs(20)
+        ),
+        "B の prefill がゲートに到達しない (チャンク prefill が発火していない?)"
+    );
+    // クライアント切断相当: future を drop してから forward を返す。
+    b.abort();
+    let _ = b.await;
+    gate.release();
+
+    assert!(
+        wait_until(
+            || state.scheduler.stats().aborted_disconnected >= 1,
+            Duration::from_secs(20)
+        ),
+        "切断した B が aborted_disconnected に計上されない (stats={:?})",
+        state.scheduler.stats()
+    );
+    // D は完走する (切断した B の影響を受けない)。
+    let (sd, bd) = d.await.expect("D の task が panic");
+    assert_eq!(sd, StatusCode::OK, "D が 200 でない: {bd}");
+    assert!(
+        wait_idle(&state.scheduler),
+        "B 切断 / D 完了後に idle に戻らない"
+    );
+    {
+        let e = state.engine.lock().unwrap();
+        assert_eq!(e.slot_busy_count(), 0, "スロットが busy のまま");
+        assert_eq!(e.slot_reserved_total(), 0, "予約が残っている");
+        // B は A のスロット (1) を live 再利用していた。チャンク prefill の途中で
+        // 切断された以上、その部分 KV 行は残してはならない (次の接頭辞再利用で
+        // 行がずれる)。D が使った slot 0 の KV は完了済みなので残ってよい。
+        assert_eq!(
+            e.slot_kv_len(1),
+            0,
+            "切断された B の部分 prefill KV 行がスロットに残っている"
+        );
+    }
+
+    // C: A の接頭辞を共有する。残留 KV を誤って再利用すると出力が変わる。
+    let (sc, bc) = send(&app, anthropic_body(&c_prompt, 5)).await;
+    assert_eq!(sc, StatusCode::OK, "C が 200 でない: {bc}");
+    let got = reply_text(&bc);
+
+    // 対照: 何も流していない新規サーバで同じ C を実行した本文。
+    let fresh = state_with(Box::new(GateModel {
+        inner: KvSensitiveModel::new(),
+        gate: Gate::new(),
+    }));
+    let fresh_app = denno_server::router(fresh.clone());
+    let (sf, bf) = send(&fresh_app, anthropic_body(&c_prompt, 5)).await;
+    assert_eq!(sf, StatusCode::OK, "対照 C が 200 でない: {bf}");
+    let want = reply_text(&bf);
+    assert_eq!(
+        got, want,
+        "切断された B の部分 KV を C が接頭辞として再利用した (silent corruption)"
+    );
+    assert!(wait_idle(&fresh.scheduler), "対照サーバが idle に戻らない");
+
+    std::env::remove_var(CHUNKED_PREFILL_BUDGET_ENV);
+    std::env::remove_var(SLOTS_ENV);
+}

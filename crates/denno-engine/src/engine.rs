@@ -846,8 +846,19 @@ impl Engine {
         let slot_opt = sess.slot.take();
         let lease = std::mem::replace(&mut sess.lease, 0);
         if let Some(slot) = slot_opt {
-            // 通常完了: KV 行と cached_prompts は**残す** (次セッションの live 再利用)。
-            self.release_slot(slot, lease, false, "completed");
+            // task 4289: prefill が完了していないセッションの KV 行は、そのプロンプトの
+            // 接頭辞としても、`cached_prompts[slot]` が指す古いプロンプトの接頭辞としても
+            // 使えない。特にチャンク prefill の途中で切断された場合、KV 行は新プロンプトの
+            // 途中・`cached_prompts[slot]` は install 前の古いプロンプトのまま残るため、
+            // 次セッションが live 再利用すると行がずれて silent corruption になる。
+            // 完了済み (prefill_done) だけ KV 行と cached_prompts を残す。
+            let discard = !sess.prefill_done;
+            self.release_slot(
+                slot,
+                lease,
+                discard,
+                if discard { "aborted before prefill completed" } else { "completed" },
+            );
         }
         #[cfg(feature = "cuda")]
         crate::cuda::log_gpu_kv_mirror_usage();

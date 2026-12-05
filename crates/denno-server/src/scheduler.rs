@@ -1251,7 +1251,10 @@ fn admit_job(
 
 /// s38/s44: クライアント切断による Run 打ち切り。KV スロットを解放し 1 行だけ記録する。
 /// 送信は行わない (送信先チャネルは既に閉じている)。engine 側は通常完了と同一の
-/// `release_session` のみで、KV/Scratch 状態は次のセッションからそのまま使える。
+/// `release_session` を呼ぶ。task 4289: prefill が完了していないセッションは
+/// 部分 prefill の KV 行を残さず破棄する (チャンク prefill の途中で切れた KV を
+/// 次のセッションが接頭辞として再利用すると行がずれて silent corruption になる)。
+/// prefill 完了済み (decode 途中) の KV は従来どおり次の live 再利用に使える。
 /// install 前 (admit 失敗・未実施) の場合も `release_session` は slot 無しで no-op。
 fn abort_disconnected(engine: &Arc<Mutex<Engine>>, mut run: Run) {
     release_run(engine, &mut run);
