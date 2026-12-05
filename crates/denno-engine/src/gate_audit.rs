@@ -1067,8 +1067,8 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     // task 4396: w3 の重みを 4 B/8 B 整列へ詰め替えて読む版 (pack5 + w6)。
     // task 4321 は既定 on だったが、192 MiB の常駐 LRU が depth8kaux の
     // layer 36 で cuMemAlloc を枯らした。1 本ぶんのスクラッチを prefill の
-    // 終わりに捨てる形に直し、lab の採否が出るまで既定 off のまま残す
-    // (`DENNO_PF_Q8_I8MMA5=1` で on)。
+    // 終わりに捨てる形に直したが、lab t4396c の 14k total gpu_busy は -0.3%
+    // (条件 -1.2%) なので既定 off のまま (`DENNO_PF_Q8_I8MMA5=1` で on)。
     OffGate {
         env: "DENNO_PF_Q8_I8MMA5",
         parse: crate::cuda::pf_q8_i8mma5_from_value,

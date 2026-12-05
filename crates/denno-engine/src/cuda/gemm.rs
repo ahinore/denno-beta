@@ -2695,7 +2695,8 @@ pub(crate) static PF_Q8_I8MMA5_FORCE: std::sync::atomic::AtomicU8 =
 ///
 /// task 4321 では既定 on だったが、192 MiB の常駐キャッシュが depth8kaux の
 /// layer 36 で `cuMemAlloc` を枯らした。task 4396 は常駐 0 MiB (1 本ぶんの
-/// スクラッチを prefill の終わりに捨てる) なので、lab の採否が出るまで既定 off。
+/// スクラッチを prefill の終わりに捨てる) に直したが、lab t4396c で
+/// 14k total gpu_busy が -0.3% (条件は -1.2%) だったので既定 off のまま。
 pub(crate) fn pf_q8_i8mma5_on() -> bool {
     #[cfg(test)]
     {
