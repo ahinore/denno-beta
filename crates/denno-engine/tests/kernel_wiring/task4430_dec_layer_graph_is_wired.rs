@@ -31,7 +31,6 @@ fn task4430_dec_layer_graph_is_wired() {
         "pub(crate) fn usable() -> bool {",
         "pub(crate) fn capture_failed() -> bool {",
         "pub(crate) fn begin_capture() -> Option<Capture> {",
-        "pub(crate) fn replay_guard(key: &[u64]) -> Option<SuppressGuard> {",
     ] {
         assert!(graph.contains(s), "dec_layer_graph.rs に {s} が無い");
     }
@@ -78,8 +77,8 @@ fn task4430_dec_layer_graph_is_wired() {
 
     // 3. 再生の回は H2D / D2H を撃たない (グラフが同じコピーをする)。
     for s in [
-        "let lg_skip = lg_suppress.is_some();",
-        "lg_suppress = dec_layer_graph::replay_guard(lg_key);",
+        "let lg_skip = lg_replay;",
+        "lg_suppress = Some(dec_graph::SuppressGuard::new());",
         "lg_cap = dec_layer_graph::begin_capture();",
         "drop(lg_suppress);",
     ] {
@@ -89,6 +88,15 @@ fn task4430_dec_layer_graph_is_wired() {
         mix.contains("if !dec_graph::suppressed() {"),
         "ルータ GEMV の D2H が抑止されていない"
     );
+    // グラフの再生はホストの詰め替えのあと (先に撃つと H2D が古いバイト列を読む)。
+    let replay = mix
+        .find("if lg_replay && !dec_layer_graph::launch(lg_key) {")
+        .expect("再生の位置が無い");
+    assert!(
+        h2d < replay,
+        "再生が H2D の手前にある (詰め替え前のバイト列を読む)"
+    );
+    assert!(replay < wait, "再生が同期より後ろにある");
 
     // 4. 指紋と捕獲失敗の扱い。
     for s in [

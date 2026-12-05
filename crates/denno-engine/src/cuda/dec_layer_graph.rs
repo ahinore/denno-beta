@@ -24,7 +24,7 @@
 //!
 //! 数値: カーネル・引数・発行順は 1 つも変えない (同じ起動をまとめるだけ)。
 
-use super::dec_graph::{self, Action, Capture, GraphExec, SuppressGuard};
+use super::dec_graph::{self, Action, Capture, GraphExec};
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -196,16 +196,6 @@ pub(crate) fn begin_capture() -> Option<Capture> {
             note_fallback();
             None
         }
-    }
-}
-
-/// 再生の suppress ガード。再生できなかったら `None` (Direct のまま)。
-pub(crate) fn replay_guard(key: &[u64]) -> Option<SuppressGuard> {
-    if launch(key) {
-        Some(SuppressGuard::new())
-    } else {
-        note_fallback();
-        None
     }
 }
 
