@@ -80,6 +80,19 @@ pub const OVERLAP2_MB_ENV: &str = "DENNO_PF_EXP_OVERLAP2_MB";
 /// - エンジン (arena / バウンス / ストリーム / イベント / ワーカースレッド) を
 ///   OVERLAP2 と分ける。**同時には積まない** (BG_DMA が on なら OVERLAP2 は
 ///   0 本を返す) ので、常駐 VRAM と pinned はどちらか一方ぶんしか増えない。
+///
+/// # 結果: **採らなかった** (lab t4411b / t4411c、`ADOPT: no`)
+///
+/// 機構は動いた (`[exp-pf-bgdma] layers=48 experts=370 MB=748.4 copy_s=0.09
+/// enq_s=0.10 wait_s=0.00`、`wait_s=0` = 位相 1 の間に DMA が終わっている)。
+/// しかし 1 層 16 MiB の上限では **その層の上げ量 (~425 MB) の 3.7%** しか
+/// 前倒しできず、暖かい対 (on2 / base2) の壁は c2000 -1.2% / c8000 -0.8%
+/// で採否の線 (5% / 4%) に届かない。上限を 64 MiB にすると前倒しは
+/// 3.2 GB になり `up_MB` は 20,424 -> 17,917 MB と実際に減るが、
+/// `up_wait` は 693.6 -> 705.4 ms で変わらない (移した写しが位相 1 の裏に
+/// 隠れず、そのまま待ちになる)。c2000 の `up_wait` ~0.95 s は
+/// `copy_s` (DDR 22-24 GB/s) とほぼ同じで、スレッドを分けても帯域は増えない。
+/// OOM は depth8kaux で 0 件 (base の round 1 に 1 件だけ出て回復)。
 pub const BG_DMA_ENV: &str = "DENNO_PF_EXP_BG_DMA";
 
 /// [`BG_DMA_ENV`] の既定 (off。lab の A/B で採否を決める)。
