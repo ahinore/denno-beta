@@ -258,7 +258,15 @@ impl DevBuffer {
             // 使い回す枠の DMA だけ待つ (通常は既に完了している)。
             if let Some(s) = ring.slots[idx].as_ref() {
                 unsafe {
+                    // task 4450: 背景の上げ直しの枠再利用待ちをサイト別に数える。
+                    let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
                     check(es(s.ev), "cuEventSynchronize (up ring)")?;
+                    if let Some(ta) = ta {
+                        crate::model::dec_sync_audit::note(
+                            crate::model::dec_sync_audit::site::BG_UP_RING,
+                            ta.elapsed().as_nanos() as u64,
+                        );
+                    }
                 }
             }
             let need_new = match ring.slots[idx].as_ref() {
@@ -371,7 +379,15 @@ impl DevBuffer {
                         bail!("event_record / event_sync が無い (up stream)");
                     };
                     check(rec(ev, s), "cuEventRecord (up stream)")?;
+                    // task 4450: 背景の上げ直しの同期をサイト別に数える。
+                    let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
                     check(es(ev), "cuEventSynchronize (up stream)")?;
+                    if let Some(ta) = ta {
+                        crate::model::dec_sync_audit::note(
+                            crate::model::dec_sync_audit::site::BG_UP_SYNC,
+                            ta.elapsed().as_nanos() as u64,
+                        );
+                    }
                 }
                 None => {
                     check(
@@ -457,6 +473,8 @@ impl DevBuffer {
             return Ok(out);
         }
         let kp = dec_kprof::op_begin(|| "D2H".to_string(), (0, 0, 0), (0, 0, 0), 0, bytes);
+        // task 4450: 同期 D2H をサイト別に数える (`DENNO_DEC_SYNC_AUDIT`)。off は分岐 1 回。
+        let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
         let res = unsafe {
             check(
                 (lib()?.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, self.ptr, bytes),
@@ -464,6 +482,12 @@ impl DevBuffer {
             )
         };
         dec_kprof::op_end(kp);
+        if let Some(ta) = ta {
+            crate::model::dec_sync_audit::note(
+                crate::model::dec_sync_audit::site::SYNC_D2H,
+                ta.elapsed().as_nanos() as u64,
+            );
+        }
         res?;
         unsafe { out.set_len(len) };
         Ok(out)
@@ -483,6 +507,8 @@ impl DevBuffer {
         if bytes > 0 {
             // task 177: 層の内訳 (`DENNO_GDN_DEC_KPROF`)。off は分岐 1 回。
             let kp = dec_kprof::op_begin(|| "D2H".to_string(), (0, 0, 0), (0, 0, 0), 0, bytes);
+            // task 4450: 同期 D2H をサイト別に数える (`DENNO_DEC_SYNC_AUDIT`)。
+            let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
             let res = unsafe {
                 check(
                     (lib()?.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, self.ptr, bytes),
@@ -490,6 +516,12 @@ impl DevBuffer {
                 )
             };
             dec_kprof::op_end(kp);
+            if let Some(ta) = ta {
+                crate::model::dec_sync_audit::note(
+                    crate::model::dec_sync_audit::site::SYNC_D2H,
+                    ta.elapsed().as_nanos() as u64,
+                );
+            }
             res?;
         }
         Ok(())
@@ -507,6 +539,8 @@ impl DevBuffer {
         let dbg = launch_dbg::note(|| format!("H2D ptr={:#x} bytes={bytes}", self.ptr));
         // task 177: 層の内訳 (`DENNO_GDN_DEC_KPROF`)。off は分岐 1 回。
         let kp = dec_kprof::op_begin(|| "H2D".to_string(), (0, 0, 0), (0, 0, 0), 0, bytes);
+        // task 4450: 同期 H2D をサイト別に数える (`DENNO_DEC_SYNC_AUDIT`)。
+        let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
         let res = if bytes > 0 {
             unsafe {
                 check(
@@ -518,6 +552,12 @@ impl DevBuffer {
             Ok(())
         };
         dec_kprof::op_end(kp);
+        if let Some(ta) = ta {
+            crate::model::dec_sync_audit::note(
+                crate::model::dec_sync_audit::site::SYNC_H2D,
+                ta.elapsed().as_nanos() as u64,
+            );
+        }
         res?;
         launch_dbg::sync(dbg)?;
         Ok(())
@@ -1510,8 +1550,16 @@ impl CudaCtx {
         let t_ud = crate::model::dec_ud_sync::note_on().then(std::time::Instant::now);
         // task 177: 層の内訳 (`DENNO_GDN_DEC_KPROF`)。off は分岐 1 回。
         let kp = dec_kprof::op_begin(|| "sync".to_string(), (0, 0, 0), (0, 0, 0), 0, 0);
+        // task 4450: サイト別の同期台帳 (`DENNO_DEC_SYNC_AUDIT`)。off は分岐 1 回。
+        let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
         let r = unsafe { check((lib.ctx_sync)(), "cuCtxSynchronize") };
         dec_kprof::op_end(kp);
+        if let Some(ta) = ta {
+            crate::model::dec_sync_audit::note(
+                crate::model::dec_sync_audit::site::CTX_SYNC,
+                ta.elapsed().as_nanos() as u64,
+            );
+        }
         crate::model::q4ledger::note_sync(t);
         if let Some(t) = t_ud {
             crate::model::dec_ud_sync::note_other_sync(t.elapsed().as_nanos() as u64);

@@ -967,6 +967,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_LAYER_GRAPH",
         parse: crate::cuda::dec_layer_graph::parse_enabled,
     },
+    // task 4450: decode の層間の待ち (mix → ssm / full / moe) を文脈全体の drain
+    // から null ストリームのイベント 1 本へ狭める (値・発行順は不変。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_NOSYNC_MIX",
+        parse: crate::cuda::dec_nosync_mix_from_value,
+    },
     // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
     OffGate {
         env: "DENNO_DEC_EXP_SUM4",

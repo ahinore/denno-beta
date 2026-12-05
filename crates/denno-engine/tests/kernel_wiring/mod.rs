@@ -117,6 +117,7 @@ mod task437_up4_four_lanes_per_pair_up_is_wired;
 mod task4420_dec_exp_hit2_is_wired;
 mod task4425_dec_out_coal_gemv_is_wired;
 mod task4430_dec_layer_graph_is_wired;
+mod task4450_dec_nosync_mix_is_wired;
 mod task448_flashdec_tile_kernel_and_wiring;
 mod task457_pf_elem_kernel_and_wiring;
 mod task460_flashdec_combine_gate_kernel_and_wiring;

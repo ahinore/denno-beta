@@ -1064,6 +1064,16 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         eprintln!("{line}");
     }
     denno_engine::gpu_report::dec_sync_stream_reset();
+    // task 4450: `DENNO_DEC_NOSYNC_MIX` の発火行 (on で 1 回でも通ったときだけ)。
+    if let Some(line) = denno_engine::gpu_report::dec_nosync_mix_line() {
+        eprintln!("{line}");
+    }
+    // task 4450: decode の同期・ブロッキングコピーのサイト別台帳
+    // (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行 = どのサイトが何回・何 ms か)。
+    if let Some(line) = denno_engine::gpu_report::dec_sync_audit_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_sync_audit_reset();
     // task 4272: ssm 層の CUDA Graph の捕獲/再生
     // (`DENNO_DEC_SSM_GRAPH=1` のときだけ 1 行 = 分岐が発火した証拠)。
     if let Some(line) = denno_engine::gpu_report::dec_full_graph_line() {

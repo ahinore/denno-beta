@@ -2143,7 +2143,15 @@ pub(crate) fn exp_d2h_wait() -> bool {
         let Some(d) = b.as_ref() else {
             return false;
         };
+        // task 4450: expert 段の D2H 完了待ちをサイト別に数える。
+        let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
         let ok = unsafe { esync(d.done) } == CUDA_SUCCESS;
+        if let Some(ta) = ta {
+            crate::model::dec_sync_audit::note(
+                crate::model::dec_sync_audit::site::EXP_D2H,
+                ta.elapsed().as_nanos() as u64,
+            );
+        }
         if ok {
             if let Some(t) = t {
                 crate::model::exp_iq::note_d2h_stream_wait(t.elapsed().as_nanos() as u64);

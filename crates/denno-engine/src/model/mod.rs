@@ -1,6 +1,7 @@
 //! モデルファミリー抽象とディスパッチ
 
 pub mod cache_policy;
+pub mod dec_sync_audit;
 pub mod dec_ud_sync;
 pub mod dec_hit;
 pub mod devprof;

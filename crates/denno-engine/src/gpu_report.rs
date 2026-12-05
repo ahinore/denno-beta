@@ -153,6 +153,25 @@ pub fn dec_sync_stream_reset() {
     crate::cuda::dec_sync_stream_reset();
 }
 
+/// task 4450: `DENNO_DEC_NOSYNC_MIX` の発火行 (on で 1 回でも通ったときだけ)。
+pub fn dec_nosync_mix_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_nosync_mix_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// task 4450: decode の同期・ブロッキングコピーのサイト別台帳
+/// (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行)。
+pub fn dec_sync_audit_line() -> Option<String> {
+    crate::model::dec_sync_audit::stats_line()
+}
+
+/// [`dec_sync_audit_line`] の積算を 0 に戻す。
+pub fn dec_sync_audit_reset() {
+    crate::model::dec_sync_audit::reset();
+}
+
 /// task 4272: ssm 層の CUDA Graph の捕獲/再生の行
 /// (`DENNO_DEC_SSM_GRAPH=1` のときだけ。1 回も通らなければ `None`)。
 pub fn dec_ssm_graph_line() -> Option<String> {

@@ -3423,8 +3423,52 @@ pub fn dec_sync_stream_from_value(v: Option<&str>) -> bool {
 pub fn dec_sync_stream_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // task 4450: `DENNO_DEC_NOSYNC_MIX` も同じ待ち範囲の狭め方を要求する。
         dec_sync_stream_from_value(std::env::var(DEC_SYNC_STREAM_ENV).ok().as_deref())
+            || dec_nosync_mix_enabled()
     })
+}
+
+// ---- task 4450: decode の層間の待ちを文脈全体の drain から null ストリームへ ---
+//
+// decode の層間の受け渡し (mix → ssm / full / moe) は、ホストが読むのは null
+// ストリームの非同期コピーが書いた pinned バッファだけなのに、`sync_decode()` が
+// 既定で `cuCtxSynchronize` (文脈**全体**の drain) を通る。背景の expert 上げ直し
+// (非ブロッキングストリーム) と shared expert の side stream まで待ってしまう。
+//
+// `DENNO_DEC_NOSYNC_MIX=1` は `dec_sync_stream_enabled()` を真にして、decode の
+// `sync_decode()` を null ストリームのイベント 1 本に絞る。値・発行順は変えない
+// (待つ相手だけが変わる)。**既定 off** (lab で採否を決める)。
+
+/// `DENNO_DEC_NOSYNC_MIX` — decode の層間の待ちを null ストリームへ狭める。
+pub const DEC_NOSYNC_MIX_ENV: &str = "DENNO_DEC_NOSYNC_MIX";
+
+/// [`DEC_NOSYNC_MIX_ENV`] の解釈 (純関数)。既定 off。
+pub fn dec_nosync_mix_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_nosync_mix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // リテラル既定は `bool_or(.., false)` の形で書く (既定台帳の走査が読む)。
+        denno_telemetry::env_parse::bool_or(std::env::var(DEC_NOSYNC_MIX_ENV).ok().as_deref(), false)
+    })
+}
+
+/// task 4450: ゲートが on で 1 回でも null ストリーム待ちが通ったときの 1 行
+/// (分岐が発火した証拠)。`[dec-nosync-mix]` を出す。
+pub fn dec_nosync_mix_line() -> Option<String> {
+    if !dec_nosync_mix_enabled() {
+        return None;
+    }
+    let ev = DEC_SYNC_EVENTS.load(std::sync::atomic::Ordering::Relaxed);
+    if ev == 0 {
+        return None;
+    }
+    let fb = DEC_SYNC_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+    Some(format!("[dec-nosync-mix] sync_stream={ev} fallback={fb}"))
 }
 
 
