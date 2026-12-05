@@ -260,8 +260,14 @@ fn clip_for_error(text: &str) -> String {
 
 /// エラー文に載せてよい値。秘密名のキーなら常に伏せる (`diag::is_secret_name`
 /// と同じ規約。名前だけで判定し、値は見ない)。
+///
+/// task 4284: **未知のキーも伏せる**。既知キーの型違いは直す手掛かりとして値を
+/// 出すが、未知キーは名前だけで直せる (有効キー一覧も併記される)。以前は
+/// `foo = sk-...` のような未クォート値だけが構文エラー経由で stderr に出て、
+/// `foo = "sk-..."` (未知キー + 正しい文字列) が値を出さないのと食い違っていた。
+/// 未知キーは何を秘密として扱うべきか分からないため fail-closed にする。
 fn show_config_value(key: &str, text: &str) -> String {
-    if diag::is_secret_name(secret_name_for_key(key)) {
+    if kind_of(key).is_none() || diag::is_secret_name(secret_name_for_key(key)) {
         "<redacted>".to_string()
     } else {
         format!("`{}`", clip_for_error(text))
