@@ -55,12 +55,17 @@ fn task4425_dec_out_coal_gemv_is_wired() {
     assert!(cuda_rs().contains("if let Some((rows, threads)) = mix_dn7_plan(k, n) {"));
 
     // ゲート: `DENNO_DEC_OUT_COAL` の真理値 (既定 off) と env 台帳。
-    use denno_engine::cuda::dec_out_coal_from_value;
-    for off in [None, Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
-        assert!(!dec_out_coal_from_value(off), "{off:?} で on になった");
-    }
-    for on in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {
-        assert!(dec_out_coal_from_value(on), "{on:?} で off のまま");
+    // `denno_engine::cuda` は cuda feature のときだけ生える (無しのビルドは
+    // テキスト検査だけ通す)。
+    #[cfg(feature = "cuda")]
+    {
+        use denno_engine::cuda::dec_out_coal_from_value;
+        for off in [None, Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
+            assert!(!dec_out_coal_from_value(off), "{off:?} で on になった");
+        }
+        for on in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {
+            assert!(dec_out_coal_from_value(on), "{on:?} で off のまま");
+        }
     }
     assert!(cuda_rs().contains("pub fn dec_out_coal_on() -> bool {"));
     let env_gates = include_str!("../../src/env_gates.rs");
