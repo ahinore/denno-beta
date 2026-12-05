@@ -5991,6 +5991,10 @@ pub fn q4_attn_mirror_forget(cache_id: u64) {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
+    if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
+        let had = ms.iter().any(|(k, _, _)| *k == cache_id);
+        eprintln!("[t2diag-forget] cache={cache_id} had_entry={had} entries={}", ms.len());
+    }
     ms.retain(|(k, _, _)| *k != cache_id);
 }
 
@@ -6322,6 +6326,11 @@ pub(crate) fn q4_attn_mirror_stage_dev(
             vb.copy_from_dev_at(pos0 * kv_dim * 4, vdev, nb * kv_dim)?;
         }
         q4_mirror_note(&mut m.state, layer, t_total, gen);
+        if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
+            eprintln!(
+                "[t2diag-stage] cache={cache_id} layer={layer} gen={gen} pos0={pos0} t_total={t_total}"
+            );
+        }
         Ok(())
     })();
     match r {
