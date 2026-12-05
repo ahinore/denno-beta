@@ -56,7 +56,9 @@ fn json_is_byte_level(v: &serde_json::Value) -> bool {
 /// 持たない」トークナイザで符号化すれば、同じ文字列が通常の語彙の id 列になる。
 ///
 /// special=true が 1 個も無ければ `(空, None)` を返す (保護不要 = 従来経路)。
-fn build_plain_tokenizer(json: &serde_json::Value) -> (Vec<String>, Option<Tokenizer>) {
+///
+/// task 4419: GGUF 経路 (`GgufTokenizer`) も同じ規則で plain トークナイザを組む。
+pub(crate) fn build_plain_tokenizer(json: &serde_json::Value) -> (Vec<String>, Option<Tokenizer>) {
     let Some(added) = json.get("added_tokens").and_then(|v| v.as_array()) else {
         return (Vec::new(), None);
     };
@@ -89,7 +91,7 @@ fn build_plain_tokenizer(json: &serde_json::Value) -> (Vec<String>, Option<Token
 }
 
 /// task 3789: `haystack` に special 文字列のどれかが含まれるか。
-fn contains_special(haystack: &str, specials: &[String]) -> bool {
+pub(crate) fn contains_special(haystack: &str, specials: &[String]) -> bool {
     specials.iter().any(|s| haystack.contains(s.as_str()))
 }
 

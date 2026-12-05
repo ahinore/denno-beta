@@ -40,6 +40,13 @@ pub struct GgufTokenizer {
     /// task 141: control / user_defined の id (`tokenizer.ggml.token_type`)。
     /// [`GgufTokenizer::align_trimmed_prefix`] が「content の終わり」を判定するのに使う。
     special: std::collections::HashSet<u32>,
+    /// task 4419: control / user_defined のトークン文字列 (長い順)。
+    /// 本文にこの文字列が現れると、素の [`Self::encode`] では特殊 id になってしまう。
+    special_strings: Vec<String>,
+    /// task 4419: 特殊トークンを added_tokens から外したトークナイザ。
+    /// 本文 (user / assistant / system / tool の content) だけをこれで符号化し、
+    /// 本文中の `<|im_end|>` 等が制御 id にならないようにする。
+    plain: Option<tokenizers::Tokenizer>,
 }
 
 impl GgufTokenizer {
@@ -171,6 +178,8 @@ impl GgufTokenizer {
         let bytes = serde_json::to_vec(&tok_json)?;
         let tok = tokenizers::Tokenizer::from_bytes(&bytes)
             .map_err(|e| anyhow!("tokenizer の構築に失敗: {e}"))?;
+        // task 4419: 本文保護用の plain トークナイザ (特殊 added_tokens を外したもの)。
+        let (special_strings, plain) = crate::tokenizer::build_plain_tokenizer(&tok_json);
 
         let bos = meta_token_id(f, "tokenizer.ggml.bos_token_id", tokens.len())?;
         let eos = meta_token_id(f, "tokenizer.ggml.eos_token_id", tokens.len())?;
@@ -185,6 +194,8 @@ impl GgufTokenizer {
             bos,
             eos,
             special,
+            special_strings,
+            plain,
         })
     }
 
@@ -195,6 +206,161 @@ impl GgufTokenizer {
             .map_err(|e| anyhow!("encode失敗: {e}"))?
             .get_ids()
             .to_vec())
+    }
+
+    /// task 4419: 本文を「特殊トークンを持たない」トークナイザで符号化する。
+    ///
+    /// `plain` が無い (特殊トークンが 1 個も無い語彙) ときは [`Self::encode`] と同じ。
+    fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
+        let tok = self.plain.as_ref().unwrap_or(&self.tok);
+        Ok(tok
+            .encode(text, false)
+            .map_err(|e| anyhow!("encode失敗: {e}"))?
+            .get_ids()
+            .to_vec())
+    }
+
+    /// task 4419: 本文に特殊トークン文字列が含まれるか (保護が必要か)。
+    fn needs_content_guard(&self, system: Option<&str>, contents: &[&str]) -> bool {
+        if self.special_strings.is_empty() {
+            return false;
+        }
+        system
+            .map(|s| crate::tokenizer::contains_special(s, &self.special_strings))
+            .unwrap_or(false)
+            || contents
+                .iter()
+                .any(|c| crate::tokenizer::contains_special(c, &self.special_strings))
+    }
+
+    /// task 4419: 保護対象の本文を囲む一意なマーカー列。
+    ///
+    /// 本文・テンプレートに現れない私用領域の文字列を作る (衝突したら nonce を進める)。
+    /// 戻り値は (starts, ends, system を囲むか, 各メッセージを囲むか)。
+    fn guard_markers(
+        &self,
+        system: Option<&str>,
+        contents: &[&str],
+    ) -> Result<(Vec<String>, Vec<String>, bool, Vec<bool>)> {
+        let sys_wrapped = system
+            .map(|s| crate::tokenizer::contains_special(s, &self.special_strings))
+            .unwrap_or(false);
+        let msg_wrapped: Vec<bool> = contents
+            .iter()
+            .map(|c| crate::tokenizer::contains_special(c, &self.special_strings))
+            .collect();
+        let mut nonce = 0u32;
+        loop {
+            let base = format!("\u{E000}DENNO4419{nonce}\u{E001}");
+            let collision = system.map(|s| s.contains(&base)).unwrap_or(false)
+                || contents.iter().any(|c| c.contains(&base))
+                || self
+                    .chat_template
+                    .as_deref()
+                    .map(|t| t.contains(&base))
+                    .unwrap_or(false);
+            if !collision {
+                let n = contents.len();
+                let mut starts = Vec::with_capacity(n + 1);
+                let mut ends = Vec::with_capacity(n + 1);
+                for i in 0..=n {
+                    starts.push(format!("{base}S{i}\u{E002}"));
+                    ends.push(format!("{base}E{i}\u{E002}"));
+                }
+                return Ok((starts, ends, sys_wrapped, msg_wrapped));
+            }
+            nonce += 1;
+            if nonce > 10_000 {
+                bail!("本文マーカーの衝突を解消できません");
+            }
+        }
+    }
+
+    /// task 4419: マーカー付きで描画した文字列を、マーカーの外 = テンプレート断片
+    /// (特殊トークンを通常照合) / マーカーの内 = 本文 ([`Self::encode_plain`]) に
+    /// 分割して連結する。
+    fn split_marked(
+        &self,
+        marked: &str,
+        starts: &[String],
+        ends: &[String],
+        sys_wrapped: bool,
+        msg_wrapped: &[bool],
+    ) -> Result<Vec<u32>> {
+        let mut ids: Vec<u32> = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            let mut best: Option<(usize, usize)> = None;
+            for i in 0..starts.len() {
+                if !(i == 0 && !sys_wrapped) && !(i > 0 && !msg_wrapped[i - 1]) {
+                    if let Some(f) = marked[pos..].find(starts[i].as_str()) {
+                        let at = pos + f;
+                        if best.map(|(b, _)| at < b).unwrap_or(true) {
+                            best = Some((at, i));
+                        }
+                    }
+                }
+            }
+            match best {
+                None => {
+                    if pos < marked.len() {
+                        ids.extend(self.encode(&marked[pos..])?);
+                    }
+                    return Ok(ids);
+                }
+                Some((at, i)) => {
+                    if at > pos {
+                        ids.extend(self.encode(&marked[pos..at])?);
+                    }
+                    let region_start = at + starts[i].len();
+                    let Some(fe) = marked[region_start..].find(ends[i].as_str()) else {
+                        bail!("本文マーカーが閉じていません (task 4419)");
+                    };
+                    let region_end = region_start + fe;
+                    ids.extend(self.encode_plain(&marked[region_start..region_end])?);
+                    pos = region_end + ends[i].len();
+                }
+            }
+        }
+    }
+
+    /// task 4419: 本文に特殊トークン文字列を含むメッセージ列を、マーカー経由で
+    /// 描画して保護符号化する。描画に失敗したら fail-closed (素の encode に
+    /// 落ちて特殊 id が漏れるより Err にする)。
+    fn encode_messages_guarded(
+        &self,
+        system: Option<&str>,
+        messages: &[(String, String)],
+        tools: Option<&serde_json::Value>,
+        enable_thinking: bool,
+    ) -> Result<Vec<u32>> {
+        if self.plain.is_none() {
+            bail!("本文の制御トークン保護トークナイザを構築できません");
+        }
+        let contents: Vec<&str> = messages.iter().map(|(_, t)| t.as_str()).collect();
+        let (starts, ends, sys_wrapped, msg_wrapped) = self.guard_markers(system, &contents)?;
+        let wrapped_system = match system {
+            Some(s) if sys_wrapped => Some(format!("{}{}{}", starts[0], s, ends[0])),
+            other => other.map(|s| s.to_string()),
+        };
+        let wrapped: Vec<(String, String)> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, (r, t))| {
+                let t = if msg_wrapped[i] {
+                    format!("{}{}{}", starts[i + 1], t, ends[i + 1])
+                } else {
+                    t.clone()
+                };
+                (r.clone(), t)
+            })
+            .collect();
+        let Some(marked) =
+            self.render_messages(wrapped_system.as_deref(), &wrapped, tools, enable_thinking)
+        else {
+            bail!("本文の制御トークン保護のための描画に失敗 (task 4419, fail-closed)");
+        };
+        self.split_marked(&marked, &starts, &ends, sys_wrapped, &msg_wrapped)
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
@@ -212,9 +378,30 @@ impl GgufTokenizer {
     /// `enable_thinking` は false を渡す (1 ターンの素の user → assistant 形状を
     /// 得るため。テンプレートが思考の指示文を system ブロックとして自動挿入するのを
     /// 避ける)。テンプレートがこの変数を持たなければ無視される。
+    ///
+    /// task 4419: user / system 本文に `<|im_end|>` 等の特殊トークン文字列が
+    /// 含まれるときは、本文だけを plain トークナイザで符号化する (制御 id への
+    /// 注入を防ぐ)。含まれないときは従来どおり描画結果をそのまま符号化する。
     pub fn encode_chat(&self, system: Option<&str>, user: &str) -> Result<Vec<u32>> {
-        let text = self.render_chat(system, user)?;
-        self.encode(&text)
+        if !self.needs_content_guard(system, &[user]) {
+            let text = self.render_chat(system, user)?;
+            return self.encode(&text);
+        }
+        if self.plain.is_none() {
+            bail!("本文の制御トークン保護トークナイザを構築できません");
+        }
+        let (starts, ends, sys_wrapped, msg_wrapped) = self.guard_markers(system, &[user])?;
+        let wrapped_system = match system {
+            Some(s) if sys_wrapped => Some(format!("{}{}{}", starts[0], s, ends[0])),
+            other => other.map(|s| s.to_string()),
+        };
+        let wrapped_user = if msg_wrapped[0] {
+            format!("{}{}{}", starts[1], user, ends[1])
+        } else {
+            user.to_string()
+        };
+        let marked = self.render_chat(wrapped_system.as_deref(), &wrapped_user)?;
+        self.split_marked(&marked, &starts, &ends, sys_wrapped, &msg_wrapped)
     }
 
     /// chat_template を描画してプロンプト文字列にする。
@@ -298,7 +485,13 @@ impl GgufTokenizer {
         enable_thinking: bool,
     ) -> Result<(Vec<u32>, bool)> {
         if let Some(s) = self.render_messages(system, messages, tools, enable_thinking) {
-            return Ok((self.encode(&s)?, true));
+            // task 4419: 本文に特殊トークン文字列が無ければ従来経路とビット同一。
+            let contents: Vec<&str> = messages.iter().map(|(_, t)| t.as_str()).collect();
+            if !self.needs_content_guard(system, &contents) {
+                return Ok((self.encode(&s)?, true));
+            }
+            let ids = self.encode_messages_guarded(system, messages, tools, enable_thinking)?;
+            return Ok((ids, true));
         }
         let last = messages
             .iter()
