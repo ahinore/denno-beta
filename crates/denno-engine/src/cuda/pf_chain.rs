@@ -2640,6 +2640,8 @@ pub fn pf_lm_upload_ffn(src: &[f32]) -> bool {
 /// task 233: 層優先の置き場を返す (prefill の終端で VRAM を decode に戻す)。
 #[cfg(feature = "cuda")]
 pub fn pf_lm_release() {
+    // task 4306: 前倒し転送の arena / スレッドもここで返す。
+    crate::cuda::pf_preup_release();
     PF_LM.with(|cell| {
         let mut l = cell.borrow_mut();
         *l = PfLmDev::default();

@@ -2517,6 +2517,10 @@ pub(crate) fn iq_pf_stream_layer(
         crate::cuda::pf_dma_probe(lw.gate_exps.full());
     }
     // task 254: entries の組み立て + plan + 行表 (層ごとのホスト仕事)。
+    // task 4306: この層の expert を位相 1 の裏で arena へ積んであれば、
+    // 転送の完了をここで待ってから entries を組む (以降は「常駐」として飛ばす)。
+    // 待ちは plan の内側に入れない (台帳で plan が膨らんで見える)。
+    crate::cuda::pf_preup_ready(lw.il);
     let t_plan = crate::model::pf_host::stamp();
     // 行のある expert を **expert 昇順**に並べる (plan と同じ順)。
     let mut pick = vec![false; ne];
@@ -2540,6 +2544,17 @@ pub(crate) fn iq_pf_stream_layer(
             continue;
         }
         pick[ei] = true;
+        // task 4306: 位相 1 の裏で arena へ積んだ expert は「常駐」として飛ばす
+        // (同じバイト列を 2 度上げない)。
+        if let Some(p) = crate::cuda::pf_preup_lookup(lw.il, ei as u16) {
+            entries.push(crate::cuda::PfStreamEntry {
+                expert: ei as u16,
+                dev: Some(p),
+                host: None,
+                src: None,
+            });
+            continue;
+        }
         match resident.get(ei).and_then(|r| r.as_ref()) {
             Some(d) => {
                 entries.push(crate::cuda::PfStreamEntry {
@@ -4237,6 +4252,151 @@ pub(crate) fn pf_early_route_prefetch(
     }
     crate::model::exp_pf::note_early_route(nex, bytes, calls);
     Some((nex, bytes, calls))
+}
+
+/// task 4306: 層 L の 1 チャンク目の routing を解き、選ばれた expert を
+/// 位相 1 の残り (ssm / full / mix の GPU 計算) の裏で arena へ前倒し転送する。
+///
+/// `pf_early_route_prefetch` とは独立に動く (あちらは既定モデルで page hit に
+/// より早く降りるので、前倒し転送はここで別に routing を解く)。窓が広い層
+/// (残り 4 チャンク以上) だけ動く。router の GPU 仕事と D2H を 1 回払うが、
+/// 位相 1 の GPU 計算で写しを隠せれば差し引きで勝つ (lab で測る)。
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pf_preup_layer(
+    lw: &LayerW,
+    nt0: usize,
+    nt_all: usize,
+    e: usize,
+    k: usize,
+    ff: usize,
+    ne: usize,
+    single_pass: bool,
+    iv: IvView<'_>,
+) {
+    if !crate::cuda::overlap2_on() {
+        crate::cuda::pf_preup_note_skip("gate");
+        return;
+    }
+    // MoE がタイル分割されると、あるタイルの全 expert が前倒し分で埋まって
+    // miss 0 になり、ストリーム経路が層ごと降りる。1 パスのときだけ動かす。
+    if !single_pass {
+        crate::cuda::pf_preup_note_skip("not_single_pass");
+        return;
+    }
+    // 窓が狭い層 (残り 1〜3 チャンク) は前倒ししても隠せないので動かない。
+    if !crate::model::exp_pf::early_route_window_ok(nt0, nt_all) {
+        crate::cuda::pf_preup_note_skip("window");
+        return;
+    }
+    if nt0 == 0 || nt0 >= nt_all || k == 0 || ne == 0 || ff == 0 || lw.gate_inp.k() != e {
+        crate::cuda::pf_preup_note_skip("shape");
+        return;
+    }
+    if iv.expert_mask(lw.il).is_some() {
+        crate::cuda::pf_preup_note_skip("mask");
+        return;
+    }
+    // 位相 1 の 1 チャンク目の MoE 入力はデバイスにある。
+    let Some(xs0) = crate::cuda::pf_lm_mixed_ptr(0, nt0, e) else {
+        crate::cuda::pf_preup_note_skip("mixed_ptr");
+        return;
+    };
+    if !crate::cuda::pf_router_dev_ok(nt0, ne, k) {
+        crate::cuda::pf_preup_note_skip("router_ok");
+        return;
+    }
+    let mut sel32 = vec![0u32; nt0 * k];
+    let mut wts = vec![0.0f32; nt0 * k];
+    let mut rowsum = vec![0.0f32; nt0];
+    if !crate::cuda::pf_router_dev_topk(
+        lw.gate_inp.uid(),
+        lw.gate_inp.blocks().as_slice(),
+        lw.gate_inp.k(),
+        lw.gate_inp.n(),
+        Some(xs0),
+        None,
+        nt0,
+        k,
+        &mut sel32,
+        &mut wts,
+        &mut rowsum,
+        lw.gate_inp.ty(),
+    ) {
+        crate::cuda::pf_preup_note_skip("router");
+        return;
+    }
+    let mut seen = vec![false; ne];
+    for &s in &sel32 {
+        let ei = s as usize;
+        if ei < ne {
+            seen[ei] = true;
+        }
+    }
+    // VRAM 常駐は前倒ししない (MoE はそのまま常駐から読む。上げ直すと
+    // 帯域と VRAM の無駄)。参照だけ (LRU を塗り替えない)。
+    let shapes = [
+        crate::model::expert_vram::ExpertShape {
+            ty: lw.gate_exps.ty,
+            k: e,
+            n: ff,
+        },
+        crate::model::expert_vram::ExpertShape {
+            ty: lw.up_exps.ty,
+            k: e,
+            n: ff,
+        },
+        crate::model::expert_vram::ExpertShape {
+            ty: lw.down_exps.ty,
+            k: ff,
+            n: e,
+        },
+    ];
+    let keys: Vec<crate::model::expert_cache::ExpertKey> = (0..ne)
+        .filter(|&ei| seen[ei])
+        .map(|ei| crate::model::expert_cache::ExpertKey {
+            layer: lw.il as u16,
+            expert: ei as u16,
+        })
+        .collect();
+    let resident: Vec<bool> = match crate::model::expert_vram::peek_many(&keys, shapes) {
+        Ok(v) => v.iter().map(|g| g.is_some()).collect(),
+        Err(_) => vec![false; keys.len()],
+    };
+    // expert 昇順 (MoE の group と同じ順) に、常駐でないものだけ集める。
+    let mut items: Vec<(u16, [&[u8]; 3])> = Vec::new();
+    let mut ri = 0usize;
+    for ei in 0..ne {
+        if !seen[ei] {
+            continue;
+        }
+        let is_res = resident.get(ri).copied().unwrap_or(false);
+        ri += 1;
+        if is_res {
+            continue;
+        }
+        let (Ok(g), Ok(u), Ok(d)) = (
+            lw.gate_exps.slice(ei),
+            lw.up_exps.slice(ei),
+            lw.down_exps.slice(ei),
+        ) else {
+            continue;
+        };
+        items.push((ei as u16, [g, u, d]));
+    }
+    if items.is_empty() {
+        crate::cuda::pf_preup_note_skip("items_empty");
+        return;
+    }
+    let n = crate::cuda::pf_preup_submit(lw.il, ne, &items);
+    if n > 0 {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "[pf-preup] 層 L の expert を位相 1 の裏で arena へ積む (DENNO_PF_EXP_OVERLAP2)"
+            );
+        }
+    }
 }
 
 /// task 394: 戻しの 1 本ぶん。`deferred` なら転送を LRU のロックの外で行う
@@ -7096,6 +7256,19 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                         self.p.n_expert_used,
                         self.p.n_ff_exp,
                         self.p.n_expert,
+                        iv,
+                    );
+                    // task 4306: 1 チャンク目の routing で選ばれた expert を、
+                    // 残りチャンクの ssm / full / mix の GPU 計算の裏で arena へ積む。
+                    pf_preup_layer(
+                        lw,
+                        nt,
+                        nt_all,
+                        e,
+                        self.p.n_expert_used,
+                        self.p.n_ff_exp,
+                        self.p.n_expert,
+                        tile >= nt_all,
                         iv,
                     );
                 }

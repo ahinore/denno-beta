@@ -62,6 +62,7 @@ mod t369_kv_async_is_wired;
 mod t3811_mix_fuse_is_wired;
 mod t394_restore_mt_is_wired;
 mod t4080_exp_dn2_kernel_is_wired;
+mod t4306_exp_overlap2_is_wired;
 mod t470_early_route_is_wired;
 mod t474_ram_readahead_cache_is_wired;
 mod t482_early_route_window_exit_is_wired;
