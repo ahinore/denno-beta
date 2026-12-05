@@ -351,13 +351,17 @@ impl Worker {
     }
 
     /// arena を `need` バイト以上へ育てる (空き VRAM からだけ。expert を追い出さない)。
+    ///
+    /// task 4411: 確保の粒度は 16 MiB。`need` がそれ未満でも 16 MiB を取る
+    /// (BG_DMA の 1 層ぶんは 16 MiB 上限なので、`need` が 15.9 MiB になると
+    /// ここで必ず失敗し、前倒しが 1 層も動かなかった = lab t4411a の `不発: arena`)。
     fn ensure_arena(&mut self, need: usize) -> Option<()> {
         if self.arena_bytes >= need {
             return Some(());
         }
         let free_mb = dev_mem_mb().map(|(f, _)| f).unwrap_or(0);
         let room = free_mb.saturating_sub(ARENA_RESERVE_MB) << 20;
-        let mut want = need.min(room);
+        let mut want = arena_alloc_bytes(need, room)?;
         while want >= (16 << 20) {
             if let Ok(ptr) = DevBuffer::raw_alloc(want) {
                 crate::mem_audit::note_alloc(crate::mem_audit::TAG_PF_STAGE, want.max(1));
@@ -775,6 +779,18 @@ fn align_up(x: usize) -> usize {
     x.div_ceil(ALIGN) * ALIGN
 }
 
+/// arena に確保する最初のバイト数 (純関数)。
+///
+/// 確保の粒度は 16 MiB。`need` がそれ未満でも 16 MiB を取る (BG_DMA の
+/// 1 層ぶんは 16 MiB 上限なので、`need` = 15.9 MiB で必ず失敗していた)。
+/// 空きが 16 MiB に満たなければ `None` (この層は前倒ししない)。
+fn arena_alloc_bytes(need: usize, room: usize) -> Option<usize> {
+    if need == 0 || room < (16 << 20) {
+        return None;
+    }
+    Some(need.max(16 << 20).min(room))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,6 +849,23 @@ mod tests {
         assert_ne!(Engine::Overlap2.label(), Engine::BgDma.label());
         assert_ne!(Engine::Overlap2.thread_name(), Engine::BgDma.thread_name());
         assert_eq!(Engine::BgDma.label(), "[exp-pf-bgdma]");
+    }
+
+    #[test]
+    fn arena_alloc_floors_at_16_mib() {
+        const MIB: usize = 1 << 20;
+        // BG_DMA の 15.9 MiB 要求も 16 MiB で取る (lab t4411a の不発の原因)。
+        assert_eq!(
+            arena_alloc_bytes(15 * MIB + MIB / 2, 100 * MIB),
+            Some(16 * MIB)
+        );
+        assert_eq!(arena_alloc_bytes(1 * MIB, 100 * MIB), Some(16 * MIB));
+        assert_eq!(arena_alloc_bytes(32 * MIB, 100 * MIB), Some(32 * MIB));
+        // 空きが 16 MiB 未満なら取らない / 要求 0 も取らない。
+        assert_eq!(arena_alloc_bytes(4 * MIB, 8 * MIB), None);
+        assert_eq!(arena_alloc_bytes(0, 100 * MIB), None);
+        // 空きが要求より小さいときは空きに合わせる (呼び出し側が arena_bytes で弾く)。
+        assert_eq!(arena_alloc_bytes(64 * MIB, 20 * MIB), Some(20 * MIB));
     }
 
     #[test]
