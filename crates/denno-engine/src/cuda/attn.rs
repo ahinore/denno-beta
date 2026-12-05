@@ -6161,6 +6161,12 @@ pub(crate) fn q4_attn_mirror_prepare(
         Err(e) => e.into_inner(),
     };
     let idx = q4_attn_mirror_entry(&mut ms, cache_id, n_layer, kv_dim);
+    if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
+        eprintln!(
+            "[t2diag-prep] cache={cache_id} entries={} layer={layer} gen={gen} len={len}",
+            ms.len()
+        );
+    }
     if let Some(t) = t_book {
         dec_kprof::note_since("mirror_book", t);
     }
