@@ -108,6 +108,7 @@ mod task4211_gemm_ba2_is_wired;
 mod task422_mix_dn6_kernel_is_wired;
 mod task4261_tc8q3_is_wired;
 mod task427_dn6_reused_for_full_and_head_is_wired;
+mod task4316_full_i8mma_is_wired;
 mod task431_dn7_down_four_lanes_per_pair_is_wired;
 mod task431_mix_zc_out_with_fused_up_and_side_stream_h2d_are_wired;
 mod task437_up4_four_lanes_per_pair_up_is_wired;

@@ -805,6 +805,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_q8_i8mma3_on,
     },
+    // task 4316: full 層の Q8_0 射影 (融合 qkv / out) を ssm と同じ行スケール
+    // int8 GEMM で回す。ssm の Q8_I8MMA3 と同じ PTX を使う。既定 on
+    // (`DENNO_PF_FULL_I8MMA=0` で従来の tc2 / v1 へ戻る)。
+    GatePtx {
+        env: "DENNO_PF_FULL_I8MMA",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_full_i8mma_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------

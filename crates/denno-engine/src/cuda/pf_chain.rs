@@ -4510,9 +4510,10 @@ pub fn pf_full_qkv(
         qnb.copy_from(q_norm)?;
         knb.copy_from(k_norm)?;
         // 1. q / k / v の射影 (デバイス。同期しない)
-        pf2_gemm(ctx, pq, pq_k, xptr, qgb.ptr(), nt, e, 2 * qd)?;
-        pf2_gemm(ctx, pk, pk_k, xptr, kdb.ptr(), nt, e, kv)?;
-        pf2_gemm(ctx, pv, pv_k, xptr, vdb.ptr(), nt, e, kv)?;
+        // task 4316: Q8_0 の射影は行スケール int8 GEMM を先に試す。
+        pf2_gemm_full(ctx, pq, pq_k, xptr, qgb.ptr(), nt, e, 2 * qd)?;
+        pf2_gemm_full(ctx, pk, pk_k, xptr, kdb.ptr(), nt, e, kv)?;
+        pf2_gemm_full(ctx, pv, pv_k, xptr, vdb.ptr(), nt, e, kv)?;
         // 2. q: [q|gate] 融合の生出力 → (norm+rope 済み q) へ詰め替え
         {
             let shmem = (dh * 4) as u32;
@@ -4855,7 +4856,8 @@ pub fn pf_full_qkv_fused(
         qnb.copy_from(q_norm)?;
         knb.copy_from(k_norm)?;
         // 1. 融合 1 本の射影 (**1 回の GEMM**。同期しない)
-        pf2_gemm(ctx, pw, pw_k, xptr, qkvb.ptr(), nt, e, n_all)?;
+        // task 4316: Q8_0 なら行スケール int8 GEMM を先に試す。
+        pf2_gemm_full(ctx, pw, pw_k, xptr, qkvb.ptr(), nt, e, n_all)?;
         // 2. q: 融合バッファの q_off 行から [q|gate] を読み、norm+rope して q へ
         {
             let shmem = (dh * 4) as u32;
@@ -5652,7 +5654,8 @@ pub fn pf_full_out(
                 }
             }
             // 3. 出力投影 (同期しない) → 最後に 1 回だけ待って 1 回で戻す
-            pf2_gemm(ctx, pw, pw_k, attb.ptr(), ob.ptr(), nt, qd, e)?;
+            // task 4316: Q8_0 なら行スケール int8 GEMM を先に試す。
+            pf2_gemm_full(ctx, pw, pw_k, attb.ptr(), ob.ptr(), nt, qd, e)?;
             // task 334: `DENNO_PF_ATTN_NOSYNC` なら待たない (直後の D2H / combine は
             // 同じストリーム)。
             pf_chain_sync(ctx)?;
