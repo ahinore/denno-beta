@@ -323,6 +323,9 @@ fn set_linger_zero(s: &TcpStream) {
         l_onoff: 1,
         l_linger: 0,
     };
+    // SAFETY: `l` は SO_LINGER が読む POD (repr(C) 相当の i32 2 個) で、
+    // setsockopt の呼び出し中はスタック上で有効。fd も呼び出し元の TcpStream が
+    // 生存している。失敗しても戻り値は使わない (テストの後始末用)。
     unsafe {
         setsockopt(
             s.as_raw_fd(),
