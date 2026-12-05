@@ -7233,20 +7233,18 @@ pub fn gdn_pf_chain(
             let i8_ready = pf_q8_i8mma_on()
                 && pf_q8_i8mma_eligible(wq.qkv.ty, m, e, conv_dim)
                 && q8_i8mma_prepare(&ctx, xo, m, e).unwrap_or(false);
-            for (idx, (w, wty, n_out, o, wuid)) in [
+            for (idx, (w, wty, n_out, o)) in [
                 (
                     wqkv.buf.ptr() + qkv_woff as CUdeviceptr,
                     wq.qkv.ty,
                     conv_dim,
                     qo,
-                    wq.qkv.uid,
                 ),
                 (
                     wgate.buf.ptr() + gate_woff as CUdeviceptr,
                     wq.gate.ty,
                     vd,
                     zo,
-                    wq.gate.uid,
                 ),
             ]
             .into_iter()
@@ -7269,7 +7267,6 @@ pub fn gdn_pf_chain(
                         e,
                         n_out,
                         gguf_row_bytes(wty, e).unwrap_or(0),
-                        wuid,
                     )
                     .unwrap_or(false)
                 {
@@ -7509,7 +7506,6 @@ pub fn gdn_pf_chain(
                     vd,
                     e,
                     gguf_row_bytes(wout.ty, vd).unwrap_or(0),
-                    wout.uid,
                 )
                 .unwrap_or(false)
             {
