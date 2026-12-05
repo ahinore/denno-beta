@@ -2649,6 +2649,18 @@ pub(crate) fn pf_q8_i8mma_variant_of(v3: Option<&str>, v4: Option<&str>) -> u8 {
     }
 }
 
+/// `DENNO_PF_FULL_I8MMA` が on か (**既定 on**)。
+///
+/// task 4316: full 層の Q8_0 射影 (融合 qkv / out) を、ssm と同じ行スケール
+/// int8 GEMM (`dno_gemm_tc_i8_quant2` + `dno_gemm_tc_i8_w3`) で回す。
+/// `=0` で従来の GEMM (tc2 / v1) へ戻る。
+pub(crate) fn pf_full_i8mma_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_FULL_I8MMA").ok().as_deref(), true)
+    })
+}
+
 /// `DENNO_PF_Q8_I8MMA3` が on か (**既定 off**)。行スケール版 (w3、BM 256)。
 pub(crate) fn pf_q8_i8mma3_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -6745,6 +6757,50 @@ pub(crate) fn pf2_gemm(
     Ok(())
 }
 
+
+/// task 4316: full 層の int8 GEMM が実際に撃たれた回数 (発火の証拠)。
+static PF_FULL_I8MMA_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`pf2_gemm_full`] が int8 GEMM を撃った回数。
+pub fn pf_full_i8mma_hits() -> u64 {
+    PF_FULL_I8MMA_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// task 4316: full 層の射影用。Q8_0 かつ形が合うなら、ssm と同じ行スケール
+/// int8 GEMM (w3) を先に試し、撃てなければ従来の [`pf2_gemm`] へ落ちる。
+///
+/// 活性の量子化は **この関数の中で毎回** 行う (q / k / v で同じ入力でも 3 回)。
+/// thread_local の量子化バッファを別の呼び出し元 (ple / shared) と共有しても
+/// 古い値を使わないよう、prepare と gemm を必ず同じ呼び出しの中で閉じる。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pf2_gemm_full(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    kind: PfWKind,
+    x: CUdeviceptr,
+    y: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+) -> Result<()> {
+    if let PfWKind::Quant(ty, _, rb, _) = kind {
+        if pf_full_i8mma_on() && pf_q8_i8mma_eligible(ty, nt, n_in, n_out) {
+            let ready = q8_i8mma_prepare(ctx, x, nt, n_in).unwrap_or(false);
+            if ready && q8_i8mma_gemm(ctx, w, y, nt, n_in, n_out, rb).unwrap_or(false) {
+                let n = PF_FULL_I8MMA_HITS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if n == 1 {
+                    eprintln!(
+                        "[pf4316] full 層の Q8_0 射影を int8 w3 で回す (DENNO_PF_FULL_I8MMA)"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+    pf2_gemm(ctx, w, kind, x, y, nt, n_in, n_out)
+}
 
 /// s169 (P10): SM 数 (0 = 不明)。`DENNO_GEMV_SHAPE` の形状選択だけが読む。
 pub fn gemv_sm_count() -> usize {
