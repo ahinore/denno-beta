@@ -141,9 +141,18 @@ fn task4416_bm256_is_wired_on_the_host() {
         pf.contains("let gu2 = if crate::model::exp_pf::pf_exp_bm256_on() {"),
         "ゲートの選択点が無い"
     );
+    // カーネルと起動形を対で選ぶ (BM=256 版を BM=128 の形で起動すると出力が壊れる)。
     assert!(
-        pf.contains("let gu_tile = tc8q_gu_tile(gu2.is_some(), max_m, tc.bm());"),
-        "タイルの決定が純関数を通っていない"
+        pf.contains("let (gu_launch, gu_tile) = match gu2 {"),
+        "カーネルと起動形が対で選ばれていない"
+    );
+    assert!(
+        pf.contains("Some(f) if max_m >= EXTC8_BM2 => {"),
+        "256 行未満で BM=256 版を選ばない条件が無い"
+    );
+    assert!(
+        pf.contains("_ => (gu_fn, tc8q_gu_tile(false, max_m, tc.bm())),"),
+        "BM=128 への切り戻しが無い"
     );
     assert_eq!(
         pf.matches("pf_exp_bm256_on()").count(),

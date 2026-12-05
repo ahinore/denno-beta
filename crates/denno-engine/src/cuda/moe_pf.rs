@@ -5188,12 +5188,21 @@ fn moe_experts_iq_pf_layer_stream_io(
                             } else {
                                 None
                             };
-                            let gu_tile = tc8q_gu_tile(gu2.is_some(), max_m, tc.bm());
+                            // カーネルと起動形は**必ず対で選ぶ**。BM=256 版を
+                            // BM=128 の grid / blockDim で起動すると、256 行タイルの
+                            // うち半分しか計算されず出力が壊れる (lab t4416c の
+                            // c2000_cold が `!!!!` になった原因)。
+                            let (gu_launch, gu_tile) = match gu2 {
+                                Some(f) if max_m >= EXTC8_BM2 => {
+                                    (f, tc8q_gu_tile(true, max_m, tc.bm()))
+                                }
+                                _ => (gu_fn, tc8q_gu_tile(false, max_m, tc.bm())),
+                            };
                             // task 3946: 活性の量子化をブロックの外へ出した版。
                             pf_launch_group_tc8q(
                                 ctx,
                                 qf,
-                                gu2.unwrap_or(gu_fn),
+                                gu_launch,
                                 dn_fn,
                                 pg_tab.ptr() + (a * 8) as u64,
                                 pu_tab.ptr() + (a * 8) as u64,
