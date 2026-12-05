@@ -1206,7 +1206,13 @@ dno_exp_tc8q3_gu_iq3xxs(
 
 // task 4416: BM=256 / 512 スレッドの gu (`DENNO_PF_EXP_BM256`、既定 off)。
 // 引数は BM=128 版と同一 (ABI も同じ 13 本) なので、ホストは grid.y と
-// blockDim.x だけを変えて起動する。
+// blockDim.x だけを変えて起動する。**カーネルと起動形は必ず対で選ぶ**
+// (BM=128 の形で起動すると 256 行タイルの半分しか計算されず出力が壊れる。
+// lab t4416c の c2000_cold が `!!!!` になった)。
+//
+// lab の結果 (t4416f、3,826、nsys): tc8q3 の合計は +6.6% で**遅い**。
+// 1 ブロック/SM になり、k ステップごとの `__syncthreads()` の待ちを隠す
+// 2 本目のブロックが消えるため (推定)。既定 off のまま。
 extern "C" __global__ void __launch_bounds__(T8Q2_THREADS2, 1)
 dno_exp_tc8q3_gu_iq2s_bm256(
     const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,

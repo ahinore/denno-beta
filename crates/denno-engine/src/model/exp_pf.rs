@@ -2005,6 +2005,14 @@ pub fn tc8q_v3_on() -> bool {
 /// # 既定
 ///
 /// off (lab で採るまで production の経路は 1 バイトも変わらない)。
+///
+/// # 実測 (task 4416、lab t4416f、depth = 3,826、nsys、load 4.2)
+///
+/// tc8q3 5 本の合計は 291.18 → 310.50 ms (**+6.6%**)、experts 段の gpu_busy は
+/// 363.7 → 388.7 ms (+6.9%) で**遅くなる**。`gu_iq2s` は 364.0 → 388.3 us/呼び出し、
+/// `gu_iq3xxs` は 235.8 → 287.5 us。14k では VRAM 22000 で層 40 が OOM する
+/// (t4416e の on / on2)。デコード量を半分にしても、1 ブロック/SM になって
+/// `__syncthreads()` の待ちを隠す相手が消える方が大きい (推定)。
 pub const PF_EXP_BM256_ENV: &str = "DENNO_PF_EXP_BM256";
 
 /// 既定値 (off)。
