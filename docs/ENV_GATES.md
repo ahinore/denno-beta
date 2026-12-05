@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 790 names.
+Total: 791 names.
 
-## PF (269)
+## PF (270)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
