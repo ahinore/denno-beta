@@ -4274,28 +4274,35 @@ pub(crate) fn pf_preup_layer(
     iv: IvView<'_>,
 ) {
     if !crate::cuda::overlap2_on() {
+        crate::cuda::pf_preup_note_skip("gate");
         return;
     }
     // MoE がタイル分割されると、あるタイルの全 expert が前倒し分で埋まって
     // miss 0 になり、ストリーム経路が層ごと降りる。1 パスのときだけ動かす。
     if !single_pass {
+        crate::cuda::pf_preup_note_skip("not_single_pass");
         return;
     }
     // 窓が狭い層 (残り 1〜3 チャンク) は前倒ししても隠せないので動かない。
     if !crate::model::exp_pf::early_route_window_ok(nt0, nt_all) {
+        crate::cuda::pf_preup_note_skip("window");
         return;
     }
     if nt0 == 0 || nt0 >= nt_all || k == 0 || ne == 0 || ff == 0 || lw.gate_inp.k() != e {
+        crate::cuda::pf_preup_note_skip("shape");
         return;
     }
     if iv.expert_mask(lw.il).is_some() {
+        crate::cuda::pf_preup_note_skip("mask");
         return;
     }
     // 位相 1 の 1 チャンク目の MoE 入力はデバイスにある。
     let Some(xs0) = crate::cuda::pf_lm_mixed_ptr(0, nt0, e) else {
+        crate::cuda::pf_preup_note_skip("mixed_ptr");
         return;
     };
     if !crate::cuda::pf_router_dev_ok(nt0, ne, k) {
+        crate::cuda::pf_preup_note_skip("router_ok");
         return;
     }
     let mut sel32 = vec![0u32; nt0 * k];
@@ -4315,6 +4322,7 @@ pub(crate) fn pf_preup_layer(
         &mut rowsum,
         lw.gate_inp.ty(),
     ) {
+        crate::cuda::pf_preup_note_skip("router");
         return;
     }
     let mut seen = vec![false; ne];
@@ -4376,6 +4384,7 @@ pub(crate) fn pf_preup_layer(
         items.push((ei as u16, [g, u, d]));
     }
     if items.is_empty() {
+        crate::cuda::pf_preup_note_skip("items_empty");
         return;
     }
     let n = crate::cuda::pf_preup_submit(lw.il, ne, &items);

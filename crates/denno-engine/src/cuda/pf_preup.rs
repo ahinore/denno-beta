@@ -42,10 +42,10 @@ const ALIGN: usize = 256;
 const DEFAULT_BOUNCE_BYTES: usize = 16 << 20;
 
 /// arena の上限 (1 層ぶん)。これを超える選択は先頭から切る。
-const DEFAULT_ARENA_MB: usize = 1024;
+const DEFAULT_ARENA_MB: usize = 256;
 
 /// arena を確保するとき空き VRAM に残す余白。
-const ARENA_RESERVE_MB: usize = 1024;
+const ARENA_RESERVE_MB: usize = 384;
 
 /// `DENNO_PF_EXP_OVERLAP2`: 層 L の expert H2D を位相 1 の GPU 計算と重ねる。
 /// **既定 off** (lab で Target を満たしたら on にする)。
@@ -370,8 +370,23 @@ thread_local! {
 }
 
 static N_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// このリクエストで前倒しを見送った最初の理由 (診断。1 行だけ出す)。
+    static FIRST_WHY: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
 static N_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static N_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 前倒しを見送った理由を控える (最初の 1 つだけ。リクエスト終端で 1 行)。
+pub(crate) fn pf_preup_note_skip(why: &'static str) {
+    FIRST_WHY.with(|c| {
+        let mut s = c.borrow_mut();
+        if s.is_none() {
+            *s = Some(why);
+        }
+    });
+}
 
 /// この層の expert 群を arena へ前倒しで積む。`items` は expert 昇順。
 /// 戻り値は積んだ本数。
@@ -399,21 +414,28 @@ pub(crate) fn pf_preup_submit(layer: usize, ne: usize, items: &[(u16, [&[u8]; 3]
             return 0;
         }
         let budget = overlap2_budget_bytes();
-        // 整列込みのバイト数を先に数え、予算で切る。
+        // 位相 1 のあいだプールが作業域を借りているので、空き VRAM は少ない。
+        // 予算と「空き - 余白」の小さい方に切り、層ごとに先頭から詰める。
+        let free_mb = dev_mem_mb().map(|(f, _)| f).unwrap_or(0);
+        let room = free_mb.saturating_sub(ARENA_RESERVE_MB) << 20;
+        let cap = budget.min(room);
+        if cap < (16 << 20) {
+            pf_preup_note_skip("vram");
+            return 0;
+        }
+        // 整列込みのバイト数を先に数え、上限で切る。
         let mut total = 0usize;
         let mut take = 0usize;
         for (_, mats) in items.iter().take(cap_items) {
-            let mut one = 0usize;
-            for b in mats {
-                one += align_up(b.len());
-            }
-            if total + one > budget && take > 0 {
+            let one: usize = mats.iter().map(|b| align_up(b.len())).sum();
+            if total + one > cap {
                 break;
             }
             total += one;
             take += 1;
         }
         if take == 0 {
+            pf_preup_note_skip("cap");
             return 0;
         }
         if st.worker.is_none() {
@@ -435,7 +457,8 @@ pub(crate) fn pf_preup_submit(layer: usize, ne: usize, items: &[(u16, [&[u8]; 3]
             }
         };
         let Some(base) = base.filter(|b| *b != 0) else {
-            st.disabled = true;
+            // この層は前倒ししないだけ (次の層でまた試す)。
+            pf_preup_note_skip("arena");
             return 0;
         };
         if st.map.len() < ne {
@@ -543,6 +566,12 @@ pub(crate) fn pf_preup_lookup(layer: usize, expert: u16) -> Option<[u64; 3]> {
 /// リクエスト終端で呼ぶ (arena とスレッドを返す)。
 pub(crate) fn pf_preup_release() {
     let n = N_LAYERS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let why = FIRST_WHY.with(|c| c.borrow_mut().take());
+    if n == 0 {
+        if let Some(w) = why {
+            eprintln!("[pf-preup] 不発: {w}");
+        }
+    }
     if n > 0 {
         let e = N_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
         let b = N_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed);
