@@ -1232,6 +1232,16 @@ pub(crate) fn iq_layer_run<F>(
     out_h: &mut [f32],
     sw: &[f32],
     sum_e: usize,
+    // task 4300: `Some((sh_ptr, sgw))` のとき、和のカーネルに shared expert の
+    // down 出力 (デバイス) と係数を渡し、`out = sum_t w_t h_t + sgw * sh` を
+    // **1 回の起動**で作る。`None` / 0 は従来どおり (shared は呼び出し側が足す)。
+    //
+    // task 4312: 係数は関数で受ける。expert のカーネルを全部積んだ**後**、
+    // 和を撃つ直前に呼ぶので、1 行 GEMV (`gate_inp_shexp`) が GPU の
+    // expert GEMV と重なる (従来は積む前にホストで回していた)。
+    comb_sh: Option<(u64, &mut dyn FnMut() -> Result<f32>)>,
+    // 合成を実際にデバイスで行ったか (呼び出し側は shared のホスト加算を省く)。
+    comb_done: &mut bool,
     overlap: bool,
     // task 3570: `middle` (ミス expert の CPU 計算) にやることがあるか。
     // `false` のときは rayon への spawn も channel も作らない (ヒット率 0.997 の
@@ -1322,6 +1332,9 @@ where
     let serial_cpu = overlap && !spawn_cpu && crate::model::exp_iq::miss_serial_enabled();
     // `FnOnce` を 2 つの経路 (プール / このスレッド) から 1 回だけ呼ぶための持ち場。
     let holder: std::sync::Mutex<Option<F>> = std::sync::Mutex::new(Some(middle));
+    // task 4300: デバイスで shared を足したか (合成経路の内部フラグ)。
+    let comb_hit = std::cell::Cell::new(false);
+    *comb_done = false;
     let call_mid = || -> Result<()> {
         let got = holder
             .lock()
@@ -1810,12 +1823,27 @@ where
                     None
                 };
                 let psum = sc.psum.as_ref().expect("確保済み");
+                // task 4300: shared expert の down 出力 (デバイス) を同じ和に足す。
+                // null ストリームに shared の完了を待たせてから撃つ (ホストは止まらない)。
+                let mut comb_ptr = 0u64;
+                let mut comb_w = 0.0f32;
+                if let Some((sh_ptr, sgw_fn)) = comb_sh {
+                    // task 4312: 待たせるのは shared の down の完了だけ
+                    // (`ev_down`)。その間に 1 行 GEMV をホストで回す =
+                    // expert のカーネルと重なる。
+                    if sh_ptr != 0 && sum_e == e && crate::cuda::shared_dev_wait_on_null() {
+                        comb_w = sgw_fn()?;
+                        comb_ptr = sh_ptr;
+                        comb_hit.set(true);
+                    }
+                }
                 let mut ph = h.ptr;
                 let mut pwv = w_addr as *mut c_void;
-                let mut psh = std::ptr::null_mut::<c_void>();
-                let mut pw = 0.0f32;
+                let mut psh = comb_ptr as *mut c_void;
+                let mut pw = comb_w;
                 let mut po = zc_ptr.unwrap_or(psum.ptr);
-                let (mut pe, mut pn, mut phs) = (e as c_int, nseg as c_int, 0 as c_int);
+                let (mut pe, mut pn, mut phs) =
+                    (e as c_int, nseg as c_int, c_int::from(comb_ptr != 0));
                 let mut args = [
                     &mut ph as *mut _ as *mut c_void,
                     &mut pwv as *mut _ as *mut c_void,
@@ -1998,6 +2026,8 @@ where
         body_res = run_body(&call_mid);
         body_res?;
     }
+    // task 4300: デバイスで shared を足したかを呼び出し側へ返す。
+    *comb_done = comb_hit.get();
     Ok(true)
 }
 
