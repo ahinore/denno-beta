@@ -18,6 +18,15 @@
 //!    corruption が無い)。スロット / 予約 / in-flight は 0 に戻る。
 //!
 //! CPU のみ・決定的。時間依存はゲートの待ち合わせだけで、出力比較は文字列一致。
+//!
+//! task 4394: GitHub の 2-vCPU ランナーで `slot_busy_count() == 1` (D だけが
+//! busy) が `0` を観測して落ちた。原因は「D の decode 窓 (DUMMY_CONTEXT=64 で
+//! 約 61 トークン * 20ms ≒ 1.2s) が固定で、負荷時に A の受付が遅れると D が
+//! 先に完走してしまう」こと。D の decode 予算を広い文脈 (`D_CONTEXT`) で確保し、
+//! (a) A を流す前に D が decode に入ったことを `decode_forwards` で明示同期し、
+//! (b) 検証が終わったら `slow_decode` を倒して D の残り decode を即座に進める、
+//! ことで固定待ちを排除した。安全側の不変条件 (切断で部分 KV を捨てる / 後続の
+//! 接頭辞再利用が壊れない) は一切弱めていない。
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,7 +37,7 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use denno_engine::kv_cache::KvCache;
 use denno_engine::model::Model;
-use denno_engine::testutil::{dummy_tokenizer, KvSensitiveModel};
+use denno_engine::testutil::{dummy_tokenizer, LongKvSensitiveModel};
 use denno_engine::Engine;
 use denno_server::{AppState, EngineInfo, Limits, Scheduler, CHUNKED_PREFILL_BUDGET_ENV};
 use http_body_util::BodyExt;
@@ -38,6 +47,16 @@ use tower::ServiceExt;
 const WAIT: Duration = Duration::from_secs(60);
 const GATE_WAIT: Duration = Duration::from_secs(20);
 const SLOTS_ENV: &str = "DENNO_BATCH_SLOTS";
+
+/// D の decode 窓を広く取るための文脈長。既定の `DUMMY_CONTEXT` (64) だと
+/// max_tokens が 60 強に切り詰められ、負荷時に A の受付が遅れると D が先に
+/// 完走してしまう (task 4394)。広い文脈で D の decode 予算を確保する。
+const D_CONTEXT: usize = 1024;
+/// D の生成上限。`D_CONTEXT` に収まる範囲で十分長く (20ms/step * 900 ≒ 18s)。
+const D_MAX_TOKENS: usize = 900;
+/// D の decode 1 ステップあたりの sleep。遅い 2-vCPU でも A/B の準備が
+/// 確実に割り込めるよう、decode 中はスロットを busy に保つ。
+const DECODE_SLEEP: Duration = Duration::from_millis(20);
 
 /// プロセス env を触るのでテストを直列化する (このバイナリには 1 本しかないが、
 /// 将来の追加に備えて既存テストと同じ形にしておく)。
@@ -83,11 +102,34 @@ impl Gate {
     }
 }
 
-/// `KvSensitiveModel` をそのまま使い、decode を遅くして「別スロットが decode 中」
-/// の窓を作る。EOS を返さないので生成長は max_tokens で決まる。
+/// `LongKvSensitiveModel` をそのまま使い、decode を遅くして「別スロットが decode
+/// 中」の窓を作る。EOS を返さないので生成長は max_tokens で決まる。
+///
+/// `slow_decode` が真の間は decode 1 トークンごとに `DECODE_SLEEP` だけ待つ。
+/// 検証が終わったらテストが偽に倒し、残りの decode を即座に進める (D の完走を
+/// 待つ時間を一定に保つ)。`decode_forwards` は decode forward の回数で、
+/// 「D が prefill を抜けて decode に入った」ことの明示同期に使う。
 struct GateModel {
-    inner: KvSensitiveModel,
+    inner: LongKvSensitiveModel,
     gate: Arc<Gate>,
+    slow_decode: Arc<AtomicBool>,
+    decode_forwards: Arc<AtomicUsize>,
+}
+
+impl GateModel {
+    fn new(
+        gate: Arc<Gate>,
+        slow_decode: Arc<AtomicBool>,
+        decode_forwards: Arc<AtomicUsize>,
+        context: usize,
+    ) -> Self {
+        Self {
+            inner: LongKvSensitiveModel::with_context(context),
+            gate,
+            slow_decode,
+            decode_forwards,
+        }
+    }
 }
 
 impl Model for GateModel {
@@ -104,8 +146,10 @@ impl Model for GateModel {
         if tokens.len() > 1 {
             self.gate.enter_and_wait();
         } else {
-            // decode 1 トークンは 10ms かける (D が B の間に生きている窓を作る)。
-            std::thread::sleep(Duration::from_millis(20));
+            self.decode_forwards.fetch_add(1, Ordering::SeqCst);
+            if self.slow_decode.load(Ordering::SeqCst) {
+                std::thread::sleep(DECODE_SLEEP);
+            }
         }
         self.inner.forward(tokens, cache)
     }
@@ -211,10 +255,14 @@ async fn mid_chunk_disconnect_does_not_corrupt_next_prefix_reuse() {
 
     // 3 スロットで、完了 A / decode 中 D / 切断 B / 後続 C を同じプロセスで流す。
     let gate = Gate::new();
-    let state = state_with(Box::new(GateModel {
-        inner: KvSensitiveModel::new(),
-        gate: gate.clone(),
-    }));
+    let slow_decode = Arc::new(AtomicBool::new(true));
+    let d_decodes = Arc::new(AtomicUsize::new(0));
+    let state = state_with(Box::new(GateModel::new(
+        gate.clone(),
+        slow_decode.clone(),
+        d_decodes.clone(),
+        D_CONTEXT,
+    )));
     let app = denno_server::router(state.clone());
     {
         let e = state.engine.lock().unwrap();
@@ -228,12 +276,23 @@ async fn mid_chunk_disconnect_does_not_corrupt_next_prefix_reuse() {
     let c_prompt = "t0 t1 t2 t3 t4 t5 t14".to_string();
 
     // D: 長い decode を先に走らせる。最初の空きスロット (0) を取る。
+    // 文脈長 D_CONTEXT で decode 予算を広く取り、負荷時に A の受付が遅れても
+    // D が先に完走しないようにする。
     let d_app = app.clone();
     let d_prompt = long_prompt(3);
-    let d = tokio::spawn(async move { send(&d_app, anthropic_body(&d_prompt, 300)).await });
+    let d = tokio::spawn(async move { send(&d_app, anthropic_body(&d_prompt, D_MAX_TOKENS)).await });
     assert!(
         wait_until(|| state.scheduler.in_flight() >= 1, Duration::from_secs(10)),
         "D が実行を開始しない"
+    );
+    // D が prefill を抜けて decode に入ったことを明示的に待つ。これで
+    // 「A を流す時点で D は decode 中 (= チャンク prefill の前提)」が保証される。
+    assert!(
+        wait_until(
+            || d_decodes.load(Ordering::SeqCst) >= 1,
+            Duration::from_secs(20)
+        ),
+        "D が decode に入らない"
     );
 
     // A: D が decode 中の間に短く完了させ、空いている slot 1 に A の KV と
@@ -271,6 +330,8 @@ async fn mid_chunk_disconnect_does_not_corrupt_next_prefix_reuse() {
         "切断した B が aborted_disconnected に計上されない (stats={:?})",
         state.scheduler.stats()
     );
+    // 検証は済んだので D の残り decode を即座に進める (固定の長い待ちを避ける)。
+    slow_decode.store(false, Ordering::SeqCst);
     // D は完走する (切断した B の影響を受けない)。
     let (sd, bd) = d.await.expect("D の task が panic");
     assert_eq!(sd, StatusCode::OK, "D が 200 でない: {bd}");
@@ -298,10 +359,12 @@ async fn mid_chunk_disconnect_does_not_corrupt_next_prefix_reuse() {
     let got = reply_text(&bc);
 
     // 対照: 何も流していない新規サーバで同じ C を実行した本文。
-    let fresh = state_with(Box::new(GateModel {
-        inner: KvSensitiveModel::new(),
-        gate: Gate::new(),
-    }));
+    let fresh = state_with(Box::new(GateModel::new(
+        Gate::new(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+        D_CONTEXT,
+    )));
     let fresh_app = denno_server::router(fresh.clone());
     let (sf, bf) = send(&fresh_app, anthropic_body(&c_prompt, 5)).await;
     assert_eq!(sf, StatusCode::OK, "対照 C が 200 でない: {bf}");

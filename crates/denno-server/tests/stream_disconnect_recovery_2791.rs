@@ -280,6 +280,19 @@ async fn wait_idle(state: &AppState, secs: u64) {
     );
 }
 
+/// 切断打ち切り数が `want` に達するまで待つ。
+///
+/// worker は切断した Run を `active` から外すとき `in_flight` を減算した後に
+/// `aborted_disconnected` を加算する。よって [`wait_idle`] が in_flight == 0 を
+/// 観測した直後はまだ加算前のことがあり、負荷時に 1 サイクル前の計数を見て
+/// flake する (task 4394)。計数まで期限付きで待ってから厳密一致を検証する。
+async fn wait_aborted_disconnected(state: &AppState, want: usize, ctx: &str) {
+    wait_until(&format!("{ctx}: 切断打ち切り数の計上"), 5, || {
+        state.scheduler.stats().aborted_disconnected == want
+    })
+    .await;
+}
+
 /// 状態 `pred` が真になるまで待つ (期限付き)。
 async fn wait_until<F: Fn() -> bool>(what: &str, secs: u64, pred: F) {
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -418,6 +431,7 @@ async fn twenty_disconnect_cycles(proto: Proto) {
             "{proto:?} cycle {cycle}: KV 予約トークンが残る"
         );
 
+        wait_aborted_disconnected(&state, cycle + 1, &format!("{proto:?} cycle {cycle}")).await;
         let st = state.scheduler.stats();
         assert_eq!(
             st.aborted_disconnected,
@@ -540,6 +554,7 @@ async fn mixed_protocol_twenty_disconnect_cycles_leave_no_residue() {
         );
         assert_eq!(slot_busy(&state), 0, "cycle {cycle}: スロットが漏れる");
         assert_eq!(slot_reserved(&state), 0, "cycle {cycle}: 予約が漏れる");
+        wait_aborted_disconnected(&state, cycle + 1, &format!("cycle {cycle}")).await;
         assert_eq!(
             state.scheduler.stats().aborted_disconnected,
             cycle + 1,
