@@ -49,19 +49,67 @@ fn cuda_rs() -> &'static str {
             })
             .collect();
         names.sort();
-        let mut out = String::new();
-        for n in names {
-            out.push_str(
-                &std::fs::read_to_string(dir.join(&n)).unwrap_or_else(|e| panic!("{n}: {e}")),
-            );
-            out.push('\n');
-        }
-        out
+        let files: Vec<(String, String)> = names
+            .into_iter()
+            .map(|n| {
+                let body = std::fs::read_to_string(dir.join(&n))
+                    .unwrap_or_else(|e| panic!("{n}: {e}"));
+                (n, body)
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(n, b)| (n.as_str(), b.as_str())).collect();
+        concat_cuda_files(&refs)
     })
 }
 
+/// task 4314: `cuda_rs()` の連結にファイル境界の目印を入れる。
+///
+/// `launch_map_from_cuda` は `fns.X` のフィールド -> カーネル名の対応を
+/// 「その起動サイトと同じファイル」で解決する。目印が無い合成ソース
+/// (テストの fixture) は 1 ファイル扱いで、従来どおり大域表を使う。
+const CUDA_FILE_MARK: &str = "// @@cuda-file: ";
 
-/// `#define NAME VALUE` を取り出す。VALUE は他の define を参照し得るので、
+fn concat_cuda_files(files: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (name, body) in files {
+        out.push_str(CUDA_FILE_MARK);
+        out.push_str(name);
+        out.push_str(" @@\n");
+        out.push_str(body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 連結済みソースを (元ソース内の開始バイト位置, 本文) に分ける。
+/// 目印が無ければ全体を 1 ファイルとして返す。
+fn split_cuda_files(src: &str) -> Vec<(usize, &str)> {
+    let mut marks = Vec::new();
+    let mut pos = 0usize;
+    while let Some(off) = src[pos..].find(CUDA_FILE_MARK) {
+        let at = pos + off;
+        let at_line_start = at == 0 || src.as_bytes().get(at - 1) == Some(&b'\n');
+        if at_line_start {
+            marks.push(at);
+        }
+        pos = at + CUDA_FILE_MARK.len();
+    }
+    if marks.is_empty() {
+        return vec![(0, src)];
+    }
+    let mut out = Vec::with_capacity(marks.len());
+    for (i, &m) in marks.iter().enumerate() {
+        let start = src[m..]
+            .find('\n')
+            .map(|p| m + p + 1)
+            .unwrap_or(src.len());
+        let end = marks.get(i + 1).copied().unwrap_or(src.len());
+        out.push((start, &src[start..end]));
+    }
+    out
+}
 /// 数値化は [`eval_define`] で依存順に展開する (s75 のテストと同じ方式)。
 fn defines(src: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -2954,10 +3002,13 @@ fn rust_const_map(src: &str) -> HashMap<String, String> {
 }
 
 /// `module_get_function)(&mut f_xxx, module, b"dno_yyy\0"..)` から
-/// フィールド名 -> カーネル名 の対応を取る。文字列の中身が要るので
+/// (フィールド名, カーネル名) を出現順に取る。文字列の中身が要るので
 /// マスク前の生ソースを読む。
-fn kernel_fn_map(src: &str) -> HashMap<String, String> {
-    let mut out: HashMap<String, String> = HashMap::new();
+///
+/// task 4314: フィールド名は構造体ごとに独立なので、ここで大域の
+/// 後勝ち表に畳まない。呼び出し側がファイル単位で束ねて解決する。
+fn kernel_fn_pairs(src: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut cursor = 0usize;
     while let Some(off) = src[cursor..].find("module_get_function") {
         let at = cursor + off;
@@ -2989,7 +3040,16 @@ fn kernel_fn_map(src: &str) -> HashMap<String, String> {
         if nn == 0 {
             continue;
         }
-        out.insert(field.to_string(), nt[..nn].to_string());
+        out.push((field.to_string(), nt[..nn].to_string()));
+    }
+    out
+}
+
+/// (フィールド名, カーネル名) の列を「後勝ち」の表に畳む。
+fn last_wins(pairs: &[(String, String)]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (field, kernel) in pairs {
+        out.insert(field.clone(), kernel.clone());
     }
     out
 }
@@ -3132,63 +3192,106 @@ fn parse_dim_shape(arg: &str, consts: &HashMap<String, String>) -> DimShape {
 }
 
 /// cuda.rs から起動サイト表を作る。
+///
+/// task 4314: `fns.X` のフィールド -> カーネル名は**同じファイル内**の
+/// `module_get_function` だけで解決する。`ctx.X` / `self.X` は共有の
+/// `CudaCtx` (ctx.rs) のフィールドなので従来どおり大域表を使う。
+/// `fns.X` が自分のファイルに無いときは、大域で一意なときだけ採用し、
+/// 複数のカーネル名に割れていたら推測しない (曖昧として unresolved)。
 fn launch_map_from_cuda(src: &str) -> LaunchMap {
     let masked = mask_literals(src);
     let consts = rust_const_map(&masked);
-    let fns = kernel_fn_map(src);
+    let global_fns = last_wins(&kernel_fn_pairs(src));
+    let mut distinct: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    for (field, kernel) in kernel_fn_pairs(src) {
+        distinct.entry(field).or_default().insert(kernel);
+    }
     let mut lm = LaunchMap::default();
-    let mut cursor = 0usize;
-    while let Some(off) = masked[cursor..].find(".launch_async(") {
-        let at = cursor + off;
-        let open = at + ".launch_async".len();
-        cursor = open + 1;
-        let Some(close) = matching_paren(&masked, open) else {
-            continue;
-        };
-        lm.calls_seen += 1;
-        let line = line_of_offset(&masked, at);
-        let args = split_top_args(&masked[open + 1..close]);
-        let Some(callee) = args.first().map(|s| s.trim()) else {
-            lm.unresolved_sites
-                .push((line, "引数が読めない".to_string()));
-            continue;
-        };
-        // `ctx.f_gemm` / `self.f_mv` / `fns.f_gate` の形だけを解決する。
-        // 裸の識別子 (`f`, `func`) は関数ポインタの変数なのでカーネル名を推測しない。
-        let field = ["ctx.", "self.", "fns."]
-            .iter()
-            .find_map(|p| callee.strip_prefix(p));
-        let Some(field) = field else {
-            lm.unresolved_sites.push((
-                line,
-                format!("呼び出し式 `{callee}` は関数ポインタ/変数でカーネル名に解決できない"),
-            ));
-            continue;
-        };
-        let Some(kernel) = fns.get(field) else {
-            lm.unresolved_sites.push((
-                line,
-                format!("`{callee}` のフィールド {field} は module_get_function から解決できない"),
-            ));
-            continue;
-        };
-        let Some(block_arg) = args.get(2) else {
-            lm.unresolved_sites
-                .push((line, format!("`{callee}` の block 引数が読めない")));
-            continue;
-        };
-        // s179 (P39): grid は同じ起動呼び出しの第 2 引数。読めない/解決できない
-        // ときもサイトは記録する (サイトを落とすと「起動サイトが無い」という別の
-        // 理由になり、grid が動的だという事実が消える)。
-        let grid = match args.get(1) {
-            Some(g) if !g.trim().is_empty() => parse_dim_shape(g, &consts),
-            _ => DimShape::Sym("<grid 引数が読めない>".to_string()),
-        };
-        let block = parse_dim_shape(block_arg, &consts);
-        lm.sites
-            .entry(kernel.clone())
-            .or_default()
-            .push(LaunchSite { line, grid, block });
+    for (base, seg) in split_cuda_files(src) {
+        let seg_masked = mask_literals(seg);
+        let seg_fns = last_wins(&kernel_fn_pairs(seg));
+        let base_line = line_of_offset(src, base);
+        let mut cursor = 0usize;
+        while let Some(off) = seg_masked[cursor..].find(".launch_async(") {
+            let at = cursor + off;
+            let open = at + ".launch_async".len();
+            cursor = open + 1;
+            let Some(close) = matching_paren(&seg_masked, open) else {
+                continue;
+            };
+            lm.calls_seen += 1;
+            let line = base_line + line_of_offset(&seg_masked, at) - 1;
+            let args = split_top_args(&seg_masked[open + 1..close]);
+            let Some(callee) = args.first().map(|s| s.trim()) else {
+                lm.unresolved_sites
+                    .push((line, "引数が読めない".to_string()));
+                continue;
+            };
+            // `ctx.f_gemm` / `self.f_mv` / `fns.f_gate` の形だけを解決する。
+            // 裸の識別子 (`f`, `func`) は関数ポインタの変数なのでカーネル名を推測しない。
+            let (prefix, field) = if let Some(f) = callee.strip_prefix("ctx.") {
+                ("ctx", f)
+            } else if let Some(f) = callee.strip_prefix("self.") {
+                ("self", f)
+            } else if let Some(f) = callee.strip_prefix("fns.") {
+                ("fns", f)
+            } else {
+                lm.unresolved_sites.push((
+                    line,
+                    format!("呼び出し式 `{callee}` は関数ポインタ/変数でカーネル名に解決できない"),
+                ));
+                continue;
+            };
+            let kernel = if prefix == "fns" {
+                if let Some(k) = seg_fns.get(field) {
+                    Some(k.clone())
+                } else {
+                    match distinct.get(field) {
+                        Some(set) if set.len() == 1 => set.iter().next().cloned(),
+                        Some(set) => {
+                            let mut names: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
+                            names.sort_unstable();
+                            lm.unresolved_sites.push((
+                                line,
+                                format!(
+                                    "`{callee}` のフィールド {field} は宣言元のファイルが複数あり曖昧 \
+                                     ({})",
+                                    names.join(", ")
+                                ),
+                            ));
+                            continue;
+                        }
+                        None => None,
+                    }
+                }
+            } else {
+                global_fns.get(field).cloned()
+            };
+            let Some(kernel) = kernel else {
+                lm.unresolved_sites.push((
+                    line,
+                    format!("`{callee}` のフィールド {field} は module_get_function から解決できない"),
+                ));
+                continue;
+            };
+            let Some(block_arg) = args.get(2) else {
+                lm.unresolved_sites
+                    .push((line, format!("`{callee}` の block 引数が読めない")));
+                continue;
+            };
+            // s179 (P39): grid は同じ起動呼び出しの第 2 引数。読めない/解決できない
+            // ときもサイトは記録する (サイトを落とすと「起動サイトが無い」という別の
+            // 理由になり、grid が動的だという事実が消える)。
+            let grid = match args.get(1) {
+                Some(g) if !g.trim().is_empty() => parse_dim_shape(g, &consts),
+                _ => DimShape::Sym("<grid 引数が読めない>".to_string()),
+            };
+            let block = parse_dim_shape(block_arg, &consts);
+            lm.sites
+                .entry(kernel.clone())
+                .or_default()
+                .push(LaunchSite { line, grid, block });
+        }
     }
     lm
 }
