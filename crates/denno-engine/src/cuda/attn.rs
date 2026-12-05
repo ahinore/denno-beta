@@ -1474,12 +1474,10 @@ pub(crate) mod dec_full_dev {
         Some((row.kb, row.vb))
     }
 
-    /// task 4332: `DENNO_PF_TURN2_OPT2` の解釈 (純関数)。明示的な真値だけ on。
+    /// task 4332: `DENNO_PF_TURN2_OPT2` の解釈。未設定・空は **on** (既定 on)、
+    /// 明示的な偽値だけ off (`=0` で従来経路へ切り戻す)。
     pub(crate) fn pf_turn2_opt2_from_value(v: Option<&str>) -> bool {
-        matches!(
-            v.map(|s| s.trim().to_ascii_lowercase()),
-            Some(s) if !matches!(s.as_str(), "0" | "off" | "false" | "no" | "")
-        )
+        denno_telemetry::env_parse::bool_or(v, true)
     }
 
     /// task 4332: bf16 で 1 行追記したあとも f32 のミラーを手放さず、その行を
@@ -2175,14 +2173,15 @@ pub(crate) mod dec_full_dev {
     pub(crate) mod tests {
         use super::*;
 
-        /// task 4332: `DENNO_PF_TURN2_OPT2` の解釈。明示的な真値だけ on。
+        /// task 4332: `DENNO_PF_TURN2_OPT2` の解釈。未設定・空は on、明示的な偽値だけ off。
         #[test]
-        fn turn2_opt2_parses_only_explicit_true() {
-            assert!(!pf_turn2_opt2_from_value(None));
-            for v in ["0", "off", "false", "no", "", "  ", " OFF "] {
+        fn turn2_opt2_defaults_on_and_only_explicit_false_is_off() {
+            assert!(pf_turn2_opt2_from_value(None));
+            assert!(pf_turn2_opt2_from_value(Some("")));
+            for v in ["0", "off", "false", "no", " OFF "] {
                 assert!(!pf_turn2_opt2_from_value(Some(v)), "{v:?} は off");
             }
-            for v in ["1", "on", "true", "yes", " ON ", "2"] {
+            for v in ["1", "on", "true", "yes", "2"] {
                 assert!(pf_turn2_opt2_from_value(Some(v)), "{v:?} は on");
             }
         }
