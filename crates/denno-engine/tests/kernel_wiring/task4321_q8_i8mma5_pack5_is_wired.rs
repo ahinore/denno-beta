@@ -4,8 +4,6 @@
 // 読む版 (`dno_gemm_tc_i8_w6`) の配線。ゲートは `DENNO_PF_Q8_I8MMA5`。
 // ---------------------------------------------------------------------------
 
-use crate::*;
-
 /// カーネル / ホスト / 台帳の 4 点が揃っていること。
 #[test]
 fn task4321_q8_i8mma5_pack5_is_wired() {
@@ -96,8 +94,8 @@ fn task4321_q8_i8mma5_pack5_is_wired() {
     );
     assert!(
         gemm.contains("pub(crate) fn pf_q8_i8mma5_from_value(v: Option<&str>) -> bool {")
-            && gemm.contains("bool_or(v, false)"),
-        "ゲートの既定が off でない"
+            && gemm.contains("bool_or(v, true)"),
+        "ゲートの既定が on でない"
     );
 
     // 6. 台帳: env 名 / 既定 / gate_audit の opt-in 行 / docs。
@@ -107,21 +105,37 @@ fn task4321_q8_i8mma5_pack5_is_wired() {
         "KNOWN_ENV_GATES に無い"
     );
     assert!(
-        env.contains("(\"DENNO_PF_Q8_I8MMA5\", \"off\")"),
-        "KNOWN_ENV_DEFAULTS に既定 off で載っていない"
+        env.contains("(\"DENNO_PF_Q8_I8MMA5\", \"on\")"),
+        "KNOWN_ENV_DEFAULTS に既定 on で載っていない"
     );
+    // 既定 on なので DEFAULT_ON_GATES に、ssm と同じ PTX で載っている。
     let audit = include_str!("../../src/gate_audit.rs");
+    let at = audit
+        .find("pub const DEFAULT_ON_GATES")
+        .expect("DEFAULT_ON_GATES が無い");
+    let table = &audit[at..];
+    let row = table
+        .find("env: \"DENNO_PF_Q8_I8MMA5\"")
+        .expect("DEFAULT_ON_GATES に DENNO_PF_Q8_I8MMA5 が無い");
+    let row = &table[row..];
+    let row = &row[..row.find('}').expect("行の終わりが無い")];
     assert!(
-        audit.contains("env: \"DENNO_PF_Q8_I8MMA5\""),
-        "gate_audit に無い"
+        row.contains("ptx: \"kernels_gemm_tc_i8.ptx\""),
+        "PTX が ssm の int8 GEMM と違う"
     );
     assert!(
-        audit.contains("\"dno_gemm_tc_i8_pack5\", \"dno_gemm_tc_i8_w6\""),
-        "gate_audit のエントリ一覧が違う"
+        row.contains("\"dno_gemm_tc_i8_pack5\"") && row.contains("\"dno_gemm_tc_i8_w6\""),
+        "必要なエントリ (pack5 / w6) が無い"
     );
     assert!(
-        audit.contains("parse: crate::cuda::pf_q8_i8mma5_from_value,"),
-        "既定 off 台帳に解釈関数が無い"
+        row.contains("on: crate::cuda::pf_q8_i8mma5_on,"),
+        "gate_audit の on が pf_q8_i8mma5_on でない"
+    );
+    // 既定 off 台帳からは外れている (二重計上しない)。
+    let off_at = audit.find("pub const DEFAULT_OFF_GATES").expect("無い");
+    assert!(
+        !audit[off_at..].contains("env: \"DENNO_PF_Q8_I8MMA5\""),
+        "DEFAULT_OFF_GATES にも載っている"
     );
     let docs = include_str!("../../../../docs/ENV_GATES.md");
     assert!(

@@ -887,7 +887,7 @@ pub const KNOWN_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("DENNO_PF_Q8_I8MMA", "on"),
     ("DENNO_PF_Q8_I8MMA3", "on"),
     ("DENNO_PF_Q8_I8MMA4", "off"),
-    ("DENNO_PF_Q8_I8MMA5", "off"),
+    ("DENNO_PF_Q8_I8MMA5", "on"),
     ("DENNO_PF_QKV_PIN_DBG", "off"),
     ("DENNO_PF_REG_MB", "16384"),
     ("DENNO_PF_ROPE_TAB", "on"),

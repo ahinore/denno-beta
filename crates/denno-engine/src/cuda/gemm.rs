@@ -2682,9 +2682,11 @@ pub(crate) fn pf_q8_i8mma4_on() -> bool {
 /// task 4321: 行スケール版 (w3) の重みを 4 B/8 B 整列へ 1 回だけ詰め替え、
 /// GEMM は 8 B 整列の `ld.shared.v2.b32` 1 本で B 断片を読む版
 /// (`dno_gemm_tc_i8_pack5` + `dno_gemm_tc_i8_w6`)。積算順は w3 と同一なので
-/// 出力はビット一致。`=0` で w3 へ戻る。
+/// 出力はビット一致。lab t4321a で `dno_gemm_tc_i8_w3` 461.3 -> w6 397.1 +
+/// pack5 9.7 ms (-11.8%)、t4321c で 14k `total gpu_busy` -2.0% (ssm -41 ms)。
+/// `=0` で w3 へ戻る。
 pub(crate) fn pf_q8_i8mma5_from_value(v: Option<&str>) -> bool {
-    denno_telemetry::env_parse::bool_or(v, false)
+    denno_telemetry::env_parse::bool_or(v, true)
 }
 
 
@@ -2693,7 +2695,7 @@ pub(crate) static PF_Q8_I8MMA5_FORCE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
 
-/// `DENNO_PF_Q8_I8MMA5` が on か (**既定 off**。`=1` で on)。詰め替え版 (w6、BM 256)。
+/// `DENNO_PF_Q8_I8MMA5` が on か (**既定 on**。`=0` で w3 へ戻る)。詰め替え版 (w6、BM 256)。
 pub(crate) fn pf_q8_i8mma5_on() -> bool {
     #[cfg(test)]
     {
@@ -2705,7 +2707,7 @@ pub(crate) fn pf_q8_i8mma5_on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_Q8_I8MMA5").ok().as_deref(), false)
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_Q8_I8MMA5").ok().as_deref(), true)
     })
 }
 
@@ -5271,16 +5273,18 @@ mod pf_tc_tests {
     // task 4321: 重みの詰め替え版 (`I8MMA5`) の純関数ミラー
     // -----------------------------------------------------------------------
 
-    /// ゲートの真理値表 (既定 off。明示的な真値だけ on)。
+    /// ゲートの真理値表 (既定 on。明示的な偽値だけ off)。
     #[test]
     fn task4321_q8_i8mma5_gate_truth_table() {
-        assert!(!pf_q8_i8mma5_from_value(None), "未設定は既定 off");
-        for v in ["0", "off", "false", "no", " OFF ", ""] {
+        assert!(pf_q8_i8mma5_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!pf_q8_i8mma5_from_value(Some(v)), "{v}");
         }
         for v in ["1", "on", "true", "yes", " ON "] {
             assert!(pf_q8_i8mma5_from_value(Some(v)), "{v}");
         }
+        // 空文字は「未設定」と同じ (既定 = on)。
+        assert!(pf_q8_i8mma5_from_value(Some("")), "空文字は既定へ");
     }
 
     /// 詰め替えのミラー: 34 B ブロック (d 2 B + qs 32 B) を

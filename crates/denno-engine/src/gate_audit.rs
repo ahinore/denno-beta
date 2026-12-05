@@ -815,6 +815,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_full_i8mma_on,
     },
+    // task 4321: w3 の重みを 4 B/8 B 整列へ 1 回だけ詰め替え、8 B 整列の
+    // `ld.shared.v2.b32` 1 本で B 断片を読む版 (pack5 + w6)。積算順は w3 と
+    // 同一で出力はビット一致。lab t4321a はカーネル -11.8%、t4321c は
+    // 14k total gpu_busy -2.0% (ssm 段 -41 ms) なので既定 on (`=0` で w3)。
+    GatePtx {
+        env: "DENNO_PF_Q8_I8MMA5",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_pack5", "dno_gemm_tc_i8_w6"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_q8_i8mma5_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -913,16 +924,6 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w4"],
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_q8_i8mma4_on,
-    },
-    // task 4321: 行スケール版 (w3) の重みを 4 B/8 B 整列へ 1 回だけ詰め替え、
-    // 8 B 整列の `ld.shared.v2.b32` 1 本で B 断片を読む版 (pack5 + w6)。
-    // 積算順は w3 と同一 (出力はビット一致)。
-    GatePtx {
-        env: "DENNO_PF_Q8_I8MMA5",
-        ptx: "kernels_gemm_tc_i8.ptx",
-        entries: &["dno_gemm_tc_i8_pack5", "dno_gemm_tc_i8_w6"],
-        path_env: "DENNO_PF_Q8_I8MMA_PTX",
-        on: crate::cuda::pf_q8_i8mma5_on,
     },
 ];
 
@@ -1073,11 +1074,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_Q8_I8MMA4",
         parse: crate::cuda::pf_q8_i8mma4_from_value,
-    },
-    // task 4321: prefill ssm 射影 int8 GEMM の 4 B/8 B 整列詰め替え版。
-    OffGate {
-        env: "DENNO_PF_Q8_I8MMA5",
-        parse: crate::cuda::pf_q8_i8mma5_from_value,
     },
 ];
 
