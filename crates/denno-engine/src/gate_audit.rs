@@ -1073,6 +1073,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_Q8_I8MMA5",
         parse: crate::cuda::pf_q8_i8mma5_from_value,
     },
+    // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
+    // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。
+    // `DENNO_PF_EXP_BG_DMA_MB` は 1 層ぶんの上限 (MiB) で、真偽ゲートではない。
+    OffGate {
+        env: "DENNO_PF_EXP_BG_DMA",
+        parse: crate::cuda::bg_dma_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。
