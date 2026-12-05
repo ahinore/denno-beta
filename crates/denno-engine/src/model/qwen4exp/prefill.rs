@@ -5272,6 +5272,10 @@ impl Qwen4Exp {
         );
         // task 282: この prefill の間は mix の fused chain を使わない (decode 専用)。
         let _pf_seq_guard = enter_prefill_seq();
+        // task 4420: prefill の入口で decode-hot の印を全消しする
+        // (`DENNO_DEC_EXP_HIT2`。off でも atomic の増減だけ)。
+        #[cfg(feature = "cuda")]
+        let _pf_hot2_guard = crate::model::expert_vram::prefill_phase_guard();
         let layer_major = batch && self.attn.layer_major_safe();
         let logits = if layer_major {
             self.forward_prefill_batch_tapped(ctx, prefill_chunk_for(ctx.len()), tokens, on_layer, roles)?

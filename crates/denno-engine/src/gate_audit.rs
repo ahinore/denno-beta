@@ -955,6 +955,12 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
+    // task 4420: decode 中に触れた expert を prefill の追い出しから守る
+    // (VRAM は増やさない。lab の A/B で採否を決める)。
+    OffGate {
+        env: "DENNO_DEC_EXP_HIT2",
+        parse: crate::model::expert_vram::dec_exp_hit2_from_value,
+    },
     // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
     OffGate {
         env: "DENNO_DEC_EXP_SUM4",
