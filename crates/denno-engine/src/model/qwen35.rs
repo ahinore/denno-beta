@@ -274,7 +274,10 @@ fn pick_gguf(dir: &Path) -> Result<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| {
             let p = e.ok()?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("gguf") {
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
+            {
                 Some(p)
             } else {
                 None

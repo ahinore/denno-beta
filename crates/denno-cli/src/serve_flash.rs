@@ -134,7 +134,7 @@ fn shards(dir: &Path) -> Result<Vec<PathBuf>> {
         .with_context(|| format!("--dir {} を読めない", dir.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "gguf").unwrap_or(false))
+        .filter(|p| crate::gguf_ext::is_gguf(p))
         .collect();
     v.sort();
     if v.is_empty() {
@@ -3639,7 +3639,7 @@ fn dir_gguf_bytes(dir: &Path) -> Option<u64> {
     let mut any = false;
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().map(|x| x == "gguf").unwrap_or(false) {
+        if crate::gguf_ext::is_gguf(&p) {
             n += e.metadata().map(|m| m.len()).unwrap_or(0);
             any = true;
         }
@@ -6272,6 +6272,73 @@ mod flash_tests {
         env.unset("DENNO_STEER_RECIPE");
         steer::clear_apply();
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// task 4409: `--dir` の GGUF 探索は拡張子の ASCII 大小を問わない。
+#[cfg(test)]
+mod gguf_case_tests {
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "denno4409_sf_{}_{}",
+                tag,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).expect("mkdir");
+            TempDir(p)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) {
+            std::fs::write(self.0.join(name), bytes).expect("write");
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shards_accepts_uppercase_and_mixed_case_extensions() {
+        let td = TempDir::new("shards");
+        td.write("m-00002-of-00002.GGUF", b"bb");
+        td.write("m-00001-of-00002.Gguf", b"a");
+        td.write("m.gguf.bak", b"x");
+        td.write("notes.json", b"x");
+        td.write("data.bin", b"x");
+        let got = shards(&td.0).expect("uppercase shards found");
+        let names: Vec<String> = got
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["m-00001-of-00002.Gguf", "m-00002-of-00002.GGUF"]
+        );
+    }
+
+    #[test]
+    fn shards_rejects_dir_without_any_gguf() {
+        let td = TempDir::new("noshards");
+        td.write("m.gguf.bak", b"x");
+        td.write("notes.json", b"x");
+        assert!(shards(&td.0).is_err(), "non-GGUF siblings must not count");
+    }
+
+    #[test]
+    fn dir_gguf_bytes_sums_uppercase_shards() {
+        let td = TempDir::new("bytes");
+        td.write("m-00001-of-00002.GGUF", b"abc");
+        td.write("m-00002-of-00002.GGUF", b"de");
+        td.write("m.gguf.bak", b"ignored");
+        assert_eq!(dir_gguf_bytes(&td.0), Some(5));
     }
 }
 
