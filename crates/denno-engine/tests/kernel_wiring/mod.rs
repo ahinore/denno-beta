@@ -45,6 +45,7 @@ mod mix_split_gemm_kernel_is_wired;
 mod mix_tcsk_kernel_is_wired;
 mod mix_up_warp_per_row_kernel_is_wired;
 mod mix_upmix_kernel_is_wired;
+mod parser_field_scope_is_per_file;
 mod pf195_ple_fast_is_wired;
 mod pf195_router_fast_is_wired;
 mod pf209_pin_and_mixdevin_gates_default_on_and_are_wired;
