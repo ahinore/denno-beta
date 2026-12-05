@@ -1074,6 +1074,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         eprintln!("{line}");
     }
     denno_engine::gpu_report::dec_ssm_graph_reset();
+    // task 4430: mix 鎖の CUDA Graph の捕獲/再生
+    // (`DENNO_DEC_LAYER_GRAPH=1` のときだけ 1 行 = 分岐が発火した証拠)。
+    if let Some(line) = denno_engine::gpu_report::dec_layer_graph_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_layer_graph_reset();
     // task 1377: PDL 属性付きで発行できた回数 (`DENNO_CUDA_PDL=1` のときだけ
     // 1 行 = 分岐が発火した証拠。launches=0 なら 1 度も付いていない)。
     if let Some(line) = denno_engine::gpu_report::cuda_pdl_line() {

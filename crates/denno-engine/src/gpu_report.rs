@@ -183,6 +183,21 @@ pub fn dec_full_graph_reset() {
     crate::cuda::dec_full_graph::stats_reset();
 }
 
+/// task 4430: mix 鎖の CUDA Graph の捕獲/再生の行
+/// (`DENNO_DEC_LAYER_GRAPH=1` のときだけ。1 回も通らなければ `None`)。
+pub fn dec_layer_graph_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_layer_graph::stats_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_layer_graph_line`] の積算を 0 に戻す。
+pub fn dec_layer_graph_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_layer_graph::stats_reset();
+}
+
 /// prefill の pinned 転送の集計行 (積んでいるときだけ)。
 pub fn pf_pin_line() -> Option<String> {
     #[cfg(feature = "cuda")]

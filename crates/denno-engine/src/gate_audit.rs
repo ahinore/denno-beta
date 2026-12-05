@@ -961,6 +961,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_EXP_HIT2",
         parse: crate::model::expert_vram::dec_exp_hit2_from_value,
     },
+    // task 4430: decode の mix 鎖 (H2D → down/up GEMV → hc_mixed → ルータ
+    // GEMV → D2H) を層ごとに CUDA Graph 1 発へ畳む (VRAM 0 追加。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_LAYER_GRAPH",
+        parse: crate::cuda::dec_layer_graph::parse_enabled,
+    },
     // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
     OffGate {
         env: "DENNO_DEC_EXP_SUM4",

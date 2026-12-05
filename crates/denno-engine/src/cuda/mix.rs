@@ -417,6 +417,38 @@ pub(crate) fn router_in_mix_armed_for(k: usize) -> bool {
 }
 
 
+/// task 4430: 控え (`ROUTER_ARM`) の指紋を **消費せずに** 読む。
+///
+/// グラフのキーに使う。鎖が実際に載せられる回だけ `(uid, k, n)` を返し、
+/// 載らない回は `(0, 0, 0)` (= ルータは鎖の外)。
+pub(crate) fn router_in_mix_armed_peek(k: usize) -> (u64, usize, usize) {
+    ROUTER_ARM.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|job| {
+                job.k == k && job.layer == dec_kprof::cur_layer() && job.pos == dec_kprof::cur_pos()
+            })
+            .map(|job| (job.uid, job.k, job.n))
+            .unwrap_or((0, 0, 0))
+    })
+}
+
+
+/// task 4430: GEMV の種別を指紋用の整数へ (分岐が変わったら捕獲し直す)。
+pub(crate) fn mix_gemv_tag(g: MixGemv) -> u64 {
+    match g {
+        MixGemv::Old => 0,
+        MixGemv::Seg => 1,
+        MixGemv::Blk => 2,
+        MixGemv::R8 => 3,
+        MixGemv::V5 => 4,
+        MixGemv::Dn5 => 5,
+        MixGemv::Dn6 => 6,
+        MixGemv::Dn7 => 7,
+    }
+}
+
+
 /// task 307: mix の鎖の末尾にルータ GEMV を 1 発積む (鎖の中から呼ぶ)。
 ///
 /// 戻り値は積んだ出力行数 (0 = 積んでいない)。`x` は鎖の中間バッファ
@@ -471,11 +503,14 @@ fn router_in_mix_enqueue(
                 rows,
             )?;
             let ho = ho.as_ref().expect("ensure 済み");
-            unsafe {
-                check(
-                    (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
-                    "cuMemcpyDtoHAsync (router in mix q8)",
-                )?;
+            // task 4430: mix 鎖のグラフ再生中はグラフが D2H する (ここでは撃たない)。
+            if !dec_graph::suppressed() {
+                unsafe {
+                    check(
+                        (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
+                        "cuMemcpyDtoHAsync (router in mix q8)",
+                    )?;
+                }
             }
             Ok(())
         });
@@ -522,15 +557,18 @@ fn router_in_mix_enqueue(
         unsafe {
             ctx.launch_async(f, (job.n as u32, 1, 1), (thr, 1, 1), 0, &mut args)?;
             let ho = ho.as_ref().expect("ensure 済み");
-            check(
-                (l.memcpy_dtoh_async)(
-                    ho.ptr,
-                    dout.ptr(),
-                    job.n * 4,
-                    std::ptr::null_mut(),
-                ),
-                "cuMemcpyDtoHAsync (router in mix)",
-            )?;
+            // task 4430: グラフ再生中はグラフが D2H する。
+            if !dec_graph::suppressed() {
+                check(
+                    (l.memcpy_dtoh_async)(
+                        ho.ptr,
+                        dout.ptr(),
+                        job.n * 4,
+                        std::ptr::null_mut(),
+                    ),
+                    "cuMemcpyDtoHAsync (router in mix)",
+                )?;
+            }
         }
         crate::prof::mark_d2h_src(crate::prof::D2H_SRC_LINEAR);
         Ok(())
@@ -7187,6 +7225,101 @@ pub fn maybe_gpu_mix_q_chain_into(
             dm.as_ref().unwrap(),
         );
         let (hx, ho) = (hx.as_mut().unwrap(), ho.as_mut().unwrap());
+        // デバイス側の xn の置き場所 (down が高速なら前置きバッファの末尾)。
+        // task 4430: グラフの指紋に要るので H2D より前へ出した (値は同じ)。
+        let xdev = if zc_x {
+            xmap.as_ref().expect("確保済み").dev
+        } else if fast_down {
+            stage.as_ref().expect("確保済み").ptr() + off_x as u64
+        } else {
+            dx.ptr()
+        };
+        // task 382: silu + up + hc_mixed を 1 本に畳む (`DENNO_MIX_UPQ8`)。
+        // 形 (n1 = 320 / hc = 4 / Q8_0 / v5) と PTX が揃ったときだけ。
+        // task 4430: グラフの指紋に要るので H2D より前へ出した (値は同じ)。
+        let upq8 = fu_pre.unwrap_or(0);
+        let loaded = fu_pre.is_some() && mix_upq8_kernels().is_some();
+        // task 437: 1 対 = 4 レーンの up (u4 / u4f / u4w) が載っていればそちら。
+        let up4_plan = if fu_pre.is_some() && mix_up4_kernels().is_some() {
+            mix_up4_plan(upq8)
+        } else {
+            None
+        };
+        // fu_use: 融合版 (従来 or 1 対 4 レーン) を出力に使う / fu_chk: 従来経路の出力と比べるだけ。
+        let fu_use = (loaded && upq8 == 1) || up4_plan.is_some();
+        let fu_chk = loaded && upq8 == 2;
+        let fu = fu_use || fu_chk;
+        // ---- task 4430: mix 鎖 (H2D -> GEMV 列 -> D2H) をグラフ 1 発に ------
+        //
+        // ここから D2H の直後までが「同期を挟まない連続起動」。重み・scratch・
+        // pinned のポインタは層とサイト (attn / ffn) ごとに固定なので、区間
+        // まるごとを 1 本の `cuGraphLaunch` に置き換えられる。同期 (イベント
+        // 待ち / GDN への後ろ倒し) は区間の外に残す。
+        // zc / 比較モード / 別ストリーム H2D / 計測中は従来の起動のまま。
+        let lg_on = dec_layer_graph::usable()
+            && !zc_x
+            && !zc_out
+            && !fu_chk
+            && h2s.is_none()
+            && !dec_profiler_busy();
+        let mut lg_key = [0u64; 40];
+        let mut lg_n = 0usize;
+        macro_rules! lgpush {
+            ($v:expr) => {{
+                if lg_n < lg_key.len() {
+                    lg_key[lg_n] = $v as u64;
+                    lg_n += 1;
+                }
+            }};
+        }
+        if lg_on {
+            lgpush!(down_uid);
+            lgpush!(up_uid);
+            lgpush!(down_ty as u32);
+            lgpush!(up_ty as u32);
+            lgpush!(k1);
+            lgpush!(n1);
+            lgpush!(n2);
+            lgpush!(e);
+            lgpush!(hc);
+            lgpush!(stage.as_ref().map(|s| s.ptr()).unwrap_or(0));
+            lgpush!(dx.ptr());
+            lgpush!(dlo.ptr());
+            lgpush!(dout.ptr());
+            lgpush!(dm.ptr());
+            lgpush!(hx.ptr as u64);
+            lgpush!(ho.ptr as u64);
+            lgpush!(xdev);
+            lgpush!(mix_gemv_tag(down_kind));
+            lgpush!(mix_gemv_tag(up_kind));
+            lgpush!(fu_use);
+            lgpush!(need_stage);
+            lgpush!(defer);
+            // 鎖の末尾に載るルータ GEMV の指紋 (載らない回は 0)。
+            let (ru, rk, rn) = router_in_mix_armed_peek(e);
+            lgpush!(ru);
+            lgpush!(rk);
+            lgpush!(rn);
+        }
+        let lg_key = &lg_key[..lg_n];
+        let lg_action = if lg_on {
+            dec_layer_graph::begin(lg_key)
+        } else {
+            dec_graph::Action::Direct
+        };
+        let mut lg_suppress: Option<dec_graph::SuppressGuard> = None;
+        let mut lg_cap: Option<dec_graph::Capture> = None;
+        match lg_action {
+            dec_graph::Action::Replay => {
+                lg_suppress = dec_layer_graph::replay_guard(lg_key);
+            }
+            dec_graph::Action::Capture => {
+                lg_cap = dec_layer_graph::begin_capture();
+            }
+            dec_graph::Action::Direct => {}
+        }
+        // 再生の回は H2D / D2H もグラフが行う (ここでは撃たない)。
+        let lg_skip = lg_suppress.is_some();
         // task 431: 実際に積んだ H2D の本数 (0 ならイベントを待たせない)。
         let mut h2d_copies = 0usize;
         if need_stage && zc_x {
@@ -7217,16 +7350,18 @@ pub fn maybe_gpu_mix_q_chain_into(
                 0,
                 MIX_QK_PROLOGUE + k1 * 4,
             );
-            unsafe {
-                check(
-                    (lib.memcpy_htod_async)(
-                        st.ptr(),
-                        hs.ptr as *const c_void,
-                        MIX_QK_PROLOGUE + k1 * 4,
-                        h2d_stream,
-                    ),
-                    "cuMemcpyHtoDAsync (mix qk)",
-                )?;
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_htod_async)(
+                            st.ptr(),
+                            hs.ptr as *const c_void,
+                            MIX_QK_PROLOGUE + k1 * 4,
+                            h2d_stream,
+                        ),
+                        "cuMemcpyHtoDAsync (mix qk)",
+                    )?;
+                }
             }
             dec_kprof::op_end(kp_cp);
             h2d_copies += 1;
@@ -7241,16 +7376,18 @@ pub fn maybe_gpu_mix_q_chain_into(
                 0,
                 k1 * 4,
             );
-            unsafe {
-                check(
-                    (lib.memcpy_htod_async)(
-                        dx.ptr(),
-                        hx.ptr as *const c_void,
-                        k1 * 4,
-                        h2d_stream,
-                    ),
-                    "cuMemcpyHtoDAsync (mix q chain)",
-                )?;
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_htod_async)(
+                            dx.ptr(),
+                            hx.ptr as *const c_void,
+                            k1 * 4,
+                            h2d_stream,
+                        ),
+                        "cuMemcpyHtoDAsync (mix q chain)",
+                    )?;
+                }
             }
             dec_kprof::op_end(kp_cp);
             h2d_copies += 1;
@@ -7268,16 +7405,18 @@ pub fn maybe_gpu_mix_q_chain_into(
                 0,
                 k1 * 4,
             );
-            unsafe {
-                check(
-                    (lib.memcpy_htod_async)(
-                        dx.ptr(),
-                        hx.ptr as *const c_void,
-                        k1 * 4,
-                        h2d_stream,
-                    ),
-                    "cuMemcpyHtoDAsync (mix q chain)",
-                )?;
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_htod_async)(
+                            dx.ptr(),
+                            hx.ptr as *const c_void,
+                            k1 * 4,
+                            h2d_stream,
+                        ),
+                        "cuMemcpyHtoDAsync (mix q chain)",
+                    )?;
+                }
             }
             dec_kprof::op_end(kp_cp);
             h2d_copies += 1;
@@ -7302,14 +7441,6 @@ pub fn maybe_gpu_mix_q_chain_into(
                 }
             }
         }
-        // デバイス側の xn の置き場所 (down が高速なら前置きバッファの末尾)。
-        let xdev = if zc_x {
-            xmap.as_ref().expect("確保済み").dev
-        } else if fast_down {
-            stage.as_ref().expect("確保済み").ptr() + off_x as u64
-        } else {
-            dx.ptr()
-        };
         // 1. down (量子 GEMV, デバイス内)
         if fast_down {
             let st = stage.as_ref().expect("確保済み");
@@ -7390,20 +7521,6 @@ pub fn maybe_gpu_mix_q_chain_into(
                 return Err(anyhow!("down の GEMV 計画が無い"));
             }
         }
-        // task 382: silu + up + hc_mixed を 1 本に畳む (`DENNO_MIX_UPQ8`)。
-        // 形 (n1 = 320 / hc = 4 / Q8_0 / v5) と PTX が揃ったときだけ。
-        let upq8 = fu_pre.unwrap_or(0);
-        let loaded = fu_pre.is_some() && mix_upq8_kernels().is_some();
-        // task 437: 1 対 = 4 レーンの up (u4 / u4f / u4w) が載っていればそちら。
-        let up4_plan = if fu_pre.is_some() && mix_up4_kernels().is_some() {
-            mix_up4_plan(upq8)
-        } else {
-            None
-        };
-        // fu_use: 融合版 (従来 or 1 対 4 レーン) を出力に使う / fu_chk: 従来経路の出力と比べるだけ。
-        let fu_use = (loaded && upq8 == 1) || up4_plan.is_some();
-        let fu_chk = loaded && upq8 == 2;
-        let fu = fu_use || fu_chk;
         if fu_chk {
             Scratch::ensure(dchk, e * 4)?;
             Scratch::ensure_pin(hchk, e * 4)?;
@@ -7594,11 +7711,13 @@ pub fn maybe_gpu_mix_q_chain_into(
                 0,
                 e * 4,
             );
-            unsafe {
-                check(
-                    (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), e * 4, std::ptr::null_mut()),
-                    "cuMemcpyDtoHAsync (mix q chain)",
-                )?;
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), e * 4, std::ptr::null_mut()),
+                        "cuMemcpyDtoHAsync (mix q chain)",
+                    )?;
+                }
             }
             d2h_done = true;
             dec_kprof::op_end(kp_cp);
@@ -7630,6 +7749,28 @@ pub fn maybe_gpu_mix_q_chain_into(
         if fast_down || fast_up {
             MIX_QK_HITS.fetch_add(1, AO::Relaxed);
         }
+        // ---- task 4430: 捕獲の後始末 ----------------------------------------
+        // 捕獲は実行しないので、成功したらここで 1 回だけ再生する (この回の
+        // 結果をそのまま使う)。失敗したらこの回は鎖を実行していないので、
+        // 呼び出し側を従来の 2 往復経路へ落とす (`capture_failed`)。
+        if let Some(c) = lg_cap.take() {
+            match c.end() {
+                Ok(exec) => {
+                    if exec.launch().is_ok() {
+                        dec_layer_graph::store(lg_key, exec);
+                    } else {
+                        dec_layer_graph::note_capture_failed();
+                        bail!("mix layer graph: 捕獲後の初回再生に失敗");
+                    }
+                }
+                Err(e) => {
+                    dec_layer_graph::note_capture_failed();
+                    bail!("mix layer graph: 捕獲の実体化に失敗: {e:#}");
+                }
+            }
+        }
+        // 再生の suppress はここまで (inject GEMV はグラフの外で普通に走る)。
+        drop(lg_suppress);
         // task 282: GPU の鎖が走っている間にホストの inject GEMV を済ませる
         // (待ちに隠れる。値は従来と 1 ビットも変わらない)。
         if let Some(f) = pre_wait.as_deref_mut() {
@@ -7734,8 +7875,15 @@ pub fn maybe_gpu_mix_q_chain_into(
             true
         }
         Err(e) => {
-            mix_gpu_broken_once(&format!("mix q chain failed: {e:#}"));
-            false
+            if dec_layer_graph::capture_failed() {
+                // task 4430: グラフの捕獲に失敗した回。鎖は 1 本も撃っていない
+                // (捕獲は実行しない) ので、この回だけ従来の 2 往復経路へ落ちる。
+                // `mix_gpu_broken_once` は立てない (GPU 経路自体は健全)。
+                false
+            } else {
+                mix_gpu_broken_once(&format!("mix q chain failed: {e:#}"));
+                false
+            }
         }
     }
 }

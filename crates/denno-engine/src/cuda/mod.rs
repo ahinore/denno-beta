@@ -62,6 +62,9 @@ pub(crate) mod dec_graph;
 // CUDA Graph にする (`DENNO_DEC_FULL_GRAPH`、既定 off)。動的な引数 (pos/len) は
 // 再生のたびに `cuGraphExecKernelNodeSetParams` で差し替える。
 pub(crate) mod dec_full_graph;
+// task 4430: decode の mix 鎖 (H2D → down/up GEMV → hc_mixed → ルータ GEMV →
+// D2H) を層ごとに CUDA Graph 1 発へ畳む (`DENNO_DEC_LAYER_GRAPH`、既定 off)。
+pub(crate) mod dec_layer_graph;
 /// task 3025: 多トークン検証の expert 重複除去カーネル (`kernels_exp_mt.ptx`)。
 pub(crate) mod exp_mt;
 pub(crate) mod gdn;
