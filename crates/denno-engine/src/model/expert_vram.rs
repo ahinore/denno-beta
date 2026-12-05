@@ -799,7 +799,7 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
     /// (同じ expert を二重に持たない)。
     pub fn insert(&mut self, key: K, bytes: usize, value: V) {
         debug_assert!(
-            self.used_bytes + self.pinned_bytes + bytes <= self.cap_bytes,
+            self.used_bytes.checked_add(self.pinned_bytes).and_then(|v| v.checked_add(bytes)).is_some_and(|v| v <= self.cap_bytes),
             "make_room を通さずに上限を超えて insert した"
         );
         self.remove(&key);
@@ -814,7 +814,7 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
         );
         self.used_bytes += bytes;
         self.stats.misses += 1;
-        self.stats.upload_bytes += bytes as u64;
+        self.stats.upload_bytes = self.stats.upload_bytes.saturating_add(bytes as u64);
         // task 3867: 抽選の母集団へ積む。消えた鍵は抽選時に飛ばすので、
         // ここでは取り除かない (母集団が実体の 2 倍 + 64 を超えたら組み直す)。
         if self.sample > 0 {
