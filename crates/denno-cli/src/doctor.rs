@@ -462,7 +462,7 @@ fn detect_env() -> EnvReport {
 /// llama.cpp / HF の split GGUF 命名。数字は 0 始まりでも 1 始まりでもない
 /// (1 始まり) ので、`idx == 0` や `idx > total` は命名として不正 = `None`。
 fn parse_split_name(name: &str) -> Option<(u32, u32)> {
-    let stem = name.strip_suffix(".gguf")?;
+    let stem = crate::gguf_ext::strip_gguf_suffix(name)?;
     let (left, total_s) = stem.rsplit_once("-of-")?;
     let (_, idx_s) = left.rsplit_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -484,7 +484,7 @@ fn check_shards(dir: &Path) -> Result<ModelReport> {
     let mut shards: Vec<ShardEntry> = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().map(|x| x == "gguf").unwrap_or(false) {
+        if crate::gguf_ext::is_gguf(&p) {
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())

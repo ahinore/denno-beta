@@ -6,6 +6,7 @@ mod chat;
 mod config;
 mod doctor;
 mod flash_telemetry;
+mod gguf_ext;
 mod inspect;
 mod output;
 mod pull;
@@ -685,10 +686,7 @@ fn find_gguf(dir: &std::path::Path) -> Option<PathBuf> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
+            p.is_file() && crate::gguf_ext::is_gguf(p)
         })
         .collect();
     found.sort();

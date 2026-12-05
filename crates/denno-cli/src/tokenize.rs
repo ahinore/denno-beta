@@ -139,7 +139,7 @@ pub fn gguf_paths(dir: &Path) -> std::result::Result<Vec<PathBuf>, TokenizeError
         // シンボリックリンクをモデルとして拾わない。拾うと、正当なモデルの隣に
         // そういう項目があるだけでディレクトリ全体が開けなくなる。
         // `is_file` はシンボリックリンクを辿るので、実体がファイルなら従来どおり。
-        if p.extension().map(|x| x == "gguf").unwrap_or(false) && p.is_file() {
+        if crate::gguf_ext::is_gguf(&p) && p.is_file() {
             paths.push(p);
         }
     }
@@ -518,6 +518,27 @@ mod tests {
         let e = gguf_paths(&p).unwrap_err();
         assert_eq!(e.code, EXIT_LOAD);
         assert!(e.message.contains("存在しない"), "{}", e.message);
+    }
+
+    #[test]
+    fn gguf_paths_matches_case_insensitive_extensions() {
+        let dir = std::env::temp_dir().join(format!("denno4409_tok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("m-00002-of-00002.GGUF"), b"x").expect("write");
+        std::fs::write(dir.join("m-00001-of-00002.Gguf"), b"x").expect("write");
+        std::fs::write(dir.join("m.gguf.bak"), b"x").expect("write");
+        std::fs::write(dir.join("notes.json"), b"x").expect("write");
+        let got = gguf_paths(&dir).expect("uppercase shards found");
+        let names: Vec<String> = got
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["m-00001-of-00002.Gguf", "m-00002-of-00002.GGUF"]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
