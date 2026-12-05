@@ -1469,13 +1469,49 @@ pub(crate) mod dec_full_dev {
             ctx, k.f_conv, src_k, src_v, row.dst_k, row.dst_v, 1, kv_dim,
         )
         .ok()?;
-        // 変換が通った。台帳を進めて f32 を手放す。
-        mirror_row_commit16(cache_id, layer, len, gen);
+        // 変換が通った。台帳を進めて f32 を手放す (task 4332: OPT2 では手放さず追記)。
+        mirror_row_commit16(cache_id, layer, len, gen, kv_dim, src_k, src_v);
         Some((row.kb, row.vb))
     }
 
-    /// task 1602: bf16 の台帳を 1 行進め、f32 のバッファを手放す。
-    fn mirror_row_commit16(cache_id: u64, layer: usize, len: usize, gen: u64) {
+    /// task 4332: `DENNO_PF_TURN2_OPT2` の解釈 (純関数)。明示的な真値だけ on。
+    pub(crate) fn pf_turn2_opt2_from_value(v: Option<&str>) -> bool {
+        matches!(
+            v.map(|s| s.trim().to_ascii_lowercase()),
+            Some(s) if !matches!(s.as_str(), "0" | "off" | "false" | "no" | "")
+        )
+    }
+
+    /// task 4332: bf16 で 1 行追記したあとも f32 のミラーを手放さず、その行を
+    /// f32 側へも D2D で追記するか (`DENNO_PF_TURN2_OPT2`)。
+    ///
+    /// 既定は off。従来は bf16 化のたびに f32 の層バッファを解放していたので、
+    /// 次のターンの prefill (`q4_attn_mirror_prepare`) が **接頭辞の K/V 全行を
+    /// H2D し直して**いた (lab t4332a の台帳: `c2000_turn2` の `full` h2d
+    /// 194.7 MB、`c8000_turn2` 695.5 MB = 全行シードと一致)。on では
+    /// 解放せず 1 行 4 KB の D2D だけ増えるので、prefill は差分 (新規トークン
+    /// ぶん) だけを積めばよい。値は変わらない (同じ行を同じ順に書くだけ)。
+    pub(crate) fn pf_turn2_opt2_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            pf_turn2_opt2_from_value(std::env::var("DENNO_PF_TURN2_OPT2").ok().as_deref())
+        })
+    }
+
+    /// task 4332: 台帳を進め、bf16 のミラーを更新したうえで f32 の扱いを決める。
+    ///
+    /// `DENNO_PF_TURN2_OPT2` が on で f32 のバッファが行 `len` まで持てるなら、
+    /// 今トークンの行 (`len - 1`) を f32 側へも D2D で写して台帳を進める
+    /// (解放しない)。それ以外は従来どおり f32 を手放す。
+    fn mirror_row_commit16(
+        cache_id: u64,
+        layer: usize,
+        len: usize,
+        gen: u64,
+        kv_dim: usize,
+        src_k: CUdeviceptr,
+        src_v: CUdeviceptr,
+    ) {
         let Some(mirrors) = Q4_ATTN_MIRRORS.get() else {
             return;
         };
@@ -1487,9 +1523,26 @@ pub(crate) mod dec_full_dev {
             return;
         };
         m.len16[layer] = len;
-        m.k[layer] = None;
-        m.v[layer] = None;
-        m.f32_dropped[layer] = true;
+        let keep_f32 = pf_turn2_opt2_on() && {
+            let need = len.saturating_mul(kv_dim).saturating_mul(4);
+            let row = len.saturating_sub(1);
+            match (m.k[layer].as_ref(), m.v[layer].as_ref()) {
+                (Some(kb), Some(vb)) if kb.bytes() >= need && vb.bytes() >= need => {
+                    let off = row.saturating_mul(kv_dim).saturating_mul(4);
+                    kb.copy_from_dev_at(off, src_k, kv_dim).is_ok()
+                        && vb.copy_from_dev_at(off, src_v, kv_dim).is_ok()
+                }
+                _ => false,
+            }
+        };
+        if keep_f32 {
+            m.f32_dropped[layer] = false;
+        } else {
+            // DevBuffer の Drop が cuMemFree する (VRAM が返る)。
+            m.k[layer] = None;
+            m.v[layer] = None;
+            m.f32_dropped[layer] = true;
+        }
         q4_mirror_note(&mut m.state, layer, len, gen);
     }
 
@@ -2121,6 +2174,18 @@ pub(crate) mod dec_full_dev {
     #[cfg(test)]
     pub(crate) mod tests {
         use super::*;
+
+        /// task 4332: `DENNO_PF_TURN2_OPT2` の解釈。明示的な真値だけ on。
+        #[test]
+        fn turn2_opt2_parses_only_explicit_true() {
+            assert!(!pf_turn2_opt2_from_value(None));
+            for v in ["0", "off", "false", "no", "", "  ", " OFF "] {
+                assert!(!pf_turn2_opt2_from_value(Some(v)), "{v:?} は off");
+            }
+            for v in ["1", "on", "true", "yes", " ON ", "2"] {
+                assert!(pf_turn2_opt2_from_value(Some(v)), "{v:?} は on");
+            }
+        }
 
         /// env を見ずに on/off を固定する (assert が落ちても戻す)。
         struct Force(Option<bool>);
@@ -5991,10 +6056,6 @@ pub fn q4_attn_mirror_forget(cache_id: u64) {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
-    if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
-        let had = ms.iter().any(|(k, _, _)| *k == cache_id);
-        eprintln!("[t2diag-forget] cache={cache_id} had_entry={had} entries={}", ms.len());
-    }
     ms.retain(|(k, _, _)| *k != cache_id);
 }
 
@@ -6106,17 +6167,6 @@ fn q4_attn_mirror_sync(
         }
     }
     let have = q4_mirror_have(&m.state, layer, len, gen);
-    // task 4332 診断 (DENNO_PF_T2DIAG=1 のときだけ): ミラー台帳と要求行数を出す。
-    // 一時的な計器なので採否確定までに削除する。
-    if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
-        eprintln!(
-            "[t2diag] layer={layer} gen={gen} len={len} have={have} \
-             st_len={} st_gen={} cap={} pf={pf}",
-            m.state.len.get(layer).copied().unwrap_or(usize::MAX),
-            m.state.gen.get(layer).copied().unwrap_or(u64::MAX),
-            m.state.cap
-        );
-    }
     if have < len {
         let off = have * kv_dim;
         let end = len * kv_dim;
@@ -6165,12 +6215,6 @@ pub(crate) fn q4_attn_mirror_prepare(
         Err(e) => e.into_inner(),
     };
     let idx = q4_attn_mirror_entry(&mut ms, cache_id, n_layer, kv_dim);
-    if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
-        eprintln!(
-            "[t2diag-prep] cache={cache_id} entries={} layer={layer} gen={gen} len={len}",
-            ms.len()
-        );
-    }
     if let Some(t) = t_book {
         dec_kprof::note_since("mirror_book", t);
     }
@@ -6326,11 +6370,6 @@ pub(crate) fn q4_attn_mirror_stage_dev(
             vb.copy_from_dev_at(pos0 * kv_dim * 4, vdev, nb * kv_dim)?;
         }
         q4_mirror_note(&mut m.state, layer, t_total, gen);
-        if std::env::var_os("DENNO_PF_T2DIAG").is_some() {
-            eprintln!(
-                "[t2diag-stage] cache={cache_id} layer={layer} gen={gen} pos0={pos0} t_total={t_total}"
-            );
-        }
         Ok(())
     })();
     match r {

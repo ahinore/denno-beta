@@ -302,6 +302,7 @@ Total: 789 names.
 | `DENNO_PF_TC_SHARED3` | `crates/denno-engine/src/cuda/gemm.rs` | - |
 | `DENNO_PF_TC_SHARED4` | `crates/denno-engine/src/cuda/gemm.rs` | - |
 | `DENNO_PF_TC_SMALLN` | `crates/denno-engine/src/cuda/gemm.rs` | - |
+| `DENNO_PF_TURN2_OPT2` | `crates/denno-engine/src/cuda/attn.rs` | - |
 | `DENNO_PF_UP_DECOUPLE` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_UP_GPUWAIT` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_UP_RING` | `crates/denno-engine/src/model/exp_pf.rs` | - |
