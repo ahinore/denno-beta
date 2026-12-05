@@ -13,9 +13,11 @@
 //   3. K/V タイルの読みが同期 (cp.async でない) なので読み終わるまで mma が止まる
 //   4. grid.x = head なので GQA の 12 head が同じ K/V タイルを 12 回読む
 // v9 はこの 4 つを消す:
-//   - S は mma のアキュムレータ (m16n8 f32) のままレジスタで softmax し、
-//     **そのまま PV の A フラグメントへ詰め替える** (S の m16n8 x 2 が A の
-//     m16n8k16 の 4 レジスタに一致する)。S と P の smem 往復は 0。
+//   - S はアキュムレータ (f32) のままレジスタで softmax し、**そのまま PV の
+//     A フラグメントへ詰め替える** (S の 16 キー x 2 枚が A の m16n8k16 の
+//     4 レジスタに一致する)。S と P の smem 往復は 0。
+//     (task 4452: QK の命令だけは v7 と同じ wmma.m16n16k16 に戻した。値の
+//     契約の項を見ること。S の置き場所はレジスタのまま。)
 //   - K/V は `cp.async` で 2 段ずつ先読みし、`cp.async.wait_group` で
 //     1 ペア分の遅れを許す。
 //   - 1 ブロックが **同じ GQA グループの 2 head** を持ち、K/V タイルを共有する
@@ -23,11 +25,17 @@
 //
 // ---- 値の契約 --------------------------------------------------------------
 // v7 と同じ値になるように作る:
+//   - **QK は v7 と同じ `wmma.m16n16k16`**(task 4452)。直接 `mma.m16n8k16`
+//     で回すと f32 の丸めが 1 ULP 違い、それが p の bf16 丸めの境界をまれに
+//     跨いで max_abs が 1e-2 まで開いた (lab t4432b)。QK だけ v7 の命令に
+//     揃えれば S は 1 ビット一致し、PV と softmax はレジスタのまま残せる。
 //   - 行最大 m0 は**先頭 32 キー**の最大で 1 回だけ決め、以後は再スケールしない
 //     (v6/v7 の契約)。そのため 16 キーのタイルを 2 枚ずつ組で処理する。
 //   - mask (`j <= pos0 + i`)・scale・-INFINITY・1/l は v7 と同じ。
 //   - p は bf16 に丸めて PV の A にする (v7 の p_sm と同じ丸め)。
-//   残る差は l と acc の足す順だけ (f32 の丸め)。
+//   - **l は bf16 に丸めた p の和**(task 4452。v7 は p_sm の bf16 を足す。
+//     丸めない f32 の和だと l が 2e-3 相対でずれて max_abs が 1e-2 になる)。
+//   残る差は l と acc の足す順だけ (f32 の丸め、~1e-6)。
 // ゲート `DENNO_PF_ATTN9` (既定 off)。撃てなければ v7 へ落ちる。
 //
 // ---- スレッド配置 ----------------------------------------------------------
@@ -44,6 +52,8 @@
 //   合計 84,480 B (sm_120 の opt-in 上限 99 KiB = 101,376 B の内側)
 
 #include <math.h>
+#include <mma.h>
+#include <cuda_bf16.h>
 
 #define A9_BQ 48
 #define A9_G 2
@@ -68,6 +78,15 @@ __device__ __forceinline__ unsigned int dno_a9_bf16x2(float lo, float hi)
 __device__ __forceinline__ unsigned int dno_a9_saddr(const void *p)
 {
     return (unsigned int)__cvta_generic_to_shared(p);
+}
+
+// f32 を bf16 に丸めてから f32 に戻す。v7 が p_sm に置く bf16 と同じ値で、
+// task 4452 から l の和はこの値で取る (v7 の `l += bf16(p)` と同じ契約)。
+__device__ __forceinline__ float dno_a9_bf16r(float x)
+{
+    unsigned short h;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return __uint_as_float((unsigned int)h << 16);
 }
 
 // 8x8 を 4 枚 (16 行 x 16 要素) 読む。行列 i の 8 行は lane 8i..8i+7 の住所。
@@ -235,11 +254,8 @@ extern "C" __global__ void dno_attention_prefill9(
     float l1 = 0.0f;
 
     // ldmatrix の住所はループで変わらない (段と列オフセットだけ足す)。
-    const unsigned int qa_base = dno_a9_saddr(
-        q_sm + (gh * A9_BQ + mt * 16 + (lane & 15)) * A9_QD + ((lane >> 4) & 1) * 8);
     const int krow = (lane & 7) + ((lane >> 3) & 1) * 8;
     const int dcol = ((lane >> 4) & 1) * 8;
-    const unsigned int kb_base = dno_a9_saddr(k_sm + krow * A9_QD + dcol);
     const unsigned int vb_base = dno_a9_saddr(v_sm + krow * A9_QD + dcol);
 
     for (int pr = 0; pr < npair; ++pr) {
@@ -249,27 +265,43 @@ extern "C" __global__ void dno_attention_prefill9(
         __syncthreads();
 
         // ---- S = Q @ K^T (16 キー x 2 枚 = 32 キー) -----------------------
+        // task 4452: QK だけ v7 と同じ `wmma.m16n16k16` で回す。v9 の直接
+        // `mma.m16n8k16` とは f32 の丸めが 1 ULP 違い、それが p の bf16 丸めの
+        // 境界をまれに跨いで max_abs が 1e-2 まで開いた (lab t4432b)。
+        // 命令と k の順を v7 に揃えれば S は v7 と 1 ビット一致する。
         float s[2][2][4];   // [半分][キータイル][4]
-#pragma unroll
-        for (int hf = 0; hf < 2; ++hf)
-#pragma unroll
-            for (int kt = 0; kt < 2; ++kt)
-#pragma unroll
-                for (int t = 0; t < 4; ++t) s[hf][kt][t] = 0.0f;
+        {
+            using namespace nvcuda;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sp[2];
+            wmma::fill_fragment(sp[0], 0.0f);
+            wmma::fill_fragment(sp[1], 0.0f);
+            const __nv_bfloat16 *qbase = reinterpret_cast<const __nv_bfloat16 *>(q_sm) +
+                                         (gh * A9_BQ + mt * 16) * A9_QD;
+            const __nv_bfloat16 *kbase = reinterpret_cast<const __nv_bfloat16 *>(k_sm);
 #pragma unroll 2
-        for (int kk = 0; kk < (A9_DH >> 4); ++kk) {
-            unsigned int q0, q1, q2, q3;
-            dno_a9_ldm4(q0, q1, q2, q3, qa_base + kk * 32);
+            for (int kk = 0; kk < (A9_DH >> 4); ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16,
+                               wmma::row_major>
+                    af;
+                wmma::load_matrix_sync(af, qbase + kk * 16, A9_QD);
 #pragma unroll
-            for (int hf = 0; hf < 2; ++hf) {
-                unsigned int f0, f1, f2, f3;
-                dno_a9_ldm4(f0, f1, f2, f3,
-                            kb_base + hf * (A9_BK * A9_QD * 2) + kk * 32);
-                dno_a9_mma(s[hf][0][0], s[hf][0][1], s[hf][0][2], s[hf][0][3],
-                           q0, q1, q2, q3, f0, f2);
-                dno_a9_mma(s[hf][1][0], s[hf][1][1], s[hf][1][2], s[hf][1][3],
-                           q0, q1, q2, q3, f1, f3);
+                for (int hf = 0; hf < 2; ++hf) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16,
+                                   wmma::col_major>
+                        bf;
+                    wmma::load_matrix_sync(
+                        bf, kbase + hf * (A9_BK * A9_QD) + kk * 16, A9_QD);
+                    wmma::mma_sync(sp[hf], af, bf, sp[hf]);
+                }
             }
+            // m16n16 の f32 アキュムレータは x[0..3] がキー 0-7、x[4..7] が
+            // キー 8-15 (m16n8 x 2 と同じ 1 スレッド 4 要素の並び)。
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf)
+#pragma unroll
+                for (int kt = 0; kt < 2; ++kt)
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) s[hf][kt][t] = sp[hf].x[kt * 4 + t];
         }
         __syncthreads();
 
@@ -327,8 +359,13 @@ extern "C" __global__ void dno_attention_prefill9(
                 p[kt][2] = exp2f((sv[hf][kt][2] - m0b) * A9_LOG2E);
                 p[kt][3] = exp2f((sv[hf][kt][3] - m0b) * A9_LOG2E);
             }
-            l0 += (p[0][0] + p[0][1]) + (p[1][0] + p[1][1]);
-            l1 += (p[0][2] + p[0][3]) + (p[1][2] + p[1][3]);
+            // task 4452: l は v7 と同じく bf16 に丸めた p の和で取る (丸めない
+            // f32 の p を足すと l が最大 2e-3 相対でずれ、出力の max_abs が
+            // 1e-2 まで開く。v7 は p_sm の bf16 を足している)。
+            l0 += (dno_a9_bf16r(p[0][0]) + dno_a9_bf16r(p[0][1])) +
+                  (dno_a9_bf16r(p[1][0]) + dno_a9_bf16r(p[1][1]));
+            l1 += (dno_a9_bf16r(p[0][2]) + dno_a9_bf16r(p[0][3])) +
+                  (dno_a9_bf16r(p[1][2]) + dno_a9_bf16r(p[1][3]));
             // S の m16n8 x 2 はそのまま PV の A (m16n8k16) の 4 レジスタになる。
             pa[hf][0] = dno_a9_bf16x2(p[0][0], p[0][1]);
             pa[hf][1] = dno_a9_bf16x2(p[0][2], p[0][3]);
