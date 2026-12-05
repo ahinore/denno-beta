@@ -14,7 +14,11 @@ use crate::*;
 /// `DENNO_PF_KV_BULK`: 既定 off、env 名は 1 箇所、積む先は `push_many`。
 ///
 /// 緑は発火の証拠ではない (lab の `full` 段の cpu / exposed で数える)。
-#[cfg(feature = "cuda")]
+///
+/// task 4304: この検査は `ATTN_SRC` (ホスト側のソース文字列) しか見ないので
+/// `cuda` feature に依存しない。以前は `#[cfg(feature = "cuda")]` で既定
+/// ビルドでは 0 本実行されていた (REPORT_P4280 の「失敗」は cuda 有効時に
+/// 下の解釈の固定文字列が実装の refactor へ追随していなかったのが原因)。
 #[test]
 fn task393_kv_bulk_is_wired_through_push_many() {
     assert_eq!(
@@ -28,7 +32,12 @@ fn task393_kv_bulk_is_wired_through_push_many() {
         ATTN_SRC.contains("pub const DEFAULT_PF_KV_BULK: bool = true;"),
         "既定が on でない (lab t393a/t393b で採った)"
     );
-    // 解釈は「未設定・空は既定 (off)、明示的な真値だけ on」。
+    // 解釈は「未設定・空・空白・未知は既定、明示的な真偽値だけを解釈する」。
+    // task 4304: 実装は `trim` + 小文字化 + ワイルドカード既定へ整理された。
+    // 旧検査は `None | Some("") => DEFAULT_PF_KV_BULK` という実装の形を
+    // そのまま固定していたため、refactor 後に落ちていた (不変条件自体は
+    // 満たされていた)。ここでは「明示値以外はすべて既定へ落ちる」ことを
+    // ワイルドカードで、空文字が明示値に昇格していないことを別途固定する。
     let f = ATTN_SRC
         .split("pub(crate) fn pf_kv_bulk_from_value(")
         .nth(1)
@@ -39,8 +48,20 @@ fn task393_kv_bulk_is_wired_through_push_many() {
         "真値の集合が変わった"
     );
     assert!(
-        head.contains("None | Some(\"\") => DEFAULT_PF_KV_BULK"),
-        "未設定・空が既定へ落ちていない"
+        head.contains("v.map(|s| s.trim().to_ascii_lowercase())"),
+        "前後の空白・大文字小文字の正規化が無い"
+    );
+    assert!(
+        head.contains("_ => DEFAULT_PF_KV_BULK"),
+        "明示値以外が既定へ落ちていない"
+    );
+    assert!(
+        !head.contains("Some(\"\")"),
+        "空文字が明示値として扱われている"
+    );
+    assert!(
+        head.contains("\"0\" | \"off\" | \"false\" | \"no\""),
+        "明示的な偽値の集合が変わった"
     );
     // 呼び出し側: 一時バッファはスクラッチから取り、まとめ積みは push_many。
     assert!(
