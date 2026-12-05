@@ -4511,9 +4511,9 @@ pub fn pf_full_qkv(
         knb.copy_from(k_norm)?;
         // 1. q / k / v の射影 (デバイス。同期しない)
         // task 4316: Q8_0 の射影は行スケール int8 GEMM を先に試す。
-        pf2_gemm_full(ctx, pq, pq_k, xptr, qgb.ptr(), nt, e, 2 * qd)?;
-        pf2_gemm_full(ctx, pk, pk_k, xptr, kdb.ptr(), nt, e, kv)?;
-        pf2_gemm_full(ctx, pv, pv_k, xptr, vdb.ptr(), nt, e, kv)?;
+        pf2_gemm_full(ctx, pq, pq_k, xptr, qgb.ptr(), nt, e, 2 * qd, q.uid)?;
+        pf2_gemm_full(ctx, pk, pk_k, xptr, kdb.ptr(), nt, e, kv, k.uid)?;
+        pf2_gemm_full(ctx, pv, pv_k, xptr, vdb.ptr(), nt, e, kv, v.uid)?;
         // 2. q: [q|gate] 融合の生出力 → (norm+rope 済み q) へ詰め替え
         {
             let shmem = (dh * 4) as u32;
@@ -4857,7 +4857,7 @@ pub fn pf_full_qkv_fused(
         knb.copy_from(k_norm)?;
         // 1. 融合 1 本の射影 (**1 回の GEMM**。同期しない)
         // task 4316: Q8_0 なら行スケール int8 GEMM を先に試す。
-        pf2_gemm_full(ctx, pw, pw_k, xptr, qkvb.ptr(), nt, e, n_all)?;
+        pf2_gemm_full(ctx, pw, pw_k, xptr, qkvb.ptr(), nt, e, n_all, w.uid)?;
         // 2. q: 融合バッファの q_off 行から [q|gate] を読み、norm+rope して q へ
         {
             let shmem = (dh * 4) as u32;
@@ -5655,7 +5655,7 @@ pub fn pf_full_out(
             }
             // 3. 出力投影 (同期しない) → 最後に 1 回だけ待って 1 回で戻す
             // task 4316: Q8_0 なら行スケール int8 GEMM を先に試す。
-            pf2_gemm_full(ctx, pw, pw_k, attb.ptr(), ob.ptr(), nt, qd, e)?;
+            pf2_gemm_full(ctx, pw, pw_k, attb.ptr(), ob.ptr(), nt, qd, e, wo.uid)?;
             // task 334: `DENNO_PF_ATTN_NOSYNC` なら待たない (直後の D2H / combine は
             // 同じストリーム)。
             pf_chain_sync(ctx)?;
@@ -6247,6 +6247,11 @@ pub fn pf_timing_abort() {
 /// prefill 末尾 (**既存の**同期 D2H の後): 区間を読み、表 C の `sl_lay_*` へ
 /// 1 位相 1 行で積み、`DENNO_PF_DBG=1` なら内訳を 1 回だけ stderr へ出す。
 pub fn pf_timing_read() {
+    // task 4396: I8MMA5 の詰め替えスクラッチを prefill の終わりに必ず捨てる。
+    // decode は生の Q8_0 を読むので、ここで 0 MiB に戻せば常駐増はゼロ
+    // (task 4321 の 192 MiB 常駐が depth8kaux の layer 36 を枯らした)。
+    // 最終行の D2H の後なので、スクラッチを使う起動はすべて完了している。
+    let _ = crate::cuda::q8_i8mma_pack5_release();
     // s180 (P41): full_core の内訳は DENNO_PF_DBG / DENNO_PROFILE と独立に出す
     // (こちらは DENNO_FC_KPROF だけで動く)。既存の出力には触れない。
     fc_kprof_read();

@@ -1064,6 +1064,15 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_Q8_I8MMA4",
         parse: crate::cuda::pf_q8_i8mma4_from_value,
     },
+    // task 4396: w3 の重みを 4 B/8 B 整列へ詰め替えて読む版 (pack5 + w6)。
+    // task 4321 は既定 on だったが、192 MiB の常駐 LRU が depth8kaux の
+    // layer 36 で cuMemAlloc を枯らした。1 本ぶんのスクラッチを prefill の
+    // 終わりに捨てる形に直し、lab の採否が出るまで既定 off のまま残す
+    // (`DENNO_PF_Q8_I8MMA5=1` で on)。
+    OffGate {
+        env: "DENNO_PF_Q8_I8MMA5",
+        parse: crate::cuda::pf_q8_i8mma5_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

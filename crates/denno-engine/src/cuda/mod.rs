@@ -7752,6 +7752,10 @@ pub(crate) struct Q8I8MmaGemm {
     quant2: Option<CUfunction>,
     w3: Option<CUfunction>,
     w4: Option<CUfunction>,
+    /// task 4396: 重みを 4 B/8 B 整列へ詰め替えて読む行スケール版
+    /// (pack5 + w6)。PTX に無ければ None (w3 へ落ちる)。
+    pack5: Option<CUfunction>,
+    w6: Option<CUfunction>,
 }
 
 
