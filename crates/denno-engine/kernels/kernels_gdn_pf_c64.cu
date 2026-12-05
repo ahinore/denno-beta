@@ -1031,7 +1031,9 @@ dno_gdn_c64_scan_lite(
 //   - o を 1 回だけ書く。旧は lam*(Q S0) を global へ書き、別の mma で出した
 //     G D を `o_out[idx] +=` で読み直して足していた (global の往復 2 回)。
 //     ここでは (Q S0) を sTmpO2 に残し、lam*sTmpO2 + sTmpO を 1 回で書く。
-//     f32 の丸めは旧と同じ 2 回 (積 -> 和) なので値は変わらない。
+//     丸めは旧と同じ 2 回 (積 -> 和)。`a*b+c` のままにすると nvcc が fma に
+//     融合して 1 ulp ずれるので `__fmul_rn` / `__fadd_rn` で書く
+//     (lab t4387d で c8000_cold の md5 が base と違った原因)。
 //   - 状態の lam_last 倍を S1 のアキュムレータで行う。旧は sS を 1 往復
 //     (16 KB の読み書き) してから mma に読んでいた。f32 で掛けてから積む
 //     ので同じ値。
@@ -1195,8 +1197,12 @@ __device__ __forceinline__ void c64_scan_opt3_body(
         for (int e = tid; e < len * C64_OPT3_DV; e += C64_SCAN_OPT3_THREADS) {
             const int row = e / C64_OPT3_DV;
             const int c = e - row * C64_OPT3_DV;
+            // 明示の 2 演算にする (nvcc が `a*b+c` を fma に融合すると、旧の
+            // 「global へ書いてから +=」と丸めが変わり 1 ulp ずれる。lab t4387d で
+            // c8000_cold の md5 が base と違った原因がこれ)。
             o_out[(long long)(t0 + row) * vd + h * C64_DK + voff + c] =
-                sLam[row] * sTmpO2[row * LDV + c] + sTmpO[row * LDV + c];
+                __fadd_rn(__fmul_rn(sLam[row], sTmpO2[row * LDV + c]),
+                          sTmpO[row * LDV + c]);
         }
 
         // ---- S1 = lam_last S0 + K^T diag(rl) D (K は global の kn) ----
