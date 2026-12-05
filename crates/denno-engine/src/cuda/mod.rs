@@ -72,6 +72,9 @@ mod mix;
 mod moe_dec;
 pub(crate) mod moe_pf;
 mod pf_chain;
+/// task 4306: expert H2D を位相 1 の GPU 計算と重ねる (`DENNO_PF_EXP_OVERLAP2`)。
+pub(crate) mod pf_preup;
+pub(crate) use self::pf_preup::*;
 // task 1377: PDL (`cuLaunchKernelEx` + PROGRAMMATIC_STREAM_SERIALIZATION)。
 pub(crate) mod pdl;
 // task 860: Q/K 正規化 + RoPE + KV 行追記の融合 (`DENNO_CUDA_FUSED_QKV_POST`)。
