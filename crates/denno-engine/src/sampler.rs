@@ -80,6 +80,50 @@ pub fn apply_repetition_penalty(logits: &mut [f32], context: &[u32], penalty: f3
     }
 }
 
+/// task 4449: `logit_bias` の map を安全に適用するときの logit の上限。
+///
+/// `f32::MAX` 級の有限値でも `logit + bias` が `Inf` に溢れないよう、加算結果を
+/// `[-MAX_BIAS_LOGIT, MAX_BIAS_LOGIT]` にクランプする。
+pub const MAX_BIAS_LOGIT: f32 = 1.0e30;
+
+/// task 4449: per-token の `logit_bias` map を logits に適用する。
+///
+/// `bias` は `(token_id, value)` の列。OpenAI の `logit_bias` と同じく
+/// `logits[token_id] += value` を行うが、次の境界でパニック / 非有限の伝染を閉じる:
+///
+/// - `token_id >= logits.len()` (負値をキャストした巨大値 / `vocab_size` /
+///   `u32::MAX` / `usize::MAX` を含む語彙外) は **無視** する。添字は
+///   `token_id < logits.len()` を確かめてから作るので OOB しない。
+/// - `value` が非有限 (`NaN` / `+Inf` / `-Inf`) なら **無視** する
+///   (`f32::MAX` / `f32::MIN` などの有限値は適用する)。
+/// - 加算結果は [`MAX_BIAS_LOGIT`] にクランプする。入力 logit が既に非有限で
+///   結果が `NaN` になる場合は `0.0` に倒す (NaN を後段へ残さない)。
+///
+/// 適用した件数を返す (無視した件数は含まない)。同じ id が複数回出たら順に足す。
+/// 空の `bias` は完全な no-op で `logits` を 1 ビットも変えない。
+pub fn apply_logit_bias(logits: &mut [f32], bias: &[(usize, f32)]) -> usize {
+    if bias.is_empty() {
+        return 0;
+    }
+    let lim = MAX_BIAS_LOGIT as f64;
+    let mut applied = 0usize;
+    for &(id, value) in bias {
+        if id >= logits.len() || !value.is_finite() {
+            continue;
+        }
+        // f64 で足してからクランプする (f32 のまま足すと `f32::MAX + f32::MAX` が
+        // `Inf` になる)。`clamp` は NaN を伝染するので先に弾く。
+        let y = (logits[id] as f64) + (value as f64);
+        logits[id] = if y.is_nan() {
+            0.0
+        } else {
+            y.clamp(-lim, lim) as f32
+        };
+        applied += 1;
+    }
+    applied
+}
+
 /// s56 (T2): frequency / presence penalty の係数を組にする (OpenAI 互換)。
 ///
 /// - `frequency_penalty` f: 文脈中の**出現回数** × f を logit から減算する
