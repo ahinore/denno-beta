@@ -918,7 +918,7 @@ pub const KNOWN_ENV_DEFAULTS: &[(&str, &str)] = &[
     // task 4316: full 層の Q8_0 射影 (qkv / out) を行スケール int8 GEMM で回す。
     ("DENNO_PF_FULL_I8MMA", "on"),
     ("DENNO_PF_GDN_SUB", "1024"),
-    ("DENNO_PF_I8W3_OPT", "off"),
+    ("DENNO_PF_I8W3_OPT", "on"),
     ("DENNO_PF_I8W3_OPT2", "off"),
     ("DENNO_PF_LM_DBG", "off"),
     ("DENNO_PF_PLE_KPROF", "off"),

@@ -13579,24 +13579,32 @@ fn task4611_i8w3_opt_kernel_and_wiring() {
     assert!(gemm.contains("fns.w3o.or(fns.w3)"), "PTX に w3o が無いとき w3 へ落ちない");
     assert!(cuda_rs().contains("w3o: Option<CUfunction>"), "Q8I8MmaGemm に w3o の器が無い");
 
-    // ゲートの台帳: OPT_IN に載り、既定 off。
+    // ゲートの台帳: task 4656 で既定 on (DEFAULT_ON_GATES) へ移した。
     assert!(
         GATE_AUDIT_SRC.contains("env: \"DENNO_PF_I8W3_OPT\""),
         "gate_audit に DENNO_PF_I8W3_OPT が無い"
     );
     let env_gates = include_str!("../src/env_gates.rs");
     assert!(
-        env_gates.contains("(\"DENNO_PF_I8W3_OPT\", \"off\")"),
-        "KNOWN_ENV_DEFAULTS で DENNO_PF_I8W3_OPT が既定 off でない"
+        env_gates.contains("(\"DENNO_PF_I8W3_OPT\", \"on\")"),
+        "KNOWN_ENV_DEFAULTS で DENNO_PF_I8W3_OPT が既定 on でない"
     );
     let on_at = GATE_AUDIT_SRC.find("pub const DEFAULT_ON_GATES").expect("DEFAULT_ON_GATES が無い");
     let opt_at = GATE_AUDIT_SRC
         .find("pub const OPT_IN_PTX_GATES")
         .expect("OPT_IN_PTX_GATES が無い");
+    let off_at = GATE_AUDIT_SRC
+        .find("pub const DEFAULT_OFF_GATES")
+        .expect("DEFAULT_OFF_GATES が無い");
     let iw = GATE_AUDIT_SRC
         .find("env: \"DENNO_PF_I8W3_OPT\"")
         .expect("DENNO_PF_I8W3_OPT が無い");
-    assert!(iw > opt_at && iw > on_at, "DENNO_PF_I8W3_OPT が OPT_IN に無い");
+    assert!(iw > on_at && iw < opt_at, "DENNO_PF_I8W3_OPT が既定 on の台帳に無い");
+    // 既定 off の台帳には載っていない (二重登録しない)。
+    assert!(
+        !GATE_AUDIT_SRC[off_at..].contains("env: \"DENNO_PF_I8W3_OPT\""),
+        "DENNO_PF_I8W3_OPT が既定 off の台帳にも載っている"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -2716,18 +2716,23 @@ pub(crate) fn pf_q8_i8mma4_on() -> bool {
     })
 }
 
-/// `DENNO_PF_I8W3_OPT` の値の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
+/// `DENNO_PF_I8W3_OPT` の値の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
 ///
 /// task 4611: w3 (`dno_gemm_tc_i8_w3`) の最適化版 (`dno_gemm_tc_i8_w3o`)。
 /// ブロック別スケールの詰め直しを cp.async の運び手に任せ、重みの流し込みを
 /// barrier の後ろへ移して `__syncthreads` をステップあたり 3 -> 1 に減らし、
 /// 活性の A 断片を 1 個先の b まで先読みする。
-/// 数値の流れは w3 と同一なので出力は**ビット一致**。`=0` で w3 へ戻る。
+/// 数値の流れは w3 と同一なので出力は**ビット一致**。
+///
+/// task 4656 で既定 on へ (lab t4656b: 14k の ssm+full busy が base 880.0 /
+/// 879.4 -> w3o 831.4 / 835.9 ms = -48.6 / -43.5 ms (-5.5% / -4.9%)、
+/// 5 段合計も -45.7 / -40.3 ms、decode / c2000 / c8000 / turn2 の回帰なし)。
+/// `DENNO_PF_I8W3_OPT=0` で w3 へ戻る。
 pub(crate) fn pf_i8w3_opt_from_value(v: Option<&str>) -> bool {
-    denno_telemetry::env_parse::bool_or(v, false)
+    denno_telemetry::env_parse::bool_or(v, true)
 }
 
-/// `DENNO_PF_I8W3_OPT` が on か (**既定 off**)。
+/// `DENNO_PF_I8W3_OPT` が on か (**既定 on**、`=0` で切り戻し)。
 pub(crate) fn pf_i8w3_opt_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| pf_i8w3_opt_from_value(std::env::var("DENNO_PF_I8W3_OPT").ok().as_deref()))
@@ -5276,11 +5281,12 @@ mod pf_tc_tests {
     }
 
     /// task 4611: w3 の最適化版 (`dno_gemm_tc_i8_w3o`) のゲート。
-    /// **明示的な真値だけ on** = 既定 off。
+    /// task 4656 で既定 on へ (lab t4656b の段の改善が採択条件を満たした)。
+    /// **明示的な偽値だけ off**。
     #[test]
     fn task4611_i8w3_opt_gate_truth_table() {
-        assert!(!pf_i8w3_opt_from_value(None), "未設定は既定 off");
-        for v in ["0", "off", "false", "no", "", " OFF "] {
+        assert!(pf_i8w3_opt_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no"] {
             assert!(!pf_i8w3_opt_from_value(Some(v)), "{v}");
         }
         for v in ["1", "on", "true", "yes", " ON "] {
