@@ -1550,21 +1550,30 @@ fn finish_run(mut run: Run, send_timeout: Duration) {
     }
     // P877: 完走サンプルを 1 回だけ記録する (全 API・stream/非stream 共通)。
     // TTFT = 受付 → prefill 完了、TPOT = prefill 完了 → 完了 の平均トークン間隔。
-    if out.output_tokens > 0 {
-        let ttft = first_token_at
-            .map(|t| t.saturating_duration_since(accepted).as_secs_f64());
-        let tpot = first_token_at.map(|t| {
-            let decode = Instant::now().saturating_duration_since(t).as_secs_f64();
-            decode / out.output_tokens.max(1) as f64
-        });
-        crate::metrics::record_completion(&crate::metrics::CompletionSample {
-            input_tokens: out.input_tokens as u64,
-            output_tokens: out.output_tokens as u64,
-            cached_tokens: out.cache_read_input_tokens as u64,
-            ttft_secs: ttft,
-            tpot_secs: if out.output_tokens > 1 { tpot } else { None },
-        });
-    }
+    //
+    // task 4574: 記録は出力トークン数に依存させない。`max_tokens` が
+    // コンテキスト長にクランプされて 0 になった要求 (prefill だけで完走) も
+    // 「完了したリクエスト」であり、プロンプトは処理済みである。旧実装は
+    // `output_tokens > 0` のときだけ記録していたため、
+    // `denno_requests_completed_total` / `denno_prompt_tokens_total` が
+    // `/ready` の `aborts.completed` より少なくなり、完了計数がドリフトした。
+    // TTFT / TPOT は生成トークンが無い要求では記録しない (観測の意味が無い)。
+    let ttft = if out.output_tokens > 0 {
+        first_token_at.map(|t| t.saturating_duration_since(accepted).as_secs_f64())
+    } else {
+        None
+    };
+    let tpot = first_token_at.map(|t| {
+        let decode = Instant::now().saturating_duration_since(t).as_secs_f64();
+        decode / out.output_tokens.max(1) as f64
+    });
+    crate::metrics::record_completion(&crate::metrics::CompletionSample {
+        input_tokens: out.input_tokens as u64,
+        output_tokens: out.output_tokens as u64,
+        cached_tokens: out.cache_read_input_tokens as u64,
+        ttft_secs: ttft,
+        tpot_secs: if out.output_tokens > 1 { tpot } else { None },
+    });
     if let Some(respond) = respond {
         let _ = respond.send(Ok(out));
         return;

@@ -44,24 +44,48 @@ const POLL: Duration = Duration::from_millis(5);
 // ゲート付きモデル (decode を止めて in_flight を決定的に作る)
 // ---------------------------------------------------------------------------
 
+/// ゲートの状態。
+///
+/// task 4574: `decode_waiting` は「worker が 1 本目の decode forward に入り、
+/// ゲートで止まっている」ことをテストから決定的に観測するためのフラグ。
+/// worker は空きスロットがある限り次のジョブを pull してから decode するため、
+/// `in_flight == 1` を観測しただけでは「もう pull しない」とは限らない
+/// (このフラグが無いと、2 本目の受付が prefill と decode の間に入って
+/// pull されてしまい `pending == 1` を観測できずフレークする)。
+struct GateState {
+    open: bool,
+    decode_waiting: bool,
+}
+
 /// prefill は通し、decode (2 回目以降の forward) だけゲートで止める。
 /// 受付 (admit) と prefill が先に終わるので、`in_flight` と KV スロットの
 /// 両方が立った状態を観測できる。
 struct GatedModel {
-    gate: Arc<(Mutex<bool>, Condvar)>,
+    gate: Arc<(Mutex<GateState>, Condvar)>,
 }
 
 impl GatedModel {
-    fn new() -> (Self, Arc<(Mutex<bool>, Condvar)>) {
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    fn new() -> (Self, Arc<(Mutex<GateState>, Condvar)>) {
+        let gate = Arc::new((
+            Mutex::new(GateState {
+                open: false,
+                decode_waiting: false,
+            }),
+            Condvar::new(),
+        ));
         (Self { gate: gate.clone() }, gate)
     }
 }
 
-fn release(gate: &Arc<(Mutex<bool>, Condvar)>) {
+fn release(gate: &Arc<(Mutex<GateState>, Condvar)>) {
     let (lock, cv) = &**gate;
-    *lock.lock().unwrap() = true;
+    lock.lock().unwrap().open = true;
     cv.notify_all();
+}
+
+/// worker が 1 本目の decode でゲート待ちに入ったか (task 4574)。
+fn decode_waiting(gate: &Arc<(Mutex<GateState>, Condvar)>) -> bool {
+    gate.0.lock().unwrap().decode_waiting
 }
 
 impl Model for GatedModel {
@@ -77,9 +101,13 @@ impl Model for GatedModel {
         // 最初の forward (prefill) は通し、decode を止める。
         if !cache.is_empty() {
             let (lock, cv) = &*self.gate;
-            let mut open = lock.lock().unwrap();
-            while !*open {
-                open = cv.wait(open).unwrap();
+            let mut st = lock.lock().unwrap();
+            // task 4574: テストが「worker は decode で止まっている」を決定的に
+            // 観測できるよう、待ちに入ったことを記録する。
+            st.decode_waiting = true;
+            cv.notify_all();
+            while !st.open {
+                st = cv.wait(st).unwrap();
             }
         }
         let _ = cache.kv_bufs(0, tokens.len());
@@ -101,7 +129,7 @@ impl Model for GatedModel {
 // ---------------------------------------------------------------------------
 
 /// `gated_state` が返す (ルータ, 状態, 生成を止めるゲート)。
-type GatedState = (Router, Arc<AppState>, Arc<(Mutex<bool>, Condvar)>);
+type GatedState = (Router, Arc<AppState>, Arc<(Mutex<GateState>, Condvar)>);
 
 fn gated_state() -> GatedState {
     let (model, gate) = GatedModel::new();
@@ -473,6 +501,11 @@ async fn queued_before_drain_still_completes() {
         state.scheduler.in_flight() == 1
     })
     .await;
+    // task 4574: worker が 1 本目の decode でゲート待ちに入るまで待つ。
+    // ここを待たないと、2 本目が prefill と decode の間に受付されて worker に
+    // pull され (`in_flight == 2` / `pending == 0`)、`pending == 1` を観測できず
+    // フレークする (worker は空きスロットがある限り先に pull するため)。
+    wait_until("worker が decode で待機する", || decode_waiting(&gate)).await;
     let a2 = app.clone();
     let second =
         tokio::spawn(async move { post(&a2, "/v1/messages", &anthropic_body(true)).await });
