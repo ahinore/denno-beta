@@ -177,6 +177,9 @@ impl Model for Gpt2 {
     }
 
     fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
+        // embedding gather の前提: 空列・語彙外 id は範囲外スライス panic に
+        // せず Err にする (有効な列の経路は不変)。
+        crate::model::validate_tokens(tokens, self.vocab)?;
         let e = self.e;
         let heads = self.heads;
         let dh = e / heads;

@@ -196,6 +196,21 @@ pub fn validate_attn_config(
     Ok(())
 }
 
+/// forward 入口のトークン列検査 (embedding gather / lm_head の前提)。
+///
+/// 空列と語彙外 id を、`&embed[t * e..][..e]` の範囲外スライス panic ではなく
+/// 説明付き `Err` にする。有効なトークン列の推論経路は 1 命令も変えない
+/// (検査は先頭の線形走査のみ)。
+pub fn validate_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
+    if tokens.is_empty() {
+        bail!("空のトークン列 (forward には 1 個以上のトークンが必要)");
+    }
+    if let Some(&t) = tokens.iter().find(|&&t| t as usize >= vocab) {
+        bail!("token id {t} が vocab_size({vocab}) の範囲外");
+    }
+    Ok(())
+}
+
 /// `hidden_size == num_attention_heads * head_dim` を要求するファミリー
 /// (GPT-2 / Llama 系) 用の追加検査。Qwen3.5 は `heads*dh != hidden` が正
 /// (27B: 6144→5120) なので呼ばない。
