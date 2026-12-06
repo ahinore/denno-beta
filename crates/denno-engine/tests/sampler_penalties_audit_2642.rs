@@ -255,8 +255,8 @@ fn all_saturated_logits_fall_back_in_range_deterministically() {
     }
 }
 
-/// no_repeat_ngram は最後に -inf を書くので、前段の penalty が作った NaN も
-/// 禁止トークンについては -inf に上書きされる (マスクが最後である契約)。
+/// no_repeat_ngram は最後に -inf を書くので、前段の penalty の結果に関わらず
+/// 禁止トークンは -inf になる (マスクが最後である契約)。
 #[test]
 fn ngram_mask_sanitizes_prior_nan_on_banned_tokens() {
     let ctx = [2u32, 1, 2, 2, 1, 2]; // counts: 1 が 2 回・2 が 4 回
@@ -264,15 +264,17 @@ fn ngram_mask_sanitizes_prior_nan_on_banned_tokens() {
         frequency: 2e38,
         presence: 0.0,
     };
-    // 前提: 文脈内のトークンは inf - inf = NaN になる (2e38 * 2 は f32 で +inf)
+    // task 4639: 文脈内トークンは減算が +inf に飽和する (2e38 * 2 は f32 で +inf)。
+    // 以前は `inf - inf = NaN` を書いていたが、penalty は logits を NaN にしない
+    // 契約にした (入力が +inf なら +inf のまま)。
     let mut probe = vec![f32::INFINITY; 4];
     apply_freq_presence_penalty(&mut probe, &context_counts(&ctx, 4), &fp);
     assert!(
-        probe[1].is_nan() && probe[2].is_nan(),
-        "前提: 飽和減算で NaN"
+        probe.iter().all(|x| *x == f32::INFINITY),
+        "penalty が +inf を NaN にした: {probe:?}"
     );
 
-    // 末尾接頭辞 (2) の続き 1 と 2 が禁止 → NaN を -inf で上書き
+    // 末尾接頭辞 (2) の続き 1 と 2 が禁止 → 前段の結果を -inf で上書き
     let mut l = vec![f32::INFINITY; 4];
     let anti = AntiRepetition {
         repetition_penalty: None,
