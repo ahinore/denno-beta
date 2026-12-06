@@ -373,7 +373,11 @@ pub fn encode(
     }
     let n_layers = cache.n_layers();
     let kv_dim = cache.kv_dim();
-    let kv_elems = n_tokens * kv_dim;
+    // task 4669: 極端な形状で `n_tokens * kv_dim` が溢れても debug で panic
+    // しないよう checked_mul で弾く (decode 側と同じ扱い)。
+    let kv_elems = n_tokens
+        .checked_mul(kv_dim)
+        .ok_or_else(|| SnapshotError::ShapeMismatch("n_tokens * kv_dim が溢れる".into()))?;
     let gdn = cache.gdn_snapshot();
 
     // 1 パス目: payload 長と GDN 層数だけ数える (コピーしない)。

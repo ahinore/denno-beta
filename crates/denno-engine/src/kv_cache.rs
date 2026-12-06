@@ -256,7 +256,10 @@ impl KvCache {
             .zip(self.gdn.iter())
             .filter(|(_, g)| g.is_none())
             .count();
-        kv_layers * self.kv_dim * 2 * std::mem::size_of::<f32>()
+        kv_layers
+            .saturating_mul(self.kv_dim)
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<f32>())
     }
 
     /// 全層のバッファを need トークン分まで成長させる (倍々・上限 max_len)。
@@ -521,10 +524,15 @@ impl KvCache {
     fn validate_restore_side(&self, srcs: &[Vec<f32>], take: usize, which: &str) {
         for (i, src) in srcs.iter().enumerate() {
             if src.is_empty() {
-                assert!(
-                    self.gdn[i].is_some(),
-                    "KV cache restore: 空スナップショット層は GDN 層のみ ({which} layer {i})"
-                );
+                // task 4669: `take == 0` (n == 0 のスナップショット) では
+                // full attention 層のスナップショットも空になる。空 = GDN 層
+                // という検査は take > 0 のときだけ成立する。
+                if take > 0 {
+                    assert!(
+                        self.gdn[i].is_some(),
+                        "KV cache restore: 空スナップショット層は GDN 層のみ ({which} layer {i})"
+                    );
+                }
             } else {
                 assert!(
                     self.gdn[i].is_none(),
