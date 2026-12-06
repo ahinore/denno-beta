@@ -216,6 +216,11 @@ pub(crate) type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
 
 pub(crate) type FnCuStreamWaitEvent = unsafe extern "C" fn(CUstream, CUevent, u32) -> CUresult;
 
+// task 4480: null ストリームの完了待ちを 1 発で行う (`DENNO_DEC_DEFWAIT_CUT`)。
+// `cuEventRecord` + `cuEventSynchronize` の 2 発の代わりに使う。待つ範囲は同じ
+// (null ストリームに積んだ仕事の完了) で、値・発行順は変えない。
+pub(crate) type FnCuStreamSync = unsafe extern "C" fn(CUstream) -> CUresult;
+
 pub(crate) type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, u32) -> CUresult;
 
 pub(crate) type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> CUresult;
@@ -309,6 +314,8 @@ pub(crate) struct CudaLib {
     stream_create: Option<FnCuStreamCreate>,
     stream_destroy: Option<FnCuStreamDestroy>,
     stream_wait_event: Option<FnCuStreamWaitEvent>,
+    // task 4480: null ストリーム 1 本の完了待ち (`cuStreamSynchronize`)。
+    stream_sync: Option<FnCuStreamSync>,
     event_create: Option<FnCuEventCreate>,
     event_destroy: Option<FnCuEventDestroy>,
     event_record: Option<FnCuEventRecord>,
@@ -755,6 +762,9 @@ unsafe fn open_libcuda() -> Result<CudaLib> {
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuStreamDestroy>(p) }),
         stream_wait_event: sym_opt(handle, "cuStreamWaitEvent")
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuStreamWaitEvent>(p) }),
+        // task 4480: 無ければ `None` = 呼び出し側は従来のイベント待ちへ (fail closed)。
+        stream_sync: sym_opt(handle, "cuStreamSynchronize")
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuStreamSync>(p) }),
         event_create: sym_opt(handle, "cuEventCreate")
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuEventCreate>(p) }),
         event_destroy: sym_opt(handle, "cuEventDestroy_v2")
@@ -5746,6 +5756,27 @@ pub(crate) fn sync_default_or_ctx(ctx: &CudaCtx, scoped: bool) -> Result<()> {
         return Ok(());
     }
     ctx.sync()
+}
+
+
+/// task 4480: expert 層の待ち (`DENNO_DEC_DEFWAIT_CUT`)。
+///
+/// ゲート on のとき、null ストリームのイベント 1 本 (`cuEventRecord` +
+/// `cuEventSynchronize` の 2 発) ではなく、同じ null ストリームを
+/// `cuStreamSynchronize` 1 発で待つ。待つ仕事は同じ (このスレッドが null
+/// ストリームへ積んだカーネルと非同期コピー) で、値・発行順は変えない。
+///
+/// `scoped == false` (`DENNO_DEC_OVERLAP=0`) は文脈全体を待つ従来の意味を
+/// そのまま残す (ゲートは重ね打ち経路だけを対象にする)。
+pub(crate) fn sync_layer_defwait(ctx: &CudaCtx, scoped: bool) -> Result<()> {
+    if scoped && crate::model::dec_defwait::enabled() {
+        if ctx.sync_stream_api()? {
+            crate::model::dec_defwait::note_exp();
+            return Ok(());
+        }
+        crate::model::dec_defwait::note_fallback();
+    }
+    sync_default_or_ctx(ctx, scoped)
 }
 
 

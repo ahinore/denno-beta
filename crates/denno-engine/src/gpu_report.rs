@@ -227,6 +227,21 @@ pub fn dec_sync_audit_line() -> Option<String> {
     crate::model::dec_sync_audit::stats_line()
 }
 
+/// task 4480: 層ごとの待ちを 1 発に畳んだ回数 (`DENNO_DEC_DEFWAIT_CUT=1` のときだけ)。
+pub fn dec_defwait_line() -> Option<String> {
+    crate::model::dec_defwait::stats_line()
+}
+
+/// [`dec_defwait_line`] の積算を 0 に戻す。
+pub fn dec_defwait_reset() {
+    crate::model::dec_defwait::reset();
+}
+
+/// task 4480: 起動 1 行 (lab の COND が env を届けたかを確かめる)。
+pub fn dec_defwait_boot_line() -> String {
+    crate::model::dec_defwait::boot_line_with(crate::model::dec_defwait::enabled())
+}
+
 /// [`dec_sync_audit_line`] の積算を 0 に戻す。
 pub fn dec_sync_audit_reset() {
     crate::model::dec_sync_audit::reset();

@@ -1087,7 +1087,9 @@ pub(crate) mod dec_full_dev {
         kp_mark!("fd_d2h");
         // task 368: 読むのは null ストリームの非同期コピーが書いた pinned だけなので、
         // 待つ範囲を null ストリームに狭めてよい (`DENNO_DEC_SYNC_STREAM`、既定 off)。
-        ctx.sync_decode()?;
+        // task 4480: `DENNO_DEC_DEFWAIT_CUT` では同じ範囲を `cuStreamSynchronize`
+        // 1 発で待つ (文脈全体の drain をしない)。
+        ctx.sync_decode_defwait()?;
         kp_mark!("fd_sync");
         let out: Vec<f32> = st
             .pin_out

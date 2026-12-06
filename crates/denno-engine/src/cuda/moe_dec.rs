@@ -2152,7 +2152,8 @@ pub fn moe_experts_iq_layer_miss_up(
             )?;
         }
         crate::prof::mark_d2h_src(crate::prof::D2H_SRC_LINEAR);
-        sync_default_or_ctx(ctx, dec_overlap_enabled())?;
+        // task 4480: `DENNO_DEC_DEFWAIT_CUT` では null ストリームを 1 発で待つ。
+        sync_layer_defwait(ctx, dec_overlap_enabled())?;
         let pin = sc.hpin.as_ref().expect("確保済み");
         out_h.resize(nh_all, 0.0);
         out_h.copy_from_slice(&pin.as_slice::<f32>()[..nh_all]);

@@ -1602,6 +1602,40 @@ impl CudaCtx {
             self.sync()
         }
     }
+
+    /// task 4480: **null ストリーム 1 本**を `cuStreamSynchronize` 1 発で待つ。
+    ///
+    /// [`Self::sync_stream`] はイベントを 1 本張って待つ (`cuEventRecord` +
+    /// `cuEventSynchronize` の 2 発)。ここでは同じ null ストリームの完了を
+    /// driver の 1 発で待つ。待つ範囲は同じ (文脈全体も side stream も待たない)。
+    /// シンボルが引けない環境では `false` を返し、呼び出し側は従来の待ちへ落ちる。
+    pub fn sync_stream_api(&self) -> Result<bool> {
+        let lib = lib()?;
+        let Some(f) = lib.stream_sync else {
+            return Ok(false);
+        };
+        let t = crate::model::q4ledger::stamp();
+        let r = unsafe { check(f(std::ptr::null_mut()), "cuStreamSynchronize") };
+        crate::model::q4ledger::note_sync(t);
+        r?;
+        Ok(true)
+    }
+
+    /// task 4480: full attn の待ち (`DENNO_DEC_DEFWAIT_CUT`)。
+    ///
+    /// ゲート on のとき、文脈全体の drain (`cuCtxSynchronize`) やイベント 2 発を
+    /// やめて null ストリーム 1 本の `cuStreamSynchronize` にする。ゲート off は
+    /// [`Self::sync_decode`] と 1 命令も変わらない。
+    pub fn sync_decode_defwait(&self) -> Result<()> {
+        if crate::model::dec_defwait::enabled() {
+            if self.sync_stream_api()? {
+                crate::model::dec_defwait::note_attn();
+                return Ok(());
+            }
+            crate::model::dec_defwait::note_fallback();
+        }
+        self.sync_decode()
+    }
     /// 呼び出しスレッドに primary context を current として設定する。
     /// CUDA の current context は**スレッドローカル** (P17c の教訓: libtest は
     /// テスト毎に新スレッドを立てるため、初期化スレッドで 1 回だけ設定したのでは

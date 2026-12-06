@@ -1081,6 +1081,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         eprintln!("{line}");
     }
     denno_engine::gpu_report::dec_mix_nosync2_reset();
+    // task 4480: 層ごとの待ちを `cuStreamSynchronize` 1 発に畳んだ回数
+    // (`DENNO_DEC_DEFWAIT_CUT=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_defwait_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_defwait_reset();
     // task 4460: k 分割 GEMM の共有メモリ パディング版の発火行
     // (`DENNO_DEC_MIX_OPT3=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
     if let Some(line) = denno_engine::gpu_report::dec_mix_opt3_line() {
@@ -4732,6 +4738,9 @@ fn run_inner(cfg: FlashConfig) -> Result<()> {
     // task 4475: defer した mix 鎖の drain 待ちを省くゲート (`DENNO_DEC_MIX_NOSYNC2`、
     // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
     eprintln!("{}", denno_engine::gpu_report::dec_mix_nosync2_boot_line());
+    // task 4480: decode の層ごとの待ちを 1 API 発に畳むゲート (`DENNO_DEC_DEFWAIT_CUT`、
+    // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
+    eprintln!("{}", denno_engine::gpu_report::dec_defwait_boot_line());
     // task 213: 既定 on のゲートが必要とする PTX を起動時に監査する。
     // PTX が無いとその機能は**静かに**従来経路へ落ちる (REPORT_P204 の fold/upw)。
     // 起動は止めず、summary 1 行 + 欠落ごとに 1 行を出す。

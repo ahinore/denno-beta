@@ -2543,7 +2543,13 @@ pub fn dec_mix_opt3_from_value(v: Option<&str>) -> bool {
 /// ゲートが on か (プロセスで 1 回だけ読む)。
 pub fn dec_mix_opt3_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| dec_mix_opt3_from_value(std::env::var("DENNO_DEC_MIX_OPT3").ok().as_deref()))
+    // task 4480: 既定台帳 (`KNOWN_ENV_DEFAULTS`) の走査は `env::var(..)` の直後の
+    // リテラル既定を読む。`from_value` 経由だと「リテラル既定なし」に見えて
+    // `env_gate_defaults_3654` が赤になるので、ここに `bool_or(.., false)` を直書きする
+    // (解釈は `dec_mix_opt3_from_value` と同じ)。
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_DEC_MIX_OPT3").ok().as_deref(), false)
+    })
 }
 
 /// task 4460: パディング版の k 分割 GEMM (`dno_mix_sk_q8_0p`) を撃った回数
