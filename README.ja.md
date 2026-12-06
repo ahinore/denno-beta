@@ -9,7 +9,7 @@ Rust で書いた Anthropic Messages API 互換の LLM サーバー。推論カ�
 - expert を VRAM → RAM → SSD の順にキャッシュし、router が選んだものだけを引き上げる
 - temperature 0 なら同じ入力に対して毎回同じ出力になる(CI で確認している)
 - 推論の様子をブラウザで見られるビューア [denno-view](docs/VIEWER.ja.md) がある
-- Intel Arc Pro B60（Xe2 / Level Zero / OpenCL）向けネイティブ版をブランチ `arc-port` で開発中（`UD-IQ3_XXS` へ統一・14k prefill **1,235〜1,320 tok/s**、decode 約 **33.3 tok/s**、`DEVICE_LOST = 0`）
+- Intel Arc Pro B60（Xe2 / Level Zero / OpenCL）向けネイティブ版をブランチ `arc-port` で開発中（RTX 5090 と同一の `UD-IQ3_XXS` で 14k prefill 純 GPU **1,211 tok/s** / cold 壁 **665 tok/s**、decode **29.4 tok/s**、`DEVICE_LOST = 0`）
 
 ## 現時点の性能
 
@@ -20,10 +20,10 @@ Rust で書いた Anthropic Messages API 互換の LLM サーバー。推論カ�
 | 機材 / ブランチ | モデル / 重み | 短文生成 Decode (tok/s / TPOT) | `c2000` Cold Prefill (3,826 tok) | `c8000` Cold Prefill (14,018 tok) | 2 ターン目 KV 再利用 TTFT (2k / 8k) |
 |---|---|---|---|---|---|
 | **RTX 5090 32 GB** (`main`, `c36cd1cde4`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **117.6 tok/s**（8.50 ms/tok、単発最良 **119.0 tok/s**） | **2,694 tok/s**（1.42 s） | **4,367 tok/s**（3.21 s 中央値、単発最良 **4,422 tok/s** / 3.17 s） | **0.17 s** / **0.19〜0.20 s** |
-| **Intel Arc Pro B60 24 GB** (`arc-port`) | Qwen3.8-Flash-Next `UD-IQ3_XXS`（`IQ3_S` から切替・再計測中\*） | **約 33.3 tok/s**\*（計器無し約 30 ms/tok） | **1,018 tok/s**\*（3.76 s、2-N-tile 適用で `-155 ms`） | **1,235 tok/s**\*（11.35 s、2-N-tile 適用で `-737 ms` / 約 10.6 s、`DEVICE_LOST = 0`） | — |
+| **Intel Arc Pro B60 24 GB** (`arc-port`, `775a498f53`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **29.4 tok/s**（計器無し 34.0 ms/tok） | **949 tok/s** 純 GPU（4.03 s） / **358 tok/s** cold 壁（10.70 s、turn-2 8.24 s） | **1,211 tok/s** 純 GPU（11.58 s） / **665 tok/s** cold 壁（21.08 s、`DEVICE_LOST = 0`） | — |
 
 - **RTX 5090 の主な改善（2026-12）:** `tc8q3` INT8 Tensor Core 量子化 expert GEMM＋トークン単位 1 回量子化（`DENNO_PF_EXP_GLUE_OPT`、ビット一致）、レジスタ常駐 FlashAttention-2（`DENNO_PF_ATTN9`）＋バンク衝突解消 chunk-64 GDN（`DENNO_PF_GDN_OPT4`）、f32 KV ミラー 1 行 D2D 保持（`DENNO_PF_TURN2_OPT2`、H2D `695 → 0.08 MB`）。14k 純 GPU 時間は約 `2.23 s`（`depth8kaux` 0 OOM）、14k 長文後の decode も `97〜100 tok/s`（`10.05〜10.30 ms/tok`）。
-- **Intel Arc Pro B60 の主な改善（`arc-port`、2026-12）:** `ssm` / `full` / `mix`（bf16 gate 併用）/ `shared` expert の全段へ INT8 XMX (DPAS) `int32` 累算 GEMM を展開、因果マスク外出し `pf_attn20`、および単一ハンドル `pf_iq_gemm` の 2-N-tile（256 列）A 共有（c8000 `-738 ms` / `-10.8%`、ビット一致、`DEVICE_LOST = 0`・`spill = 0`）。\*`arc-port` の標準モデルは 2026-12-06 に `IQ3_S` から RTX 5090 と同一の Unsloth `UD-IQ3_XXS` へ切り替えており、\* 付きの数値は直前の `IQ3_S` 実測値（2-N-tile 込み `UD-IQ3_XXS` ベースライン再計測中）。
+- **Intel Arc Pro B60 の主な改善（`arc-port`、2026-12）:** `ssm` / `full` / `mix` / `shared` expert の全段へ INT8 XMX (DPAS) `int32` 累算 GEMM を展開、因果マスク外出し `pf_attn20`（KV 読込最適化 `-9.4%`）、単一ハンドル `pf_iq_gemm` の 2-N-tile（256 列）A 共有（`-738 ms` / `-10.8%`、ビット一致）、さらに Q8_0 `mix` の VRAM 共有 prefill 修正と prefill 作業域床確保により **9/9 プロセスで `DEVICE_LOST = 0`・`spill = 0`** を達成。RTX 5090 と完全同一の Unsloth `UD-IQ3_XXS` での実測値へ統一済み（cold 壁には約 8 s の同期 NVMe expert 読込を含み、GPU 重畳先読みを実装中）。
 - 詳細な経緯は [開発史 第10巻](docs/history/86_blackwell_xe2_evolution.md)、最新の実装構成は [アーキテクチャ解説（§13）](docs/ARCHITECTURE.ja.md) を参照。
 
 ### 過去の基準計測（`llama-bench` 形式、2026-11-24）

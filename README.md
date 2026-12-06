@@ -9,7 +9,7 @@ An Anthropic Messages API–compatible LLM server written in Rust. Every inferen
 - Experts are cached in VRAM, then RAM, then SSD, and only the ones the router picks are pulled up
 - At temperature 0 the same input always gives the same output (checked in CI)
 - A browser viewer, [denno-view](docs/VIEWER.en.md), shows inference as it runs
-- A native Intel Arc Pro B60 (Xe2 / Level Zero / OpenCL) port runs on branch `arc-port` (standardized on `UD-IQ3_XXS`; `1,235–1,320 tok/s` 14k prefill, `~33.3 tok/s` decode, `DEVICE_LOST = 0`)
+- A native Intel Arc Pro B60 (Xe2 / Level Zero / OpenCL) port runs on branch `arc-port` on the same `UD-IQ3_XXS` weights (`1,211 tok/s` 14k GPU prefill / `665 tok/s` cold wall, `29.4 tok/s` decode, `DEVICE_LOST = 0`)
 
 ## Current performance
 
@@ -20,10 +20,10 @@ Measured on `serve-flash` with `temperature: 0`, 1 request at a time, cold KV (`
 | Machine / Branch | Model / Weights | Short Decode (tok/s / TPOT) | `c2000` Cold Prefill (3,826 tok) | `c8000` Cold Prefill (14,018 tok) | Turn-2 KV-Reuse TTFT (2k / 8k) |
 |---|---|---|---|---|---|
 | **RTX 5090 32 GB** (`main`, `c36cd1cde4`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **117.6 tok/s** (8.50 ms/tok; best **119.0 tok/s**) | **2,694 tok/s** (1.42 s) | **4,367 tok/s** (3.21 s median; best **4,422 tok/s** / 3.17 s) | **0.17 s** / **0.19–0.20 s** |
-| **Intel Arc Pro B60 24 GB** (`arc-port`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` (switched from `IQ3_S`; re-measuring\*) | **~33.3 tok/s**\* (~30 ms/tok unprofiled) | **1,018 tok/s**\* (3.76 s; `-155 ms` after 2-N-tile) | **1,235 tok/s**\* (11.35 s; `-737 ms` / ~10.6 s after 2-N-tile, `DEVICE_LOST = 0`) | — |
+| **Intel Arc Pro B60 24 GB** (`arc-port`, `775a498f53`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **29.4 tok/s** (34.0 ms/tok unprofiled) | **949 tok/s** GPU (4.03 s) / **358 tok/s** cold wall (10.70 s; warm turn-2 8.24 s) | **1,211 tok/s** GPU (11.58 s) / **665 tok/s** cold wall (21.08 s, `DEVICE_LOST = 0`) | — |
 
 - **RTX 5090 highlights (Dec 2026):** `tc8q3` INT8 Tensor Core expert GEMMs + single per-token activation quantization (`DENNO_PF_EXP_GLUE_OPT`, bit-identical), register-resident FlashAttention-2 (`DENNO_PF_ATTN9`) + bank-conflict-free chunk-64 GDN (`DENNO_PF_GDN_OPT4`), and 1-row D2D f32 KV mirror retention (`DENNO_PF_TURN2_OPT2`, H2D `695 → 0.08 MB`). 14k pure GPU busy time is down to `~2.23 s` with `0 OOM` under `depth8kaux`, and post-14k decode runs at `97–100 tok/s` (`10.05–10.30 ms/tok`).
-- **Intel Arc Pro B60 highlights (`arc-port`, Dec 2026):** unified INT8 XMX (DPAS) `int32`-accumulated GEMMs across `ssm`, `full`, `mix` (bf16 gate), and `shared` expert chains, hoisted causal-mask `pf_attn20`, and 2-N-tile (256-col) A-sharing in single-handle `pf_iq_gemm` (`-738 ms` / `-10.8%` on c8000, bit-identical, `DEVICE_LOST = 0`, `spill = 0`). \*On 2026-12-06 the `arc-port` standard model was switched from `IQ3_S` to Unsloth `UD-IQ3_XXS` (matching RTX 5090); starred values are the latest `IQ3_S` measurements while the post-2-N-tile `UD-IQ3_XXS` baseline is being recorded.
+- **Intel Arc Pro B60 highlights (`arc-port`, Dec 2026):** unified INT8 XMX (DPAS) `int32`-accumulated GEMMs across `ssm`, `full`, `mix`, and `shared` expert chains, hoisted causal-mask `pf_attn20` (`-9.4%` KV-load optimization), 2-N-tile (256-col) A-sharing in single-handle `pf_iq_gemm` (`-738 ms` / `-10.8%`, bit-identical), and Q8_0 `mix` VRAM-shared prefill + prefill VRAM-floor reservation (`DEVICE_LOST = 0` across 9/9 cold/turn-2 runs, `spill = 0`). Both GPUs now benchmark the exact same Unsloth `UD-IQ3_XXS` weights; on Arc, cold wall includes ~8 s synchronous NVMe expert reads (pipelined prefetch in progress).
 - See [Volume 10 of the development history](docs/history/en/86_blackwell_xe2_evolution.md) and [Architecture (§13)](docs/ARCHITECTURE.en.md) for the full breakdown.
 
 ### Historical baseline (`llama-bench` format, 2026-11-24)
