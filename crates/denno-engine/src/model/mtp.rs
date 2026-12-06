@@ -516,7 +516,9 @@ impl MtpFile {
         // SAFETY: 読み取り専用の mmap。ファイルは開いたまま保持する。
         let mmap = unsafe { Mmap::map(&f) }
             .with_context(|| format!("{} を mmap できない", path.display()))?;
-        let hlen = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
+        // task 4454: u64 をそのまま usize に切り詰めない (32bit での桁あふれ対策)。
+        let hlen = usize::try_from(u64::from_le_bytes(mmap[0..8].try_into().unwrap()))
+            .with_context(|| "safetensors のヘッダ長が usize に収まらない")?;
         let base = 8usize
             .checked_add(hlen)
             .with_context(|| "safetensors のヘッダ長が桁あふれ")?;
@@ -526,6 +528,11 @@ impl MtpFile {
                 path.display(),
                 mmap.len()
             );
+        }
+        // task 4454: serde_json は重複キーを後勝ちで畳むため、同名テンソルを
+        // 2 回宣言したヘッダはここで弾く (WeightStore と同じ検査)。
+        if let Some(name) = crate::load::duplicate_tensor_name_in_header(&mmap) {
+            bail!("{} のヘッダでテンソル名が重複: {:?}", path.display(), name);
         }
         let hdr: serde_json::Value = serde_json::from_slice(&mmap[8..base])
             .with_context(|| format!("{} のヘッダが JSON として読めない", path.display()))?;

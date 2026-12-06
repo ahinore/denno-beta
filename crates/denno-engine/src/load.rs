@@ -87,7 +87,9 @@ fn is_plain_file_name(name: &str) -> bool {
 /// ここではヘッダを自前で 1 回走査し、最初に見つかった重複名を返す。
 /// ヘッダ長・UTF-8・JSON 自体が壊れている場合は `None` を返し、
 /// `SafeTensors::deserialize` のエラーに委ねる。
-fn duplicate_tensor_name_in_header(buf: &[u8]) -> Option<String> {
+///
+/// task 4454: MTP (`MtpFile`) 側も同じ穴を持つため crate 内に公開する。
+pub(crate) fn duplicate_tensor_name_in_header(buf: &[u8]) -> Option<String> {
     /// トップレベル object のキーを集め、最初の重複名を記録する。
     struct Keys {
         duplicate: Option<String>,
