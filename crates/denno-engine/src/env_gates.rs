@@ -545,6 +545,8 @@ pub const KNOWN_ENV_GATES: &[&str] = &[
     "DENNO_PF_GDN_WSTAT",
     "DENNO_PF_GEMM_LOG",
     "DENNO_PF_HOSTPROF",
+    "DENNO_PF_I8W3_OPT",
+    "DENNO_PF_I8W3_OPT2",
     "DENNO_PF_INJ_F32_BF16",
     "DENNO_PF_IQ3_TC_FUSE",
     "DENNO_PF_KV_ASYNC",
@@ -916,6 +918,8 @@ pub const KNOWN_ENV_DEFAULTS: &[(&str, &str)] = &[
     // task 4316: full 層の Q8_0 射影 (qkv / out) を行スケール int8 GEMM で回す。
     ("DENNO_PF_FULL_I8MMA", "on"),
     ("DENNO_PF_GDN_SUB", "1024"),
+    ("DENNO_PF_I8W3_OPT", "on"),
+    ("DENNO_PF_I8W3_OPT2", "off"),
     ("DENNO_PF_LM_DBG", "off"),
     ("DENNO_PF_PLE_KPROF", "off"),
     ("DENNO_PF_PROBE_MB", "256"),

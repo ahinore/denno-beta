@@ -2716,6 +2716,49 @@ pub(crate) fn pf_q8_i8mma4_on() -> bool {
     })
 }
 
+/// `DENNO_PF_I8W3_OPT` の値の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// task 4611: w3 (`dno_gemm_tc_i8_w3`) の最適化版 (`dno_gemm_tc_i8_w3o`)。
+/// ブロック別スケールの詰め直しを cp.async の運び手に任せ、重みの流し込みを
+/// barrier の後ろへ移して `__syncthreads` をステップあたり 3 -> 1 に減らし、
+/// 活性の A 断片を 1 個先の b まで先読みする。
+/// 数値の流れは w3 と同一なので出力は**ビット一致**。
+///
+/// task 4656 で既定 on へ (lab t4656b: 14k の ssm+full busy が base 880.0 /
+/// 879.4 -> w3o 831.4 / 835.9 ms = -48.6 / -43.5 ms (-5.5% / -4.9%)、
+/// 5 段合計も -45.7 / -40.3 ms、decode / c2000 / c8000 / turn2 の回帰なし)。
+/// `DENNO_PF_I8W3_OPT=0` で w3 へ戻る。
+pub(crate) fn pf_i8w3_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+/// `DENNO_PF_I8W3_OPT` が on か (**既定 on**、`=0` で切り戻し)。
+pub(crate) fn pf_i8w3_opt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pf_i8w3_opt_from_value(std::env::var("DENNO_PF_I8W3_OPT").ok().as_deref()))
+}
+
+/// `DENNO_PF_I8W3_OPT2` の値の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
+///
+/// task 4656: w3o の占有を上げる版 (`dno_gemm_tc_i8_w3p`)。1 ブロックの出力行を
+/// 64 -> 32 にして smem 18,432 B / アキュムレータ 32 本 / `__launch_bounds__(256, 2)`
+/// とし、2 ブロック/SM (33.3%) を狙う。数値の流れは w3o と同一なので
+/// 出力は**ビット一致**。`=0` で w3o (または w3) へ戻る。
+pub(crate) fn pf_i8w3_opt2_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// `DENNO_PF_I8W3_OPT2` が on か (**既定 off**)。
+pub(crate) fn pf_i8w3_opt2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pf_i8w3_opt2_from_value(std::env::var("DENNO_PF_I8W3_OPT2").ok().as_deref()))
+}
+
+/// w3p (出力行 32 / ブロック) の 1 ブロックあたりの出力行数。純関数。
+pub(crate) const fn pf_i8w3_opt2_bn() -> usize {
+    32
+}
+
 /// `DENNO_PF_Q8_I8MMA5` の値の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
 ///
 /// task 4396: 行スケール版 (w3) の重みを 4 B/8 B 整列へ 1 回だけ詰め替え、
@@ -3027,6 +3070,10 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                 let quant2 = opt(b"dno_gemm_tc_i8_quant2\0");
                 let w3 = opt(b"dno_gemm_tc_i8_w3\0");
                 let w4 = opt(b"dno_gemm_tc_i8_w4\0");
+                // task 4611: w3 の最適化版も任意 (古い PTX では w3 のまま)。
+                let w3o = opt(b"dno_gemm_tc_i8_w3o\0");
+                // task 4656: 2 ブロック/SM 版 (出力行 32 / ブロック) も任意。
+                let w3p = opt(b"dno_gemm_tc_i8_w3p\0");
                 // task 4396: 詰め替え版 (pack5 + w6) も任意。古い PTX では w3 のまま。
                 let (pack5, w6) =
                     match (opt(b"dno_gemm_tc_i8_pack5\0"), opt(b"dno_gemm_tc_i8_w6\0")) {
@@ -3048,6 +3095,13 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                 if let Some(f) = w6 {
                     log_kernel_attr(&lib, f, "dno_gemm_tc_i8_w6");
                 }
+                // task 4656: w3o / w3p の実際のレジスタ数と smem を lab で読む。
+                if let Some(f) = w3o {
+                    log_kernel_attr(&lib, f, "dno_gemm_tc_i8_w3o");
+                }
+                if let Some(f) = w3p {
+                    log_kernel_attr(&lib, f, "dno_gemm_tc_i8_w3p");
+                }
                 Some(Q8I8MmaGemm {
                     module,
                     quant,
@@ -3057,6 +3111,8 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                     w4,
                     pack5,
                     w6,
+                    w3o,
+                    w3p,
                 })
             }
         })
@@ -3185,12 +3241,37 @@ pub(crate) fn q8_i8mma_gemm(
         }
         // task 4296: prepare が行スケール版で量子化したときだけ w3 / w4 を使う。
         // どちらかのエントリが無ければ false (= 呼び出し側が従来の GEMM へ)。
+        let mut gx = grid_x;
         let (f, grid_y) = if b.row_scale {
             let variant = pf_q8_i8mma_variant();
             let bm = pf_q8_i8mma_variant_bm(variant);
-            let f = if variant == 2 { fns.w3 } else { fns.w4 };
+            // task 4656: 2 ブロック/SM 版 (出力行 32 / ブロック)。PTX に無ければ
+            // w3o -> w3 へ落ちる (そのとき grid.x は 64 行タイルのまま)。
+            let (f, bn) = if variant == 2 && pf_i8w3_opt2_on() && fns.w3p.is_some() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!("[pf-ssm-i8] 2 ブロック/SM 版 (w3p) を使う (DENNO_PF_I8W3_OPT2)");
+                });
+                (fns.w3p, pf_i8w3_opt2_bn())
+            // task 4611: w3 の最適化版 (既定 off、PTX に無ければ w3 へ)。
+            } else if variant == 2 && pf_i8w3_opt_on() {
+                if fns.w3o.is_some() {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        eprintln!("[pf-ssm-i8] w3 の最適化版 (w3o) を使う (DENNO_PF_I8W3_OPT)");
+                    });
+                }
+                (fns.w3o.or(fns.w3), GI_BN)
+            } else if variant == 2 {
+                (fns.w3, GI_BN)
+            } else {
+                (fns.w4, GI_BN)
+            };
             match f {
-                Some(f) => (f, nt.div_ceil(bm) as u32),
+                Some(f) => {
+                    gx = (n_out / bn) as u32;
+                    (f, nt.div_ceil(bm) as u32)
+                }
                 None => return Ok(false),
             }
         } else {
@@ -3214,7 +3295,7 @@ pub(crate) fn q8_i8mma_gemm(
             &mut rb_c as *mut _ as *mut c_void,
         ];
         unsafe {
-            ctx.launch_async(f, (grid_x, grid_y, 1), (256, 1, 1), 0, &mut args)?;
+            ctx.launch_async(f, (gx, grid_y, 1), (256, 1, 1), 0, &mut args)?;
         }
         Ok(true)
     })
@@ -5196,6 +5277,40 @@ mod pf_tc_tests {
         assert_eq!(pf_q8_i8mma_variant_of(Some("1"), Some("1")), 2, "w3 優先");
         assert_eq!(pf_q8_i8mma_variant_bm(0), GI_BM);
         assert_eq!(pf_q8_i8mma_variant_bm(1), GI_BM);
+        assert_eq!(pf_q8_i8mma_variant_bm(2), GI_BM * 2);
+    }
+
+    /// task 4611: w3 の最適化版 (`dno_gemm_tc_i8_w3o`) のゲート。
+    /// task 4656 で既定 on へ (lab t4656b の段の改善が採択条件を満たした)。
+    /// **明示的な偽値だけ off**。
+    #[test]
+    fn task4611_i8w3_opt_gate_truth_table() {
+        assert!(pf_i8w3_opt_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no"] {
+            assert!(!pf_i8w3_opt_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_i8w3_opt_from_value(Some(v)), "{v}");
+        }
+        // 既定 off のゲートはオフのときだけ w3 を選ぶ (選択式の純関数で確認)。
+        // variant 2 (w3) のまま grid も BM 256 のまま。
+        assert_eq!(pf_q8_i8mma_variant_bm(2), GI_BM * 2);
+    }
+
+    /// task 4656: 2 ブロック/SM 版 (`dno_gemm_tc_i8_w3p`) のゲート。
+    /// **明示的な真値だけ on** = 既定 off。出力行は 32 / ブロック (GI_BN の半分)。
+    #[test]
+    fn task4656_i8w3_opt2_gate_truth_table() {
+        assert!(!pf_i8w3_opt2_from_value(None), "未設定は既定 off");
+        for v in ["0", "off", "false", "no", "", " OFF "] {
+            assert!(!pf_i8w3_opt2_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_i8w3_opt2_from_value(Some(v)), "{v}");
+        }
+        // w3p のタイル幅は GI_BN の半分 (smem と facc が半分になる)。
+        assert_eq!(pf_i8w3_opt2_bn(), GI_BN / 2);
+        // トークン側のタイルは w3o と同じ (BM 256) のまま。
         assert_eq!(pf_q8_i8mma_variant_bm(2), GI_BM * 2);
     }
 
