@@ -118,27 +118,39 @@ impl Stats {
 }
 
 /// ソート済みスライスの中央値 (偶数長は中間 2 値の平均)。
+///
+/// 中間 2 値は `a / 2.0 + b / 2.0` で平均する。`(a + b) / 2.0` は
+/// `f64::MAX` 同士で `+Inf` に溢れる (task 4464)。半分にしてから足せば
+/// 同じ符号の巨大値でも有限のまま。`a + (b - a) / 2.0` は逆に
+/// `f64::MIN` / `f64::MAX` の差が `+Inf` になるので使わない。
 pub fn median_sorted(sorted: &[f64]) -> f64 {
     match sorted.len() {
         0 => 0.0,
         n if n % 2 == 1 => sorted[n / 2],
-        n => (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0,
+        n => sorted[n / 2 - 1] / 2.0 + sorted[n / 2] / 2.0,
     }
 }
 
 /// ソート済みスライスのパーセンタイル (線形補間)。`p` は 0.0..=1.0。
+///
+/// 補間は `a * (1 - frac) + b * frac`。`a + (b - a) * frac` は
+/// `f64::MIN` / `f64::MAX` のように差が `+Inf` になる組み合わせで
+/// 結果が `+Inf` に溢れる (task 4464)。各項を先に重み付けすれば
+/// 同じ符号・逆符号のどちらでも有限に収まる。`p` が NaN のときは
+/// 最小値 (frac 0) に落とす。
 pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let p = p.clamp(0.0, 1.0);
+    let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
     let pos = p * (sorted.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
     if lo == hi {
         sorted[lo]
     } else {
-        sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
+        let frac = pos - lo as f64;
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
     }
 }
 
@@ -1955,6 +1967,45 @@ mod tests {
         let empty = Stats::from_slice(&[]);
         assert_eq!(empty.n, 0);
         assert_eq!(empty.median, 0.0);
+    }
+
+    /// task 4464: 中央値とパーセンタイルの補間が f64 極値で `+Inf` に
+    /// 溢れないこと。旧実装は `(a + b) / 2.0` と `a + (b - a) * frac` で
+    /// それぞれ overflow し、`inf` を返していた。
+    #[test]
+    fn stats_median_and_percentiles_survive_f64_extremes() {
+        // 同符号の最大値: (MAX + MAX) / 2 は Inf になる。
+        assert_eq!(median_sorted(&[f64::MAX, f64::MAX]), f64::MAX);
+        assert_eq!(median_sorted(&[f64::MIN, f64::MIN]), f64::MIN);
+        // 逆符号の最大値: MIN と MAX の平均は 0 (差は Inf だが半分ずつ足す)。
+        assert_eq!(median_sorted(&[f64::MIN, f64::MAX]), 0.0);
+
+        // 差が Inf になる区間の補間。旧実装はどちらも Inf。
+        assert_eq!(percentile_sorted(&[f64::MIN, f64::MAX], 0.5), 0.0);
+        assert!(percentile_sorted(&[f64::MIN, f64::MAX], 0.9).is_finite());
+        assert!(percentile_sorted(&[f64::MAX, f64::MAX], 0.5).is_finite());
+        assert_eq!(percentile_sorted(&[f64::MAX, f64::MAX], 0.5), f64::MAX);
+        assert_eq!(percentile_sorted(&[f64::MIN, f64::MIN], 0.5), f64::MIN);
+
+        // 端と NaN は従来どおり。NaN は最小値 (frac 0) に落とす。
+        assert_eq!(percentile_sorted(&[f64::MIN, f64::MAX], 0.0), f64::MIN);
+        assert_eq!(percentile_sorted(&[f64::MIN, f64::MAX], 1.0), f64::MAX);
+        assert_eq!(percentile_sorted(&[f64::MIN, f64::MAX], f64::NAN), f64::MIN);
+        assert_eq!(percentile_sorted(&[10.0, 20.0, 30.0], -1.0), 10.0);
+        assert_eq!(percentile_sorted(&[10.0, 20.0, 30.0], 2.0), 30.0);
+
+        // 通常値は旧実装と同じ結果 (回帰しない)。
+        let v = [10.0, 20.0, 30.0, 40.0, 50.0];
+        assert_eq!(percentile_sorted(&v, 0.25), 20.0);
+        assert_eq!(percentile_sorted(&v, 0.5), 30.0);
+        assert!((percentile_sorted(&v, 0.9) - 46.0).abs() < 1e-9);
+        assert_eq!(median_sorted(&[1.0, 2.0, 3.0, 4.0]), 2.5);
+        assert_eq!(median_sorted(&[1.0, 2.0, 3.0]), 2.0);
+
+        // Stats 経由でも中央値 / p90 / p99 が有限 (mean は別経路なので見ない)。
+        let st = Stats::from_slice(&[f64::MAX, f64::MAX]);
+        assert_eq!(st.median, f64::MAX);
+        assert!(st.p90.is_finite() && st.p99.is_finite());
     }
 
     // ---- md5 ----
