@@ -273,8 +273,15 @@ fn token_id_boundaries_and_empty_prompt_are_clean() {
     let mut c0 = m.new_cache();
     let mut c1 = m.new_cache();
     {
-        let mut caches: Vec<&mut denno_engine::kv_cache::KvCache> = vec![&mut c0];
+        let mut caches: Vec<&mut denno_engine::kv_cache::KvCache> = Vec::new();
         assert!(m.forward_batch(&[], &mut caches).is_err(), "batch 空列は Err");
+    }
+    {
+        let mut caches: Vec<&mut denno_engine::kv_cache::KvCache> = vec![&mut c0];
+        assert!(
+            m.forward_batch(&[], &mut caches).is_err(),
+            "batch 空列・長不一致も Err"
+        );
     }
     {
         let mut caches: Vec<&mut denno_engine::kv_cache::KvCache> = vec![&mut c1];

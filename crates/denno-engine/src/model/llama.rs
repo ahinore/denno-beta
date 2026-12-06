@@ -1167,8 +1167,14 @@ impl Model for LlamaQwen2 {
         toks: &[u32],
         caches: &mut [&mut KvCache],
     ) -> Result<Vec<Vec<f32>>> {
-        debug_assert_eq!(toks.len(), caches.len());
         crate::model::validate_tokens(toks, self.vocab)?;
+        if toks.len() != caches.len() {
+            anyhow::bail!(
+                "forward_batch: toks 長 ({}) と caches 長 ({}) が一致しません",
+                toks.len(),
+                caches.len()
+            );
+        }
         let b = toks.len();
 
         // s57 (T4): forward_batch は「各セッション 1 トークンの decode ステップ」。
