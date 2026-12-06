@@ -1822,6 +1822,13 @@ pub fn scan_chunked_core(
     let dv = p.head_v_dim;
     let vd = p.value_dim();
     let nv = p.n_v_heads;
+    // task 4619: dv=0 (head_v_dim=0 または n_v_heads=0) では出力チャネルが無く、
+    // z.len()/vd が 0/0 除算で panic する。y は [n × value_dim] = 空が正しいので
+    // 状態を触らずに空を返す (fail-closed)。逐次 forward_token_core はこの形状で
+    // 空 y を返しており、その契約に揃える。
+    if vd == 0 {
+        return Vec::new();
+    }
     let n = z.len() / vd;
     if n == 0 {
         return Vec::new();
