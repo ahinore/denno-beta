@@ -1698,6 +1698,157 @@ pub fn stream_wc_for(is_k: bool) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// task 4446: exp-pf-stream のホスト写しを並列ブロックへ割る (DENNO_PF_EXP_COPYMT)
+// ---------------------------------------------------------------------------
+//
+// `[exp-pf-stream] copy_s` は既定モデル (UD-IQ3_XXS) の c2000 で 0.86-0.93 s
+// (20.3 GB = 22-24 GB/s)。内訳は「page cache (mmap) を読む + pinned バウンスへ
+// 書く」の 2 往復で、DDR の床 (63 GB/s) から見ると 3 割ほど余裕がある。
+// ここでは写しを 1 MiB のブロックに割り、**ファイル位置を持つ区間は `read(2)`
+// でページキャッシュから直接バウンスへ写す** (mmap のページフォルトを挟まない)。
+// ブロックに割ることで、1 グループの `parts` が数本しかない層でも rayon の
+// 仕事が増え、`DENNO_PF_EXP_COPYMT_THREADS` で写し専用プールの本数も振れる。
+//
+// 値は 1 バイトも変わらない (memcpy と `read(2)` は同じバイト列を書く)。
+// 既定 off。
+
+/// `DENNO_PF_EXP_COPYMT`: `exp-pf-stream` のホスト写しをブロック並列 +
+/// `read(2)` で流すゲート (task 4446、既定 off)。
+pub const EXP_COPYMT_ENV: &str = "DENNO_PF_EXP_COPYMT";
+
+/// [`EXP_COPYMT_ENV`] の既定値 (off)。lab で採るまで production の写しは
+/// 1 バイトも変わらない。
+pub const DEFAULT_EXP_COPYMT: bool = false;
+
+/// ゲートの解釈 (明示的な真値だけ on)。
+pub fn exp_copymt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_EXP_COPYMT)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ env を読む)。
+pub fn exp_copymt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exp_copymt_from_value(std::env::var(EXP_COPYMT_ENV).ok().as_deref()))
+}
+
+/// `DENNO_PF_EXP_COPYMT_THREADS`: 写し専用 rayon プールの本数 (既定 0 =
+/// 共有プール)。スレッド数の天井を lab で読むためのゲート (1..=32)。
+pub const EXP_COPYMT_THREADS_ENV: &str = "DENNO_PF_EXP_COPYMT_THREADS";
+// ---------------------------------------------------------------------------
+// task 4451: prefill の expert 非 GEMM 糊を減らす (DENNO_PF_EXP_GLUE_OPT)
+// ---------------------------------------------------------------------------
+//
+// `nsys` の台帳 (t4362a、14k + 3.8k + decode の合計) で、非 GEMM の糊は
+//
+//   dno_exp_tc8q3_quant   1,376 発 / 72.2 ms (平均 52 us)
+//   dno_router_softmax_topk 435 発 / 21.4 ms
+//   dno_exp_pf_silu_mul     288 発 /  0.3 ms
+//   dno_pf3_gather          180 発 /  0.6 ms
+//
+// だった。quant が最大で、`[exp-pf-stream] rows` を ntok と比べると
+// **同じトークンの行を expert の数だけ量子化している** (14k で
+// rows=6,728,640 対 ntok x 48 層 = 673,344 行 = 約 10 倍)。ここでは
+// 量子化をトークン単位の 1 回にし、gu 側が `rows` (行 → トークン番号) で
+// 引く版 (`dno_exp_tc8q3_gu_*_tok`) を使う。量子化の集合と丸めは 1 行 1 回で
+// 同じなので**値はビット一致**する。
+//
+// 既定 off (lab の A/B 待ち)。PTX に BYTOK 版が無い回は従来経路のまま。
+
+/// `DENNO_PF_EXP_GLUE_OPT`: prefill の expert 糊 (gather + 量子化) を
+/// トークン単位へ畳むゲート (task 4451、既定 off)。
+pub const EXP_GLUE_OPT_ENV: &str = "DENNO_PF_EXP_GLUE_OPT";
+
+/// [`EXP_GLUE_OPT_ENV`] の既定値 (off)。lab で採るまで production の経路は不変。
+pub const DEFAULT_EXP_GLUE_OPT: bool = false;
+
+/// ゲートの解釈 (明示的な真値だけ on)。
+pub fn exp_glue_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_EXP_GLUE_OPT)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ env を読む)。
+pub fn exp_glue_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exp_glue_opt_from_value(std::env::var(EXP_GLUE_OPT_ENV).ok().as_deref()))
+}
+
+/// トークン単位の量子化を撃った回数 (発火の証拠。既定 off では 0 のまま)。
+static GLUE_QUANT_PRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// トークン単位の量子化を 1 回積んだことを数える。
+pub fn note_glue_quant_pre() {
+    GLUE_QUANT_PRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 撃った回数 (テスト・台帳用)。
+pub fn glue_quant_pre_calls() -> u64 {
+    GLUE_QUANT_PRE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+/// [`EXP_COPYMT_THREADS_ENV`] の既定値 (0 = 共有プールを使う)。
+pub const DEFAULT_EXP_COPYMT_THREADS: usize = 0;
+
+/// 本数の解釈 (純関数)。0..=32 に丸める。
+pub fn exp_copymt_threads_from_value(v: Option<&str>) -> usize {
+    match v.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_EXP_COPYMT_THREADS,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) => n.min(32),
+            Err(_) => DEFAULT_EXP_COPYMT_THREADS,
+        },
+    }
+}
+
+/// 写し専用プールの本数 (プロセスで 1 回だけ env を読む)。
+pub fn exp_copymt_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        exp_copymt_threads_from_value(std::env::var(EXP_COPYMT_THREADS_ENV).ok().as_deref())
+    })
+}
+
+/// 1 タスクの最大バイト (1 MiB)。小さすぎると rayon の固定費、大きすぎると
+/// 端数の層で 1 本しか働かない。
+pub const EXP_COPYMT_BLK: usize = 1 << 20;
+
+/// 1 区間 `len` を [`EXP_COPYMT_BLK`] ずつに切った (開始, 長さ) の列 (純関数)。
+pub fn exp_copymt_blocks(len: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let mut k = 0usize;
+    while k < len {
+        let n = EXP_COPYMT_BLK.min(len - k);
+        v.push((k, n));
+        k += n;
+    }
+    v
+}
+
+/// task 4446: この写しが COPYMT 経路を通ったバイト数とタスク数 (発火の証拠)。
+static COPYMT_BYTES: AtomicU64 = AtomicU64::new(0);
+static COPYMT_TASKS: AtomicU64 = AtomicU64::new(0);
+
+/// COPYMT 経路で `bytes` を写したことを数える。
+pub fn note_copymt(bytes: usize) {
+    COPYMT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    COPYMT_TASKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 台帳 (`[exp-pf-stream]` の末尾へ足す。発火が無ければ空)。
+pub fn copymt_stats() -> String {
+    let b = COPYMT_BYTES.load(Ordering::Relaxed);
+    if b == 0 {
+        return String::new();
+    }
+    format!(
+        " copymt_MB={:.1} copymt_tasks={} copymt_thr={}",
+        b as f64 / 1e6,
+        COPYMT_TASKS.load(Ordering::Relaxed),
+        exp_copymt_threads()
+    )
+}
+
+// ---------------------------------------------------------------------------
 // task 227: 転送 (写し + DMA) の詰まりを取るための 3 本
 // ---------------------------------------------------------------------------
 //
@@ -1985,6 +2136,48 @@ pub fn tc8q3_from_value(v: Option<&str>) -> bool {
 pub fn tc8q_v3_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| tc8q3_from_value(std::env::var(TC8Q3_ENV).ok().as_deref()))
+}
+
+/// `DENNO_PF_EXP_BM256`: prefill expert の gu (IQ2_S / IQ3_XXS) を
+/// **BM=256 / 512 スレッド**で回す版 (`kernels_exp_iq_tc8q3.cu`、task 4416)。
+///
+/// # 何が変わるか
+///
+/// tc8q3 (v3) は 1 ブロック = 128 トークン (8 warp x 16 行) で、重みタイルの
+/// デコードを 1 スレッドが gate と up の 2 枚ぶん行う。14k では expert あたり
+/// ~700 行あるので同じ重みが 5-6 回デコードされる (P4371 の #1 残件)。
+/// この版は 1 ブロック = 256 トークン (16 warp x 16 行) にし、デコードを
+/// 前半 256 スレッド = gate、後半 256 スレッド = up の 1 枚ずつに分ける。
+/// 重み 1 枚あたりのデコード回数が半減し、1 スレッドあたりのデコードも半分。
+/// mma の断片・積の順・量子化の集合と丸め・epilogue は v3 と同一 (出力は
+/// ビット一致)。smem は v3 と同じ 2 段 x 64 行で、device の確保は増やさない。
+/// グループの最大行数が 256 未満のときは BM=128 の v3 で回す。
+///
+/// # 既定
+///
+/// off (lab で採るまで production の経路は 1 バイトも変わらない)。
+///
+/// # 実測 (task 4416、lab t4416f、depth = 3,826、nsys、load 4.2)
+///
+/// tc8q3 5 本の合計は 291.18 → 310.50 ms (**+6.6%**)、experts 段の gpu_busy は
+/// 363.7 → 388.7 ms (+6.9%) で**遅くなる**。`gu_iq2s` は 364.0 → 388.3 us/呼び出し、
+/// `gu_iq3xxs` は 235.8 → 287.5 us。14k では VRAM 22000 で層 40 が OOM する
+/// (t4416e の on / on2)。デコード量を半分にしても、1 ブロック/SM になって
+/// `__syncthreads()` の待ちを隠す相手が消える方が大きい (推定)。
+pub const PF_EXP_BM256_ENV: &str = "DENNO_PF_EXP_BM256";
+
+/// 既定値 (off)。
+pub const DEFAULT_PF_EXP_BM256: bool = false;
+
+/// [`PF_EXP_BM256_ENV`] の解釈 (純関数)。未知 / 空は [`DEFAULT_PF_EXP_BM256`]。
+pub fn pf_exp_bm256_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_PF_EXP_BM256)
+}
+
+/// BM=256 版の gu を使うか (プロセスで 1 回だけ env を読む)。
+pub fn pf_exp_bm256_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pf_exp_bm256_from_value(std::env::var(PF_EXP_BM256_ENV).ok().as_deref()))
 }
 
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
@@ -6474,6 +6667,8 @@ pub fn stats_line() -> Option<String> {
         out.push_str(&layer_pre_stats());
         // task 470: 1 チャンク目の routing による先読みの台帳。
         out.push_str(&early_route_stats());
+        // task 4446: ブロック並列 + `read(2)` の写しが通った量 (発火の証拠)。
+        out.push_str(&copymt_stats());
     }
     Some(out)
 }
@@ -8903,8 +9098,74 @@ mod tc8q3_tests {
         }
     }
 
+    /// task 4416: `DENNO_PF_EXP_BM256` の真理値表 (既定 off)。
+    #[test]
+    fn task4416_bm256_gate_truth_table() {
+        use super::{pf_exp_bm256_from_value, DEFAULT_PF_EXP_BM256, PF_EXP_BM256_ENV};
+        assert_eq!(PF_EXP_BM256_ENV, "DENNO_PF_EXP_BM256");
+        assert!(!DEFAULT_PF_EXP_BM256, "既定は off");
+        assert!(!pf_exp_bm256_from_value(None), "未設定は off");
+        assert!(!pf_exp_bm256_from_value(Some("")), "空も off");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!pf_exp_bm256_from_value(Some(v)), "{v} が off でない");
+        }
+        for v in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(pf_exp_bm256_from_value(Some(v)), "{v} が on でない");
+        }
+    }
+
     #[test]
     fn task4261_tc8q3_env_names() {
         assert_eq!(TC8Q3_ENV, "DENNO_PF_TC8Q_V3");
+    }
+}
+
+/// task 4446: `DENNO_PF_EXP_COPYMT` / `_THREADS` と、ブロック割りの純関数。
+#[cfg(test)]
+mod copymt_tests {
+    use super::*;
+
+    #[test]
+    fn task4446_copymt_gate_truth_table() {
+        assert_eq!(EXP_COPYMT_ENV, "DENNO_PF_EXP_COPYMT");
+        assert!(!DEFAULT_EXP_COPYMT, "既定は off");
+        assert!(!exp_copymt_from_value(None), "未設定は off");
+        assert!(!exp_copymt_from_value(Some("")), "空も off");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!exp_copymt_from_value(Some(v)), "{v} が off でない");
+        }
+        for v in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(exp_copymt_from_value(Some(v)), "{v} が on でない");
+        }
+    }
+
+    #[test]
+    fn task4446_copymt_threads_rounds() {
+        assert_eq!(EXP_COPYMT_THREADS_ENV, "DENNO_PF_EXP_COPYMT_THREADS");
+        assert_eq!(exp_copymt_threads_from_value(None), 0, "未設定は共有プール");
+        assert_eq!(exp_copymt_threads_from_value(Some("")), 0);
+        assert_eq!(exp_copymt_threads_from_value(Some("0")), 0, "0 = 共有プール");
+        assert_eq!(exp_copymt_threads_from_value(Some("4")), 4);
+        assert_eq!(exp_copymt_threads_from_value(Some(" 8 ")), 8);
+        assert_eq!(exp_copymt_threads_from_value(Some("999")), 32, "上限 32");
+        assert_eq!(exp_copymt_threads_from_value(Some("x")), 0, "解析不能は既定");
+    }
+
+    /// ブロック割りは隙間も重なりも無く、合計が元の長さに戻ること。
+    #[test]
+    fn task4446_copymt_blocks_cover_exactly() {
+        for len in [0usize, 1, EXP_COPYMT_BLK - 1, EXP_COPYMT_BLK, EXP_COPYMT_BLK + 1, 5_000_003] {
+            let v = exp_copymt_blocks(len);
+            let total: usize = v.iter().map(|&(_, n)| n).sum();
+            assert_eq!(total, len, "len={len}");
+            let mut at = 0usize;
+            for &(off, n) in &v {
+                assert_eq!(off, at, "開始がずれた (len={len})");
+                assert!(n > 0 && n <= EXP_COPYMT_BLK);
+                at += n;
+            }
+        }
+        assert!(exp_copymt_blocks(0).is_empty());
+        assert_eq!(exp_copymt_blocks(EXP_COPYMT_BLK + 1).len(), 2);
     }
 }

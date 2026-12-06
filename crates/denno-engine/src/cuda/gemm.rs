@@ -909,6 +909,19 @@ pub(crate) unsafe fn pf_launch_group_tc(
 }
 
 
+/// task 4416: gu の (トークンタイル, 起動スレッド数) を決める純関数。
+///
+/// BM=256 版のカーネル (`dno_exp_tc8q3_gu_*_bm256`) が取れて、グループの最大
+/// 行数が 256 以上のときだけ BM=256 / 512 スレッドにする。それ以外は従来の
+/// BM=128 / 256 スレッド (小さいグループで 256 行を無駄に回さない)。
+pub(crate) fn tc8q_gu_tile(bm2: bool, max_m: usize, bm: usize) -> (usize, u32) {
+    if bm2 && max_m >= EXTC8_BM2 {
+        (EXTC8_BM2, EXTC8_THREADS2 as u32)
+    } else {
+        (bm, EXTC_THREADS as u32)
+    }
+}
+
 /// task 3946: 量子化カーネルへ渡すポインタの**グループ局所**の規約。
 ///
 /// 置き場 (xq / xs) はグループ先頭から書くので 0 起点、`rows` の表だけを
@@ -959,12 +972,18 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
     ro_end: usize,
     bm: usize,
     bn: usize,
+    gu_tile: (usize, u32),
+    quant_pre: bool,
 ) -> Result<()> {
     if nseg == 0 || max_m == 0 {
         return Ok(());
     }
     // (1) グループの行の入力を 1 回だけ int8 へ落とす。
-    {
+    //
+    // task 4451: `quant_pre` のときは**呼び出し側がトークン単位で 1 回だけ**
+    // 量子化してある (`DENNO_PF_EXP_GLUE_OPT`)。置き場はトークン番号で引くので
+    // ポインタは動かさない (BYTOK 版の gu が `rows` でトークン番号を引く)。
+    if !quant_pre {
         let nrows = ro_end.saturating_sub(ro_start);
         let nb = n_in >> 5;
         if nrows > 0 && nb > 0 {
@@ -994,6 +1013,8 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
     }
     let tiles = max_m.div_ceil(bm) as u32;
     let threads = EXTC_THREADS as u32;
+    // task 4416: gu は BM=256 / 512 スレッドの版があればそちらで回す。
+    let tiles_gu = max_m.div_ceil(gu_tile.0) as u32;
     // 量子化の置き場はグループの行数ぶんしかないので、カーネルには
     // 「絶対行番号 - ro_base」で引かせる。
     let mut rbase = ro_start as c_int;
@@ -1030,8 +1051,8 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
         ];
         ctx.launch_async(
             gu_fn,
-            ((ff / bn) as u32, tiles, nseg as u32),
-            (threads, 1, 1),
+            ((ff / bn) as u32, tiles_gu, nseg as u32),
+            (gu_tile.1, 1, 1),
             0,
             &mut args,
         )?;
@@ -1083,6 +1104,24 @@ mod grouped_tests {
     /// task 3946: 量子化カーネルの置き場はグループ先頭が 0 でないときも 0 起点で、
     /// 進めるのは `rows` の表だけ。絶対行でずらすと置き場 (グループ 1 個ぶん) の
     /// 外へ書く (lab t3946b/t3946c の aq が空出力になった)。
+    /// task 4416: gu の BM の選び方 (分岐が実際に発火することを数える)。
+    #[test]
+    fn tc8q_gu_tile_switches_at_256_rows() {
+        // BM=256 版が無い / ゲート off のときは従来どおり。
+        assert_eq!(tc8q_gu_tile(false, 14_018, EXTC8_BM), (128, 256));
+        assert_eq!(tc8q_gu_tile(false, 256, EXTC8_BM), (128, 256));
+        // 256 行未満は BM=128 のまま (小さいグループを 256 行で回さない)。
+        assert_eq!(tc8q_gu_tile(true, 0, EXTC8_BM), (128, 256));
+        assert_eq!(tc8q_gu_tile(true, 1, EXTC8_BM), (128, 256));
+        assert_eq!(tc8q_gu_tile(true, 255, EXTC8_BM), (128, 256));
+        // 256 行から BM=256 / 512 スレッド。
+        assert_eq!(tc8q_gu_tile(true, 256, EXTC8_BM), (256, 512));
+        assert_eq!(tc8q_gu_tile(true, 700, EXTC8_BM), (256, 512));
+        // 14k の実測形 (expert あたり ~700 行) でタイル数が半分になること。
+        assert_eq!(700usize.div_ceil(tc8q_gu_tile(true, 700, EXTC8_BM).0), 3);
+        assert_eq!(700usize.div_ceil(tc8q_gu_tile(false, 700, EXTC8_BM).0), 6);
+    }
+
     #[test]
     fn tc8q_quant_offsets_are_group_local() {
         for ro_start in [0usize, 1, 127, 3826, 14016] {
@@ -2677,6 +2716,83 @@ pub(crate) fn pf_q8_i8mma4_on() -> bool {
     })
 }
 
+/// `DENNO_PF_Q8_I8MMA5` の値の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
+///
+/// task 4396: 行スケール版 (w3) の重みを 4 B/8 B 整列へ 1 回だけ詰め替え、
+/// GEMM は 8 B 整列の `ld.shared.v2.b32` 1 本で B 断片を読む版
+/// (`dno_gemm_tc_i8_pack5` + `dno_gemm_tc_i8_w6`)。積算順は w3 と同一なので
+/// 出力はビット一致。`=0` で w3 へ戻る。
+pub(crate) fn pf_q8_i8mma5_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+#[cfg(test)]
+pub(crate) static PF_Q8_I8MMA5_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `DENNO_PF_Q8_I8MMA5` が on か (**既定 off**。`=1` で on)。詰め替え版 (w6)。
+///
+/// task 4321 では既定 on だったが、192 MiB の常駐キャッシュが depth8kaux の
+/// layer 36 で `cuMemAlloc` を枯らした。task 4396 は常駐 0 MiB (1 本ぶんの
+/// スクラッチを prefill の終わりに捨てる) に直したが、lab t4396c で
+/// 14k total gpu_busy が -0.3% (条件は -1.2%) だったので既定 off のまま。
+pub(crate) fn pf_q8_i8mma5_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_Q8_I8MMA5_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_Q8_I8MMA5").ok().as_deref(), false)
+    })
+}
+
+/// 行スケール版の量子化 (quant2) を使うか。w3 / w4 / w6 のどれかが on なら真。
+///
+/// w6 (task 4396) は行スケールが前提なので、`DENNO_PF_Q8_I8MMA3=0` でも
+/// `DENNO_PF_Q8_I8MMA5=1` なら quant2 で量子化する。
+pub(crate) fn pf_q8_i8mma_row_scale_on() -> bool {
+    pf_q8_i8mma_variant() > 0 || pf_q8_i8mma5_on()
+}
+
+/// 詰め替えスクラッチを確保してよい余白 (MiB)。純関数。
+///
+/// 既定 128 MiB。depth8kaux の 14k cold は layer 36 の時点で空きが ~23 MiB
+/// しかないので、この余白を割るなら詰め替えを諦めて w3 へ落ちる (数値は同じ)。
+pub(crate) fn pf_q8_i8mma5_margin_mb_from_value(v: Option<&str>) -> usize {
+    denno_telemetry::env_parse::parse_usize("DENNO_PF_Q8_I8MMA5_MARGIN_MB", v, 128)
+}
+
+/// [`pf_q8_i8mma5_margin_mb_from_value`] の実測値版。
+pub(crate) fn pf_q8_i8mma5_margin_mb() -> usize {
+    static M: OnceLock<usize> = OnceLock::new();
+    *M.get_or_init(|| {
+        // リテラル既定 (128) は env_gate_defaults_3654 がコードから読む形にしておく。
+        std::env::var("DENNO_PF_Q8_I8MMA5_MARGIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(128)
+    })
+}
+
+/// 空き `free_mb` から `need_bytes` を引いても `margin_mb` 以上残るか (純関数)。
+///
+/// `free_mb` が取れないとき (`cuMemGetInfo` 失敗) は確保しない (fail closed)。
+/// ここで false を返しても呼び出し側は w3 で同じ数値を出すだけ。
+pub(crate) fn pack5_alloc_fits(free_mb: Option<usize>, need_bytes: usize, margin_mb: usize) -> bool {
+    match free_mb {
+        Some(free) => {
+            let need = need_bytes.div_ceil(1 << 20);
+            free >= need.saturating_add(margin_mb)
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn pf_q8_i8mma_variant() -> u8 {
     static V: OnceLock<u8> = OnceLock::new();
     *V.get_or_init(|| {
@@ -2697,6 +2813,117 @@ pub(crate) fn pf_q8_i8mma_variant_bm(variant: u8) -> usize {
         1 => GI_BM,
         _ => GI_BM,
     }
+}
+
+
+/// task 4396: 詰め替えた重み **1 本ぶん**の使い捨てスクラッチ。
+///
+/// 同一性は **(uid, デバイスポインタ, n_in, n_out)** で見る。uid は重み
+/// レジストリ (`weights_for_gguf`) の鍵で、同じ uid は常に同じバイト列。
+/// ポインタだけだと「別 uid の重みが解放後に同じアドレスへ載る」を取り違える。
+///
+/// **常駐しない**: 1 本だけ持ち、別の重みへ移るときは先に捨てる。prefill の
+/// 終わり ([`q8_i8mma_pack5_release`]) で明示的に解放するので decode 中の
+/// VRAM 増は 0。task 4321 の 4 本 / 192 MiB LRU は depth8kaux の layer 36 で
+/// `cuMemAlloc` を枯らした (REPORT_P4396)。
+struct Q8I8Pack5Scratch {
+    key: (u64, u64, usize, usize),
+    qs: DevBuffer,
+    dp: DevBuffer,
+}
+
+/// 1 本ぶんの上限 (サニティ)。これを超える形は詰め替えない (毎回の詰め替えで
+/// 損をするだけ)。ssm qkv (2560 -> 10240) は qs 26 MB + d 0.6 MB。
+const Q8I8_PACK5_MAX_BYTES: usize = 96 << 20;
+
+thread_local! {
+    static Q8_I8MMA_PACK5: std::cell::RefCell<Option<Q8I8Pack5Scratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// task 4396: 詰め替えスクラッチを捨てる。prefill の終わりに 1 回呼ぶ
+/// (`pf_timing_read`)。解放したバイト数を返す (診断・テスト用)。
+pub(crate) fn q8_i8mma_pack5_release() -> usize {
+    Q8_I8MMA_PACK5.with(|cell| match cell.borrow_mut().take() {
+        Some(s) => s.qs.bytes() + s.dp.bytes(),
+        None => 0,
+    })
+}
+
+/// 今スクラッチが握っているバイト数 (常駐 0 の検査用)。
+#[cfg(test)]
+pub(crate) fn q8_i8mma_pack5_held_bytes() -> usize {
+    Q8_I8MMA_PACK5.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| s.qs.bytes() + s.dp.bytes())
+            .unwrap_or(0)
+    })
+}
+
+/// `I8MMA5` 用の詰め替えバッファ (qs, dp) を返す。無ければ詰め替えカーネルを撃つ。
+///
+/// `None` を返したら呼び出し側は w3 へ落ちる (確保失敗・余白不足・PTX に
+/// エントリが無い)。**エラーにしない**: ここで Err を返すと ssm の射影が
+/// bf16 経路まで落ちて数値が変わる。
+fn q8_i8mma_pack5_ptrs(
+    ctx: &CudaCtx,
+    fns: &Q8I8MmaGemm,
+    wptr: CUdeviceptr,
+    uid: u64,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+) -> Option<(CUdeviceptr, CUdeviceptr)> {
+    let pack_f = fns.pack5?;
+    if fns.w6.is_none() {
+        return None;
+    }
+    let nblk = n_in / 32;
+    if nblk == 0 || nblk % 8 != 0 || n_out == 0 || n_out % GI_BN != 0 {
+        return None;
+    }
+    let key = (uid, wptr as u64, n_in, n_out);
+    let qs_bytes = n_out.checked_mul(n_in)?;
+    let dp_bytes = nblk.checked_mul(n_out)?.checked_mul(2)?;
+    let total = qs_bytes.checked_add(dp_bytes)?;
+    if total > Q8I8_PACK5_MAX_BYTES {
+        return None;
+    }
+    Q8_I8MMA_PACK5.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if let Some(s) = c.as_ref() {
+            if s.key == key {
+                return Some((s.qs.ptr(), s.dp.ptr()));
+            }
+        }
+        // 1 本だけ持つ。別の重みへ移るときは先に捨てる (2 本同時に生かさない)。
+        drop(c.take());
+        // 安全マージン: 空きが「必要 + 余白」を下回るなら w3 へ (OOM を出さない)。
+        // layer 36 の取り分 (~23 MiB) を食い潰さないための門。
+        if !pack5_alloc_fits(dev_mem_mb().map(|(f, _)| f), total, pf_q8_i8mma5_margin_mb()) {
+            return None;
+        }
+        let qs = DevBuffer::alloc_tagged(qs_bytes.max(1), crate::mem_audit::TAG_GEMM).ok()?;
+        let dp = DevBuffer::alloc_tagged(dp_bytes.max(1), crate::mem_audit::TAG_GEMM).ok()?;
+        let (mut pw, mut pq, mut pd) = (wptr, qs.ptr(), dp.ptr());
+        let (mut no_c, mut ni_c, mut rb_c) = (n_out as c_int, n_in as c_int, row_bytes as c_int);
+        let mut args = [
+            &mut pw as *mut _ as *mut c_void,
+            &mut pq as *mut _ as *mut c_void,
+            &mut pd as *mut _ as *mut c_void,
+            &mut no_c as *mut _ as *mut c_void,
+            &mut ni_c as *mut _ as *mut c_void,
+            &mut rb_c as *mut _ as *mut c_void,
+        ];
+        let grid = ((nblk / 8) as u32, n_out.div_ceil(64) as u32, 1);
+        unsafe {
+            ctx.launch_async(pack_f, grid, (256, 1, 1), 0, &mut args).ok()?;
+        }
+        let (qp, dpp) = (qs.ptr(), dp.ptr());
+        *c = Some(Q8I8Pack5Scratch { key, qs, dp });
+        Some((qp, dpp))
+    })
 }
 
 
@@ -2800,6 +3027,15 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                 let quant2 = opt(b"dno_gemm_tc_i8_quant2\0");
                 let w3 = opt(b"dno_gemm_tc_i8_w3\0");
                 let w4 = opt(b"dno_gemm_tc_i8_w4\0");
+                // task 4396: 詰め替え版 (pack5 + w6) も任意。古い PTX では w3 のまま。
+                let (pack5, w6) =
+                    match (opt(b"dno_gemm_tc_i8_pack5\0"), opt(b"dno_gemm_tc_i8_w6\0")) {
+                        (Some(p), Some(g)) => (Some(p), Some(g)),
+                        _ => {
+                            eprintln!("[pf-ssm-i8] PTX に pack5/w6 が無い → w3 のまま");
+                            (None, None)
+                        }
+                    };
                 // 診断: DENNO_KERNEL_ATTR=1 のとき JIT 後のレジスタ数とスピル量を出す
                 // (task 4296 の w3 は facc を 2 倍に持つので、2 block/SM に収まるかを
                 //  ここで確かめる)。
@@ -2809,6 +3045,9 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                 if let Some(f) = w4 {
                     log_kernel_attr(&lib, f, "dno_gemm_tc_i8_w4");
                 }
+                if let Some(f) = w6 {
+                    log_kernel_attr(&lib, f, "dno_gemm_tc_i8_w6");
+                }
                 Some(Q8I8MmaGemm {
                     module,
                     quant,
@@ -2816,6 +3055,8 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                     quant2,
                     w3,
                     w4,
+                    pack5,
+                    w6,
                 })
             }
         })
@@ -2840,9 +3081,9 @@ pub(crate) fn q8_i8mma_prepare(
     };
     let nblk = n_in / 32;
     // task 4296: 行スケール版が選ばれていて PTX に quant2 があるときだけそちら。
-    let variant = pf_q8_i8mma_variant();
     let quant2 = fns.quant2;
-    let row_scale = variant > 0 && quant2.is_some();
+    // task 4396: w6 (詰め替え版) も行スケールが前提なので、そちらが on でも quant2。
+    let row_scale = pf_q8_i8mma_row_scale_on() && quant2.is_some();
     let quant = if row_scale { quant2.unwrap() } else { fns.quant };
     let grid_y = if row_scale { 1 } else { nblk.div_ceil(8) as u32 };
     Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
@@ -2901,6 +3142,7 @@ pub(crate) fn q8_i8mma_gemm(
     n_in: usize,
     n_out: usize,
     row_bytes: usize,
+    uid: u64,
 ) -> Result<bool> {
     let Some(fns) = q8_i8mma_kernels() else {
         return Ok(false);
@@ -2913,6 +3155,34 @@ pub(crate) fn q8_i8mma_gemm(
         let qp = b.xq.as_ref().expect("ready なら確保済み").ptr();
         let sp = b.xs.as_ref().expect("ready なら確保済み").ptr();
         let grid_x = (n_out / GI_BN) as u32;
+        // task 4396: 重みを 4 B/8 B 整列へ詰め替えた版 (w6)。詰め替えが用意
+        // できなければ下の w3 へ落ちる (同じ行スケール経路・同じ数値)。
+        if b.row_scale && pf_q8_i8mma5_on() {
+            if let Some(f6) = fns.w6 {
+                if let Some((pqs, pdp)) =
+                    q8_i8mma_pack5_ptrs(ctx, fns, wptr, uid, n_in, n_out, row_bytes)
+                {
+                    let (mut pq5, mut pd5, mut pq, mut ps, mut po) = (pqs, pdp, qp, sp, optr);
+                    let (mut nt_c, mut ni_c, mut no_c) =
+                        (nt as c_int, n_in as c_int, n_out as c_int);
+                    let mut args = [
+                        &mut pq5 as *mut _ as *mut c_void,
+                        &mut pd5 as *mut _ as *mut c_void,
+                        &mut pq as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut nt_c as *mut _ as *mut c_void,
+                        &mut ni_c as *mut _ as *mut c_void,
+                        &mut no_c as *mut _ as *mut c_void,
+                    ];
+                    let gy = nt.div_ceil(GI_BM * 2) as u32;
+                    unsafe {
+                        ctx.launch_async(f6, (grid_x, gy, 1), (256, 1, 1), 0, &mut args)?;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
         // task 4296: prepare が行スケール版で量子化したときだけ w3 / w4 を使う。
         // どちらかのエントリが無ければ false (= 呼び出し側が従来の GEMM へ)。
         let (f, grid_y) = if b.row_scale {
@@ -5070,6 +5340,169 @@ mod pf_tc_tests {
             assert_eq!(pw(t + 4), 2 * t + 1, "a2 の位置が 8*t+4 でない (t={t})");
         }
     }
+
+    // -----------------------------------------------------------------------
+    // task 4396: 重みの詰め替え版 (`I8MMA5`) の純関数ミラー
+    // -----------------------------------------------------------------------
+
+    /// ゲートの真理値表 (既定 off。明示的な真値だけ on)。
+    #[test]
+    fn task4396_q8_i8mma5_gate_truth_table() {
+        assert!(!pf_q8_i8mma5_from_value(None), "未設定は既定 off");
+        for v in ["0", "off", "false", "no", " OFF ", ""] {
+            assert!(!pf_q8_i8mma5_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_q8_i8mma5_from_value(Some(v)), "{v}");
+        }
+    }
+
+    /// w6 が on なら行スケール (quant2) も on になる (w3 が off でも)。
+    #[test]
+    fn task4396_q8_i8mma5_forces_row_scale() {
+        PF_Q8_I8MMA5_FORCE.store(2, Ordering::Relaxed);
+        assert!(pf_q8_i8mma5_on(), "強制 on が効いていない");
+        assert!(
+            pf_q8_i8mma_row_scale_on(),
+            "w6 が on なのに行スケールが off"
+        );
+        PF_Q8_I8MMA5_FORCE.store(1, Ordering::Relaxed);
+        assert!(!pf_q8_i8mma5_on(), "強制 off が効いていない");
+        PF_Q8_I8MMA5_FORCE.store(0, Ordering::Relaxed);
+    }
+
+    /// 余白ゲート (純関数)。depth8kaux の layer 36 は空き ~23 MiB なので、
+    /// 45 MiB の 1 本を確保しようとすると必ず落ちる (そこで w3 へ戻る)。
+    #[test]
+    fn task4396_pack5_margin_gate() {
+        assert_eq!(pf_q8_i8mma5_margin_mb_from_value(None), 128, "既定の余白");
+        assert_eq!(pf_q8_i8mma5_margin_mb_from_value(Some("64")), 64);
+        assert_eq!(pf_q8_i8mma5_margin_mb_from_value(Some(" 256 ")), 256);
+        assert_eq!(
+            pf_q8_i8mma5_margin_mb_from_value(Some("x")),
+            128,
+            "壊れた値は既定へ"
+        );
+        let need = 45usize << 20;
+        // layer 36 の実測 (空き 23 MiB) では確保しない。
+        assert!(!pack5_alloc_fits(Some(23), need, 128), "layer 36 で確保した");
+        // 必要 + 余白ちょうどは通す。
+        assert!(pack5_alloc_fits(Some(45 + 128), need, 128));
+        assert!(!pack5_alloc_fits(Some(44 + 128), need, 128), "1 MiB 足りない");
+        // cuMemGetInfo が引けないときは確保しない (fail closed)。
+        assert!(!pack5_alloc_fits(None, need, 0));
+        // 余白 0 でも「必要ちょうど」は通す。
+        assert!(pack5_alloc_fits(Some(45), need, 0));
+    }
+
+    /// スクラッチは持っていないとき 0 を返し、release も 0 で安全
+    /// (prefill の終わりに無条件で呼ぶため)。
+    #[test]
+    fn task4396_pack5_scratch_starts_empty_and_release_is_safe() {
+        assert_eq!(q8_i8mma_pack5_release(), 0, "空なのに解放した");
+        assert_eq!(q8_i8mma_pack5_held_bytes(), 0, "常駐が 0 でない");
+        assert_eq!(q8_i8mma_pack5_release(), 0, "2 回目も 0 でない");
+    }
+
+    /// 詰め替えのミラー: 34 B ブロック (d 2 B + qs 32 B) を
+    /// `[row][kb][32 B]` の 8 B 単位 (b0 = k 4t..4t+3、b1 = k 16+4t..+3) と
+    /// `[kb][row]` の d へ写す。GEMM のレーン t が読む 2 語が、元の qs の
+    /// 正しい k 位置と一致すること (語順を間違えると数値が壊れる)。
+    #[test]
+    fn task4396_q8_i8mma5_pack_layout_mirror() {
+        let (rows, nblk) = (2usize, 3usize);
+        let row_bytes = nblk * 34;
+        let mut w = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for kb in 0..nblk {
+                let src = r * row_bytes + kb * 34;
+                w[src] = (kb as u8) * 3 + 1;
+                w[src + 1] = 0x3c;
+                for j in 0..32 {
+                    w[src + 2 + j] = (r as u8) * 100 + (kb as u8) * 32 + j as u8;
+                }
+            }
+        }
+        // カーネル (dno_gemm_tc_i8_pack5) の写し。
+        let mut qs = vec![0u8; rows * nblk * 32];
+        let mut dp = vec![0u16; nblk * rows];
+        for r in 0..rows {
+            for kb in 0..nblk {
+                let src = r * row_bytes + kb * 34;
+                let dst = (r * nblk + kb) * 32;
+                for t in 0..4 {
+                    qs[dst + 8 * t..dst + 8 * t + 4]
+                        .copy_from_slice(&w[src + 2 + 4 * t..src + 2 + 4 * t + 4]);
+                    qs[dst + 8 * t + 4..dst + 8 * t + 8]
+                        .copy_from_slice(&w[src + 2 + 16 + 4 * t..src + 2 + 16 + 4 * t + 4]);
+                }
+                dp[kb * rows + r] = u16::from_le_bytes([w[src], w[src + 1]]);
+            }
+        }
+        for r in 0..rows {
+            for kb in 0..nblk {
+                let base = (r * nblk + kb) * 32;
+                let src = r * row_bytes + kb * 34;
+                // 32 B が元の qs の並べ替え (重複なし) であること。
+                let mut got = qs[base..base + 32].to_vec();
+                let mut want = w[src + 2..src + 34].to_vec();
+                got.sort_unstable();
+                want.sort_unstable();
+                assert_eq!(got, want, "r={r} kb={kb}: qs の並べ替えになっていない");
+                // レーン t の 8 B = b0 (k 4t..4t+3) + b1 (k 16+4t..+3)。
+                for t in 0..4 {
+                    assert_eq!(
+                        &qs[base + 8 * t..base + 8 * t + 4],
+                        &w[src + 2 + 4 * t..src + 2 + 4 * t + 4],
+                        "b0 が k 4t の位置にない (r={r} kb={kb} t={t})"
+                    );
+                    assert_eq!(
+                        &qs[base + 8 * t + 4..base + 8 * t + 8],
+                        &w[src + 2 + 16 + 4 * t..src + 2 + 16 + 4 * t + 4],
+                        "b1 が k 16+4t の位置にない (r={r} kb={kb} t={t})"
+                    );
+                }
+                assert_eq!(
+                    dp[kb * rows + r],
+                    u16::from_le_bytes([w[src], w[src + 1]]),
+                    "d の転置が違う (r={r} kb={kb})"
+                );
+            }
+        }
+    }
+
+    /// smem の行ストライド 288 B が 8 B 読みで衝突しないこと。
+    ///
+    /// 8 B アクセスは半 warp (16 レーン = g 4 本 x t 4 本) が 128 B を覆う。
+    /// 288 * g mod 128 = 32 * g なので 16 スロットが全部別になる。行 j の
+    /// オフセット (j*8*288) は 128 の倍数なので bank を動かさない。
+    #[test]
+    fn task4396_q8_i8mma5_smem_banks_are_conflict_free() {
+        const ROW: usize = 288;
+        assert_eq!(ROW % 8, 0, "8 B 読みの整列が崩れる");
+        for j in 0..8usize {
+            assert_eq!((j * 8 * ROW) % 128, 0, "行 j が bank をずらす (j={j})");
+        }
+        for half in 0..2usize {
+            let mut seen = [false; 16];
+            for gi in 0..4usize {
+                let g = half * 4 + gi;
+                for t in 0..4usize {
+                    let off = g * ROW + 8 * t;
+                    assert_eq!(off % 8, 0, "8 B 整列でない (g={g} t={t})");
+                    let slot = (off % 128) / 8;
+                    assert!(
+                        !seen[slot],
+                        "8 B スロット {slot} が重複 (half={half} g={g} t={t})"
+                    );
+                    seen[slot] = true;
+                }
+            }
+            assert!(seen.iter().all(|&x| x), "半 warp が 128 B を覆っていない");
+        }
+        // 4 B 読みなら g と g+4 が同じ bank に落ちる (8 B 読みにする理由)。
+        assert_eq!((4 * ROW) % 128, 0, "4 B 読みの衝突が消えている (設計の前提が変)");
+    }
 }
 
 
@@ -6782,11 +7215,12 @@ pub(crate) fn pf2_gemm_full(
     nt: usize,
     n_in: usize,
     n_out: usize,
+    uid: u64,
 ) -> Result<()> {
     if let PfWKind::Quant(ty, _, rb, _) = kind {
         if pf_full_i8mma_on() && pf_q8_i8mma_eligible(ty, nt, n_in, n_out) {
             let ready = q8_i8mma_prepare(ctx, x, nt, n_in).unwrap_or(false);
-            if ready && q8_i8mma_gemm(ctx, w, y, nt, n_in, n_out, rb).unwrap_or(false) {
+            if ready && q8_i8mma_gemm(ctx, w, y, nt, n_in, n_out, rb, uid).unwrap_or(false) {
                 let n = PF_FULL_I8MMA_HITS
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     + 1;

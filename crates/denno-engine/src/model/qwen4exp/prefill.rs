@@ -4274,7 +4274,10 @@ pub(crate) fn pf_preup_layer(
     single_pass: bool,
     iv: IvView<'_>,
 ) {
-    if !crate::cuda::overlap2_on() {
+    // task 4411: `DENNO_PF_EXP_BG_DMA` が on なら背景 DMA のエンジンで積む。
+    // 両方 on でも二重には積まない (BG_DMA が優先)。
+    let bg = crate::cuda::bg_dma_on();
+    if !bg && !crate::cuda::overlap2_on() {
         crate::cuda::pf_preup_note_skip("gate");
         return;
     }
@@ -4285,7 +4288,8 @@ pub(crate) fn pf_preup_layer(
         return;
     }
     // 窓が狭い層 (残り 1〜3 チャンク) は前倒ししても隠せないので動かない。
-    if !crate::model::exp_pf::early_route_window_ok(nt0, nt_all) {
+    // task 4411: BG_DMA は専用ワーカーで全層を積む (2 チャンクの穴を埋める)。
+    if !bg && !crate::model::exp_pf::early_route_window_ok(nt0, nt_all) {
         crate::cuda::pf_preup_note_skip("window");
         return;
     }
@@ -4393,7 +4397,8 @@ pub(crate) fn pf_preup_layer(
         static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
-                "[pf-preup] 層 L の expert を位相 1 の裏で arena へ積む (DENNO_PF_EXP_OVERLAP2)"
+                "[pf-preup] 層 L の expert を位相 1 の裏で arena へ積む \
+                 (DENNO_PF_EXP_OVERLAP2 / DENNO_PF_EXP_BG_DMA)"
             );
         }
     }

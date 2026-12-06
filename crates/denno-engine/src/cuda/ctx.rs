@@ -2896,6 +2896,32 @@ impl TcSet {
             }
         }
     }
+
+    /// task 4416: BM=256 / 512 スレッドの gu (`DENNO_PF_EXP_BM256`)。
+    /// この版を持たないカーネル一式 / 旧い PTX では `None`。
+    pub(crate) fn gu_bm256(&self, slot_gu: usize) -> Option<CUfunction> {
+        match self {
+            TcSet::Iq8q3(t) => t.gu256.map(|f| f[slot_gu]),
+            _ => None,
+        }
+    }
+
+    /// task 4451: `xq` をトークン番号で引く gu (`DENNO_PF_EXP_GLUE_OPT`)。
+    /// 旧い PTX には入っていないので `None` を許す (ゲートが on でも従来版で回す)。
+    pub(crate) fn gu_tok(&self, slot_gu: usize) -> Option<CUfunction> {
+        match self {
+            TcSet::Iq8q3(t) => t.gu_tok.map(|f| f[slot_gu]),
+            _ => None,
+        }
+    }
+
+    /// task 4451: 同じ BYTOK 版の BM=256 / 512 スレッド。
+    pub(crate) fn gu_bm256_tok(&self, slot_gu: usize) -> Option<CUfunction> {
+        match self {
+            TcSet::Iq8q3(t) => t.gu256_tok.map(|f| f[slot_gu]),
+            _ => None,
+        }
+    }
 }
 
 

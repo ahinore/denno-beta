@@ -3861,6 +3861,8 @@ pub(crate) fn gdn_pf_wy5_ok(
 pub(crate) const GDN_C64_DK: usize = 128;
 pub(crate) const GDN_C64_DV: usize = 32;
 pub(crate) const GDN_C64_VBLOCKS: usize = 4;
+/// task 4387: v 列 1/8 版の v ブロック数 (`dno_gdn_c64_scan_opt3`、DV = 16)。
+pub(crate) const GDN_C64_OPT3_VBLOCKS: usize = 8;
 const GDN_C64_PRE_THREADS: usize = 128;
 const GDN_C64_WY_THREADS: usize = 256;
 const GDN_C64_SCAN_THREADS: usize = 256;
@@ -3880,6 +3882,27 @@ pub(crate) fn c64_wy_smem_bytes(chunk: usize) -> usize {
     let _ = chunk;
     // sK + sQ + sAd + sAb + sGb + sXb(sXf は sQ を使い回す) + lam/b
     2 * 64 * GDN_C64_DK * 2 + 64 * 64 * 4 + 2 * 64 * 64 * 2 + 64 * 256 * 2 + 3 * 64 * 4
+}
+
+/// task 4441: `dno_gdn_c64_wy_opt4` の動的共有メモリ。
+///
+/// 旧 wy との違いは 2 つで、どちらも置き場所だけ (値はビット一致):
+/// - Rdec の行 stride を 64 -> 65 (Rdec は sXb の先頭を使い回すので増えない)
+/// - mma のオペランド sK / sQ の行 stride を 128 -> 136 bf16 (`C64_WY_LDK_OPT4`)。
+///   128 bf16 = 256 B = 64 バンク分なので、16 行のタイルを読む
+///   `load_matrix_sync` が行ごとに同じバンクへ落ちる。+8 で 4-way になる
+///   (scan の sST / sDT と同じ手。task 3541)。
+///
+/// 2 * 64 * 136 * 2 + 64 * 64 * 4 + 2 * 64 * 64 * 2 + 64 * 256 * 2 + 3 * 64 * 4
+/// = 101,120 B。1 ブロックの上限 101,376 B の内側だが **48 KB には遠い** ので
+/// 2 block/SM にはならない (sK 17 KB + sQ 17 KB + sAd 16 KB + sAb 8 KB +
+/// sGb 8 KB + sXb 32 KB で 98 KB。48 KB まで落とすには solve の置き場を
+/// 作り直す必要があり、このタスクの範囲外)。
+pub(crate) fn c64_wy_smem_bytes_opt4(chunk: usize) -> usize {
+    let _ = chunk;
+    const MAXC: usize = 64;
+    const LDK: usize = GDN_C64_DK + 8;
+    2 * MAXC * LDK * 2 + MAXC * MAXC * 4 + 2 * MAXC * MAXC * 2 + MAXC * 256 * 2 + 3 * MAXC * 4
 }
 
 /// パス 3 の動的共有メモリ (`C64_SCAN_SMEM_C64` と一致することをテストで固定)。
@@ -3940,6 +3963,25 @@ pub(crate) fn c64_scan_smem_bytes_lite(chunk: usize) -> usize {
         + MAXC * GDN_C64_DV * 4
         + 2 * MAXC * 4
         + GDN_C64_DK * GDN_C64_DV * 4
+}
+
+/// パス 3 の **v 列 1/8 版**の動的共有メモリ (task 4387)。
+///
+/// `dno_gdn_c64_scan_opt3` の置き場の並びと一致させること (`.cu` の
+/// `C64_SCAN_SMEM_C64_OPT3` = 25,600 B)。v 列を 32 -> 16 に割ったので
+/// scan_lite の 42,496 B から -16,896 B。o を 1 回で書くため sTmpO を 2 本持つ。
+pub(crate) fn c64_scan_smem_bytes_opt3(chunk: usize) -> usize {
+    let _ = chunk;
+    const MAXC: usize = 64;
+    const DV: usize = 16;
+    let lds2 = GDN_C64_DK + 8;
+    let ldc = MAXC + 8;
+    DV * lds2 * 2
+        + DV * ldc * 2
+        + MAXC * DV * 2
+        + 2 * MAXC * DV * 4
+        + 2 * MAXC * 4
+        + GDN_C64_DK * DV * 4
 }
 
 /// `DENNO_PF_GDN_C64_SMEM2`: パス 3 を **2 block/SM 版** (`dno_gdn_c64_scan_lite`)
@@ -4003,6 +4045,111 @@ pub(crate) fn gdn_pf_c64_smem2_on() -> bool {
     *ON.get_or_init(|| {
         gdn_pf_c64_smem2_from_value(std::env::var(PF_GDN_C64_SMEM2_ENV).ok().as_deref())
     })
+}
+
+/// `DENNO_PF_GDN_OPT3`: パス 3 を **v 列 1/8 版** (`dno_gdn_c64_scan_opt3`) で
+/// 撃つ (task 4387)。既定 off。
+///
+/// lab t4387b の ncu (`dno_gdn_c64_scan_lite`、depth、3,826 tok) は
+/// grid 192 = 0.56 ウェーブ / 達成占有 19.1% / shared の余剰ウェーブフロント
+/// 52% / global の余剰セクタ 44% を出した。v 列を 16 に割るとブロックが
+/// 384 本になり、動的 smem は 42,496 -> 25,600 B になる。値は scan_lite と
+/// **ビット一致** (列の分割だけ。o の書き込みも同じ f32 の 2 演算)。
+///
+/// PTX に `dno_gdn_c64_scan_opt3` が無い / 動的 smem が上限を超えるときは
+/// lite へ静かに落ちる。
+pub const PF_GDN_OPT3_ENV: &str = "DENNO_PF_GDN_OPT3";
+
+/// [`PF_GDN_OPT3_ENV`] の既定 (**既定 off**。lab の A/B で採否を決める)。
+pub const DEFAULT_GDN_OPT3: bool = false;
+
+/// [`PF_GDN_OPT3_ENV`] の解釈 (純関数)。未設定・空は既定 (`bool_or` 形式)。
+pub(crate) fn gdn_pf_c64_opt3_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_GDN_OPT3)
+}
+
+#[cfg(test)]
+static GDN_C64_OPT3_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用: OPT3 のゲートを env 無しで固定する (`None` で解除)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pf_c64_opt3_for_test(v: Option<bool>) {
+    GDN_C64_OPT3_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// v 列 1/8 版を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pf_c64_opt3_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_C64_OPT3_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pf_c64_opt3_from_value(std::env::var(PF_GDN_OPT3_ENV).ok().as_deref()))
+}
+
+/// `DENNO_PF_GDN_OPT4`: GDN prefill の**パス 2 (wy) とパス 3 (scan) を同時に**
+/// 速い版で撃つ (task 4441)。既定 off。
+///
+/// - パス 3: `dno_gdn_c64_scan_opt3` (task 4387 の v 列 1/8 版、384 ブロック /
+///   smem 25,600 B)。lab t4387b の ncu で `dno_gdn_c64_scan_lite` の shared
+///   余剰ウェーブフロント 52% / global 余剰セクタ 44% を出したため。
+/// - パス 2: `dno_gdn_c64_wy_opt4` (Rdec の行 stride を 64 -> 65)。
+///   lab t4387b の ncu で `dno_gdn_c64_wy` の shared 余剰ウェーブフロントが
+///   33.2M / 58.2M = 57% (sRdec の 32-way バンク衝突) だったため。
+///
+/// 値はどちらも旧版と**ビット一致** (列の分割と置き場所だけ)。
+/// PTX に新しい entry が無い / 動的 smem の opt-in に失敗したときは、
+/// それぞれ scan_lite と `dno_gdn_c64_wy` へ静かに落ちる。
+pub const PF_GDN_OPT4_ENV: &str = "DENNO_PF_GDN_OPT4";
+
+/// [`PF_GDN_OPT4_ENV`] の既定 (**既定 off**。lab の A/B で採否を決める)。
+pub const DEFAULT_GDN_OPT4: bool = false;
+
+/// [`PF_GDN_OPT4_ENV`] の解釈 (純関数)。未設定・空は既定 (`bool_or` 形式)。
+pub(crate) fn gdn_pf_c64_opt4_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_GDN_OPT4)
+}
+
+#[cfg(test)]
+static GDN_C64_OPT4_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用: OPT4 のゲートを env 無しで固定する (`None` で解除)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pf_c64_opt4_for_test(v: Option<bool>) {
+    GDN_C64_OPT4_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// OPT4 (wy の stride 65 + scan の v 列 1/8 版) を使うか
+/// (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pf_c64_opt4_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_C64_OPT4_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pf_c64_opt4_from_value(std::env::var(PF_GDN_OPT4_ENV).ok().as_deref()))
 }
 
 /// `DENNO_PF_GDN_C64_PAD`: パス 3 を**パディング版**で撃つ (**task 3541 から既定 on**)。
@@ -4199,6 +4346,12 @@ struct GdnPfC64Kernels {
     /// task 3611: 2 block/SM 版のパス 3 (`DENNO_PF_GDN_C64_SMEM2`)。
     /// PTX に無い / 動的 smem の opt-in に失敗したら None (パディング版へ落ちる)。
     f_c64_scan_lite: Option<CUfunction>,
+    /// task 4387: v 列 1/8 版のパス 3 (`DENNO_PF_GDN_OPT3` / `DENNO_PF_GDN_OPT4`)。
+    /// PTX に無い / 動的 smem の opt-in に失敗したら None (lite へ落ちる)。
+    f_c64_scan_opt3: Option<CUfunction>,
+    /// task 4441: Rdec の行 stride 65 版のパス 2 (`DENNO_PF_GDN_OPT4`)。
+    /// PTX に無い / 動的 smem の opt-in に失敗したら None (旧 wy へ落ちる)。
+    f_c64_wy_opt4: Option<CUfunction>,
     norm: CUfunction,
 }
 
@@ -4286,6 +4439,30 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             f_c64_scan_lite = std::ptr::null_mut();
         }
     }
+    // task 4387: v 列 1/8 版も**任意** (古い PTX でも lite で動く)。
+    let mut f_c64_scan_opt3: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_c64_scan_opt3,
+            module,
+            b"dno_gdn_c64_scan_opt3\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            f_c64_scan_opt3 = std::ptr::null_mut();
+        }
+    }
+    // task 4441: Rdec の行 stride 65 版のパス 2 も**任意** (古い PTX でも旧 wy で動く)。
+    let mut f_c64_wy_opt4: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_c64_wy_opt4,
+            module,
+            b"dno_gdn_c64_wy_opt4\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            f_c64_wy_opt4 = std::ptr::null_mut();
+        }
+    }
     let (pre, wy, scan) = (f_c64_pre, f_c64_wy, f_c64_scan);
     // 動的共有メモリの opt-in。3 本それぞれの必要量を設定する。
     let need = [
@@ -4339,6 +4516,53 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
                 }
             }
         }
+        // task 4387: v 列 1/8 版の動的 smem の opt-in (25,600 B)。
+        if !f_c64_scan_opt3.is_null() {
+            let bytes = c64_scan_smem_bytes_opt3(chunk);
+            if bytes > limit {
+                eprintln!("{tag} scan_opt3 の動的 smem {bytes} B が上限 {limit} B を超える → lite へ");
+                f_c64_scan_opt3 = std::ptr::null_mut();
+            } else {
+                match lib.func_set_attribute {
+                    Some(fn_attr) => {
+                        if (fn_attr)(f_c64_scan_opt3, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int)
+                            != 0
+                        {
+                            eprintln!("{tag} scan_opt3 の動的 smem {bytes} B の opt-in に失敗 → lite へ");
+                            f_c64_scan_opt3 = std::ptr::null_mut();
+                        }
+                    }
+                    None => f_c64_scan_opt3 = std::ptr::null_mut(),
+                }
+                if !f_c64_scan_opt3.is_null() {
+                    log_kernel_attr(lib, f_c64_scan_opt3, "dno_gdn_c64_scan_opt3");
+                }
+            }
+        }
+        // task 4441: Rdec の行 stride 65 版のパス 2 の動的 smem の opt-in
+        // (旧 wy と同じ 99,072 B)。
+        if !f_c64_wy_opt4.is_null() {
+            let bytes = c64_wy_smem_bytes_opt4(chunk);
+            if bytes > limit {
+                eprintln!("{tag} wy_opt4 の動的 smem {bytes} B が上限 {limit} B を超える → 旧 wy へ");
+                f_c64_wy_opt4 = std::ptr::null_mut();
+            } else {
+                match lib.func_set_attribute {
+                    Some(fn_attr) => {
+                        if (fn_attr)(f_c64_wy_opt4, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int)
+                            != 0
+                        {
+                            eprintln!("{tag} wy_opt4 の動的 smem {bytes} B の opt-in に失敗 → 旧 wy へ");
+                            f_c64_wy_opt4 = std::ptr::null_mut();
+                        }
+                    }
+                    None => f_c64_wy_opt4 = std::ptr::null_mut(),
+                }
+                if !f_c64_wy_opt4.is_null() {
+                    log_kernel_attr(lib, f_c64_wy_opt4, "dno_gdn_c64_wy_opt4");
+                }
+            }
+        }
         // task 3541: パディング版の動的 smem の opt-in (要る量が違う)。
         if !f_c64_scan_pad.is_null() {
             let bytes = c64_scan_smem_bytes_pad(chunk);
@@ -4376,6 +4600,16 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             None
         } else {
             Some(f_c64_scan_lite)
+        },
+        f_c64_scan_opt3: if f_c64_scan_opt3.is_null() {
+            None
+        } else {
+            Some(f_c64_scan_opt3)
+        },
+        f_c64_wy_opt4: if f_c64_wy_opt4.is_null() {
+            None
+        } else {
+            Some(f_c64_wy_opt4)
         },
         norm,
     })
@@ -4778,11 +5012,29 @@ fn gdn_pf_c64_launch(
         ];
         gdn_pf_kprof::begin(gdn_pf_kprof::C64_WY);
         unsafe {
+            // task 4441: `DENNO_PF_GDN_OPT4` のときだけ Rdec の行 stride 65 版
+            // (`dno_gdn_c64_wy_opt4`)。PTX に無ければ旧 wy で撃つ (値は同じ)。
+            let (wy_fn, wy_smem, wy_kind) = match fns.f_c64_wy_opt4 {
+                Some(f) if gdn_pf_c64_opt4_on() => (f, c64_wy_smem_bytes_opt4(chunk), "opt4"),
+                _ => (fns.f_c64_wy, c64_wy_smem_bytes(chunk), "plain"),
+            };
+            // どの実体で撃ったかを 1 回だけ出す (黙って旧 wy へ落ちた場合の証拠)。
+            {
+                static LOGGED: std::sync::atomic::AtomicU8 =
+                    std::sync::atomic::AtomicU8::new(0);
+                let bit = if wy_kind == "opt4" { 1u8 } else { 2u8 };
+                if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                    eprintln!(
+                        "[gdn-pf-c64] wy の実体: {wy_kind} (smem {wy_smem} B, \
+                         block 256 スレッド, grid nv x nchunks)"
+                    );
+                }
+            }
             ctx.launch_async(
-                fns.f_c64_wy,
+                wy_fn,
                 (nv as u32, nchunks as u32, 1),
                 (GDN_C64_WY_THREADS as u32, 1, 1),
-                c64_wy_smem_bytes(chunk) as u32,
+                wy_smem as u32,
                 &mut args,
             )?;
         }
@@ -4816,13 +5068,37 @@ fn gdn_pf_c64_launch(
         unsafe {
             // task 3611: 2 block/SM 版 (`DENNO_PF_GDN_C64_SMEM2`) を最優先。
             // task 3541: パディング版 (`DENNO_PF_GDN_C64_PAD`) があればそちら。
-            let (scan_fn, scan_smem, scan_kind) = match fns.f_c64_scan_lite {
-                Some(f) if gdn_pf_c64_smem2_on() => {
-                    (f, c64_scan_smem_bytes_lite(chunk), "lite")
-                }
-                _ => match fns.f_c64_scan_pad {
-                    Some(f) if gdn_pf_c64_pad_on() => (f, c64_scan_smem_bytes_pad(chunk), "pad"),
-                    _ => (fns.f_c64_scan, c64_scan_smem_bytes(chunk), "plain"),
+            let (scan_fn, scan_smem, scan_kind, scan_vblocks) = match fns.f_c64_scan_opt3 {
+                // task 4441: OPT4 はパス 3 も v 列 1/8 版で撃つ (値は opt3 と同じ)。
+                Some(f) if gdn_pf_c64_opt4_on() => (
+                    f,
+                    c64_scan_smem_bytes_opt3(chunk),
+                    "opt4",
+                    GDN_C64_OPT3_VBLOCKS,
+                ),
+                // task 4387: v 列 1/8 版 (`DENNO_PF_GDN_OPT3`、既定 off)。
+                Some(f) if gdn_pf_c64_opt3_on() => (
+                    f,
+                    c64_scan_smem_bytes_opt3(chunk),
+                    "opt3",
+                    GDN_C64_OPT3_VBLOCKS,
+                ),
+                _ => match fns.f_c64_scan_lite {
+                    Some(f) if gdn_pf_c64_smem2_on() => (
+                        f,
+                        c64_scan_smem_bytes_lite(chunk),
+                        "lite",
+                        GDN_C64_VBLOCKS,
+                    ),
+                    _ => match fns.f_c64_scan_pad {
+                        Some(f) if gdn_pf_c64_pad_on() => (
+                            f,
+                            c64_scan_smem_bytes_pad(chunk),
+                            "pad",
+                            GDN_C64_VBLOCKS,
+                        ),
+                        _ => (fns.f_c64_scan, c64_scan_smem_bytes(chunk), "plain", GDN_C64_VBLOCKS),
+                    },
                 },
             };
             // どの実体で撃ったかを 1 回だけ出す (t3541 は黙って無パディング版へ
@@ -4831,6 +5107,8 @@ fn gdn_pf_c64_launch(
                 static LOGGED: std::sync::atomic::AtomicU8 =
                     std::sync::atomic::AtomicU8::new(0);
                 let bit = match scan_kind {
+                    "opt4" => 16u8,
+                    "opt3" => 8u8,
                     "lite" => 1u8,
                     "pad" => 2u8,
                     _ => 4u8,
@@ -4838,15 +5116,14 @@ fn gdn_pf_c64_launch(
                 if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                     eprintln!(
                         "[gdn-pf-c64] scan の実体: {scan_kind} (smem {scan_smem} B, \
-                         block 256 スレッド, grid nv x {})",
-                        GDN_C64_VBLOCKS
+                         block 256 スレッド, grid nv x {scan_vblocks})"
                     );
                 }
             }
             gdn_pf_kprof::begin(gdn_pf_kprof::C64_SCAN3);
             ctx.launch_async(
                 scan_fn,
-                (nv as u32, GDN_C64_VBLOCKS as u32, 1),
+                (nv as u32, scan_vblocks as u32, 1),
                 (GDN_C64_SCAN_THREADS as u32, 1, 1),
                 scan_smem as u32,
                 &mut args,
@@ -4971,6 +5248,12 @@ mod gdn_c64_tests {
         assert!(c64_pre_smem_bytes(64) <= 101_376);
         assert!(c64_wy_smem_bytes(64) <= 101_376);
         assert!(c64_scan_smem_bytes(64) <= 101_376);
+        // task 4441: wy の Rdec 行 stride 65 + sK/sQ 行 stride 136 版。
+        // 101,120 B (上限 101,376 B の内側)。2 block/SM にはならない。
+        assert_eq!(c64_wy_smem_bytes_opt4(64), 101_120);
+        assert_eq!(c64_wy_smem_bytes_opt4(32), c64_wy_smem_bytes_opt4(64));
+        assert!(c64_wy_smem_bytes_opt4(64) <= 101_376);
+        assert!(c64_wy_smem_bytes_opt4(64) > 48 * 1024);
     }
 
     /// task 3611: 2 block/SM 版の置き場とゲート。
@@ -7233,18 +7516,20 @@ pub fn gdn_pf_chain(
             let i8_ready = pf_q8_i8mma_on()
                 && pf_q8_i8mma_eligible(wq.qkv.ty, m, e, conv_dim)
                 && q8_i8mma_prepare(&ctx, xo, m, e).unwrap_or(false);
-            for (idx, (w, wty, n_out, o)) in [
+            for (idx, (w, wty, n_out, o, wuid)) in [
                 (
                     wqkv.buf.ptr() + qkv_woff as CUdeviceptr,
                     wq.qkv.ty,
                     conv_dim,
                     qo,
+                    wq.qkv.uid,
                 ),
                 (
                     wgate.buf.ptr() + gate_woff as CUdeviceptr,
                     wq.gate.ty,
                     vd,
                     zo,
+                    wq.gate.uid,
                 ),
             ]
             .into_iter()
@@ -7267,6 +7552,7 @@ pub fn gdn_pf_chain(
                         e,
                         n_out,
                         gguf_row_bytes(wty, e).unwrap_or(0),
+                        wuid,
                     )
                     .unwrap_or(false)
                 {
@@ -7506,6 +7792,7 @@ pub fn gdn_pf_chain(
                     vd,
                     e,
                     gguf_row_bytes(wout.ty, vd).unwrap_or(0),
+                    wout.uid,
                 )
                 .unwrap_or(false)
             {

@@ -37,9 +37,13 @@ fn t474_ram_readahead_cache_is_wired() {
         );
     }
     // 写しの側: 当たれば置き場から、外れればディスク。
-    let pin = fn_body(cuda_rs(), "fn pf_copy_into_pin(");
+    let pin = fn_body(cuda_rs(), "fn pf_copy_into_pin_impl(");
     let hit = pin.find("exp_pf::rc_copy_into(").expect("置き場を使っていない");
-    let rd = pin.find("exp_pf::read_part_ptr(").expect("ディスクの読みが無い");
+    // task 4446: COPYMT の `read(2)` の枝 (既定 off) が手前にあるので、
+    // 既定経路の buffered pread (最後の出現) と比べる。
+    let rd = pin
+        .rfind("exp_pf::read_part_ptr(")
+        .expect("ディスクの読みが無い");
     assert!(hit < rd, "置き場の判定がディスクの読みより後ろにある");
     assert!(
         pin.contains("exp_pf::rc_has("),

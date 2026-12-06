@@ -5016,6 +5016,26 @@ pub(crate) const TC8Q3_DN_NAMES: [&str; 2] =
 /// 活性の量子化カーネル (tc8q2 と同じ計算)。
 pub(crate) const TC8Q3_QUANT_NAME: &str = "dno_exp_tc8q3_quant";
 
+/// task 4416: BM=256 / 512 スレッドの gu のカーネル名 (`DENNO_PF_EXP_BM256`)。
+/// index は [`TC8Q3_GU_NAMES`] と同じ (0 = IQ2_S / 1 = IQ3_XXS)。
+pub(crate) const TC8Q3_GU256_NAMES: [&str; 2] =
+    ["dno_exp_tc8q3_gu_iq2s_bm256", "dno_exp_tc8q3_gu_iq3xxs_bm256"];
+
+/// task 4451: `DENNO_PF_EXP_GLUE_OPT` の gu (xq を**トークン番号**で引く版)。
+/// 引数の数は [`TC8Q3_GU_NAMES`] と同じ 13 本。
+pub(crate) const TC8Q3_GU_TOK_NAMES: [&str; 2] =
+    ["dno_exp_tc8q3_gu_iq2s_tok", "dno_exp_tc8q3_gu_iq3xxs_tok"];
+
+/// task 4451: 同じ BYTOK 版の BM=256 / 512 スレッド (`DENNO_PF_EXP_BM256`)。
+pub(crate) const TC8Q3_GU256_TOK_NAMES: [&str; 2] =
+    ["dno_exp_tc8q3_gu_iq2s_bm256_tok", "dno_exp_tc8q3_gu_iq3xxs_bm256_tok"];
+
+/// task 4416: BM=256 版の gu のトークンタイル (`.cu` の `T8Q2_BM2`)。
+pub(crate) const EXTC8_BM2: usize = 256;
+
+/// task 4416: BM=256 版の gu の起動スレッド数 (`.cu` の `T8Q2_THREADS2`)。
+pub(crate) const EXTC8_THREADS2: usize = 512;
+
 /// カーネル引数の数 (ABI ゲート)。tc8q2 と同じ。
 pub(crate) const TC8Q3_QUANT_NARGS: usize = 6;
 
@@ -5030,6 +5050,14 @@ pub(crate) struct ExpTc8q3Kernels {
     quant: CUfunction,
     gu: [CUfunction; 2],
     dn: [CUfunction; 2],
+    /// task 4416: BM=256 版の gu。旧い PTX (この版より前) には入っていないので
+    /// `None` を許す (ゲートが on でも BM=128 の gu で回る)。
+    gu256: Option<[CUfunction; 2]>,
+    /// task 4451: `xq` をトークン番号で引く gu (`DENNO_PF_EXP_GLUE_OPT`)。
+    /// 旧い PTX には入っていないので `None` を許す。
+    gu_tok: Option<[CUfunction; 2]>,
+    /// task 4451: 同じ BYTOK 版の BM=256 / 512 スレッド。
+    gu256_tok: Option<[CUfunction; 2]>,
 }
 
 pub(crate) static EXP_TC8Q3_KERNELS: OnceLock<Option<ExpTc8q3Kernels>> = OnceLock::new();
@@ -7752,6 +7780,10 @@ pub(crate) struct Q8I8MmaGemm {
     quant2: Option<CUfunction>,
     w3: Option<CUfunction>,
     w4: Option<CUfunction>,
+    /// task 4396: 重みを 4 B/8 B 整列へ詰め替えて読む行スケール版
+    /// (pack5 + w6)。PTX に無ければ None (w3 へ落ちる)。
+    pack5: Option<CUfunction>,
+    w6: Option<CUfunction>,
 }
 
 

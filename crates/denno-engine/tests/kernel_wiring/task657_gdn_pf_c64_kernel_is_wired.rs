@@ -99,7 +99,8 @@ fn task657_gdn_pf_c64_kernel_is_wired() {
     for s in [
         "((nk + nv) as u32, nchunks as u32, 1)",
         "(nv as u32, nchunks as u32, 1)",
-        "(nv as u32, GDN_C64_VBLOCKS as u32, 1)",
+        // task 4387: パス 3 の y 次元は選択 (opt3 なら 8 / それ以外は 4) で決まる。
+        "(nv as u32, scan_vblocks as u32, 1)",
         "let nchunks = nt.div_ceil(pf_c64_chunk);",
     ] {
         assert!(cuda.contains(s), "cuda/ に {s} が無い");

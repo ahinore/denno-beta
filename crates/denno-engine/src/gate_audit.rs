@@ -839,6 +839,25 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 //   - `DENNO_CUDA_FAST_INIT` (起動時の構築を 1 回にするだけ)
 #[cfg(feature = "cuda")]
 pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
+    // task 4387: GDN prefill のパス 3 を v 列 1/8 版 (`dno_gdn_c64_scan_opt3`、
+    // 384 ブロック / smem 25.6 KB) で撃つ。既定 off。
+    GatePtx {
+        env: "DENNO_PF_GDN_OPT3",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_scan_opt3"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_opt3_on,
+    },
+    // task 4441: GDN prefill のパス 2 (wy) を Rdec の行 stride 65 版で撃つ。
+    // 既定 off。`=1` のときだけ PTX に `dno_gdn_c64_wy_opt4` が要る
+    // (パス 3 の opt3 は同じゲートで一緒に選ぶが、entry の要求は OPT3 側で見る)。
+    GatePtx {
+        env: "DENNO_PF_GDN_OPT4",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_wy_opt4"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_opt4_on,
+    },
     // 1602: decode の KV ミラーを bf16 で持つ。PTX が無いと f32 の第 3 版へ。
     GatePtx {
         env: "DENNO_CUDA_KV_BF16",
@@ -1031,6 +1050,23 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_ATTN_BQ80",
         parse: crate::cuda::pf_attn_bq80_from_value,
     },
+    // task 4387: GDN prefill のパス 3 を v 列 1/8 版 (`dno_gdn_c64_scan_opt3`) で
+    // 撃つ。lab t4387b の ncu で scan_lite が「grid 192 = 0.56 ウェーブ /
+    // 達成占有 19% / shared の余剰ウェーブフロント 52%」だったため、v 列を
+    // 16 に割って 384 ブロック・smem 25.6 KB にする。値は scan_lite と
+    // ビット一致 (列の分割だけ)。既定 off。採否は lab の A/B で決める。
+    OffGate {
+        env: "DENNO_PF_GDN_OPT3",
+        parse: crate::cuda::gdn_pf_c64_opt3_from_value,
+    },
+    // task 4441: GDN prefill のパス 2 (wy) の Rdec 行 stride を 64 -> 65 にして
+    // 32-way の共有メモリバンク衝突を消す版 (`dno_gdn_c64_wy_opt4`)。同じゲートで
+    // パス 3 も v 列 1/8 版 (`dno_gdn_c64_scan_opt3`) にする。値はどちらも
+    // ビット一致 (置き場所と列の分割だけ)。既定 off。採否は lab の A/B で決める。
+    OffGate {
+        env: "DENNO_PF_GDN_OPT4",
+        parse: crate::cuda::gdn_pf_c64_opt4_from_value,
+    },
     // task 3941 の `DENNO_PF_UP_RING` は **既定 on** にした (lab t3941a /
     // t3941b)。PTX を読まないゲートなので `DEFAULT_ON_GATES` には載せない
     // (task 3637 / 3711 と同じ扱い)。既定 on は `model::exp_pf::DEFAULT_UP_RING`
@@ -1063,6 +1099,43 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_Q8_I8MMA4",
         parse: crate::cuda::pf_q8_i8mma4_from_value,
+    },
+    // task 4396: w3 の重みを 4 B/8 B 整列へ詰め替えて読む版 (pack5 + w6)。
+    // task 4321 は既定 on だったが、192 MiB の常駐 LRU が depth8kaux の
+    // layer 36 で cuMemAlloc を枯らした。1 本ぶんのスクラッチを prefill の
+    // 終わりに捨てる形に直したが、lab t4396c の 14k total gpu_busy は -0.3%
+    // (条件 -1.2%) なので既定 off のまま (`DENNO_PF_Q8_I8MMA5=1` で on)。
+    OffGate {
+        env: "DENNO_PF_Q8_I8MMA5",
+        parse: crate::cuda::pf_q8_i8mma5_from_value,
+    },
+    // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
+    // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。
+    // `DENNO_PF_EXP_BG_DMA_MB` は 1 層ぶんの上限 (MiB) で、真偽ゲートではない。
+    OffGate {
+        env: "DENNO_PF_EXP_BG_DMA",
+        parse: crate::cuda::bg_dma_from_value,
+    },
+    // task 4416: prefill expert の gu (IQ2_S / IQ3_XXS) を BM=256 / 512 スレッドで
+    // 回し、重みタイルのデコードを半分にする版 (`kernels_exp_iq_tc8q3.cu` の
+    // `dno_exp_tc8q3_gu_*_bm256`)。**既定 off** (lab の A/B 待ち)。
+    OffGate {
+        env: "DENNO_PF_EXP_BM256",
+        parse: crate::model::exp_pf::pf_exp_bm256_from_value,
+    },
+    // task 4446: `exp-pf-stream` のホスト写しを 1 MiB のブロックに割り、非 WC の
+    // リングへは `read(2)` で書く版。**既定 off** (lab の A/B 待ち)。
+    // `DENNO_PF_EXP_COPYMT_THREADS` は本数 (0 = 共有プール) で真偽ゲートではない。
+    OffGate {
+        env: "DENNO_PF_EXP_COPYMT",
+        parse: crate::model::exp_pf::exp_copymt_from_value,
+    },
+    // task 4451: prefill の expert 糊 (gather した行の int8 量子化) を
+    // **トークン単位の 1 回**へ畳む版。BYTOK 版の gu が `rows` でトークン番号を
+    // 引く。量子化の集合と丸めは同じなので値はビット一致。**既定 off** (lab の A/B 待ち)。
+    OffGate {
+        env: "DENNO_PF_EXP_GLUE_OPT",
+        parse: crate::model::exp_pf::exp_glue_opt_from_value,
     },
 ];
 

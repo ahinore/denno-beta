@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 791 names.
+Total: 801 names.
 
-## PF (270)
+## PF (280)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -94,6 +94,12 @@ Total: 791 names.
 | `DENNO_PF_ER_KB_WIDE` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_ER_PAGE_HIT` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_ER_SMALL` | `crates/denno-engine/src/model/exp_pf.rs` | - |
+| `DENNO_PF_EXP_BG_DMA` | `crates/denno-engine/src/cuda/pf_preup.rs` | - |
+| `DENNO_PF_EXP_BG_DMA_MB` | `crates/denno-engine/src/cuda/pf_preup.rs` | - |
+| `DENNO_PF_EXP_BM256` | `crates/denno-engine/src/model/exp_pf.rs` | - |
+| `DENNO_PF_EXP_COPYMT` | `crates/denno-engine/src/model/exp_pf.rs` | - |
+| `DENNO_PF_EXP_COPYMT_THREADS` | `crates/denno-engine/src/model/exp_pf.rs` | - |
+| `DENNO_PF_EXP_GLUE_OPT` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_IQ_MIN_ROWS` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_K` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_K_MIN_ROWS` | `crates/denno-engine/src/model/exp_pf.rs` | - |
@@ -115,6 +121,8 @@ Total: 791 names.
 | `DENNO_PF_GDN_C64_SMEM2` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_NORM2` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_NORM2_PTX` | `crates/denno-engine/src/cuda/gdn.rs` | - |
+| `DENNO_PF_GDN_OPT3` | `crates/denno-engine/src/cuda/gdn.rs` | - |
+| `DENNO_PF_GDN_OPT4` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_SUB` | `crates/denno-engine/src/cuda/gdn.rs` | 1024 |
 | `DENNO_PF_GDN_TC1` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_WB_ASYNC` | `crates/denno-engine/src/model/exp_pf.rs` | - |
@@ -220,6 +228,8 @@ Total: 791 names.
 | `DENNO_PF_Q8_I8MMA` | `crates/denno-engine/src/cuda/gemm.rs` | on |
 | `DENNO_PF_Q8_I8MMA3` | `crates/denno-engine/src/cuda/gemm.rs` | on |
 | `DENNO_PF_Q8_I8MMA4` | `crates/denno-engine/src/cuda/gemm.rs` | off |
+| `DENNO_PF_Q8_I8MMA5` | `crates/denno-engine/src/cuda/gemm.rs` | off |
+| `DENNO_PF_Q8_I8MMA5_MARGIN_MB` | `crates/denno-engine/src/cuda/gemm.rs` | 128 |
 | `DENNO_PF_Q8_I8MMA_PTX` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_PF_QKV_PIN_DBG` | `crates/denno-engine/src/cuda/mod.rs` | off |
 | `DENNO_PF_QKV_PIN_MAX` | `crates/denno-engine/src/cuda/mod.rs` | - |
