@@ -41,11 +41,22 @@ pub const TRUE_SPELLINGS: &[&str] = &["1", "true", "yes", "on"];
 /// 真偽値の off 表記 (小文字)。`parse_bool` の唯一の定義。
 pub const FALSE_SPELLINGS: &[&str] = &["0", "false", "no", "off"];
 
+/// 前後の ASCII 空白だけを落とす。
+///
+/// `str::trim` は Unicode 空白 (NBSP / 全角空白 / LINE SEPARATOR) も落とすため、
+/// このモジュールの規則「前後の **ASCII** 空白は無視する」と食い違っていた
+/// (task 4464)。`"\\u{00A0}1"` が `true` になっていたのを、未知の綴り
+/// (= `None` → ゲート既定) に戻す。VT (`\u{0B}`) は Unicode の White_Space
+/// かつ ASCII なので従来どおり落とす。
+fn trim_ascii_whitespace(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_ascii() && c.is_whitespace())
+}
+
 /// `DENNO_*` の真偽値を読む。空・未設定・未知の綴りは `None`。
 ///
 /// 既定値へ落とすには [`bool_or`] を使う。
 pub fn parse_bool(v: Option<&str>) -> Option<bool> {
-    let s = v?.trim();
+    let s = trim_ascii_whitespace(v?);
     if s.is_empty() {
         return None;
     }
@@ -94,7 +105,7 @@ pub fn parse_num_opt<T>(name: &'static str, v: Option<&str>) -> Option<T>
 where
     T: FromStr,
 {
-    let s = v.map(str::trim).filter(|s| !s.is_empty())?;
+    let s = v.map(trim_ascii_whitespace).filter(|s| !s.is_empty())?;
     match s.parse::<T>() {
         Ok(n) => Some(n),
         Err(_) => {
