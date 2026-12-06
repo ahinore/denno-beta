@@ -4050,12 +4050,16 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                     .iter()
                     .all(|n| ptx_entry_params(&text, n) == Some(TC8Q3_GU_NARGS));
                 // task 4451: BYTOK 版も同じ規律 (無ければゲートが on でも従来版)。
-                has_tok = TC8Q3_GU_TOK_NAMES
-                    .iter()
-                    .all(|n| ptx_entry_params(&text, n) == Some(TC8Q3_GU_NARGS));
-                has_tok256 = TC8Q3_GU256_TOK_NAMES
-                    .iter()
-                    .all(|n| ptx_entry_params(&text, n) == Some(TC8Q3_GU_NARGS));
+                // 名前はリテラルで書く (kernel_invariants の
+                // host_ptx_entry_params_checks_match_committed_ptx が静的に解決する)。
+                has_tok = ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq2s_tok")
+                    == Some(TC8Q3_GU_NARGS)
+                    && ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq3xxs_tok")
+                        == Some(TC8Q3_GU_NARGS);
+                has_tok256 = ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq2s_bm256_tok")
+                    == Some(TC8Q3_GU_NARGS)
+                    && ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq3xxs_bm256_tok")
+                        == Some(TC8Q3_GU_NARGS);
             }
             let lib = lib().ok()?;
             let mut module: CUmodule = std::ptr::null_mut();
