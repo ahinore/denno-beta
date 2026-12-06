@@ -3015,7 +3015,14 @@ pub(crate) fn router_renorm_sum(pr: &[f32], sel: &[usize], w: &mut [f32]) -> f32
 }
 
 /// task 189: 行ごとの softmax (block が `Some` ならトークンをブロックで割る)。
+///
+/// task 4474: `ne == 0` (expert 無し) は行が作れないので何もしない。以前は
+/// `par_chunks_mut(0)` が「chunk_size must not be zero」で panic していた
+/// (非 par ビルドでは空スライスの softmax を回すだけで無害だった)。
 pub(crate) fn router_softmax_rows(probs: &mut [f32], ne: usize, block: Option<usize>) {
+    if ne == 0 {
+        return;
+    }
     let nt = probs.len() / ne.max(1);
     #[cfg(feature = "par")]
     {
@@ -3043,6 +3050,11 @@ pub(crate) fn router_softmax_rows(probs: &mut [f32], ne: usize, block: Option<us
 }
 
 /// task 189: 行ごとの top-k + 再正規化 (block が `Some` ならトークンを割る)。
+///
+/// task 4474: `ne == 0` / `k == 0` は行が作れないので何もしない。以前は
+/// 呼び出し側が `min(k, ne)` に丸めていないと `par_chunks_mut(0)` か
+/// `pr[0]` (空行) で panic しうる形だった。公開入口は丸めているが、
+/// 内部呼び出しの取り違えでも落ちないようここでも止める。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn router_topk_rows(
     probs: &[f32],
@@ -3054,6 +3066,9 @@ pub(crate) fn router_topk_rows(
     fast: bool,
     mask: Option<&[u64]>,
 ) {
+    if ne == 0 || k == 0 {
+        return;
+    }
     let nt = probs.len() / ne.max(1);
     #[cfg(feature = "par")]
     {
@@ -3308,6 +3323,34 @@ mod router_sm_tests {
         }
         for v in ["1", "on", "true", "yes", " 1 ", "TRUE"] {
             assert!(pf_router_sm_from_value(Some(v)), "{v:?} が off のまま");
+        }
+    }
+
+    /// task 4474: `ne == 0` / `k == 0` の行処理は何も書かずに戻る
+    /// (par の `par_chunks_mut(0)` と空行の `pr[0]` で panic しない)。
+    #[test]
+    fn zero_ne_or_k_rows_are_noops() {
+        // softmax: ne = 0 はバッファを触らない (block 有無とも)。
+        for block in [None, Some(1), Some(4)] {
+            let mut buf = vec![0.5f32, 0.25, -1.0];
+            let before = buf.clone();
+            router_softmax_rows(&mut buf, 0, block);
+            assert_eq!(buf, before, "ne=0 で書き換わった (block={block:?})");
+        }
+        // top-k: ne = 0 / k = 0 は選択も重みも書かない。
+        let probs = vec![0.25f32; 8];
+        for (ne, k) in [(0usize, 4usize), (4, 0)] {
+            let mut s = vec![usize::MAX; 4];
+            let mut w = vec![f32::NAN; 4];
+            router_topk_rows(&probs, ne, k, &mut s, &mut w, None, false, None);
+            assert!(
+                s.iter().all(|&v| v == usize::MAX),
+                "ne={ne} k={k} で選択が書かれた"
+            );
+            assert!(
+                w.iter().all(|v| v.is_nan()),
+                "ne={ne} k={k} で重みが書かれた"
+            );
         }
     }
 }
