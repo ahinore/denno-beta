@@ -1475,8 +1475,13 @@ pub(crate) fn router_select_pre(
             if dec_router_topk_fast_on() {
                 #[cfg(test)]
                 DEC_ROUTER_TOPK_FAST_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut out = vec![0usize; k];
-                select_topk_into_fast(&probs, k, &mut out);
+                // task 4634: `k > n_expert` でも `select_topk_into_fast` が
+                // `min(k, ne)` 個しか書かないので、出力バッファも同じ個数で確保する
+                // (以前は長さ k で確保して末尾に未初期化の 0 (= expert 0 の重複) が
+                // 残り、丸め前の選択が壊れていた)。
+                let kk = k.min(probs.len());
+                let mut out = vec![0usize; kk];
+                select_topk_into_fast(&probs, kk, &mut out);
                 out
             } else {
                 select_topk(&probs, k)

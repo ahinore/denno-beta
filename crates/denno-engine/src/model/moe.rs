@@ -237,7 +237,13 @@ pub(crate) fn select_topk_into_fast(probs: &[f32], k: usize, out: &mut [usize]) 
     // 出力は index 昇順 (従来の `sort_unstable` と同じ並び)。
     let mut sel = idx;
     sel[..cnt].sort_unstable();
-    out.copy_from_slice(&sel[..kk]);
+    // task 4634: `out` が kk より長い (呼び出し側が `k > n` を丸めずに渡した)
+    // 場合でも panic しない。書くのは選べた `kk` 個だけ (`select_topk_into` と
+    // 同じ契約で、末尾は触らない)。以前は `copy_from_slice` が長さ不一致で
+    // panic していた。
+    for (o, &v) in out.iter_mut().zip(sel[..kk].iter()) {
+        *o = v;
+    }
 }
 
 /// [`select_topk`] の作業域版。`buf` を使い回すのでトークンごとの確保が無い。
@@ -891,6 +897,23 @@ mod tests {
             }
         }
         assert!(cases > 400, "場合分けが少なすぎる ({cases})");
+    }
+
+    /// task 4634: `select_topk_into_fast` は `out` が `min(k, n)` より長くても
+    /// panic しない (`select_topk_into` と同じ「選べた個数だけ書く」契約)。
+    ///
+    /// 以前は `copy_from_slice` が長さ不一致で panic していた (`k > n_expert` を
+    /// 丸めずに渡すと decode ルータが落ちた)。末尾は触らないことも固定する。
+    #[test]
+    fn select_topk_fast_tolerates_oversized_out() {
+        let probs = [3.0f32, 1.0, 2.0]; // n = 3
+        let mut out = [usize::MAX; 5]; // k = 5 > n
+        select_topk_into_fast(&probs, 5, &mut out);
+        // 選べた 3 個 (値の降順 → index 昇順) だけを書き、残りはそのまま。
+        assert_eq!(&out[..3], &[0, 1, 2]);
+        assert_eq!(&out[3..], &[usize::MAX, usize::MAX]);
+        // `select_topk` の丸め結果と同じ集合。
+        assert_eq!(&out[..3], &select_topk(&probs, 5)[..]);
     }
 
     /// mask 付き top-k の独立参照 (許可集合だけを走査する実装)。
