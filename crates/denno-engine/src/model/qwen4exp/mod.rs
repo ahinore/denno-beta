@@ -902,10 +902,15 @@ impl Acc {
                 self.push(format!("{full}: キーが無い"));
                 None
             }
-            Some(v) => match v.as_u64() {
+            Some(v) => match v.as_u64_nonneg() {
                 Some(x) => Some(x as usize),
                 None => {
-                    self.push(format!("{full}: 整数でない"));
+                    let why = if v.as_u64().is_some() {
+                        "負の整数"
+                    } else {
+                        "整数でない"
+                    };
+                    self.push(format!("{full}: {why}"));
                     None
                 }
             },
@@ -919,14 +924,19 @@ impl Acc {
                 self.push(format!("{full}: キーが無い"));
                 None
             }
-            Some(v) => match v.as_u64() {
+            Some(v) => match v.as_u64_nonneg() {
                 Some(x) if x <= u32::MAX as u64 => Some(x as u32),
                 Some(x) => {
                     self.push(format!("{full}: {x} が u32 に収まらない"));
                     None
                 }
                 None => {
-                    self.push(format!("{full}: 整数でない"));
+                    let why = if v.as_u64().is_some() {
+                        "負の整数"
+                    } else {
+                        "整数でない"
+                    };
+                    self.push(format!("{full}: {why}"));
                     None
                 }
             },
@@ -938,14 +948,19 @@ impl Acc {
         let full = format!("qwen4exp.{key}");
         match f.get(&full) {
             None => None,
-            Some(v) => match v.as_u64() {
+            Some(v) => match v.as_u64_nonneg() {
                 Some(x) if x <= u32::MAX as u64 => Some(x as u32),
                 Some(x) => {
                     self.push(format!("{full}: {x} が u32 に収まらない"));
                     None
                 }
                 None => {
-                    self.push(format!("{full}: 整数でない"));
+                    let why = if v.as_u64().is_some() {
+                        "負の整数"
+                    } else {
+                        "整数でない"
+                    };
+                    self.push(format!("{full}: {why}"));
                     None
                 }
             },
