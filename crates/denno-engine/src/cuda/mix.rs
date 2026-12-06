@@ -6879,6 +6879,9 @@ pub fn maybe_gpu_mix_q_chain_into(
     let Some(f_silu) = mdk.lo_silu else {
         return false;
     };
+    // task 4500: ホスト仕事の内訳 (`DENNO_GDN_DEC_KPROF` の step 表)。
+    // off は `active()` の thread-local 読み 1 回で `Instant` を取らない。
+    let t_look = dec_kprof::active().then(std::time::Instant::now);
     let wd = match weights_for_gguf(down_uid, down_ty, down_bytes, k1, n1) {
         Ok(w) => w.buf.ptr(),
         Err(err) => {
@@ -6896,6 +6899,11 @@ pub fn maybe_gpu_mix_q_chain_into(
     let Some(lib) = lib().ok() else {
         return false;
     };
+    // task 4500: ここまでが重み/関数の解決 (`mix_wlook`)。1 呼び出しあたりの
+    // コストが読めれば、ホスト仕事の内訳が台帳の `cpu` と突き合わせられる。
+    if let Some(t) = t_look {
+        dec_kprof::note_since("mix_wlook", t);
+    }
     const MIXED_THREADS: usize = 256;
     // task 282: 高速 GEMV の前置きレイアウト (重みポインタ 2 + segment 2 + xn)。
     let (off_wd, off_wu, off_sd, off_su, off_x) = mix_qk_layout();
@@ -7624,12 +7632,37 @@ pub fn maybe_gpu_mix_q_chain_into(
         // submission が同じ null ストリームの最後で待つ)。イベントが張れない
         // 環境だけは降ろし直してから文脈同期する (defer しない)。
         let mut deferred = false;
-        if seg_ev::record_raw(8) {
+        // task 4500: `DENNO_DEC_MIX_HOST_OPT` はホストの API 呼び出しを減らす
+        // (値・発行順・待つ範囲は不変)。詳細は `dec_mix_host_opt_on` の節。
+        if dec_mix_host_opt_on() {
+            if defer && !mix_zc_h2d_stream() {
+                // (a) イベントを打たない。鎖は null ストリームに積まれ、次の鎖も
+                // 消費者も同じストリームなので順序で守られる (task 4475 と同じ根拠)。
+                deferred = true;
+                MIX_PENDING_EV.with(|c| c.set(false));
+                DEC_MIX_HOST_OPT_HITS.fetch_add(1, AO::Relaxed);
+            } else if ctx.sync_stream_api()? {
+                // (b) record + wait の 2 発 -> `cuStreamSynchronize` 1 発。
+                DEC_MIX_HOST_OPT_HITS.fetch_add(1, AO::Relaxed);
+            } else if seg_ev::record_raw(8) {
+                dec_kprof::step("mix_wait", || seg_ev::wait(8))?;
+            } else if defer && !zc_out && !d2h_done {
+                unsafe {
+                    check(
+                        (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), e * 4, std::ptr::null_mut()),
+                        "cuMemcpyDtoHAsync (mix q chain defer 落ち)",
+                    )?;
+                }
+                ctx.sync()?;
+            } else {
+                ctx.sync()?;
+            }
+        } else if seg_ev::record_raw(8) {
             if defer {
                 deferred = true;
                 MIX_PENDING_EV.with(|c| c.set(true));
             } else {
-                seg_ev::wait(8)?;
+                dec_kprof::step("mix_wait", || seg_ev::wait(8))?;
             }
         } else {
             if defer && !zc_out && !d2h_done {
@@ -9612,6 +9645,68 @@ pub fn mix_nosync2_reset() {
     MIX_NOSYNC2_HITS.store(0, Ordering::Relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// task 4500: decode mix のホスト仕事を削る (`DENNO_DEC_MIX_HOST_OPT`)
+// ---------------------------------------------------------------------------
+// lab t4500a の `[dec-kprof-avg]` step 表 (mix band、1 呼び出しあたりの平均):
+//   mix_norm 3.1us / mix_inj4 4.2us / mix_evrec 1.2us / mix_h2d_pack 0.8us /
+//   mix_wlook 0.7us / mix_pack 0.4us / mix_alloc 0.3us / mix_drain 0.1us。
+// `mix_wait` は非 defer の 49 回/token にだけ乗り 23.3us/回 = 1.1 ms/token。
+// 台帳の `cpu` 列 (1.84 ms/tok) の 6 割はこの **GPU の完了待ち**で、ホストの
+// 要素演算ではない (計器は `seg_ev::wait` を sync に積んでいなかった)。
+//
+// ここでは値・発行順・待つ範囲を変えずにホストの API 呼び出しを減らす:
+//   (a) defer の回は `cuEventRecord` を打たない。鎖は null ストリームに積まれ、
+//       次の鎖も消費者も同じストリームなので順序で守られる (task 4475 と同じ根拠)。
+//       defer は `!zc_out` の回だけなので、前の鎖はホストのメモリに書いていない。
+//   (b) 非 defer の回は `cuEventRecord` + `cuEventSynchronize` の 2 発を
+//       `cuStreamSynchronize` 1 発へ畳む (待つ範囲は同じ = null ストリーム)。
+//       台帳の `sync` 列にも正しく乗る (従来は `cpu` に落ちていた)。
+// **既定 on** (lab t4500b で採否 yes: 短い decode が交互の対の 3/4 で
+// -0.31 ms/tok、`[q4ledger] mix` の wall も 2.24 -> 2.08。値はビット一致)。
+// 切り戻しは `DENNO_DEC_MIX_HOST_OPT=0`。
+pub const DEC_MIX_HOST_OPT_ENV: &str = "DENNO_DEC_MIX_HOST_OPT";
+
+/// [`DEC_MIX_HOST_OPT_ENV`] の解釈 (純関数)。**既定 on**、明示的な偽値だけ off。
+pub fn dec_mix_host_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+/// `DENNO_DEC_MIX_HOST_OPT` が有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_mix_host_opt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // リテラル既定は `bool_or(.., true)` の形で書く (既定台帳の走査が読む)。
+        denno_telemetry::env_parse::bool_or(std::env::var(DEC_MIX_HOST_OPT_ENV).ok().as_deref(), true)
+    })
+}
+
+/// 短絡した回数 (発火の証拠 `[dec-mix-host-opt]`)。
+static DEC_MIX_HOST_OPT_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// 短絡した回数。
+pub fn dec_mix_host_opt_hits() -> u64 {
+    DEC_MIX_HOST_OPT_HITS.load(Ordering::Relaxed)
+}
+
+/// 積算を 0 に戻す (リクエスト終端)。
+pub fn dec_mix_host_opt_reset() {
+    DEC_MIX_HOST_OPT_HITS.store(0, Ordering::Relaxed);
+}
+
+/// [`DEC_MIX_HOST_OPT_ENV`] の発火行 (ゲート on で 1 回も通らなければ `None`)。
+pub fn dec_mix_host_opt_line() -> Option<String> {
+    dec_mix_host_opt_line_with(dec_mix_host_opt_on(), dec_mix_host_opt_hits())
+}
+
+/// [`dec_mix_host_opt_line`] の本体 (テストで両側を踏めるように引数で受ける)。
+pub(crate) fn dec_mix_host_opt_line_with(on: bool, hits: u64) -> Option<String> {
+    if !on || hits == 0 {
+        return None;
+    }
+    Some(format!("[dec-mix-host-opt] short_circuits={hits}"))
+}
+
 /// 前回 defer した鎖の完了を待つ (scratch を上書きする前に呼ぶ)。
 fn mix_pending_drain() -> Result<()> {
     if MIX_PENDING_EV.with(|c| c.replace(false)) {
@@ -10427,5 +10522,40 @@ mod mix_fuse_tests {
             }
         }
         pf_mix_fuse_tt_set_for_test(0);
+    }
+}
+
+#[cfg(test)]
+mod dec_mix_host_opt_tests {
+    use super::*;
+
+    /// task 4500: `DENNO_DEC_MIX_HOST_OPT` の真理値表。**既定 on**。
+    #[test]
+    fn task4500_host_opt_gate_truth_table() {
+        for on in ["1", "on", "true", "yes", " TRUE ", ""] {
+            assert!(dec_mix_host_opt_from_value(Some(on)), "{on:?} を off と読んだ");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!dec_mix_host_opt_from_value(Some(off)), "{off:?} を on と読んだ");
+        }
+        assert!(dec_mix_host_opt_from_value(None), "既定が off");
+    }
+
+    /// task 4500: 発火行はゲート on かつ 1 回以上でだけ出る。
+    #[test]
+    fn task4500_host_opt_line_needs_hits() {
+        assert!(dec_mix_host_opt_line_with(false, 5).is_none(), "off で行が出た");
+        assert!(dec_mix_host_opt_line_with(true, 0).is_none(), "0 回で行が出た");
+        let line = dec_mix_host_opt_line_with(true, 7).expect("行が出ない");
+        assert_eq!(line, "[dec-mix-host-opt] short_circuits=7");
+    }
+
+    /// task 4500: 積算は reset で 0 に戻る (リクエスト終端の契約)。
+    #[test]
+    fn task4500_host_opt_hits_reset() {
+        DEC_MIX_HOST_OPT_HITS.store(3, Ordering::Relaxed);
+        assert_eq!(dec_mix_host_opt_hits(), 3);
+        dec_mix_host_opt_reset();
+        assert_eq!(dec_mix_host_opt_hits(), 0);
     }
 }

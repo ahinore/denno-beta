@@ -1032,7 +1032,7 @@ pub(crate) fn hc_mix_quant_fast(
             // 16.7 us/回かかっていた (lab t484a の `[dec-kprof-avg]` mix_inj 16.1 us、
             // 97 呼び出し/token で 1.56 ms/token)。行を同時に回して x を共有する
             // FMA 版は 0.98 us (`DENNO_MIX_INJ_R4`、既定 off)。
-            if !inject_gemv_r4(w, xn, &mut v) {
+            if !kp_step!("mix_inj4", inject_gemv_r4(w, xn, &mut v)) {
                 kp_step!("mix_inj", w.gemv_label("hc_inject", xn, &mut v))
                     .map_err(|err| one(format!("hc_mix inject: {err}")))?;
             }
@@ -1040,7 +1040,7 @@ pub(crate) fn hc_mix_quant_fast(
             mix_kprof::gemv::note_inj(t, w.ty());
             mix_kprof::mark(t, mix_kprof::INJ);
             let t = mix_kprof::stamp();
-            hyper::hc_inject_apply(&mut v, hp);
+            kp_step!("mix_inj_apply", hyper::hc_inject_apply(&mut v, hp));
             mix_kprof::mark(t, mix_kprof::INJ_APPLY);
             Ok(v)
         };
@@ -1119,7 +1119,7 @@ pub(crate) fn hc_mix_quant_fast(
                 }
                 Ok(())
             };
-            if crate::cuda::maybe_gpu_mix_q_chain_into(
+            if kp_step!("mix_enq", crate::cuda::maybe_gpu_mix_q_chain_into(
                 down.uid(),
                 down.ty(),
                 down.blocks().as_slice(),
@@ -1137,7 +1137,7 @@ pub(crate) fn hc_mix_quant_fast(
                 &mut m,
                 Some(&mut inj_hook),
                 defer,
-            ) {
+            )) {
                 MIX_QCHAIN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // task 464: defer した回は `m` がホストへ降りていない (中身は
                 // 不定)。空の `Vec` を返して「入力はデバイス側だけ」を伝える。
@@ -1252,8 +1252,8 @@ pub(crate) fn hc_mix_quant_fast(
         let out = match chain2_mixed {
             Some(m) => m,
             None => {
-                let mut out = vec![0.0f32; e];
-                hyper::hc_mixed_into_par(xn, gate, &mut out, hp);
+                let mut out = kp_step!("mix_alloc2", vec![0.0f32; e]);
+                kp_step!("mix_mixed", hyper::hc_mixed_into_par(xn, gate, &mut out, hp));
                 out
             }
         };

@@ -3558,6 +3558,18 @@ pub fn dec_mix_nosync2_reset() {
     mix::mix_nosync2_reset();
 }
 
+// ---- task 4500: mix の待ちの API を減らす (`DENNO_DEC_MIX_HOST_OPT`) ----
+
+/// 発火の証拠の行 (`[dec-mix-host-opt]`。1 回も通らなければ `None`)。
+pub fn dec_mix_host_opt_line() -> Option<String> {
+    mix::dec_mix_host_opt_line()
+}
+
+/// 積算を 0 に戻す (リクエスト単位で読む)。
+pub fn dec_mix_host_opt_reset() {
+    mix::dec_mix_host_opt_reset();
+}
+
 
 /// ホストの `Vec<u8>` の一部へ `u64` の列を書く (prologue の詰め込み)。
 pub(crate) fn put_u64s(dst: &mut [u8], src: &[u64]) {

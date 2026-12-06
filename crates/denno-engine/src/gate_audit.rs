@@ -38,6 +38,11 @@
 //! 専用カーネルへ。値は `gemm_iq_z` とビット一致)。これも **PTX を読まない**
 //! (CPU のカーネル選択だけ) ので [`DEFAULT_ON_GATES`] には載せない。既定 on は
 //! `model::pf_m1::cpu2_on` と kernel_invariants が固定する。
+//!
+//! task 4500 で `DENNO_DEC_MIX_HOST_OPT` が既定 on になった (mix の待ちの API を
+//! 2 発減らす。値はビット一致)。これも PTX を読まない (ホストの API 呼び出しだけ)
+//! ので [`DEFAULT_ON_GATES`] には載せず、`cuda::dec_mix_host_opt_on` と
+//! `tests/kernel_wiring/task4500_*.rs` が既定 on を固定する。
 
 // task 3584: 環境変数名の全登録簿。`gate_audit` の一部として再公開する。
 pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_DEFAULTS, KNOWN_ENV_GATES};

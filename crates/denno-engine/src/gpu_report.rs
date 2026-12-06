@@ -221,6 +221,37 @@ pub fn dec_mix_nosync2_boot_line() -> String {
     "[flash] dec-mix-nosync2: off (cuda feature 無し)".to_string()
 }
 
+/// task 4500: mix の待ちの API を減らした回数の行
+/// (`DENNO_DEC_MIX_HOST_OPT=1` のときだけ 1 行 = 分岐が発火した証拠)。
+pub fn dec_mix_host_opt_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_mix_host_opt_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_mix_host_opt_line`] の積算を 0 に戻す。
+pub fn dec_mix_host_opt_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_mix_host_opt_reset();
+}
+
+/// task 4500: 起動 1 行 (lab の COND が env を届けたかを確かめる)。
+///
+/// 例: `[flash] dec-mix-host-opt: off (DENNO_DEC_MIX_HOST_OPT)`。
+pub fn dec_mix_host_opt_boot_line() -> String {
+    #[cfg(feature = "cuda")]
+    {
+        let on = crate::cuda::dec_mix_host_opt_on();
+        return format!(
+            "[flash] dec-mix-host-opt: {} (DENNO_DEC_MIX_HOST_OPT)",
+            if on { "on" } else { "off" }
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    "[flash] dec-mix-host-opt: off (cuda feature 無し)".to_string()
+}
+
 /// task 4450: decode の同期・ブロッキングコピーのサイト別台帳
 /// (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行)。
 pub fn dec_sync_audit_line() -> Option<String> {

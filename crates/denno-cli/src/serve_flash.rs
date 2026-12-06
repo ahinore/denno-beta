@@ -1081,6 +1081,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         eprintln!("{line}");
     }
     denno_engine::gpu_report::dec_mix_nosync2_reset();
+    // task 4500: mix の待ちの API を減らした回数
+    // (`DENNO_DEC_MIX_HOST_OPT=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_mix_host_opt_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_mix_host_opt_reset();
     // task 4480: 層ごとの待ちを `cuStreamSynchronize` 1 発に畳んだ回数
     // (`DENNO_DEC_DEFWAIT_CUT=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
     if let Some(line) = denno_engine::gpu_report::dec_defwait_line() {
@@ -4738,6 +4744,9 @@ fn run_inner(cfg: FlashConfig) -> Result<()> {
     // task 4475: defer した mix 鎖の drain 待ちを省くゲート (`DENNO_DEC_MIX_NOSYNC2`、
     // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
     eprintln!("{}", denno_engine::gpu_report::dec_mix_nosync2_boot_line());
+    // task 4500: mix の待ちの API を減らすゲート (`DENNO_DEC_MIX_HOST_OPT`、
+    // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
+    eprintln!("{}", denno_engine::gpu_report::dec_mix_host_opt_boot_line());
     // task 4480: decode の層ごとの待ちを 1 API 発に畳むゲート (`DENNO_DEC_DEFWAIT_CUT`、
     // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
     eprintln!("{}", denno_engine::gpu_report::dec_defwait_boot_line());
