@@ -2119,6 +2119,9 @@ impl Model for Qwen35 {
 
 
     fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
+        // embedding gather の前提: 空列・語彙外 id は範囲外スライス panic に
+        // せず Err にする (有効な列の経路は不変)。
+        crate::model::validate_tokens(tokens, self.vocab)?;
         let e = self.e;
         let pos0 = cache.len();
         // 先に全トークン分の K/V 容量を確保 (cache.len() は最後に advance する
@@ -2325,6 +2328,11 @@ impl Qwen35 {
             .ok_or_else(|| anyhow::anyhow!("deferred GDN state flush failed before prefill"))?;
         let e = self.e;
         let n = tokens.len();
+        // 空列は下の `(n - 1)` 参照が underflow するため、入口で Err にする
+        // (forward 側の validate_tokens と同じ契約)。
+        if n == 0 {
+            bail!("空のトークン列 (prefill には 1 個以上のトークンが必要)");
+        }
         let pos0 = cache.len();
         for (i, &tok) in tokens.iter().enumerate() {
             let pos = pos0 + i;

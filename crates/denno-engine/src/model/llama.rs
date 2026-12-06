@@ -724,6 +724,9 @@ impl Model for LlamaQwen2 {
     }
 
     fn forward(&mut self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
+        // embedding gather の前提: 空列・語彙外 id は範囲外スライス panic に
+        // せず Err にする (有効な列の経路は不変)。
+        crate::model::validate_tokens(tokens, self.vocab)?;
         let e = self.e;
         let dh = self.dh;
         let heads = self.heads;
@@ -1165,6 +1168,7 @@ impl Model for LlamaQwen2 {
         caches: &mut [&mut KvCache],
     ) -> Result<Vec<Vec<f32>>> {
         debug_assert_eq!(toks.len(), caches.len());
+        crate::model::validate_tokens(toks, self.vocab)?;
         let b = toks.len();
 
         // s57 (T4): forward_batch は「各セッション 1 トークンの decode ステップ」。

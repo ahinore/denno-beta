@@ -50,6 +50,8 @@ tower = { version = "0.4", features = ["util"] }
 http-body-util = "0.1"
 # 統合テストで `Model` を実装するため (本体と同じ版)。
 anyhow.workspace = true
+# task 4534: 合成 safetensors を f16/bf16 で書き出すため (本体と同じ版)。
+half = "2"
 # 統合テストが rayon のプールを明示して「スレッド数を変えても値が動かない」ことを
 # 見るため (本体と同じ版を指す)。
 rayon = "1"
