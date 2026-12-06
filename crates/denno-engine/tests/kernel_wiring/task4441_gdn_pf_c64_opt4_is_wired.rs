@@ -86,15 +86,15 @@ fn task4441_wy_opt4_entry_and_template_are_in_the_cu() {
 }
 
 #[test]
-fn task4441_opt4_gate_is_registered_and_off() {
+fn task4441_opt4_gate_is_registered_and_on() {
     let cuda = read("src/cuda/gdn.rs");
     assert!(
         cuda.contains("pub const PF_GDN_OPT4_ENV: &str = \"DENNO_PF_GDN_OPT4\";"),
         "ゲート名の const が無い"
     );
     assert!(
-        cuda.contains("pub const DEFAULT_GDN_OPT4: bool = false;"),
-        "既定が off でない"
+        cuda.contains("pub const DEFAULT_GDN_OPT4: bool = true;"),
+        "既定が on でない (task 4476 で採択)"
     );
     assert!(
         cuda.contains("denno_telemetry::env_parse::bool_or(v, DEFAULT_GDN_OPT4)"),
@@ -118,25 +118,29 @@ fn task4441_opt4_gate_is_registered_and_off() {
         "KNOWN_ENV_GATES の並びが ASCII 昇順でない"
     );
     let ga = read("src/gate_audit.rs");
-    let opt_in = ga
-        .split("pub const OPT_IN_PTX_GATES")
+    // task 4476: 既定 on の PTX 台帳へ移した。wy_opt4 と scan_opt3 の両方が要る。
+    let on = ga
+        .split("pub const DEFAULT_ON_GATES")
         .nth(1)
-        .expect("OPT_IN_PTX_GATES");
+        .expect("DEFAULT_ON_GATES");
+    let on = &on[..on.find("\n];").expect("台帳の終わり")];
     assert!(
-        opt_in.contains("env: \"DENNO_PF_GDN_OPT4\","),
-        "既定 off の PTX 台帳 (OPT_IN_PTX_GATES) に無い"
+        on.contains("env: \"DENNO_PF_GDN_OPT4\","),
+        "既定 on の PTX 台帳 (DEFAULT_ON_GATES) に無い"
     );
     assert!(
-        opt_in.contains("entries: &[\"dno_gdn_c64_wy_opt4\"]"),
-        "台帳の entry が wy_opt4 でない"
+        on.contains("entries: &[\"dno_gdn_c64_wy_opt4\", \"dno_gdn_c64_scan_opt3\"]"),
+        "台帳の entry が wy_opt4 + scan_opt3 でない"
     );
+    // 既定 off の台帳からは外れている (同じゲートを両方に載せない)。
     let off = ga
         .split("pub const DEFAULT_OFF_GATES")
         .nth(1)
         .expect("DEFAULT_OFF_GATES");
+    let off = &off[..off.find("\n];").expect("台帳の終わり")];
     assert!(
-        off.contains("env: \"DENNO_PF_GDN_OPT4\","),
-        "既定 off の台帳 (DEFAULT_OFF_GATES) に無い"
+        !off.contains("env: \"DENNO_PF_GDN_OPT4\","),
+        "既定 off の台帳 (DEFAULT_OFF_GATES) にまだ残っている"
     );
     let doc = read("../../docs/ENV_GATES.md");
     assert!(
@@ -194,18 +198,19 @@ fn task4441_opt4_is_selected_before_the_plain_wy_and_scan() {
 
 #[cfg(feature = "cuda")]
 #[test]
-fn task4441_opt4_parse_is_bool_or() {
-    // 既定 off の台帳から解釈関数を引いて、未設定・空・明示値を見る。
-    let gate = denno_engine::gate_audit::DEFAULT_OFF_GATES
+fn task4441_opt4_is_default_on_and_in_the_on_table() {
+    // task 4476: 既定 on。未設定の `on()` が true を返し、台帳は on 側に 1 行。
+    let gate = denno_engine::gate_audit::DEFAULT_ON_GATES
         .iter()
         .find(|g| g.env == "DENNO_PF_GDN_OPT4")
-        .expect("DEFAULT_OFF_GATES に無い");
-    let parse = gate.parse;
-    assert!(!parse(None));
-    assert!(!parse(Some("")));
-    assert!(!parse(Some("0")));
-    assert!(!parse(Some("off")));
-    assert!(parse(Some("1")));
-    assert!(parse(Some("on")));
-    assert!(parse(Some("true")));
+        .expect("DEFAULT_ON_GATES に無い");
+    assert_eq!(gate.ptx, "kernels_gdn_pf_c64.ptx");
+    assert_eq!(gate.entries, &["dno_gdn_c64_wy_opt4", "dno_gdn_c64_scan_opt3"]);
+    assert!((gate.on)(), "未設定で on にならない (既定 on でない)");
+    assert!(
+        !denno_engine::gate_audit::DEFAULT_OFF_GATES
+            .iter()
+            .any(|g| g.env == "DENNO_PF_GDN_OPT4"),
+        "DEFAULT_OFF_GATES にも載っている"
+    );
 }

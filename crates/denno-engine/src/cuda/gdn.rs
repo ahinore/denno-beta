@@ -4113,8 +4113,11 @@ pub(crate) fn gdn_pf_c64_opt3_on() -> bool {
 /// それぞれ scan_lite と `dno_gdn_c64_wy` へ静かに落ちる。
 pub const PF_GDN_OPT4_ENV: &str = "DENNO_PF_GDN_OPT4";
 
-/// [`PF_GDN_OPT4_ENV`] の既定 (**既定 off**。lab の A/B で採否を決める)。
-pub const DEFAULT_GDN_OPT4: bool = false;
+/// [`PF_GDN_OPT4_ENV`] の既定 (**既定 on**。task 4476 で採択)。
+///
+/// lab t4476b / t4476c の 14k: `ssm` busy 546.2 -> 520.8 / 549.5 -> 520.6 ms。
+/// `=0` で scan_lite + 旧 wy へ切り戻す。
+pub const DEFAULT_GDN_OPT4: bool = true;
 
 /// [`PF_GDN_OPT4_ENV`] の解釈 (純関数)。未設定・空は既定 (`bool_or` 形式)。
 pub(crate) fn gdn_pf_c64_opt4_from_value(v: Option<&str>) -> bool {

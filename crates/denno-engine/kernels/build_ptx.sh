@@ -126,6 +126,7 @@ targets_all=(
     attn_pf5
     attn_pf6
     attn_pf7
+    attn_pf9
     mix_tcsk
     sh_gu2
 )
@@ -326,6 +327,10 @@ spec() {
         # s_sm の行ストライドを 36 float に、mask と exp2 を融合する)。bf16 の
         # mma が要るので arch は compute_90、丸めは読めるように -fmad=false。
         attn_pf7)     echo "kernels_attn_pf7.cu|nofmad|compute_90" ;;
+        # task 4432: prefill attention v9 (直接 mma.sync.m16n8k16 + ldmatrix +
+        # cp.async の FA2、GQA の 2 head で K/V を共有)。bf16 の mma が要るので
+        # arch は compute_90、丸めは読めるように -fmad=false。
+        attn_pf9)     echo "kernels_attn_pf9.cu|nofmad|compute_90" ;;
         # task 184: decode の GEMV をベクタロード + 複数アキュムレータ +
         # 次ブロック先読みで回す第 5 版 (Q8_0 / Q4_K)。dequant の演算列は
         # v3 / v4 と同じにするため -fmad=false。
