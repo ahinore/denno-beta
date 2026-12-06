@@ -194,7 +194,14 @@ pub fn apply_freq_presence_penalty(logits: &mut [f32], counts: &[u32], p: &FreqP
         if pr != 0.0 {
             sub += pr;
         }
-        *l -= sub;
+        // task 4639: 入力 logit が +inf/-inf のとき、巨大な減算 (有限係数でも
+        // `f32::MAX * 回数` は +inf に飽和する) で `inf - inf = NaN` になり、
+        // 後段の softmax では支配トークンが確率 0 に落ち、logprobs にも NaN が
+        // 伝染する。有限 logit では `sub` が ±inf でも結果は ±inf/有限で NaN に
+        // ならないため、NaN になるのは入力が ±inf の場合だけ。その場合は元の
+        // ±inf を保つ (拡張実数で inf - 有限 = inf)。入力 NaN は従来どおり NaN。
+        let y = *l - sub;
+        *l = if y.is_nan() { *l } else { y };
     }
 }
 
@@ -452,7 +459,6 @@ pub fn dev_argmax_enabled() -> bool {
         false
     }
 }
-
 
 impl Sampler {
     pub fn new(
