@@ -1063,11 +1063,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     if let Some(line) = denno_engine::gpu_report::dec_sync_stream_line() {
         eprintln!("{line}");
     }
-    denno_engine::gpu_report::dec_sync_stream_reset();
     // task 4450: `DENNO_DEC_NOSYNC_MIX` の発火行 (on で 1 回でも通ったときだけ)。
+    // `dec_sync_stream_reset` がイベント数を 0 に戻すので、**reset の前に**出す。
     if let Some(line) = denno_engine::gpu_report::dec_nosync_mix_line() {
         eprintln!("{line}");
     }
+    denno_engine::gpu_report::dec_sync_stream_reset();
     // task 4450: decode の同期・ブロッキングコピーのサイト別台帳
     // (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行 = どのサイトが何回・何 ms か)。
     if let Some(line) = denno_engine::gpu_report::dec_sync_audit_line() {

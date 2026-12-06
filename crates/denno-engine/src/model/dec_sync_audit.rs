@@ -61,10 +61,13 @@ pub mod site {
     pub const SYNC_D2H: usize = 8;
     /// 同期 `cuMemcpyHtoD` (`copy_from` / `copy_from_at`)。
     pub const SYNC_H2D: usize = 9;
+    /// 既定ストリームのイベント待ち (`sync_default_stream`。expert / router /
+    /// mix の完了待ちで、decode では expert の 46 回/tok が主)。
+    pub const DEFAULT_WAIT: usize = 10;
 }
 
 /// サイト数。
-pub const N_SITES: usize = 10;
+pub const N_SITES: usize = 11;
 
 /// サイト名 ([`site`] の番号順)。
 pub const NAMES: [&str; N_SITES] = [
@@ -78,6 +81,7 @@ pub const NAMES: [&str; N_SITES] = [
     "shared_overlap",
     "sync_d2h",
     "sync_h2d",
+    "default_wait",
 ];
 
 static COUNT: [AtomicU64; N_SITES] = [const { AtomicU64::new(0) }; N_SITES];

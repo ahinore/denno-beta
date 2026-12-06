@@ -5676,8 +5676,16 @@ pub fn sync_default_stream() -> bool {
         }
         let ev = slot.as_ref().expect("直前に作った").0;
         let t = crate::model::q4ledger::stamp();
+        // task 4450: 既定ストリームのイベント待ちをサイト別に数える。
+        let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
         let ok = unsafe { record(ev, std::ptr::null_mut()) } == CUDA_SUCCESS
             && unsafe { esync(ev) } == CUDA_SUCCESS;
+        if let Some(ta) = ta {
+            crate::model::dec_sync_audit::note(
+                crate::model::dec_sync_audit::site::DEFAULT_WAIT,
+                ta.elapsed().as_nanos() as u64,
+            );
+        }
         if ok {
             crate::model::q4ledger::note_sync(t);
         }
