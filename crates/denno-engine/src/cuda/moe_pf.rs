@@ -4141,6 +4141,11 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                     log_kernel_attr(&lib, f[i], name);
                 }
             }
+            if let Some(f) = gu_opt.as_ref() {
+                for (i, name) in TC8Q3_GU_OPT_NAMES.iter().enumerate() {
+                    log_kernel_attr(&lib, f[i], name);
+                }
+            }
             Some(ExpTc8q3Kernels {
                 module,
                 quant,
@@ -5293,7 +5298,7 @@ fn moe_experts_iq_pf_layer_stream_io(
                             // BM=128 の grid / blockDim で起動すると、256 行タイルの
                             // うち半分しか計算されず出力が壊れる (lab t4416c の
                             // c2000_cold が `!!!!` になった原因)。
-                            let (gu_base, mut gu_tile) = match gu2 {
+                            let (gu_base, gu_tile) = match gu2 {
                                 Some(f) if max_m >= EXTC8_BM2 => {
                                     (f, tc8q_gu_tile(true, max_m, tc.bm()))
                                 }
@@ -5312,10 +5317,22 @@ fn moe_experts_iq_pf_layer_stream_io(
                                     tc.gu_tok(slot_g)
                                 };
                                 tok.unwrap_or(gu_base)
-                            } else if crate::model::exp_pf::pf_exp_gu_opt_on() {
+                            } else if gu_tile.0 != EXTC8_BM2
+                                && crate::model::exp_pf::pf_exp_gu_opt_on()
+                            {
+                                // task 4661: 発火を 1 回だけ記録する (緑は分岐の
+                                // 証拠ではない。lab のログで選ばれたことを読む)。
+                                static GUOPT_ONCE: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
                                 match tc.gu_opt(slot_g) {
                                     Some(f) => {
-                                        gu_tile = tc8q_gu_tile(false, max_m, tc.bm());
+                                        if !GUOPT_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            eprintln!(
+                                                "[pf-guopt] gu の整数 dequant 版を使う \
+                                                 (slot={slot_g}、BM=128 / 非 BYTOK)"
+                                            );
+                                        }
                                         f
                                     }
                                     None => gu_base,

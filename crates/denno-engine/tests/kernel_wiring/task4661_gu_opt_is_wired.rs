@@ -91,16 +91,31 @@ fn task4661_the_kernel_rounds_with_integers() {
 #[test]
 fn task4661_picks_the_opt_gu_in_pair_with_the_launch_shape() {
     let at = MOE_PF
-        .find("} else if crate::model::exp_pf::pf_exp_gu_opt_on() {")
+        .find("} else if gu_tile.0 != EXTC8_BM2")
         .expect("_opt の選択が無い");
     let body = &MOE_PF[at..];
     let body = &body[..body
         .find("} else {\n                                gu_base")
         .unwrap_or(body.len())];
-    assert!(body.contains("tc.gu_opt(slot_g)"), "gu_opt を引いていない");
     assert!(
-        body.contains("gu_tile = tc8q_gu_tile(false, max_m, tc.bm());"),
-        "BM=128 の起動形に戻していない (BM=256 のままだと出力が壊れる)"
+        body.contains("crate::model::exp_pf::pf_exp_gu_opt_on()"),
+        "GU_OPT のゲートを読んでいない"
+    );
+    assert!(
+        body.contains("match tc.gu_opt(slot_g) {"),
+        "gu_opt を引いていない"
+    );
+    assert!(
+        body.contains("None => gu_base,"),
+        "無い回に従来版へ落ちない"
+    );
+    assert!(
+        body.contains("[pf-guopt] gu の整数 dequant 版を使う"),
+        "発火の記録が無い (緑は分岐の証拠ではない)"
+    );
+    assert!(
+        body.contains("gu_tile.0 != EXTC8_BM2"),
+        "BM=256 の起動形と `_opt` (BM=128) を混ぜる門が無い"
     );
     assert!(
         CTX.contains("pub(crate) fn gu_opt(&self, slot_gu: usize) -> Option<CUfunction>"),
