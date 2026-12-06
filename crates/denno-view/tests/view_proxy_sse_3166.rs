@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -125,11 +125,18 @@ impl Streamed {
 /// POST /chat を投げ、応答ヘッダと本文を「届いた順」に観測する。
 /// `stop_after_first_event` が false なら EOF まで読み切る。
 fn stream_chat(addr: &str, body: &str) -> Streamed {
-    stream_chat_with_read_size(addr, body, 4096)
+    stream_chat_with_read_size(addr, body, 4096, None)
 }
 
 /// `read_size` バイトずつ読む版。TCP の分割境界をテストから固定するために使う。
-fn stream_chat_with_read_size(addr: &str, body: &str, read_size: usize) -> Streamed {
+/// `gate` があれば、最初の `event:` を観測した時点で release する
+/// (上流モックが RST を送るタイミングを下流の受信に同期させるため)。
+fn stream_chat_with_read_size(
+    addr: &str,
+    body: &str,
+    read_size: usize,
+    gate: Option<&ResetGate>,
+) -> Streamed {
     assert!(read_size > 0);
     let t0 = Instant::now();
     let mut s = TcpStream::connect(addr).expect("connect to denno-view");
@@ -184,6 +191,9 @@ fn stream_chat_with_read_size(addr: &str, body: &str, read_size: usize) -> Strea
         encoded.drain(..consumed);
         if t_first_event.is_none() && find(&body_out, b"event:").is_some() {
             t_first_event = Some(t0.elapsed());
+            if let Some(gate) = gate {
+                gate.release();
+            }
         }
         let n = match s.read(&mut tmp) {
             Ok(0) => break,
@@ -196,6 +206,9 @@ fn stream_chat_with_read_size(addr: &str, body: &str, read_size: usize) -> Strea
     encoded.drain(..consumed);
     if t_first_event.is_none() && find(&body_out, b"event:").is_some() {
         t_first_event = Some(t0.elapsed());
+        if let Some(gate) = gate {
+            gate.release();
+        }
     }
     let t_total = t0.elapsed();
 
@@ -348,7 +361,7 @@ fn write_chunk(s: &mut TcpStream, data: &[u8]) {
 }
 
 /// 上流の 1 接続を処理する。要求を 1 本読み、本文の `mode` で応答を変える。
-fn handle_conn(mut s: TcpStream, _port: u16) {
+fn handle_conn(mut s: TcpStream, _port: u16, gate: Arc<ResetGate>) {
     s.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let Some((_method, target, body)) = read_request(&mut s) else {
         return;
@@ -432,6 +445,11 @@ fn handle_conn(mut s: TcpStream, _port: u16) {
             &mut s,
             b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
         );
+        // task 4664: 下流 (プロキシ経由のクライアント) が message_start を
+        // 実際に観測するまで待ってから RST を送る。待たずに RST すると、2-vCPU
+        // ランナーのスケジューリング次第で RST がプロキシの recv バッファ drain
+        // より先に着き、Linux が未読の message_start を捨ててしまう。
+        gate.wait(Duration::from_secs(5));
         set_linger_zero(&s);
         drop(s); // RST
         return;
@@ -488,9 +506,45 @@ fn set_linger_zero(s: &TcpStream) {
 #[cfg(not(target_os = "linux"))]
 fn set_linger_zero(_s: &TcpStream) {}
 
+/// task 4664: 「下流クライアントが最初のイベントを観測した」を上流モックへ
+/// 伝える片方向ゲート。固定 sleep ではなく明示的な同期で RST のタイミングを
+/// 決め、2-vCPU のスケジューリング揺らぎでも未読データを捨てない。
+struct ResetGate {
+    released: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ResetGate {
+    fn new() -> ResetGate {
+        ResetGate {
+            released: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// 下流が message_start を観測したら呼ぶ。
+    fn release(&self) {
+        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        *released = true;
+        self.cv.notify_all();
+    }
+
+    /// release されるまで待つ。上限に達したら false を返し、呼び出し側は
+    /// RST を送ってテストを意味のある失敗に導く (ハングさせない)。
+    fn wait(&self, limit: Duration) -> bool {
+        let released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        let (released, _) = self
+            .cv
+            .wait_timeout_while(released, limit, |r| !*r)
+            .unwrap_or_else(|e| e.into_inner());
+        *released
+    }
+}
+
 struct Mock {
     port: u16,
     stop: Arc<AtomicBool>,
+    gate: Arc<ResetGate>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -501,11 +555,14 @@ impl Mock {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
+        let gate = Arc::new(ResetGate::new());
+        let gate2 = gate.clone();
         let handle = thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        thread::spawn(move || handle_conn(stream, port));
+                        let gate = gate2.clone();
+                        thread::spawn(move || handle_conn(stream, port, gate));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -517,12 +574,18 @@ impl Mock {
         Mock {
             port,
             stop,
+            gate,
             handle: Some(handle),
         }
     }
 
     fn upstream(&self) -> String {
         format!("ws://127.0.0.1:{}/v1/telemetry/ws", self.port)
+    }
+
+    /// 下流が最初のイベントを観測したことを上流モックへ知らせるためのゲート。
+    fn gate(&self) -> Arc<ResetGate> {
+        self.gate.clone()
     }
 }
 
@@ -795,9 +858,12 @@ fn midstream_upstream_reset_closes_cleanly_with_error_frame() {
     let mock = Mock::start();
     let v = start_view(&mock);
 
-    let s = stream_chat(
+    let gate = mock.gate();
+    let s = stream_chat_with_read_size(
         &v.addr(),
         r#"{"model":"denno","stream":true,"mode":"sse_reset_midstream"}"#,
+        4096,
+        Some(&gate),
     );
 
     // ヘッダは 200 のまま (ストリーム開始済み)。
@@ -869,10 +935,12 @@ fn midstream_reset_is_clean_when_downstream_is_read_byte_by_byte() {
     let mock = Mock::start();
     let v = start_view(&mock);
 
+    let gate = mock.gate();
     let s = stream_chat_with_read_size(
         &v.addr(),
         r#"{"model":"denno","stream":true,"mode":"sse_reset_midstream"}"#,
         1,
+        Some(&gate),
     );
 
     assert_eq!(s.status, 200, "リセット時もヘッダは 200");
