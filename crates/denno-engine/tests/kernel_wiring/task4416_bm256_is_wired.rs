@@ -142,8 +142,10 @@ fn task4416_bm256_is_wired_on_the_host() {
         "ゲートの選択点が無い"
     );
     // カーネルと起動形を対で選ぶ (BM=256 版を BM=128 の形で起動すると出力が壊れる)。
+    // task 4451: BYTOK 版を挟むので、対で選ぶ変数は `gu_base` になった
+    // (BYTOK を選ばない回は `gu_launch = gu_base` で従来どおり)。
     assert!(
-        pf.contains("let (gu_launch, gu_tile) = match gu2 {"),
+        pf.contains("let (gu_base, gu_tile) = match gu2 {"),
         "カーネルと起動形が対で選ばれていない"
     );
     assert!(

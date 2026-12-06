@@ -687,7 +687,7 @@ __device__ __forceinline__ void t8q2_body_gu_glob(
 // デコードを smem から行う。中身 (mma の断片・積の順・量子化の集合と丸め・
 // epilogue) は t8q2_body_gu_glob<0> と同一で、重みの読み口だけが違う。
 // ---------------------------------------------------------------------------
-template <int TY>
+template <int TY, bool BYTOK>
 __device__ __forceinline__ void t8q2_body_gu_v3(
     const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
     const signed char* __restrict__ xq, const float* __restrict__ xs,
@@ -729,8 +729,11 @@ __device__ __forceinline__ void t8q2_body_gu_v3(
     const bool v0 = tok0 < s.m;
     const bool v1 = tok1 < s.m;
     const int rb = s.ro - ro_base;
-    const size_t xr0 = v0 ? (size_t)(rb + tok0) : 0u;
-    const size_t xr1 = v1 ? (size_t)(rb + tok1) : 0u;
+    // task 4451: BYTOK のときは `xq` を**トークン番号**で引く (同じトークンの
+    // 量子化を expert ごとに繰り返さない)。`rows` はグループの行表 (絶対行) で、
+    // 中身はトークン番号。非 BYTOK は従来どおりグループ局所の行番号。
+    const size_t xr0 = v0 ? (BYTOK ? (size_t)rows[s.ro + tok0] : (size_t)(rb + tok0)) : 0u;
+    const size_t xr1 = v1 ? (BYTOK ? (size_t)rows[s.ro + tok1] : (size_t)(rb + tok1)) : 0u;
     const size_t xo0 = xr0 * (size_t)n_in;
     const size_t xo1 = xr1 * (size_t)n_in;
     const size_t so0 = xr0 * (size_t)nbs;
@@ -897,7 +900,7 @@ __device__ __forceinline__ void t8q2_body_gu_v3(
 // 出力はビット一致する。smem は v3 と同じ大きさ (2 段 x 64 行) で足りる。
 // device 側の確保は無い (VRAM 中立)。
 // ---------------------------------------------------------------------------
-template <int TY>
+template <int TY, bool BYTOK>
 __device__ __forceinline__ void t8q2_body_gu_v3m2(
     const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
     const signed char* __restrict__ xq, const float* __restrict__ xs,
@@ -948,8 +951,11 @@ __device__ __forceinline__ void t8q2_body_gu_v3m2(
     const bool v0 = tok0 < s.m;
     const bool v1 = tok1 < s.m;
     const int rb = s.ro - ro_base;
-    const size_t xr0 = v0 ? (size_t)(rb + tok0) : 0u;
-    const size_t xr1 = v1 ? (size_t)(rb + tok1) : 0u;
+    // task 4451: BYTOK のときは `xq` を**トークン番号**で引く (同じトークンの
+    // 量子化を expert ごとに繰り返さない)。`rows` はグループの行表 (絶対行) で、
+    // 中身はトークン番号。非 BYTOK は従来どおりグループ局所の行番号。
+    const size_t xr0 = v0 ? (BYTOK ? (size_t)rows[s.ro + tok0] : (size_t)(rb + tok0)) : 0u;
+    const size_t xr1 = v1 ? (BYTOK ? (size_t)rows[s.ro + tok1] : (size_t)(rb + tok1)) : 0u;
     const size_t xo0 = xr0 * (size_t)n_in;
     const size_t xo1 = xr1 * (size_t)n_in;
     const size_t so0 = xr0 * (size_t)nbs;
@@ -1188,7 +1194,7 @@ dno_exp_tc8q3_gu_iq2s(
     const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
     int n_in, int n_out, int row_bytes, int ro_base)
 {
-    t8q2_body_gu_v3<0>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes,
+    t8q2_body_gu_v3<0, false>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes,
                     ro_base);
 }
 
@@ -1200,7 +1206,7 @@ dno_exp_tc8q3_gu_iq3xxs(
     const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
     int n_in, int n_out, int row_bytes, int ro_base)
 {
-    t8q2_body_gu_v3<1>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes,
+    t8q2_body_gu_v3<1, false>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out, row_bytes,
                          ro_base);
 }
 
@@ -1221,7 +1227,7 @@ dno_exp_tc8q3_gu_iq2s_bm256(
     const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
     int n_in, int n_out, int row_bytes, int ro_base)
 {
-    t8q2_body_gu_v3m2<0>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+    t8q2_body_gu_v3m2<0, false>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
                          row_bytes, ro_base);
 }
 
@@ -1233,8 +1239,66 @@ dno_exp_tc8q3_gu_iq3xxs_bm256(
     const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
     int n_in, int n_out, int row_bytes, int ro_base)
 {
-    t8q2_body_gu_v3m2<1>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+    t8q2_body_gu_v3m2<1, false>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
                          row_bytes, ro_base);
+}
+
+// ---------------------------------------------------------------------------
+// task 4451: `DENNO_PF_EXP_GLUE_OPT` の gu。引数は上の 4 本と同一 (13 本) で、
+// **xq をトークン番号で引く**点だけが違う (BYTOK=true)。
+//
+// 従来は行を (トークン, expert) で gather してから量子化していたので、同じ
+// トークンの行が expert の数だけ量子化されていた (14k の [exp-pf-stream]
+// rows=6,728,640 対 ntok=14,018 x 48 層 = 673,344 行 = **約 10 倍**)。BYTOK 版は
+// ホストがトークン単位で 1 回だけ量子化した `xq` を `rows` (行 → トークン番号)
+// で引く。量子化の集合と丸めは 1 行 1 回で同じなので**値はビット一致**する。
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 2)
+dno_exp_tc8q3_gu_iq2s_tok(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3<0, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+                             row_bytes, ro_base);
+}
+
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 2)
+dno_exp_tc8q3_gu_iq3xxs_tok(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3<1, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+                             row_bytes, ro_base);
+}
+
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS2, 1)
+dno_exp_tc8q3_gu_iq2s_bm256_tok(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3m2<0, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+                               row_bytes, ro_base);
+}
+
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS2, 1)
+dno_exp_tc8q3_gu_iq3xxs_bm256_tok(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3m2<1, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
+                               row_bytes, ro_base);
 }
 
 extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 3)

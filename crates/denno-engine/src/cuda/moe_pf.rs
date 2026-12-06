@@ -4021,6 +4021,8 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             // task 4416: BM=256 版の gu が PTX に入っているか (旧い PTX でも
             // tc8q3 自体は使いたいので、無いことは失敗にしない)。
             let has_gu256;
+            let has_tok;
+            let has_tok256;
             {
                 let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
                 if ptx_entry_params(&text, "dno_exp_tc8q3_quant") != Some(TC8Q3_QUANT_NARGS) {
@@ -4045,6 +4047,13 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                 }
                 // task 4416: BM=256 版の gu は、両方が 13 引数で入っているときだけ使う。
                 has_gu256 = TC8Q3_GU256_NAMES
+                    .iter()
+                    .all(|n| ptx_entry_params(&text, n) == Some(TC8Q3_GU_NARGS));
+                // task 4451: BYTOK 版も同じ規律 (無ければゲートが on でも従来版)。
+                has_tok = TC8Q3_GU_TOK_NAMES
+                    .iter()
+                    .all(|n| ptx_entry_params(&text, n) == Some(TC8Q3_GU_NARGS));
+                has_tok256 = TC8Q3_GU256_TOK_NAMES
                     .iter()
                     .all(|n| ptx_entry_params(&text, n) == Some(TC8Q3_GU_NARGS));
             }
@@ -4083,6 +4092,17 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             } else {
                 None
             };
+            // task 4451: BYTOK 版の gu (無ければゲートが on でも従来版で回す)。
+            let gu_tok: Option<[CUfunction; 2]> = if has_tok {
+                get(&TC8Q3_GU_TOK_NAMES).and_then(|v| v.try_into().ok())
+            } else {
+                None
+            };
+            let gu256_tok: Option<[CUfunction; 2]> = if has_tok256 {
+                get(&TC8Q3_GU256_TOK_NAMES).and_then(|v| v.try_into().ok())
+            } else {
+                None
+            };
             // task 4416: `DENNO_KERNEL_ATTR=1` のとき JIT 後の regs / local_bytes を
             // 出す (BM=256 版が 1 ブロック/SM に収まるか、スピルが出ていないか)。
             for (i, name) in TC8Q3_GU_NAMES.iter().enumerate() {
@@ -4099,6 +4119,8 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                 gu,
                 dn,
                 gu256,
+                gu_tok,
+                gu256_tok,
             })
         })
         .as_ref()
@@ -4908,13 +4930,28 @@ fn moe_experts_iq_pf_layer_stream_io(
                 tc_kernels,
                 Some(TcSet::Iq8q(_)) | Some(TcSet::Iq8q2(_)) | Some(TcSet::Iq8q3(_))
             );
+            // task 4451: `DENNO_PF_EXP_GLUE_OPT` は**トークン単位で 1 回だけ**
+            // 量子化する。gather した行 (トークン, expert) ごとに量子化すると、
+            // 同じトークンの行が expert の数だけ重複する (14k の
+            // `[exp-pf-stream] rows=6,728,640` 対 `ntok x 48 層 = 673,344` 行 =
+            // 約 10 倍)。BYTOK 版の gu が `rows` でトークン番号を引くので、
+            // 置き場は `ntok` 行ぶんで足りる。
+            let tok_q = q_on
+                && exp_pf::exp_glue_opt_on()
+                && tc_kernels
+                    .and_then(|t| t.gu_tok(slot_g))
+                    .is_some()
+                && tc_kernels
+                    .and_then(|t| t.gu_bm256_tok(slot_g))
+                    .is_some();
             let (act, xq, xs, actq, acts) = if q_on {
                 let nbs = (n_in / 32).max(1);
-                let rows_q = exp_pf::max_group_rows(seg, &bounds).unwrap_or(total_rows);
+                let rows_g = exp_pf::max_group_rows(seg, &bounds).unwrap_or(total_rows);
+                let rows_q = if tok_q { ntok } else { rows_g };
                 let xq_b = rows_q * n_in;
                 let xs_b = rows_q * nbs * 4;
-                let aq_b = rows_q * ff;
-                let as_b = rows_q * (ff / 32) * 4;
+                let aq_b = rows_g * ff;
+                let as_b = rows_g * (ff / 32) * 4;
                 ensure_region(&mut sc.act, crate::model::pf_pool::R::Act, 0, xq_b)?;
                 let xq = sc.act.as_ref().expect("確保済み").ptr();
                 ensure_region(&mut sc.g, crate::model::pf_pool::R::G, 0, xs_b + aq_b + as_b + 768)?;
@@ -4942,6 +4979,41 @@ fn moe_experts_iq_pf_layer_stream_io(
                 .expect("確保済み")
                 .copy_from(seg_gl.as_deref().unwrap_or(seg))?;
             let segb = sc.seg.as_ref().expect("確保済み").ptr();
+            // task 4451: トークン単位の量子化を**グループの前に 1 回だけ**撃つ。
+            // 入力 (xb) と恒等行表 (rows_id) だけで決まるので、最初のグループの
+            // 重み H2D を待たずに積める (上げと重なる)。`rows_id` は
+            // 0..total_rows-1 の恒等表なので、先頭 ntok 個はそのままトークン番号。
+            if tok_q {
+                if let Some(qf) = tc_kernels.and_then(|t| t.quant()) {
+                    unsafe {
+                        let nb = (n_in >> 5).max(1);
+                        let total = (ntok * nb) as u64;
+                        let threads = 256usize;
+                        let blocks = total.div_ceil(threads as u64).max(1) as u32;
+                        let mut px = xb;
+                        let mut pq = xq;
+                        let mut psc = xs;
+                        let mut pr = rid;
+                        let (mut nr, mut ni) = (ntok as c_int, n_in as c_int);
+                        let mut args = [
+                            &mut px as *mut _ as *mut c_void,
+                            &mut pq as *mut _ as *mut c_void,
+                            &mut psc as *mut _ as *mut c_void,
+                            &mut pr as *mut _ as *mut c_void,
+                            &mut nr as *mut _ as *mut c_void,
+                            &mut ni as *mut _ as *mut c_void,
+                        ];
+                        ctx.launch_async(
+                            qf,
+                            (blocks, 1, 1),
+                            (threads as u32, 1, 1),
+                            0,
+                            &mut args,
+                        )?;
+                    }
+                    exp_pf::note_glue_quant_pre();
+                }
+            }
             // 2. グループごとに上げて計算する。`pg/pu/pd` の表は全体を 1 本で持ち、
             //    グループの先頭を指して起動する。
             let pg_tab = sc.pg.as_ref().expect("確保済み");
@@ -5192,11 +5264,24 @@ fn moe_experts_iq_pf_layer_stream_io(
                             // BM=128 の grid / blockDim で起動すると、256 行タイルの
                             // うち半分しか計算されず出力が壊れる (lab t4416c の
                             // c2000_cold が `!!!!` になった原因)。
-                            let (gu_launch, gu_tile) = match gu2 {
+                            let (gu_base, gu_tile) = match gu2 {
                                 Some(f) if max_m >= EXTC8_BM2 => {
                                     (f, tc8q_gu_tile(true, max_m, tc.bm()))
                                 }
                                 _ => (gu_fn, tc8q_gu_tile(false, max_m, tc.bm())),
+                            };
+                            // task 4451: BYTOK 版 (`DENNO_PF_EXP_GLUE_OPT`)。
+                            // BM=256 を選んだ回は BM=256 の BYTOK 版と対で選ぶ
+                            // (起動形とカーネルは必ず対。task 4416 の不発と同じ)。
+                            let gu_launch = if tok_q {
+                                let tok = if gu_tile.0 == EXTC8_BM2 {
+                                    tc.gu_bm256_tok(slot_g)
+                                } else {
+                                    tc.gu_tok(slot_g)
+                                };
+                                tok.unwrap_or(gu_base)
+                            } else {
+                                gu_base
                             };
                             // task 3946: 活性の量子化をブロックの外へ出した版。
                             pf_launch_group_tc8q(
@@ -5228,6 +5313,7 @@ fn moe_experts_iq_pf_layer_stream_io(
                                 tc.bm(),
                                 tc.bn(),
                                 gu_tile,
+                                tok_q,
                             )?;
                         } else {
                             pf_launch_group_tc(

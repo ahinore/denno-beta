@@ -973,12 +973,17 @@ pub(crate) unsafe fn pf_launch_group_tc8q(
     bm: usize,
     bn: usize,
     gu_tile: (usize, u32),
+    quant_pre: bool,
 ) -> Result<()> {
     if nseg == 0 || max_m == 0 {
         return Ok(());
     }
     // (1) グループの行の入力を 1 回だけ int8 へ落とす。
-    {
+    //
+    // task 4451: `quant_pre` のときは**呼び出し側がトークン単位で 1 回だけ**
+    // 量子化してある (`DENNO_PF_EXP_GLUE_OPT`)。置き場はトークン番号で引くので
+    // ポインタは動かさない (BYTOK 版の gu が `rows` でトークン番号を引く)。
+    if !quant_pre {
         let nrows = ro_end.saturating_sub(ro_start);
         let nb = n_in >> 5;
         if nrows > 0 && nb > 0 {

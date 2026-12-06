@@ -1734,6 +1734,57 @@ pub fn exp_copymt_on() -> bool {
 /// `DENNO_PF_EXP_COPYMT_THREADS`: 写し専用 rayon プールの本数 (既定 0 =
 /// 共有プール)。スレッド数の天井を lab で読むためのゲート (1..=32)。
 pub const EXP_COPYMT_THREADS_ENV: &str = "DENNO_PF_EXP_COPYMT_THREADS";
+// ---------------------------------------------------------------------------
+// task 4451: prefill の expert 非 GEMM 糊を減らす (DENNO_PF_EXP_GLUE_OPT)
+// ---------------------------------------------------------------------------
+//
+// `nsys` の台帳 (t4362a、14k + 3.8k + decode の合計) で、非 GEMM の糊は
+//
+//   dno_exp_tc8q3_quant   1,376 発 / 72.2 ms (平均 52 us)
+//   dno_router_softmax_topk 435 発 / 21.4 ms
+//   dno_exp_pf_silu_mul     288 発 /  0.3 ms
+//   dno_pf3_gather          180 発 /  0.6 ms
+//
+// だった。quant が最大で、`[exp-pf-stream] rows` を ntok と比べると
+// **同じトークンの行を expert の数だけ量子化している** (14k で
+// rows=6,728,640 対 ntok x 48 層 = 673,344 行 = 約 10 倍)。ここでは
+// 量子化をトークン単位の 1 回にし、gu 側が `rows` (行 → トークン番号) で
+// 引く版 (`dno_exp_tc8q3_gu_*_tok`) を使う。量子化の集合と丸めは 1 行 1 回で
+// 同じなので**値はビット一致**する。
+//
+// 既定 off (lab の A/B 待ち)。PTX に BYTOK 版が無い回は従来経路のまま。
+
+/// `DENNO_PF_EXP_GLUE_OPT`: prefill の expert 糊 (gather + 量子化) を
+/// トークン単位へ畳むゲート (task 4451、既定 off)。
+pub const EXP_GLUE_OPT_ENV: &str = "DENNO_PF_EXP_GLUE_OPT";
+
+/// [`EXP_GLUE_OPT_ENV`] の既定値 (off)。lab で採るまで production の経路は不変。
+pub const DEFAULT_EXP_GLUE_OPT: bool = false;
+
+/// ゲートの解釈 (明示的な真値だけ on)。
+pub fn exp_glue_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_EXP_GLUE_OPT)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ env を読む)。
+pub fn exp_glue_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exp_glue_opt_from_value(std::env::var(EXP_GLUE_OPT_ENV).ok().as_deref()))
+}
+
+/// トークン単位の量子化を撃った回数 (発火の証拠。既定 off では 0 のまま)。
+static GLUE_QUANT_PRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// トークン単位の量子化を 1 回積んだことを数える。
+pub fn note_glue_quant_pre() {
+    GLUE_QUANT_PRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 撃った回数 (テスト・台帳用)。
+pub fn glue_quant_pre_calls() -> u64 {
+    GLUE_QUANT_PRE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 
 /// [`EXP_COPYMT_THREADS_ENV`] の既定値 (0 = 共有プールを使う)。
 pub const DEFAULT_EXP_COPYMT_THREADS: usize = 0;
