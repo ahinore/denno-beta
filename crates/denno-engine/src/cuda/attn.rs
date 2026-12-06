@@ -3865,8 +3865,11 @@ pub(crate) const ATTN_PF9_G: usize = 2;
 /// `DENNO_PF_ATTN9` の env 名。
 pub const PF_ATTN9_ENV: &str = "DENNO_PF_ATTN9";
 
-/// [`PF_ATTN9_ENV`] の既定 (**既定 off**。lab の A/B で採否を決める)。
-pub const DEFAULT_PF_ATTN9: bool = false;
+/// [`PF_ATTN9_ENV`] の既定 (**既定 on**。task 4476 で採択)。
+///
+/// lab t4476b / t4476c の 14k: `full` busy 406.5 -> 358.8 / 409.1 -> 359.1 ms
+/// (-11.7% / -12.2%)。`=0` で v7 へ切り戻す。
+pub const DEFAULT_PF_ATTN9: bool = true;
 
 /// `DENNO_PF_ATTN9` の解釈 (純関数)。未設定・空は既定 (`bool_or` 形式)。
 pub(crate) fn pf_attn_pf9_from_value(v: Option<&str>) -> bool {

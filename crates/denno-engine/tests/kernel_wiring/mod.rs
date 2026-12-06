@@ -122,6 +122,7 @@ mod task4441_gdn_pf_c64_opt4_is_wired;
 mod task4446_exp_copymt_is_wired;
 mod task4451_exp_glue_opt_is_wired;
 mod task4452_pf_attn_v9_parity_is_wired;
+mod task4476_bundle_promotes_attn9_and_gdn_opt4;
 mod task448_flashdec_tile_kernel_and_wiring;
 mod task457_pf_elem_kernel_and_wiring;
 mod task460_flashdec_combine_gate_kernel_and_wiring;

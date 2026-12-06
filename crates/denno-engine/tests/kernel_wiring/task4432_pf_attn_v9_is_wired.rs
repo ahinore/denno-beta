@@ -114,9 +114,9 @@ fn task4432_pf_attn_v9_uses_direct_mma_and_no_smem_roundtrip() {
     );
 }
 
-/// ゲートは既定 off、切り戻し先は v7、check は既定 off。
+/// ゲートは task 4476 で既定 on、切り戻し先は v7、check は既定 off。
 #[test]
-fn task4432_pf_attn_v9_gate_defaults_off_and_chain_order() {
+fn task4432_pf_attn_v9_gate_defaults_on_and_chain_order() {
     assert!(
         cuda_rs().contains("pub(crate) fn pf_attn_pf9_from_value("),
         "解釈関数が無い"
@@ -130,8 +130,8 @@ fn task4432_pf_attn_v9_gate_defaults_off_and_chain_order() {
         "解釈が bool_or 形式でない: {body}"
     );
     assert!(
-        cuda_rs().contains("pub const DEFAULT_PF_ATTN9: bool = false;"),
-        "既定 off の定数が無い"
+        cuda_rs().contains("pub const DEFAULT_PF_ATTN9: bool = true;"),
+        "既定 on の定数が無い (task 4476 で採択)"
     );
     let j = cuda_rs()
         .find("pub(crate) fn pf_attn_pf9_check_from_value")
@@ -182,11 +182,17 @@ fn task4432_pf_attn_v9_build_target() {
         cuda_rs().contains("DENNO_PF_ATTN9_PTX"),
         "PTX の差し替え env が無い"
     );
-    // 台帳 (既定 off) に載っていること。
+    // 台帳 (task 4476 で既定 on) に載っていること。
+    let on_table = GATE_AUDIT_SRC
+        .split("pub const DEFAULT_ON_GATES")
+        .nth(1)
+        .expect("DEFAULT_ON_GATES");
+    let on_table = &on_table[..on_table.find("\n];").expect("台帳の終わり")];
     assert!(
-        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_ATTN9\",")
-            && GATE_AUDIT_SRC.contains("parse: crate::cuda::pf_attn_pf9_from_value,"),
-        "gate_audit の既定 off 台帳に無い"
+        on_table.contains("env: \"DENNO_PF_ATTN9\",")
+            && on_table.contains("ptx: \"kernels_attn_pf9.ptx\",")
+            && on_table.contains("entries: &[\"dno_attention_prefill9\"]"),
+        "gate_audit の既定 on 台帳に無い"
     );
 }
 
