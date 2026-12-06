@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -202,6 +202,7 @@ fn frag_payload() -> Vec<u8> {
 struct HttpMock {
     port: u16,
     stop: Arc<AtomicBool>,
+    gate: Arc<ResetGate>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -212,6 +213,8 @@ impl HttpMock {
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
+        let gate = Arc::new(ResetGate::new());
+        let gate2 = gate.clone();
         let handle = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 if stop2.load(Ordering::SeqCst) {
@@ -219,7 +222,8 @@ impl HttpMock {
                 }
                 match conn {
                     Ok(s) => {
-                        std::thread::spawn(move || handle_http_conn(s));
+                        let gate = gate2.clone();
+                        std::thread::spawn(move || handle_http_conn(s, gate));
                     }
                     Err(_) => break,
                 }
@@ -228,12 +232,18 @@ impl HttpMock {
         HttpMock {
             port,
             stop,
+            gate,
             handle: Some(handle),
         }
     }
 
     fn upstream(&self) -> String {
         format!("ws://127.0.0.1:{}/v1/telemetry/ws", self.port)
+    }
+
+    /// 下流が message_start を観測したことを上流モックへ知らせるためのゲート。
+    fn gate(&self) -> Arc<ResetGate> {
+        self.gate.clone()
     }
 }
 
@@ -340,7 +350,40 @@ fn set_linger_zero(s: &TcpStream) {
 #[cfg(not(target_os = "linux"))]
 fn set_linger_zero(_s: &TcpStream) {}
 
-fn handle_http_conn(mut s: TcpStream) {
+/// task 4664: 「下流が message_start を観測した」を上流モックへ伝える片方向
+/// ゲート。固定 sleep ではなく明示的な同期で RST を送り、2-vCPU のスケジュー
+/// リング揺らぎでも未読の `message_start` を捨てない。
+struct ResetGate {
+    released: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ResetGate {
+    fn new() -> ResetGate {
+        ResetGate {
+            released: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn release(&self) {
+        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        *released = true;
+        self.cv.notify_all();
+    }
+
+    /// release されるまで待つ (上限付き。超えたら false)。
+    fn wait(&self, limit: Duration) -> bool {
+        let released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        let (released, _) = self
+            .cv
+            .wait_timeout_while(released, limit, |r| !*r)
+            .unwrap_or_else(|e| e.into_inner());
+        *released
+    }
+}
+
+fn handle_http_conn(mut s: TcpStream, gate: Arc<ResetGate>) {
     let Some((_method, target, body)) = read_http_request(&mut s) else {
         return;
     };
@@ -423,6 +466,10 @@ fn handle_http_conn(mut s: TcpStream) {
                 &mut s,
                 b"event: content_block_delta\ndata: {\"type\":\"content_bl",
             );
+            // task 4664: 下流が message_start を観測するまで待ってから RST。
+            // 待たないと 2-vCPU で RST が recv バッファ drain より先に着き、
+            // 未読の message_start が捨てられる。
+            gate.wait(Duration::from_secs(5));
             set_linger_zero(&s);
             drop(s);
             return;
@@ -497,6 +544,35 @@ async fn post_chat(base: &str, body: &str) -> (reqwest::StatusCode, Vec<u8>) {
     (status, bytes)
 }
 
+/// 本文をチャンク単位で読み、`event: message_start` を観測した時点で `gate` を
+/// release する。上流モックは release を待ってから RST を送るので、2-vCPU でも
+/// RST がプロキシの recv バッファ drain より先に着いて未読データを捨てない。
+async fn post_chat_with_gate(
+    base: &str,
+    body: &str,
+    gate: &ResetGate,
+) -> (reqwest::StatusCode, Vec<u8>) {
+    let mut r = reqwest::Client::new()
+        .post(format!("{base}/chat"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .expect("POST /chat");
+    let status = r.status();
+    let mut bytes = Vec::new();
+    let mut released = false;
+    while let Some(chunk) = r.chunk().await.expect("chat chunk") {
+        bytes.extend_from_slice(&chunk);
+        if !released && find(&bytes, b"event: message_start").is_some() {
+            gate.release();
+            released = true;
+        }
+    }
+    (status, bytes)
+}
+
 async fn get_bytes(url: &str) -> (reqwest::StatusCode, Vec<u8>) {
     let r = reqwest::Client::new()
         .get(url)
@@ -532,9 +608,10 @@ async fn sse_fragmented_chunks_are_byte_exact_mid_line_mid_utf8_and_crlf() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sse_upstream_rst_mid_stream_yields_one_clean_error_frame() {
     let mock = HttpMock::start();
+    let gate = mock.gate();
     let mut view = start_view(&mock.upstream(), &[("VIEW_API_TIMEOUT_MS", "5000")]);
 
-    let (status, body) = post_chat(&view.base(), "{\"rst_sse\":true}").await;
+    let (status, body) = post_chat_with_gate(&view.base(), "{\"rst_sse\":true}", &gate).await;
     assert_eq!(status, 200, "RST 前のヘッダが 200 でない");
     // 途中までのイベントは素通しされる。
     assert!(
@@ -748,7 +825,14 @@ async fn connect_client(port: u16) -> WsClient {
     client
 }
 
-/// 下流で ServerInfo が 1 枚届くまで待つ (= 購読が有効)。
+/// 下流で ServerInfo が 1 枚届き、かつ live broadcast が実際に中継されるまで
+/// 待つ。
+///
+/// 注意: denno-view は新規クライアントに「キャッシュ済み ServerInfo」を
+/// broadcast 購読より先に送る。そのため ServerInfo が届いただけでは、テストが
+/// 直後に流すフレームを下流タスクが購読できている保証にならない (2-vCPU で
+/// 負荷が高いと購読前に broadcast され、下流が 20 秒待って落ちていた)。
+/// probe の Token を送り、届くまで再送して購読確立を確定させる。
 async fn await_downstream_subscribed(client: &mut WsClient, mock: &WsMock) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -760,9 +844,35 @@ async fn await_downstream_subscribed(client: &mut WsClient, mock: &WsMock) {
         if let WsMsg::Binary(bin) = msg {
             if matches!(Frame::decode(&bin), Ok(Frame::ServerInfo { .. })) {
                 assert!(mock.conns() >= 1);
-                return;
+                break;
             }
         }
+    }
+    // live 購読の確定。購読前の probe は broadcast に届かず捨てられるので、
+    // 1 個ずつ送って短い期限で読み、届かなければ再送する。
+    loop {
+        mock.send(WsMsg::Binary(token(0)));
+        let probe_deadline =
+            (tokio::time::Instant::now() + Duration::from_millis(100)).min(deadline);
+        loop {
+            match tokio::time::timeout_at(probe_deadline, client.next()).await {
+                Err(_) => break,
+                Ok(Some(Ok(WsMsg::Binary(bin)))) => {
+                    if matches!(Frame::decode(&bin), Ok(Frame::Token { .. })) {
+                        return;
+                    }
+                    // ServerInfo / KvUsage などは読み捨てて probe を待つ。
+                }
+                Ok(Some(Ok(WsMsg::Close(c)))) => panic!("live 購読待ちで WS が閉じた {c:?}"),
+                Ok(None) => panic!("live 購読待ちで WS が終了した"),
+                Ok(Some(Err(e))) => panic!("live 購読待ちで WS エラー {e}"),
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live broadcast 購読が確立しない"
+        );
     }
 }
 
