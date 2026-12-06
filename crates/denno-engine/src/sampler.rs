@@ -475,8 +475,15 @@ impl Sampler {
     }
 
     /// task 1650: 貪欲 (temperature <= 0) か。`sample` はこのとき argmax を返す。
+    ///
+    /// task 4494: `sample` の貪欲判定は `!(temperature > 0.0)` (= NaN も貪欲) だが、
+    /// ここだけ `temperature <= 0.0` だったため **NaN temperature のときだけ**
+    /// `is_greedy() == false` と `sample()` の実際の経路 (argmax) が食い違っていた。
+    /// `serve_flash` の device-argmax 判定などがこの値を使うので、判定式を
+    /// `sample` と同一の `!(temperature > 0.0)` に揃える。有限温度の結果は不変
+    /// (正 = false / 0・負 = true は従来どおり、変わるのは NaN のみ)。
     pub fn is_greedy(&self) -> bool {
-        self.temperature <= 0.0
+        !(self.temperature > 0.0)
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> usize {
