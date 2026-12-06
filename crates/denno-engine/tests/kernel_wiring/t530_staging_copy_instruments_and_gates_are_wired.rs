@@ -57,17 +57,18 @@ fn t530_staging_copy_instruments_and_gates_are_wired() {
         "窓の台帳がゲートの外に無い"
     );
     // 写しの側: 常駐の予測 → (ゲート) 並べ替え → 写し → グループの記録。
-    let cp = fn_body(cuda_rs(), "fn pf_copy_into_pin(");
+    let cp = fn_body(cuda_rs(), "fn pf_copy_into_pin_impl(");
     let res = cp.find("exp_pf::range_resident(").expect("mincore の予測が無い");
     let ord = cp.find("exp_pf::nc_first_order(").expect("並べ替えが無い");
     let work = cp.find("let work = |").expect("写しの本体が無い");
     let grp = cp.find("exp_pf::note_staging_group(").expect("グループの記録が無い");
     assert!(res < work, "予測が写しの後に来ている");
     assert!(ord > res && ord < work, "並べ替えが予測と写しの間に無い");
+    // task 4446: COPYMT の専用プールの出口が 1 つ増えたので 3。
     assert_eq!(
         cp.matches("exp_pf::note_staging_group(").count(),
-        2,
-        "グループの記録は 2 つの出口 (pool 経由 / 素の par_iter) の両方に要る"
+        3,
+        "グループの記録は 3 つの出口 (pread pool / COPYMT pool / 素の par_iter) の全部に要る"
     );
     assert!(cp.contains("if exp_pf::nc_first_on() {"), "ゲートで囲んでいない");
     assert!(

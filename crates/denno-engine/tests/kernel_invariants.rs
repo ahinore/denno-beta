@@ -9843,7 +9843,7 @@ fn t538_staging_disk_inflight_is_counted() {
     ] {
         assert!(EXP_PF_SRC.contains(k), "台帳の定義が無い: {k}");
     }
-    let cp = fn_body(cuda_rs(), "fn pf_copy_into_pin(");
+    let cp = fn_body(cuda_rs(), "fn pf_copy_into_pin_impl(");
     let rd = cp
         .find("exp_pf::read_part_ptr(part, at, dst, len)")
         .expect("pread が無い");
@@ -9859,14 +9859,15 @@ fn t538_staging_disk_inflight_is_counted() {
     assert!(ent < rd && rd < lv, "pread の両側に無い");
     // task 546: O_DIRECT バウンスの読みも同時本数に数えるので、enter/leave は
     // buffered pread とバウンスの 2 対。片方だけだと本数が単調増加する。
+    // task 4446: COPYMT の `read(2)` の枝 (既定 off) がもう 1 対足すので 3 対。
     assert_eq!(
         cp.matches("exp_pf::note_rd_enter(").count(),
-        2,
-        "enter は 2 か所 (buffered pread と O_DIRECT バウンス)"
+        3,
+        "enter は 3 か所 (buffered pread / O_DIRECT バウンス / COPYMT)"
     );
     assert_eq!(
         cp.matches("exp_pf::note_rd_leave()").count(),
-        2,
+        3,
         "leave は enter と同じ数"
     );
     // グループごとの塊の選択 (`DENNO_PF_SPLIT_WIDE_KB`): 分割の大きさは

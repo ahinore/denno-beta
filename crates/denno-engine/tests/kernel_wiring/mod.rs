@@ -118,6 +118,7 @@ mod task4396_q8_i8mma5_pack5_scratch_is_wired;
 mod task4411_bg_dma_is_wired;
 mod task4416_bm256_is_wired;
 mod task4441_gdn_pf_c64_opt4_is_wired;
+mod task4446_exp_copymt_is_wired;
 mod task448_flashdec_tile_kernel_and_wiring;
 mod task457_pf_elem_kernel_and_wiring;
 mod task460_flashdec_combine_gate_kernel_and_wiring;

@@ -1698,6 +1698,106 @@ pub fn stream_wc_for(is_k: bool) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// task 4446: exp-pf-stream のホスト写しを並列ブロックへ割る (DENNO_PF_EXP_COPYMT)
+// ---------------------------------------------------------------------------
+//
+// `[exp-pf-stream] copy_s` は既定モデル (UD-IQ3_XXS) の c2000 で 0.86-0.93 s
+// (20.3 GB = 22-24 GB/s)。内訳は「page cache (mmap) を読む + pinned バウンスへ
+// 書く」の 2 往復で、DDR の床 (63 GB/s) から見ると 3 割ほど余裕がある。
+// ここでは写しを 1 MiB のブロックに割り、**ファイル位置を持つ区間は `read(2)`
+// でページキャッシュから直接バウンスへ写す** (mmap のページフォルトを挟まない)。
+// ブロックに割ることで、1 グループの `parts` が数本しかない層でも rayon の
+// 仕事が増え、`DENNO_PF_EXP_COPYMT_THREADS` で写し専用プールの本数も振れる。
+//
+// 値は 1 バイトも変わらない (memcpy と `read(2)` は同じバイト列を書く)。
+// 既定 off。
+
+/// `DENNO_PF_EXP_COPYMT`: `exp-pf-stream` のホスト写しをブロック並列 +
+/// `read(2)` で流すゲート (task 4446、既定 off)。
+pub const EXP_COPYMT_ENV: &str = "DENNO_PF_EXP_COPYMT";
+
+/// [`EXP_COPYMT_ENV`] の既定値 (off)。lab で採るまで production の写しは
+/// 1 バイトも変わらない。
+pub const DEFAULT_EXP_COPYMT: bool = false;
+
+/// ゲートの解釈 (明示的な真値だけ on)。
+pub fn exp_copymt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_EXP_COPYMT)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ env を読む)。
+pub fn exp_copymt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exp_copymt_from_value(std::env::var(EXP_COPYMT_ENV).ok().as_deref()))
+}
+
+/// `DENNO_PF_EXP_COPYMT_THREADS`: 写し専用 rayon プールの本数 (既定 0 =
+/// 共有プール)。スレッド数の天井を lab で読むためのゲート (1..=32)。
+pub const EXP_COPYMT_THREADS_ENV: &str = "DENNO_PF_EXP_COPYMT_THREADS";
+
+/// [`EXP_COPYMT_THREADS_ENV`] の既定値 (0 = 共有プールを使う)。
+pub const DEFAULT_EXP_COPYMT_THREADS: usize = 0;
+
+/// 本数の解釈 (純関数)。0..=32 に丸める。
+pub fn exp_copymt_threads_from_value(v: Option<&str>) -> usize {
+    match v.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_EXP_COPYMT_THREADS,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) => n.min(32),
+            Err(_) => DEFAULT_EXP_COPYMT_THREADS,
+        },
+    }
+}
+
+/// 写し専用プールの本数 (プロセスで 1 回だけ env を読む)。
+pub fn exp_copymt_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        exp_copymt_threads_from_value(std::env::var(EXP_COPYMT_THREADS_ENV).ok().as_deref())
+    })
+}
+
+/// 1 タスクの最大バイト (1 MiB)。小さすぎると rayon の固定費、大きすぎると
+/// 端数の層で 1 本しか働かない。
+pub const EXP_COPYMT_BLK: usize = 1 << 20;
+
+/// 1 区間 `len` を [`EXP_COPYMT_BLK`] ずつに切った (開始, 長さ) の列 (純関数)。
+pub fn exp_copymt_blocks(len: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let mut k = 0usize;
+    while k < len {
+        let n = EXP_COPYMT_BLK.min(len - k);
+        v.push((k, n));
+        k += n;
+    }
+    v
+}
+
+/// task 4446: この写しが COPYMT 経路を通ったバイト数とタスク数 (発火の証拠)。
+static COPYMT_BYTES: AtomicU64 = AtomicU64::new(0);
+static COPYMT_TASKS: AtomicU64 = AtomicU64::new(0);
+
+/// COPYMT 経路で `bytes` を写したことを数える。
+pub fn note_copymt(bytes: usize) {
+    COPYMT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    COPYMT_TASKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 台帳 (`[exp-pf-stream]` の末尾へ足す。発火が無ければ空)。
+pub fn copymt_stats() -> String {
+    let b = COPYMT_BYTES.load(Ordering::Relaxed);
+    if b == 0 {
+        return String::new();
+    }
+    format!(
+        " copymt_MB={:.1} copymt_tasks={} copymt_thr={}",
+        b as f64 / 1e6,
+        COPYMT_TASKS.load(Ordering::Relaxed),
+        exp_copymt_threads()
+    )
+}
+
+// ---------------------------------------------------------------------------
 // task 227: 転送 (写し + DMA) の詰まりを取るための 3 本
 // ---------------------------------------------------------------------------
 //
@@ -6516,6 +6616,8 @@ pub fn stats_line() -> Option<String> {
         out.push_str(&layer_pre_stats());
         // task 470: 1 チャンク目の routing による先読みの台帳。
         out.push_str(&early_route_stats());
+        // task 4446: ブロック並列 + `read(2)` の写しが通った量 (発火の証拠)。
+        out.push_str(&copymt_stats());
     }
     Some(out)
 }
@@ -8964,5 +9066,55 @@ mod tc8q3_tests {
     #[test]
     fn task4261_tc8q3_env_names() {
         assert_eq!(TC8Q3_ENV, "DENNO_PF_TC8Q_V3");
+    }
+}
+
+/// task 4446: `DENNO_PF_EXP_COPYMT` / `_THREADS` と、ブロック割りの純関数。
+#[cfg(test)]
+mod copymt_tests {
+    use super::*;
+
+    #[test]
+    fn task4446_copymt_gate_truth_table() {
+        assert_eq!(EXP_COPYMT_ENV, "DENNO_PF_EXP_COPYMT");
+        assert!(!DEFAULT_EXP_COPYMT, "既定は off");
+        assert!(!exp_copymt_from_value(None), "未設定は off");
+        assert!(!exp_copymt_from_value(Some("")), "空も off");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!exp_copymt_from_value(Some(v)), "{v} が off でない");
+        }
+        for v in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(exp_copymt_from_value(Some(v)), "{v} が on でない");
+        }
+    }
+
+    #[test]
+    fn task4446_copymt_threads_rounds() {
+        assert_eq!(EXP_COPYMT_THREADS_ENV, "DENNO_PF_EXP_COPYMT_THREADS");
+        assert_eq!(exp_copymt_threads_from_value(None), 0, "未設定は共有プール");
+        assert_eq!(exp_copymt_threads_from_value(Some("")), 0);
+        assert_eq!(exp_copymt_threads_from_value(Some("0")), 0, "0 = 共有プール");
+        assert_eq!(exp_copymt_threads_from_value(Some("4")), 4);
+        assert_eq!(exp_copymt_threads_from_value(Some(" 8 ")), 8);
+        assert_eq!(exp_copymt_threads_from_value(Some("999")), 32, "上限 32");
+        assert_eq!(exp_copymt_threads_from_value(Some("x")), 0, "解析不能は既定");
+    }
+
+    /// ブロック割りは隙間も重なりも無く、合計が元の長さに戻ること。
+    #[test]
+    fn task4446_copymt_blocks_cover_exactly() {
+        for len in [0usize, 1, EXP_COPYMT_BLK - 1, EXP_COPYMT_BLK, EXP_COPYMT_BLK + 1, 5_000_003] {
+            let v = exp_copymt_blocks(len);
+            let total: usize = v.iter().map(|&(_, n)| n).sum();
+            assert_eq!(total, len, "len={len}");
+            let mut at = 0usize;
+            for &(off, n) in &v {
+                assert_eq!(off, at, "開始がずれた (len={len})");
+                assert!(n > 0 && n <= EXP_COPYMT_BLK);
+                at += n;
+            }
+        }
+        assert!(exp_copymt_blocks(0).is_empty());
+        assert_eq!(exp_copymt_blocks(EXP_COPYMT_BLK + 1).len(), 2);
     }
 }

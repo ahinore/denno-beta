@@ -6741,6 +6741,51 @@ mod pf_stream_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// task 4446: COPYMT の写し (1 MiB ブロック + `read(2)` の落ち口) が従来の
+    /// memcpy と 1 バイトも変わらないこと。1 MiB を超える区間を混ぜてブロック割り
+    /// を通し、`read(2)` を許可した側も (パートが開けなければ memcpy へ落ちるので)
+    /// 同じバイト列になることを固定する。
+    ///
+    /// **`install_parts` は呼ばない**: プロセス全体のパート表を書き換えると、
+    /// 同じプロセスで走る他のテスト (`pread_copy_is_byte_identical_to_memcpy`) の
+    /// 転送元を壊す。
+    #[test]
+    fn copymt_copy_is_byte_identical_to_memcpy() {
+        // 2 MiB + 端数 (ブロック割りが 3 本以上になる長さ)。
+        let n = (2 << 20) + 4093;
+        let src: Vec<u8> = (0..n).map(|i| (i * 131 + 17) as u8).collect();
+        let local = vec![0xA5u8; 333];
+        let need = src.len() + local.len();
+        let plain_parts = vec![
+            (0usize, PfHostRange::of(&src)),
+            (src.len(), PfHostRange::of(&local)),
+        ];
+        // ファイル位置を持つ版 (パート 999 は開けないので read(2) は false →
+        // memcpy へ落ちる)。`allow_read` の分岐そのものを通す。
+        let src_parts = vec![
+            (0usize, PfHostRange::of_src(&src, (999, 4096))),
+            (src.len(), PfHostRange::of(&local)),
+        ];
+        let mut plain = vec![0xEEu8; need];
+        pf_copy_into_pin_impl(
+            plain.as_mut_ptr() as usize,
+            &plain_parts,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(&plain[..src.len()], &src[..]);
+        assert_eq!(&plain[src.len()..], &local[..]);
+        // リング相当: COPYMT on + read(2) 許可。
+        let mut mt = vec![0xEEu8; need];
+        pf_copy_into_pin_impl(mt.as_mut_ptr() as usize, &src_parts, false, true, true);
+        assert_eq!(plain, mt, "COPYMT の写しが memcpy と違う");
+        // 大きな pinned 相当: COPYMT on だが read(2) は許可しない。
+        let mut mt2 = vec![0xEEu8; need];
+        pf_copy_into_pin_impl(mt2.as_mut_ptr() as usize, &src_parts, false, true, false);
+        assert_eq!(plain, mt2, "COPYMT (memcpy のみ) の写しが memcpy と違う");
+    }
+
     /// GPU が無い (このコンテナ) ときは起動前に `Ok(None)` を返し、`out` を
     /// 1 要素も書かない (呼び出し側は従来経路をそのまま回せる)。
     #[test]

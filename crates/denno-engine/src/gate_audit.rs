@@ -1123,6 +1123,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_EXP_BM256",
         parse: crate::model::exp_pf::pf_exp_bm256_from_value,
     },
+    // task 4446: `exp-pf-stream` のホスト写しを 1 MiB のブロックに割り、非 WC の
+    // リングへは `read(2)` で書く版。**既定 off** (lab の A/B 待ち)。
+    // `DENNO_PF_EXP_COPYMT_THREADS` は本数 (0 = 共有プール) で真偽ゲートではない。
+    OffGate {
+        env: "DENNO_PF_EXP_COPYMT",
+        parse: crate::model::exp_pf::exp_copymt_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

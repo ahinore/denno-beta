@@ -204,7 +204,31 @@ impl PfHostRange {
 ///
 /// task 325: `pread` が真なら、ファイル範囲を持つ区間は `read_at` で直接
 /// pinned へ読む (`DENNO_PF_PREAD`)。読めなかった区間だけ memcpy へ落ちる。
+///
+/// task 4446: `DENNO_PF_EXP_COPYMT` が on なら `pread` でなくても写しを
+/// 1 MiB のブロックに割り、ファイル位置を持つ区間は `read(2)` で書く。
 pub(crate) fn pf_copy_into_pin(pin_base: usize, parts: &[(usize, PfHostRange)], pread: bool) {
+    // task 4446: pread の立たない層 (既定モデル) の写しだけを対象にする。
+    let copymt = !pread && exp_pf::exp_copymt_on();
+    // 大きな pinned は write-combined のことがある (`read(2)` をすると極端に
+    // 遅い) ので、ここでは `read(2)` を使わない (分割 DMA のリングは
+    // `pf_copy_into_pin_at` が別に通す)。
+    pf_copy_into_pin_impl(pin_base, parts, pread, copymt, false);
+}
+
+
+/// [`pf_copy_into_pin`] の本体。
+///
+/// `copymt` = task 4446 のブロック分割 + 台帳、`allow_read` = 非 WC の
+/// リングへ `read(2)` で直接書いてよいか。どちらも引数にしてテストから
+/// 経路を選べるようにしてある。
+pub(crate) fn pf_copy_into_pin_impl(
+    pin_base: usize,
+    parts: &[(usize, PfHostRange)],
+    pread: bool,
+    copymt: bool,
+    allow_read: bool,
+) {
     // task 530: このグループ (= 1 回の呼び出し) の時間を、ディスク読みを
     // 含むかで分けて積む (barrier のせいでミスが直列化するかの判定材料)。
     let t_grp = std::time::Instant::now();
@@ -253,6 +277,24 @@ pub(crate) fn pf_copy_into_pin(pin_base: usize, parts: &[(usize, PfHostRange)], 
             }
         }
         exp_pf::note_read_ranges(&ledger);
+    } else if copymt {
+        // task 4446: 1 MiB のブロックに割る。ファイル位置 (`src`) は残して
+        // おき、`work` が `read(2)` を先に試す (開けなければ memcpy へ落ちる)。
+        for &(off, r) in parts {
+            if r.len == 0 {
+                continue;
+            }
+            for (k, n) in exp_pf::exp_copymt_blocks(r.len) {
+                tasks.push((
+                    off + k,
+                    r.src.map(|(part, at)| (part, at + k as u64)),
+                    r.ptr + k,
+                    n,
+                    false,
+                    true,
+                ));
+            }
+        }
     } else {
         for &(off, r) in parts {
             tasks.push((off, None, r.ptr, r.len, false, true));
@@ -314,34 +356,50 @@ pub(crate) fn pf_copy_into_pin(pin_base: usize, parts: &[(usize, PfHostRange)], 
     let work = |&(off, src, ptr, len, cached, resident): &PfTask| {
         let dst = (pin_base + off) as *mut u8;
         if let Some((part, at)) = src {
-            // SAFETY: 区間は互いに重ならず、`pin_base` は `need` バイト以上ある。
-            if cached && unsafe { exp_pf::rc_copy_into(part, at, len, dst) } {
-                return;
-            }
-            // task 546: page cache に載っていない区間だけ、O_DIRECT + バウンスで読む
-            // (page cache を経由しない = 常駐を追い出さない)。載っている区間と
-            // 失敗した区間は従来の buffered pread。
-            if !resident && exp_pf::odb_on() {
+            if allow_read {
+                // task 4446: リング (非 WC) へは `read(2)` で直接書く。
+                // mmap のフォールトを挟まず、page cache からカーネルが写す。
+                // 開けない / 読めないパートは下の memcpy へ落ちる (値は同じ)。
                 exp_pf::note_rd_enter(len);
-                let ok = unsafe { exp_pf::read_part_ptr_od_bounce(part, at, dst, len) };
+                let ok = unsafe { exp_pf::read_part_ptr(part, at, dst, len) };
+                exp_pf::note_rd_leave();
+                if ok {
+                    exp_pf::note_copymt(len);
+                    return;
+                }
+            } else {
+                // SAFETY: 区間は互いに重ならず、`pin_base` は `need` バイト以上ある。
+                if cached && unsafe { exp_pf::rc_copy_into(part, at, len, dst) } {
+                    return;
+                }
+                // task 546: page cache に載っていない区間だけ、O_DIRECT + バウンスで読む
+                // (page cache を経由しない = 常駐を追い出さない)。載っている区間と
+                // 失敗した区間は従来の buffered pread。
+                if !resident && exp_pf::odb_on() {
+                    exp_pf::note_rd_enter(len);
+                    let ok = unsafe { exp_pf::read_part_ptr_od_bounce(part, at, dst, len) };
+                    exp_pf::note_rd_leave();
+                    if ok {
+                        return;
+                    }
+                } else if !resident {
+                    exp_pf::note_odb(0, len, 0, 0);
+                }
+                // task 538: ディスク (または page cache) からの pread。同時本数を数える。
+                exp_pf::note_rd_enter(len);
+                let ok = unsafe { exp_pf::read_part_ptr(part, at, dst, len) };
                 exp_pf::note_rd_leave();
                 if ok {
                     return;
                 }
-            } else if !resident {
-                exp_pf::note_odb(0, len, 0, 0);
-            }
-            // task 538: ディスク (または page cache) からの pread。同時本数を数える。
-            exp_pf::note_rd_enter(len);
-            let ok = unsafe { exp_pf::read_part_ptr(part, at, dst, len) };
-            exp_pf::note_rd_leave();
-            if ok {
-                return;
             }
         }
         // SAFETY: 同上。転送元は mmap (この層の処理が終わるまで有効)。
         unsafe {
             std::ptr::copy_nonoverlapping(ptr as *const u8, dst, len);
+        }
+        if copymt {
+            exp_pf::note_copymt(len);
         }
     };
     #[cfg(feature = "par")]
@@ -366,6 +424,18 @@ pub(crate) fn pf_copy_into_pin(pin_base: usize, parts: &[(usize, PfHostRange)], 
             if let Some(pool) = pool {
                 pool.install(|| tasks.par_iter().for_each(work));
                 // task 546: バウンス経路も同じ台帳 (ディスク待ちの切り分け) を残す。
+                if exp_pf::nc_on() || exp_pf::odb_on() {
+                    exp_pf::note_staging_group(group_miss, t_grp.elapsed().as_nanos() as u64);
+                }
+                return;
+            }
+        }
+        // task 4446: 写し専用プールの本数を指定されたら、その本数で回す
+        // (`DENNO_PF_EXP_COPYMT_THREADS`。0 は従来どおり共有プール)。
+        if copymt {
+            if let Some(pool) = pf_copymt_pool(exp_pf::exp_copymt_threads()) {
+                pool.install(|| tasks.par_iter().for_each(work));
+                // 専用プールで回した回も、出口の台帳は同じように残す。
                 if exp_pf::nc_on() || exp_pf::odb_on() {
                     exp_pf::note_staging_group(group_miss, t_grp.elapsed().as_nanos() as u64);
                 }
@@ -974,8 +1044,32 @@ pub(crate) fn pf_copy_into_pin_at(
         ));
     }
     if !sub.is_empty() {
-        pf_copy_into_pin(dst, &sub, pread);
+        // task 4446: 分割 DMA のリングは **write-combined でない** pinned なので、
+        // COPYMT のときは `read(2)` で直接書いてよい (WC へ `read(2)` は極端に遅い)。
+        let copymt = !pread && exp_pf::exp_copymt_on();
+        pf_copy_into_pin_impl(dst, &sub, pread, copymt, copymt);
     }
+}
+
+
+/// task 4446: 写し専用の rayon プール (`DENNO_PF_EXP_COPYMT_THREADS` 本)。
+///
+/// `n == 0` なら `None` (従来どおり共有プールを使う)。本数はプロセスで 1 回だけ
+/// 決まるので、プールも 1 本だけ作る。
+#[cfg(feature = "par")]
+pub(crate) fn pf_copymt_pool(n: usize) -> Option<&'static rayon::ThreadPool> {
+    if n == 0 {
+        return None;
+    }
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("pf-copymt-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
 }
 
 
