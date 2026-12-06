@@ -3446,3 +3446,174 @@ fn http_drain_state_machine() {
     assert_eq!(v["status"], "ready", "{resp}");
     assert_eq!(v["ready"], true, "{resp}");
 }
+
+
+// ---------------------------------------------------------------------------
+// task 4599: spec (n-gram 投機) の複数受理と停止境界
+// ---------------------------------------------------------------------------
+
+/// task 4599: `DENNO_SPEC=1` (k=4) の生成結果が m=1 (`DENNO_SPEC` off) と
+/// 完全一致することを、停止語 / `max_tokens` の組み合わせで固定する。
+///
+/// 合成モデルは "hi" を 20 トークンすべて 0x09 (tab) にし、各トークンが差分
+/// 1 個 ("\t") を出す。したがって:
+/// - spec の 2 ステップ目以降は draft が tab の反復を引いて複数受理する。
+/// - 停止語 "\t\t" は「前ステップの確定 1 個 + 今ステップの確定 1 個」に
+///   またがって完成する (受理バッチ境界をまたぐ停止語)。
+/// - `max_tokens` が受理バッチの途中で尽きるケース (例: 残り 2 で 4 受理) も作れる。
+///
+/// 契約: 本文・出力トークン数・終了理由が off と一致し、`max_tokens` は厳守、
+/// 停止語は本文に残らない。1 ケースごとに新しい `Flash` を組んで前置き
+/// キャッシュの持ち越しを排除する。
+#[test]
+fn spec_multi_accept_parity_for_stop_and_max_tokens() {
+    let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cases: &[(usize, &[&str])] = &[
+        (1, &[]),
+        (2, &[]),
+        (3, &[]),
+        (4, &[]),
+        (5, &[]),
+        (6, &[]),
+        (20, &[]),
+        (20, &["\t\t"]),
+        (20, &["\t\t\t"]),
+        (20, &["\t\t\t\t\t"]),
+        (3, &["\t\t"]),
+        (2, &["\t"]),
+        (4, &["\t\t\t\t"]),
+    ];
+    let req = |max: usize, stops: &[&str]| {
+        GenReq::from_json(
+            &serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": max,
+                "temperature": 0.0,
+                "stop_sequences": stops,
+            }),
+            max,
+        )
+        .expect("GenReq")
+    };
+
+    for &(max, stops) in cases {
+        let d_off = TempDir::new("flash-spec4599-off");
+        let mut off_flash = build_flash(&d_off);
+        off_flash.max_ctx = 512;
+        let mut env = EnvScope::new();
+        env.unset("DENNO_SPEC");
+        let off = off_flash
+            .generate(&req(max, stops), no_emit)
+            .expect("generate off");
+
+        let d_on = TempDir::new("flash-spec4599-on");
+        let mut on_flash = build_flash(&d_on);
+        on_flash.max_ctx = 512;
+        let mut env = EnvScope::new();
+        env.set("DENNO_SPEC", "1");
+        env.set("DENNO_SPEC_K", "4");
+        let on = on_flash
+            .generate(&req(max, stops), no_emit)
+            .expect("generate on");
+
+        let ctx = format!("max={max} stops={stops:?}");
+        assert_eq!(on.text, off.text, "{ctx}: 本文が off と違う");
+        assert_eq!(on.n_out, off.n_out, "{ctx}: 出力トークン数が違う");
+        assert_eq!(
+            on.stop_reason, off.stop_reason,
+            "{ctx}: 終了理由が off と違う"
+        );
+        assert!(on.n_out <= max, "{ctx}: max_tokens を超えた {}", on.n_out);
+        if on.stop_reason == "max_tokens" {
+            assert_eq!(on.n_out, max, "{ctx}: max_tokens でちょうど止まらない");
+        }
+        for s in stops {
+            assert!(
+                !on.text.contains(s),
+                "{ctx}: 停止語 {s:?} が本文に残っている: {:?}",
+                on.text
+            );
+        }
+    }
+}
+
+/// task 4599: 停止語が受理バッチ境界をまたいでも、最初の一致で止まり
+/// 余分なトークンを出さない (off と n_out / 本文が一致)。
+#[test]
+fn spec_stop_spanning_batch_boundary_emits_nothing_extra() {
+    let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let req = |max: usize| {
+        GenReq::from_json(
+            &serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": max,
+                "temperature": 0.0,
+                "stop_sequences": ["\t\t"],
+            }),
+            max,
+        )
+        .expect("GenReq")
+    };
+
+    let d_off = TempDir::new("flash-spec-stop-off");
+    let mut off_flash = build_flash(&d_off);
+    off_flash.max_ctx = 512;
+    let mut env = EnvScope::new();
+    env.unset("DENNO_SPEC");
+    let off = off_flash.generate(&req(20), no_emit).expect("off");
+
+    let d_on = TempDir::new("flash-spec-stop-on");
+    let mut on_flash = build_flash(&d_on);
+    on_flash.max_ctx = 512;
+    let mut env = EnvScope::new();
+    env.set("DENNO_SPEC", "1");
+    env.set("DENNO_SPEC_K", "4");
+    let on = on_flash.generate(&req(20), no_emit).expect("on");
+
+    assert_eq!(on.stop_reason, "stop_sequence");
+    assert_eq!(on.stop_reason, off.stop_reason);
+    assert_eq!(on.text, "", "停止語の前までで切る (本文は空)");
+    assert_eq!(on.text, off.text);
+    assert_eq!(on.n_out, 2, "停止語を完成させた 2 個目で止まる: {}", on.n_out);
+    assert_eq!(on.n_out, off.n_out);
+}
+
+/// task 4599: `max_tokens` が受理バッチの途中で尽きても、はみ出した確定
+/// トークンを本文に出さず、ちょうど `max_tokens` で止まる (理由 max_tokens)。
+#[test]
+fn spec_max_tokens_mid_batch_truncates_exactly() {
+    let _g = REUSE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let req = |max: usize| {
+        GenReq::from_json(
+            &serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": max,
+                "temperature": 0.0,
+            }),
+            max,
+        )
+        .expect("GenReq")
+    };
+
+    let d_off = TempDir::new("flash-spec-max-off");
+    let mut off_flash = build_flash(&d_off);
+    off_flash.max_ctx = 512;
+    let mut env = EnvScope::new();
+    env.unset("DENNO_SPEC");
+    let off = off_flash.generate(&req(3), no_emit).expect("off");
+
+    let d_on = TempDir::new("flash-spec-max-on");
+    let mut on_flash = build_flash(&d_on);
+    on_flash.max_ctx = 512;
+    let mut env = EnvScope::new();
+    env.set("DENNO_SPEC", "1");
+    env.set("DENNO_SPEC_K", "4");
+    let on = on_flash.generate(&req(3), no_emit).expect("on");
+
+    assert_eq!(on.n_out, 3, "max_tokens ちょうど: {}", on.n_out);
+    assert_eq!(on.stop_reason, "max_tokens");
+    assert_eq!(on.text.chars().count(), 3, "本文も 3 トークンぶん");
+    assert_eq!(on.n_out, off.n_out);
+    assert_eq!(on.stop_reason, off.stop_reason);
+    assert_eq!(on.text, off.text);
+}
