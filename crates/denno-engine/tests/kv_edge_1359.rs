@@ -404,13 +404,28 @@ fn zero_token_and_boundary_capacity_cache_edges() {
     ));
 }
 
-/// 契約の明文化: `restore` の空レイヤは GDN スロット層専用。n=0 の
-/// スナップショット (全層が空) を KV 層へ復元しようとすると panic する。
-/// ゼロに戻す用途は `reset` を使う。
+/// task 4669: `restore` の空レイヤは GDN スロット層専用、という検査は
+/// `take > 0` のときだけ成立する。n=0 のスナップショット (全層が空) は
+/// KV 層へも**安全に**復元でき、0 行の復元は no-op で len を 0 にする
+/// (旧実装はここで panic していた)。ゼロに戻すだけなら `reset` でもよい。
 #[test]
-#[should_panic(expected = "空スナップショット層は GDN 層のみ")]
-fn restore_zero_tokens_panics_for_kv_only_cache() {
+fn restore_zero_tokens_is_clean_noop_for_kv_only_cache() {
     let mut c = KvCache::new(2, 3, 4);
+    // 何か書いてから、0 行復元で len が 0 に戻ることを確認する。
+    {
+        let (k, _) = c.kv_bufs(0, 2);
+        k[0..6].fill(1.0);
+    }
+    c.advance(2);
+    assert_eq!(c.len(), 2);
+
     let (k, v) = c.snapshot(0);
-    c.restore(&k, &v, 0);
+    assert!(k.iter().all(Vec::is_empty) && v.iter().all(Vec::is_empty));
+    c.restore(&k, &v, 0); // panic しないこと
+    assert_eq!(c.len(), 0);
+    assert!(c.is_empty());
+
+    // 復元後も普通に使える。
+    c.advance(1);
+    assert_eq!(c.len(), 1);
 }
