@@ -161,6 +161,20 @@ pub fn dec_nosync_mix_line() -> Option<String> {
     None
 }
 
+/// task 4460: `DENNO_DEC_MIX_OPT3` の発火行 (on で 1 回でも通ったときだけ)。
+pub fn dec_mix_opt3_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_mix_opt3_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_mix_opt3_line`] の積算を 0 に戻す。
+pub fn dec_mix_opt3_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::mix_sk_p_reset();
+}
+
 /// task 4455: decode のルータ選択をデバイスで回した回数の行
 /// (`DENNO_DEC_MOE_DEVCHAIN=1` のときだけ 1 行 = 分岐が発火した証拠)。
 pub fn dec_moe_devchain_line() -> Option<String> {

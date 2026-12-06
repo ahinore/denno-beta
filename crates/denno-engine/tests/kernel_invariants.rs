@@ -11508,6 +11508,9 @@ const PTX_LOCAL_BYTES: &[(&str, &str, usize)] = &[
     // task 3636: k 分割 down GEMM (19 トークンで grid が SM を埋まらない形)。
     // 32 B は `dno_gemm_q8_0_w` と同じ (acc[8] の退避)。
     ("kernels_mix_sk.ptx", "dno_mix_sk_q8_0", 32),
+    // task 4460: 同じ k 分割 GEMM の共有メモリ パディング版。acc[8] の退避は
+    // 従来版と同じ 32 B (lab の PTX 再生成で確認)。
+    ("kernels_mix_sk.ptx", "dno_mix_sk_q8_0p", 32),
     ("kernels_int8.ptx", "dno_gemv_q4_0mr", 32),
     ("kernels_pf_ple.ptx", "dno_pf_ple_conv", 160),
     ("kernels_router225.ptx", "dno_router_softmax_topk", 512),

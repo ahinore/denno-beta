@@ -2476,12 +2476,14 @@ pub(crate) fn pf_small_splitk2_launch(
         &mut s_c as *mut _ as *mut c_void,
     ];
     let grid = (n_out.div_ceil(PF_SPLITK_ROWS) as u32, 1, nsplit as u32);
+    // task 4460: `DENNO_DEC_MIX_OPT3` なら共有メモリのパディング版 (値は同じ)。
+    let (sk_fn, sk_smem) = mix_sk_pick(fns);
     unsafe {
         ctx.launch_async(
-            fns.sk,
+            sk_fn,
             grid,
             (PF_SPLITK_ROWS as u32, 16, 1),
-            (PF_SPLITK_ROWS * 32 * 4) as u32,
+            sk_smem,
             &mut args,
         )
         .map_err(|e| anyhow::anyhow!("pf_sk2 gemm launch: {e:#}"))?;
@@ -2517,7 +2519,70 @@ pub(crate) struct MixSkKernels {
     #[allow(dead_code)]
     module: CUmodule,
     sk: CUfunction,
+    /// task 4460: 共有メモリの行 stride を 33 にした版 (銀行衝突なし)。
+    /// PTX に無ければ null (呼び出し側は `sk` へ落ちる)。
+    sk_p: CUfunction,
     reduce: CUfunction,
+}
+
+/// task 4460: `dno_mix_sk_q8_0` の 16 行タイル (`.cu` の SK_ROWS)。
+pub(crate) const MIX_SK_ROWS: usize = 16;
+
+/// task 4460: パディング版の行 stride (`.cu` の `32 + 1`)。
+pub(crate) const MIX_SK_ROW_STRIDE: usize = 33;
+
+/// `DENNO_DEC_MIX_OPT3` の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
+///
+/// task 4460: 共有メモリの銀行衝突を消した k 分割 GEMM (`dno_mix_sk_q8_0p`) を
+/// 撃つ。値は従来の `dno_mix_sk_q8_0` とビット一致 (段取りの stride だけが違う)。
+pub fn dec_mix_opt3_from_value(v: Option<&str>) -> bool {
+    // リテラル既定は `bool_or(.., false)` の形で書く (既定台帳の走査が読む)。
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ読む)。
+pub fn dec_mix_opt3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dec_mix_opt3_from_value(std::env::var("DENNO_DEC_MIX_OPT3").ok().as_deref()))
+}
+
+/// task 4460: パディング版の k 分割 GEMM (`dno_mix_sk_q8_0p`) を撃った回数
+/// (分岐が発火した証拠。`[mix-opt3]` に出る)。
+pub static MIX_SK_P_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// task 4460: パディング版を撃った回数。
+pub fn mix_sk_p_hits() -> u64 {
+    MIX_SK_P_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// task 4460: 集計を 0 に戻す。
+pub fn mix_sk_p_reset() {
+    MIX_SK_P_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// task 4460: ゲートが on で 1 回でもパディング版が走ったときの 1 行
+/// (`DENNO_DEC_MIX_OPT3=1` のときだけ)。PTX にエントリが無ければ 0 のままで
+/// 行は出ない (= 静かに従来の `sk` へ落ちたことが分かる)。
+pub fn dec_mix_opt3_line() -> Option<String> {
+    if !dec_mix_opt3_on() {
+        return None;
+    }
+    let n = mix_sk_p_hits();
+    if n == 0 {
+        return None;
+    }
+    Some(format!("[mix-opt3] sk_p={n}"))
+}
+
+/// task 4460: k 分割 GEMM に撃つ (関数, 動的共有メモリのバイト数) を選ぶ。
+///
+/// ゲート off / PTX にパディング版が無いときは従来の `sk` と 16x32x4 B。
+pub(crate) fn mix_sk_pick(fns: &MixSkKernels) -> (CUfunction, u32) {
+    if dec_mix_opt3_on() && !fns.sk_p.is_null() {
+        MIX_SK_P_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (fns.sk_p, (MIX_SK_ROWS * MIX_SK_ROW_STRIDE * 4) as u32);
+    }
+    (fns.sk, (MIX_SK_ROWS * 32 * 4) as u32)
 }
 
 unsafe impl Send for MixSkKernels {}
@@ -2578,9 +2643,29 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
                 tracing::info!("[mix-sk] PTX に dno_mix_sk_reduce が無い → 従来の GEMM へ");
                 return None;
             }
+            // task 4460: パディング版は任意 (無ければ `DENNO_DEC_MIX_OPT3` は
+            // 静かに従来の `sk` を使う)。
+            let mut sk_p: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut sk_p,
+                module,
+                b"dno_mix_sk_q8_0p\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                sk_p = std::ptr::null_mut();
+                tracing::info!("[mix-sk] PTX に dno_mix_sk_q8_0p が無い → OPT3 は従来の sk");
+            }
             log_kernel_attr(lib, sk, "dno_mix_sk_q8_0");
+            if !sk_p.is_null() {
+                log_kernel_attr(lib, sk_p, "dno_mix_sk_q8_0p");
+            }
             log_kernel_attr(lib, reduce, "dno_mix_sk_reduce");
-            Some(MixSkKernels { module, sk, reduce })
+            Some(MixSkKernels {
+                module,
+                sk,
+                sk_p,
+                reduce,
+            })
         }
     })
     .as_ref()
@@ -3718,12 +3803,14 @@ pub fn pf_mix(
                                 nsplit as u32,
                             );
                             pf_log_grid(tag, grid, 256);
+                            // task 4460: パディング版 (値は従来の sk とビット一致)。
+                            let (sk_fn, sk_smem) = mix_sk_pick(fns);
                             unsafe {
                                 ctx.launch_async(
-                                    fns.sk,
+                                    sk_fn,
                                     grid,
                                     (PF_SPLITK_ROWS as u32, 16, 1),
-                                    (PF_SPLITK_ROWS * 32 * 4) as u32,
+                                    sk_smem,
                                     &mut args,
                                 )
                                 .map_err(|e| format!("mix_sk gemm launch: {e:#}"))?;

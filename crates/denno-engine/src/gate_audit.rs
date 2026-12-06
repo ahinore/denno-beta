@@ -967,6 +967,14 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_LAYER_GRAPH",
         parse: crate::cuda::dec_layer_graph::parse_enabled,
     },
+    // task 4460: k 分割 GEMM (`dno_mix_sk_q8_0`) の共有メモリ行 stride を
+    // 32 -> 33 にして 16-way の銀行衝突を消す (`dno_mix_sk_q8_0p`。値はビット一致)。
+    // ncu t4460a は shared の excessive wavefront 87% / Est. Speedup 81.9% と
+    // 出した。既定 off (採否は lab の A/B で決める)。
+    OffGate {
+        env: "DENNO_DEC_MIX_OPT3",
+        parse: crate::cuda::dec_mix_opt3_from_value,
+    },
     // task 4455: decode のルータ softmax + top-k をデバイスで回し、ホストへは
     // k 個の index / 重み / rowsum だけ降ろす (値は丸め順だけが変わる。既定 off)。
     OffGate {

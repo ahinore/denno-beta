@@ -1075,6 +1075,12 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
         eprintln!("{line}");
     }
     denno_engine::gpu_report::dec_moe_devchain_reset();
+    // task 4460: k 分割 GEMM の共有メモリ パディング版の発火行
+    // (`DENNO_DEC_MIX_OPT3=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_mix_opt3_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_mix_opt3_reset();
     // task 4450: decode の同期・ブロッキングコピーのサイト別台帳
     // (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行 = どのサイトが何回・何 ms か)。
     if let Some(line) = denno_engine::gpu_report::dec_sync_audit_line() {
