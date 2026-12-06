@@ -1388,6 +1388,39 @@ pub(crate) fn router_select_pre(
 
     // 1. ルータ
     let mut probs = vec![0.0f32; ne];
+    // task 4455: デバイス選択 (`DENNO_DEC_MOE_DEVCHAIN`) — 鎖が softmax / top-k /
+    // 再正規化までデバイスで済ませていれば、その結果だけを受け取ってホストの
+    // 計算を丸ごと飛ばす。剪定・マスク・統計・非有限の防御が絡む回は従来経路へ
+    // (どれも既定 off なので、通常の decode はここを通る)。
+    #[cfg(feature = "cuda")]
+    if !router_early
+        && pre_logits.is_none()
+        && iv.expert_mask(lw.il).is_none()
+        && expert_prune_cfg(k) == (None, None)
+        && !router_sanitize_on()
+        && !expert_w_stats_on()
+    {
+        if let Some((sel, weights, router_sum)) = crate::cuda::router_devchain::take(lw.il, ne, k) {
+            if let Some(r) = roles.as_deref_mut() {
+                r.router = router_sum;
+            }
+            if emit_router {
+                emit_router_topk(lw.il, &sel, &weights);
+            }
+            crate::model::exp_prefetch::note_sel(lw.il, &sel);
+            if !prefill::in_prefill_seq() {
+                crate::model::exp_page_hint::note_decode(lw.il, &sel);
+            }
+            crate::model::qwen4exp::markov_note_and_prefetch(lw.il, &sel);
+            drop(_l_router);
+            drop(_kp_router);
+            return Ok(RouterOut {
+                sel,
+                weights,
+                router_sum,
+            });
+        }
+    }
     #[allow(unused_mut)]
     let mut router_done = false;
     #[cfg(feature = "cuda")]

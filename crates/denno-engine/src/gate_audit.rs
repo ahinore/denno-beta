@@ -967,6 +967,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_LAYER_GRAPH",
         parse: crate::cuda::dec_layer_graph::parse_enabled,
     },
+    // task 4455: decode のルータ softmax + top-k をデバイスで回し、ホストへは
+    // k 個の index / 重み / rowsum だけ降ろす (値は丸め順だけが変わる。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_MOE_DEVCHAIN",
+        parse: crate::cuda::router_devchain::devchain_from_value,
+    },
     // task 4450: decode の層間の待ち (mix → ssm / full / moe) を文脈全体の drain
     // から null ストリームのイベント 1 本へ狭める (値・発行順は不変。既定 off)。
     OffGate {

@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 798 names.
+Total: 799 names.
 
 ## PF (270)
 
@@ -391,7 +391,7 @@ Total: 798 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` | - |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
 
-## DEC (70)
+## DEC (71)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -437,6 +437,7 @@ Total: 798 names.
 | `DENNO_DEC_MIX_NORM_PAR` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_DEC_MIX_UPMIX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_DEC_MIX_UPW` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MOE_DEVCHAIN` | `crates/denno-engine/src/cuda/router_devchain.rs` | off |
 | `DENNO_DEC_NOSYNC_MIX` | `crates/denno-engine/src/cuda/mod.rs` | off |
 | `DENNO_DEC_ONEVNT` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_DEC_OUT_COAL` | `crates/denno-engine/src/cuda/mix.rs` | off |

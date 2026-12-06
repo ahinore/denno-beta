@@ -161,6 +161,21 @@ pub fn dec_nosync_mix_line() -> Option<String> {
     None
 }
 
+/// task 4455: decode のルータ選択をデバイスで回した回数の行
+/// (`DENNO_DEC_MOE_DEVCHAIN=1` のときだけ 1 行 = 分岐が発火した証拠)。
+pub fn dec_moe_devchain_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_moe_devchain_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_moe_devchain_line`] の積算を 0 に戻す。
+pub fn dec_moe_devchain_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_moe_devchain_reset();
+}
+
 /// task 4450: decode の同期・ブロッキングコピーのサイト別台帳
 /// (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行)。
 pub fn dec_sync_audit_line() -> Option<String> {

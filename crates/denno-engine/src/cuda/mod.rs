@@ -86,6 +86,7 @@ pub(crate) use self::pf_preup::*;
 pub(crate) mod pdl;
 // task 860: Q/K 正規化 + RoPE + KV 行追記の融合 (`DENNO_CUDA_FUSED_QKV_POST`)。
 pub(crate) mod qkv_post;
+pub(crate) mod router_devchain;
 #[cfg(test)] mod tests;
 
 pub use self::attn::*;
@@ -3503,6 +3504,28 @@ pub(crate) fn dec_sync_stream_line_with(on: bool) -> Option<String> {
 pub fn dec_sync_stream_reset() {
     DEC_SYNC_EVENTS.store(0, Ordering::Relaxed);
     DEC_SYNC_FALLBACKS.store(0, Ordering::Relaxed);
+}
+
+// ---- task 4455: decode のルータ選択をデバイスで (`DENNO_DEC_MOE_DEVCHAIN`) ----
+
+/// `DENNO_DEC_MOE_DEVCHAIN` の解釈 (純関数。既定 off)。
+pub fn dec_moe_devchain_from_value(v: Option<&str>) -> bool {
+    router_devchain::devchain_from_value(v)
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_moe_devchain_enabled() -> bool {
+    router_devchain::devchain_enabled()
+}
+
+/// 発火の証拠の行 (`[dec-moe-devchain]`。1 回も通らなければ `None`)。
+pub fn dec_moe_devchain_line() -> Option<String> {
+    router_devchain::devchain_line()
+}
+
+/// 積算を 0 に戻す (リクエスト単位で読む)。
+pub fn dec_moe_devchain_reset() {
+    router_devchain::devchain_reset();
 }
 
 

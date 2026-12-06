@@ -331,6 +331,22 @@ pub(crate) fn router_in_mix_qchain_reset() {
 /// `false` = 載せない (ゲート off・形が合わない)。載らなかった場合は従来どおり
 /// `maybe_gpu_router_gemv_begin` が H2D + 起動 + D2H を行う (数値は同じ).
 pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
+    router_in_mix_arm_with_topk(uid, bytes, k, n, 0, usize::MAX)
+}
+
+/// task 4455: [`router_in_mix_arm`] に top-k の k (`n_expert_used`) を渡す版。
+///
+/// `k_topk` が 0 か `DENNO_DEC_MOE_DEVCHAIN` off のときは従来どおり鎖の末尾で
+/// 全 logits を D2H する。on なら鎖の末尾に `dno_router_softmax_topk` を 1 発
+/// 積み、k 個の index / 重み / rowsum だけを降ろす。
+pub fn router_in_mix_arm_with_topk(
+    uid: u64,
+    bytes: &[u8],
+    k: usize,
+    n: usize,
+    k_topk: usize,
+    il: usize,
+) -> bool {
     if !router_in_mix_on() {
         return false;
     }
@@ -343,6 +359,15 @@ pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
     if !q8 && !f32_ok {
         return false;
     }
+    // task 4455: デバイス選択の前提 (k <= 32 / ne <= 1024) を満たさない回は
+    // 0 にして従来の D2H 経路へ (計画は enqueue 側でも同じ条件を見る)。
+    let k_topk = if crate::cuda::router_devchain::devchain_enabled()
+        && crate::cuda::router_devchain::plan_ok(n, k_topk)
+    {
+        k_topk
+    } else {
+        0
+    };
     ROUTER_ARM.with(|c| {
         *c.borrow_mut() = Some(RouterArm {
             uid,
@@ -351,6 +376,8 @@ pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
             k,
             n,
             q8,
+            k_topk,
+            il,
             layer: dec_kprof::cur_layer(),
             pos: dec_kprof::cur_pos(),
         })
@@ -471,12 +498,29 @@ fn router_in_mix_enqueue(
             )?;
             let ho = ho.as_ref().expect("ensure 済み");
             // task 4430: mix 鎖のグラフ再生中はグラフが D2H する (ここでは撃たない)。
+            // task 4455: デバイス選択 (`DENNO_DEC_MOE_DEVCHAIN`) の回は、logits を
+            // 降ろさずに top-k の結果 (k 個 + rowsum) だけを降ろす。
             if !dec_graph::suppressed() {
-                unsafe {
-                    check(
-                        (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
-                        "cuMemcpyDtoHAsync (router in mix q8)",
-                    )?;
+                let dev_ok = crate::cuda::router_devchain::enqueue(
+                    ctx,
+                    dout.ptr(),
+                    job.il,
+                    job.n,
+                    job.k_topk,
+                )
+                .unwrap_or(false);
+                if !dev_ok {
+                    unsafe {
+                        check(
+                            (l.memcpy_dtoh_async)(
+                                ho.ptr,
+                                dout.ptr(),
+                                job.n * 4,
+                                std::ptr::null_mut(),
+                            ),
+                            "cuMemcpyDtoHAsync (router in mix q8)",
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -526,11 +570,22 @@ fn router_in_mix_enqueue(
             ctx.launch_async(f, (job.n as u32, 1, 1), (thr, 1, 1), 0, &mut args)?;
             let ho = ho.as_ref().expect("ensure 済み");
             // task 4430: グラフ再生中はグラフが D2H する。
+            // task 4455: デバイス選択の回は logits を降ろさず top-k の結果だけ降ろす。
             if !dec_graph::suppressed() {
-                check(
-                    (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
-                    "cuMemcpyDtoHAsync (router in mix)",
-                )?;
+                let dev_ok = crate::cuda::router_devchain::enqueue(
+                    ctx,
+                    dout.ptr(),
+                    job.il,
+                    job.n,
+                    job.k_topk,
+                )
+                .unwrap_or(false);
+                if !dev_ok {
+                    check(
+                        (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
+                        "cuMemcpyDtoHAsync (router in mix)",
+                    )?;
+                }
             }
         }
         crate::prof::mark_d2h_src(crate::prof::D2H_SRC_LINEAR);

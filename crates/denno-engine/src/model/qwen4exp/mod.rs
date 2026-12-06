@@ -6101,6 +6101,8 @@ impl Qwen4Exp {
         #[cfg(feature = "cuda")]
         if il == 0 {
             crate::cuda::router_in_mix_token_start();
+            // task 4455: 前のトークンのデバイス選択の控えを落とす。
+            crate::cuda::router_devchain::token_start();
         }
         let lw = &self.layers[il];
         // task 155: 購読者が居ないフックは**呼び出しごと**飛ばす。`None` は
@@ -6273,11 +6275,14 @@ impl Qwen4Exp {
             // H2D + 起動 + D2H + 同期を行う (数値は同じ)。
             #[cfg(feature = "cuda")]
             if gdn_gpu_win::active() && lw.gate_inp.router_gpu_ok() {
-                let _ = crate::cuda::router_in_mix_arm(
+                let _ = crate::cuda::router_in_mix_arm_with_topk(
                     lw.gate_inp.uid(),
                     lw.gate_inp.blocks().as_slice(),
                     lw.gate_inp.k(),
                     lw.gate_inp.n(),
+                    // task 4455: デバイス選択の top-k (ゲート off なら無視される)。
+                    self.p.n_expert_used,
+                    il,
                 );
             }
             let (cur, inject) = {
