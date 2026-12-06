@@ -251,6 +251,18 @@ impl DennoTokenizer {
     /// 末尾 id を落とす」規則にフォールバックする (SPM の Metaspace 等は
     /// piece_bytes の連結が decode 結果と一致しない)。
     pub(crate) fn decode_complete_prefix(&self, ids: &[u32]) -> Result<String> {
+        // task 4624: 語彙外 id は `decode` が黙って落とす。落とす前の id 列を
+        // そのまま末尾 U+FFFD 規則へ渡すと、末尾の未知 id を 1 個落とすたびに
+        // 「直前の本物の U+FFFD / 不正バイト」まで巻き添えで捨ててしまう
+        // (例: [不正バイト, 語彙外 id] の flush が空文字になる)。未知 id を先に
+        // 除去してから完成度を判定すれば、decode と同じ出力を保ちつつ、
+        // 未完成 UTF-8 の末尾だけを落とす契約が守られる。
+        let known: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| self.tok.id_to_token(id).is_some())
+            .collect();
+        let ids: &[u32] = &known;
         if self.byte_level && !ids.is_empty() {
             let mut bytes: Vec<u8> = Vec::new();
             let mut all_known = true;
