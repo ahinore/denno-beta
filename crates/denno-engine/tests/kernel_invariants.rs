@@ -13526,3 +13526,75 @@ fn task4296_q8_i8mma_row_scale_kernels_and_wiring() {
     );
     assert!(i4 > opt_at, "DENNO_PF_Q8_I8MMA4 が OPT_IN に無い");
 }
+
+// ---------------------------------------------------------------------------
+// task 4611: w3 の最適化版 (`dno_gemm_tc_i8_w3o`、`DENNO_PF_I8W3_OPT`)。
+//
+// w3 との違いは 2 つだけ。(1) ブロック別スケールの詰め直しを cp.async の
+// 運び手 (wc==0 が偶数 b、wc==2 が奇数 b) に任せ、ステップの `__syncthreads`
+// を 2 -> 1 に。(2) 活性の A 断片を 1 個先の b まで先読み。数値の流れは同じ。
+// ---------------------------------------------------------------------------
+#[test]
+fn task4611_i8w3_opt_kernel_and_wiring() {
+    // 入口が PTX の名前で引ける形で存在し、body2o を呼ぶ。
+    assert!(
+        Q8_I8MMA_SRC.contains("extern \"C\" __global__ void dno_gemm_tc_i8_w3o("),
+        "入口 dno_gemm_tc_i8_w3o が無い"
+    );
+    assert!(
+        Q8_I8MMA_SRC.contains("dno_gi_body2o<32>(w, xq, xs, out, nt, n_in, n_out, row_bytes);"),
+        "w3o が最適化本体を呼んでいない"
+    );
+
+    // body2o の中身: ステップの barrier が 1 回だけ、詰め直しは wc で分担、
+    // 先読み用の an[] がある。
+    let start = Q8_I8MMA_SRC.find("void dno_gi_body2o(").expect("body2o が無い");
+    let rest = &Q8_I8MMA_SRC[start..];
+    let body = &rest[..rest
+        .find("// task 4611: w3 の最適化版 (barrier 半減")
+        .unwrap_or(rest.len())];
+    assert_eq!(
+        body.matches("__syncthreads();").count(),
+        1,
+        "body2o のステップ内 __syncthreads が 1 回でない (詰め直しを barrier の前へ)"
+    );
+    assert!(body.contains("if (wc == 0)"), "偶数 b の詰め直しが無い");
+    assert!(body.contains("} else if (wc == 2) {"), "奇数 b の詰め直しが無い");
+    assert!(body.contains("unsigned int an[NTOK][4];"), "A 断片の先読みが無い");
+    // 数値の流れ: 行スケールを b ループの外で読み、f32 fma の順は同じ。
+    assert_eq!(
+        body.matches("__half2float(xs[").count(),
+        2,
+        "行スケールの読みが 2 本でない"
+    );
+    assert!(!body.contains("dx0"), "旧版のブロック別スケールが残っている");
+
+    // ホスト: 任意ロードと、ゲート on のときだけ w3o を選ぶ分岐。
+    let gemm = include_str!("../src/cuda/gemm.rs");
+    assert!(gemm.contains("b\"dno_gemm_tc_i8_w3o\\0\""), "ホストが w3o を読んでいない");
+    assert!(
+        gemm.contains("if variant == 2 && pf_i8w3_opt_on()"),
+        "ゲート on のとき w3o を選んでいない"
+    );
+    assert!(gemm.contains("fns.w3o.or(fns.w3)"), "PTX に w3o が無いとき w3 へ落ちない");
+    assert!(cuda_rs().contains("w3o: Option<CUfunction>"), "Q8I8MmaGemm に w3o の器が無い");
+
+    // ゲートの台帳: OPT_IN に載り、既定 off。
+    assert!(
+        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_I8W3_OPT\""),
+        "gate_audit に DENNO_PF_I8W3_OPT が無い"
+    );
+    let env_gates = include_str!("../src/env_gates.rs");
+    assert!(
+        env_gates.contains("(\"DENNO_PF_I8W3_OPT\", \"off\")"),
+        "KNOWN_ENV_DEFAULTS で DENNO_PF_I8W3_OPT が既定 off でない"
+    );
+    let on_at = GATE_AUDIT_SRC.find("pub const DEFAULT_ON_GATES").expect("DEFAULT_ON_GATES が無い");
+    let opt_at = GATE_AUDIT_SRC
+        .find("pub const OPT_IN_PTX_GATES")
+        .expect("OPT_IN_PTX_GATES が無い");
+    let iw = GATE_AUDIT_SRC
+        .find("env: \"DENNO_PF_I8W3_OPT\"")
+        .expect("DENNO_PF_I8W3_OPT が無い");
+    assert!(iw > opt_at && iw > on_at, "DENNO_PF_I8W3_OPT が OPT_IN に無い");
+}

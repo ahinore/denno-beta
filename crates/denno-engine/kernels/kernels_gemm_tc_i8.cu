@@ -605,6 +605,232 @@ extern "C" __global__ void dno_gemm_tc_i8_w4(
     dno_gi_body2<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes);
 }
 
+// ---------------------------------------------------------------------------
+// task 4611: w3 (`dno_gi_body2<32>`) の最適化版 (`DENNO_PF_I8W3_OPT`)。
+//
+// ncu t4611a (sm_120、ssm qkv の形) の読み:
+//   - 164 regs / 36.9 KB smem で 1 block/SM = 8 warp (占有 16.7%)
+//   - warp stall: wait 28% / barrier 27.5% / mio_throttle 19.5% /
+//     long_scoreboard 8% / math_pipe 8%
+//   - tensor pipe 26%、issue slots 35.7% (レイテンシ律速)
+// 対策は 2 つ。どちらも数値の流れ (k 昇順・b 昇順・c*dW*dX の f32 fma) を
+// 1 命令も変えないので、出力は w3 と**ビット一致**する。
+//   (1) ブロック別スケールの詰め直し (sWd) を、その 16 B チャンクを cp.async で
+//       運んだスレッド自身が行い、重みの流し込みも barrier の後ろへ移す。
+//       これでステップあたりの `__syncthreads` が 3 -> 1 になる。
+//       34 B ブロックの d (先頭 2 B) は必ず 16 B チャンク 0,2,4,...,14 の中に
+//       入る。チャンク c は wc = c&3 のスレッドが運ぶので、wc=0 が偶数 b、
+//       wc=2 が奇数 b を受け持つ (自分の cp.async group は wait 済み)。
+//       次のステップの流し込み先は (st+1)&1 = (st-1)&1 で、barrier を越えた
+//       時点で前ステップの compute は全ワープで終わっているので上書きしてよい。
+//   (2) 活性 (A 断片) のグローバル読みを 1 個先の b まで先読みする。b ループは
+//       `#pragma unroll 1` のままなので、先読みした 8 レジスタ分だけ
+//       long_scoreboard (グローバル読みのレイテンシ) が隠れる。
+// ---------------------------------------------------------------------------
+template <int TPW>
+__device__ __forceinline__ void dno_gi_body2o(
+    const unsigned char* __restrict__ w,
+    const signed char* __restrict__ xq,
+    const __half* __restrict__ xs,
+    float* __restrict__ out,
+    int nt, int n_in, int n_out, int row_bytes)
+{
+    constexpr int NTOK = TPW / 16;  // A 断片の本数
+
+    __shared__ __align__(16) unsigned char sW[2 * GI_BN * GI_LD];
+    __shared__ __align__(16) unsigned short sWd[2 * GI_BLOCKS * GI_BN];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    const int n0 = (int)blockIdx.x * GI_BN;
+    const int m0 = (int)blockIdx.y * (GI_BM * NTOK);
+    const int nstep = (n_in >> 5) / GI_BLOCKS;
+    const int nblk = n_in >> 5;
+
+    const int wr = tid >> 2;
+    const int wc = tid & 3;
+
+    int tok[NTOK][2];
+    float dx[NTOK][2];
+#pragma unroll
+    for (int r = 0; r < NTOK; ++r) {
+        tok[r][0] = m0 + warp * TPW + r * 16 + g;
+        tok[r][1] = tok[r][0] + 8;
+        dx[r][0] = (tok[r][0] < nt) ? __half2float(xs[(size_t)tok[r][0] * (size_t)nblk]) : 0.0f;
+        dx[r][1] = (tok[r][1] < nt) ? __half2float(xs[(size_t)tok[r][1] * (size_t)nblk]) : 0.0f;
+    }
+
+    float facc[8][NTOK][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int r = 0; r < NTOK; ++r)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) facc[j][r][i] = 0.0f;
+
+    dno_gi_fill(sW, w, n0, row_bytes, 0, 0, wr, wc);
+    dno_gi_cp_commit();
+
+    for (int st = 0; st < nstep; ++st) {
+        const int cur = st & 1;
+        // 現在のステップの cp.async group を待つ (in-flight は常に 1 本)。
+        dno_gi_cp_wait<0>();
+
+        // (1) 自分のチャンクが運んだ d を sWd へ詰め直す (barrier の前に置く)。
+        {
+            const unsigned char* sr = sW + cur * (GI_BN * GI_LD) + wr * GI_LD;
+            unsigned short* sd = sWd + cur * (GI_BLOCKS * GI_BN) + wr;
+            if (wc == 0) {
+#pragma unroll
+                for (int b = 0; b < GI_BLOCKS; b += 2)
+                    sd[b * GI_BN] = *reinterpret_cast<const unsigned short*>(sr + b * 34);
+            } else if (wc == 2) {
+#pragma unroll
+                for (int b = 1; b < GI_BLOCKS; b += 2)
+                    sd[b * GI_BN] = *reinterpret_cast<const unsigned short*>(sr + b * 34);
+            }
+        }
+        __syncthreads();
+
+        // 次のステップの重みを流し込む。書き先は (st+1)&1 = (st-1)&1 で、
+        // 全ワープがこの barrier を越えている = 前ステップの compute は終わって
+        // いるので、上書きしてよい (これでステップの barrier が 1 回で済む)。
+        if (st + 1 < nstep) {
+            dno_gi_fill(sW, w, n0, row_bytes, st + 1, (st + 1) & 1, wr, wc);
+            dno_gi_cp_commit();
+        }
+
+        const unsigned char* base = sW + cur * (GI_BN * GI_LD);
+        const unsigned short* db = sWd + cur * (GI_BLOCKS * GI_BN);
+
+        // (2) b=0 の A 断片を先に読む。
+        unsigned int an[NTOK][4];
+        {
+            const int k0 = st * GI_BK;
+#pragma unroll
+            for (int r = 0; r < NTOK; ++r) {
+                if (tok[r][0] < nt) {
+                    const signed char* p =
+                        xq + (size_t)tok[r][0] * (size_t)n_in + (size_t)k0;
+                    const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                    an[r][0] = v.x;
+                    an[r][2] = v.y;
+                } else {
+                    an[r][0] = 0u;
+                    an[r][2] = 0u;
+                }
+                if (tok[r][1] < nt) {
+                    const signed char* p =
+                        xq + (size_t)tok[r][1] * (size_t)n_in + (size_t)k0;
+                    const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                    an[r][1] = v.x;
+                    an[r][3] = v.y;
+                } else {
+                    an[r][1] = 0u;
+                    an[r][3] = 0u;
+                }
+            }
+        }
+
+#pragma unroll 1
+        for (int b = 0; b < GI_BLOCKS; ++b) {
+            unsigned int a[NTOK][4];
+#pragma unroll
+            for (int r = 0; r < NTOK; ++r)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) a[r][i] = an[r][i];
+            // 次の b の A 断片を先に発行する (レイテンシを 1 反復ぶん隠す)。
+            if (b + 1 < GI_BLOCKS) {
+                const int k0n = st * GI_BK + (b + 1) * 32;
+#pragma unroll
+                for (int r = 0; r < NTOK; ++r) {
+                    if (tok[r][0] < nt) {
+                        const signed char* p =
+                            xq + (size_t)tok[r][0] * (size_t)n_in + (size_t)k0n;
+                        const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                        an[r][0] = v.x;
+                        an[r][2] = v.y;
+                    } else {
+                        an[r][0] = 0u;
+                        an[r][2] = 0u;
+                    }
+                    if (tok[r][1] < nt) {
+                        const signed char* p =
+                            xq + (size_t)tok[r][1] * (size_t)n_in + (size_t)k0n;
+                        const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                        an[r][1] = v.x;
+                        an[r][3] = v.y;
+                    } else {
+                        an[r][1] = 0u;
+                        an[r][3] = 0u;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned char* wq = base + (j * 8 + g) * GI_LD + b * 34;
+                unsigned int b0, b1;
+                if (b & 1) {
+                    b0 = *reinterpret_cast<const unsigned int*>(wq + 2 + 4 * t);
+                    b1 = *reinterpret_cast<const unsigned int*>(wq + 2 + 16 + 4 * t);
+                } else {
+                    b0 = dno_gi_ldu32(wq + 2 + 4 * t);
+                    b1 = dno_gi_ldu32(wq + 2 + 16 + 4 * t);
+                }
+                const __half2 h2 = *reinterpret_cast<const __half2*>(
+                    db + b * GI_BN + j * 8 + 2 * t);
+                const float2 f2 = __half22float2(h2);
+#pragma unroll
+                for (int r = 0; r < NTOK; ++r) {
+                    unsigned int c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+                    dno_gi_mma(c0, c1, c2, c3, a[r][0], a[r][1], a[r][2], a[r][3],
+                               b0, b1);
+                    facc[j][r][0] = fmaf((float)(int)c0, f2.x, facc[j][r][0]);
+                    facc[j][r][1] = fmaf((float)(int)c1, f2.y, facc[j][r][1]);
+                    facc[j][r][2] = fmaf((float)(int)c2, f2.x, facc[j][r][2]);
+                    facc[j][r][3] = fmaf((float)(int)c3, f2.y, facc[j][r][3]);
+                }
+            }
+        }
+    }
+
+    // ---- 書き出し (行スケールをここで 1 回だけ掛ける) ----
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = n0 + j * 8 + 2 * t;
+#pragma unroll
+        for (int r = 0; r < NTOK; ++r) {
+            if (tok[r][0] < nt) {
+                float* dst = out + (size_t)tok[r][0] * n_out + col;
+                *reinterpret_cast<float2*>(dst) =
+                    make_float2(facc[j][r][0] * dx[r][0], facc[j][r][1] * dx[r][0]);
+            }
+            if (tok[r][1] < nt) {
+                float* dst = out + (size_t)tok[r][1] * n_out + col;
+                *reinterpret_cast<float2*>(dst) =
+                    make_float2(facc[j][r][2] * dx[r][1], facc[j][r][3] * dx[r][1]);
+            }
+        }
+    }
+}
+
+// task 4611: w3 の最適化版 (barrier 半減 + A 断片の先読み)。数値は w3 とビット一致。
+// `DENNO_PF_I8W3_OPT=1` で選ばれる (既定 off)。
+extern "C" __global__ void dno_gemm_tc_i8_w3o(
+    const unsigned char* __restrict__ w,
+    const signed char* __restrict__ xq,
+    const __half* __restrict__ xs,
+    float* __restrict__ out,
+    int nt, int n_in, int n_out, int row_bytes)
+{
+    dno_gi_body2o<32>(w, xq, xs, out, nt, n_in, n_out, row_bytes);
+}
+
 // ===========================================================================
 // task 4321: P4296 の行スケール版 (`dno_gemm_tc_i8_w3`) に、P4301 の
 // **重みの 4 B/8 B 整列詰め替え**を重ねた版 (`DENNO_PF_Q8_I8MMA5`)。

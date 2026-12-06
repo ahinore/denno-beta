@@ -950,6 +950,17 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_q8_i8mma4_on,
     },
+    // task 4611: w3 の最適化版 (`dno_gemm_tc_i8_w3o`)。ブロック別スケールの
+    // 詰め直しを cp.async の運び手に任せ、流し込みを barrier の後ろへ移して
+    // __syncthreads を 3 -> 1 にし、活性の A 断片を 1 個先の b まで先読みする。
+    // 数値は w3 とビット一致。既定 off。
+    GatePtx {
+        env: "DENNO_PF_I8W3_OPT",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3o"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_i8w3_opt_on,
+    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -1168,6 +1179,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_Q8_I8MMA5",
         parse: crate::cuda::pf_q8_i8mma5_from_value,
+    },
+    // task 4611: w3 の最適化版 (`dno_gemm_tc_i8_w3o`)。barrier 半減 + A 断片の
+    // 先読み。数値は w3 とビット一致。lab の A/B 待ちで既定 off。
+    OffGate {
+        env: "DENNO_PF_I8W3_OPT",
+        parse: crate::cuda::pf_i8w3_opt_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。

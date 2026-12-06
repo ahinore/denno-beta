@@ -38,7 +38,7 @@ alphabetically by prefix).
 
 Total: 817 names.
 
-## PF (284)
+## PF (286)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -135,6 +135,7 @@ Total: 817 names.
 | `DENNO_PF_GDN_WSTAT` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GEMM_LOG` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_PF_HOSTPROF` | `crates/denno-engine/src/model/pf_host.rs` | - |
+| `DENNO_PF_I8W3_OPT` | `crates/denno-engine/src/cuda/gemm.rs` | off |
 | `DENNO_PF_INJ_F32_BF16` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_PF_IQ3_TC_FUSE` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_KV_ASYNC` | `crates/denno-engine/src/cuda/pf_chain.rs` | - |
