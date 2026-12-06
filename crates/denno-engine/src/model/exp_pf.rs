@@ -2180,6 +2180,37 @@ pub fn pf_exp_bm256_on() -> bool {
     *ON.get_or_init(|| pf_exp_bm256_from_value(std::env::var(PF_EXP_BM256_ENV).ok().as_deref()))
 }
 
+// ---------------------------------------------------------------------------
+// task 4661: gu (IQ2_S / IQ3_XXS) の dequant を整数化する (DENNO_PF_EXP_GU_OPT)
+// ---------------------------------------------------------------------------
+//
+// ncu (t4362b の `gu_iq2s`、14k、520.96 us) で、最も忙しいパイプは **FP64 56.5%**
+// (このカーネルに f64 演算は無いので実体は変換命令 = デコードの
+// `__float2int_rn` と累算の `(float)(int)`)、次が ALU 26%、Compute 35.9%、
+// 占有 30.2% (register 126 で 2 ブロック/SM)。IQ2_S のデコードは 8 値あたり
+// 8 回の f32->s32 変換を撃つので、固定小数点の整数乗算 + シフトへ置き換える
+// (丸めだけが変わる。値の集合と f32 スケールは同じ)。
+//
+// 既定 off (lab の A/B 待ち)。
+
+/// `DENNO_PF_EXP_GU_OPT`: prefill expert の gu (IQ2_S / IQ3_XXS) の
+/// dequant を整数の固定小数点へ置き換えるゲート (task 4661、既定 off)。
+pub const PF_EXP_GU_OPT_ENV: &str = "DENNO_PF_EXP_GU_OPT";
+
+/// [`PF_EXP_GU_OPT_ENV`] の既定値 (off)。lab で採るまで production の経路は不変。
+pub const DEFAULT_PF_EXP_GU_OPT: bool = false;
+
+/// ゲートの解釈 (純関数)。未知 / 空は [`DEFAULT_PF_EXP_GU_OPT`]。
+pub fn pf_exp_gu_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_PF_EXP_GU_OPT)
+}
+
+/// gu の整数 dequant 版を使うか (プロセスで 1 回だけ env を読む)。
+pub fn pf_exp_gu_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pf_exp_gu_opt_from_value(std::env::var(PF_EXP_GU_OPT_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_TC_EXP_K=1`: **K 系** (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0) の prefill
 /// expert グループも tensor core の grouped GEMM (`kernels_exp_k_tc.cu`) で回す
 /// (task 416、**既定 on** = lab t416b で採用)。
@@ -9111,6 +9142,22 @@ mod tc8q3_tests {
         }
         for v in ["1", "on", "true", "yes", " TRUE "] {
             assert!(pf_exp_bm256_from_value(Some(v)), "{v} が on でない");
+        }
+    }
+
+    /// task 4661: `DENNO_PF_EXP_GU_OPT` の真理値表 (既定 off)。
+    #[test]
+    fn task4661_gu_opt_gate_truth_table() {
+        use super::{pf_exp_gu_opt_from_value, DEFAULT_PF_EXP_GU_OPT, PF_EXP_GU_OPT_ENV};
+        assert_eq!(PF_EXP_GU_OPT_ENV, "DENNO_PF_EXP_GU_OPT");
+        assert!(!DEFAULT_PF_EXP_GU_OPT, "既定は off");
+        assert!(!pf_exp_gu_opt_from_value(None), "未設定は off");
+        assert!(!pf_exp_gu_opt_from_value(Some("")), "空も off");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!pf_exp_gu_opt_from_value(Some(v)), "{v} が off でない");
+        }
+        for v in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(pf_exp_gu_opt_from_value(Some(v)), "{v} が on でない");
         }
     }
 

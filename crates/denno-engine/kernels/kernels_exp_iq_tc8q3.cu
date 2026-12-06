@@ -393,11 +393,48 @@ __device__ __forceinline__ void t8q2_w8_iq3xxs_s(const unsigned char* blk, int s
     o->s = db * (62.0f / 127.0f);
 }
 
+// task 4661: IQ2_S の dequant を整数の固定小数点で行う (`DENNO_PF_EXP_GU_OPT`)。
+//
+// ncu (t4362b、`gu_iq2s` 14k、520.96 us) で最も忙しいパイプは FP64 56.5%
+// (f64 演算は無いので実体は変換命令)、次が ALU 26%。デコードは 8 値あたり
+// 8 回の `__float2int_rn` を撃っていたので、`mul` を 2^20 の固定小数点へ
+// 1 回だけ丸め、8 値は整数の積 + シフトで丸める。値の集合と f32 スケール
+// (`o->s`) は変えず、丸めだけが変わる (tie の扱いが half-up になる)。
+__device__ __forceinline__ void t8q2_w8_iq2s_s_opt(const unsigned char* blk, int sub, int j,
+                                                   T8Q2W* o)
+{
+    const float d = t8q2_f16(blk);
+    const unsigned int sc = (unsigned int)blk[74 + sub];
+    const float db0 = d * (0.5f + (float)(sc & 0x0fu)) * 0.25f;
+    const float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+    const float smax = fmaxf(db0, db1);
+    const float dbj = (j & 2) ? db1 : db0;
+    const float mul = (smax > 0.0f) ? (dbj / smax) * (127.0f / 43.0f) : 0.0f;
+    // mul <= 127/43、gv <= 255 なので gv * mfix < 2^31 に収まる。
+    const int mfix = __float2int_rn(mul * 1048576.0f);
+    const unsigned int qh = (unsigned int)blk[66 + sub];
+    const unsigned int idx = (unsigned int)blk[2 + sub * 4 + j] | ((qh << (8 - 2 * j)) & 0x300u);
+    const unsigned int sg = (unsigned int)blk[34 + sub * 4 + j];
+    const unsigned long long grid = __ldg(&dno_iq2s_grid[idx]);
+    int v[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int gv = (int)((grid >> (8 * u)) & 0xffull);
+        const int q = (gv * mfix + 524288) >> 20;
+        v[u] = (sg & (1u << u)) ? -q : q;
+    }
+    t8q2_pack8(v, &o->lo, &o->hi);
+    o->s = smax * (43.0f / 127.0f);
+}
+
 // smem 版のデコードを型で選ぶ。
-template <int TY>
+template <int TY, bool IOPT = false>
 __device__ __forceinline__ void t8q2_w8_s(const unsigned char* blk, int sub, int j, T8Q2W* o)
 {
-    if (TY == 0) t8q2_w8_iq2s_s(blk, sub, j, o);
+    if (TY == 0) {
+        if (IOPT) t8q2_w8_iq2s_s_opt(blk, sub, j, o);
+        else t8q2_w8_iq2s_s(blk, sub, j, o);
+    }
     else t8q2_w8_iq3xxs_s(blk, sub, j, o);
 }
 
@@ -687,7 +724,7 @@ __device__ __forceinline__ void t8q2_body_gu_glob(
 // デコードを smem から行う。中身 (mma の断片・積の順・量子化の集合と丸め・
 // epilogue) は t8q2_body_gu_glob<0> と同一で、重みの読み口だけが違う。
 // ---------------------------------------------------------------------------
-template <int TY, bool BYTOK>
+template <int TY, bool BYTOK, bool IOPT = false>
 __device__ __forceinline__ void t8q2_body_gu_v3(
     const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
     const signed char* __restrict__ xq, const float* __restrict__ xs,
@@ -769,8 +806,8 @@ __device__ __forceinline__ void t8q2_body_gu_v3(
             (unsigned int)((unsigned long long)(size_t)(wu + (size_t)(n0 + wr) * (size_t)row_bytes) &
                            3ull);
         T8Q2W a, b;
-        t8q2_w8_s<TY>(sRG + row_off + alg, 0, wc, &a);
-        t8q2_w8_s<TY>(sRU + row_off + alu, 0, wc, &b);
+        t8q2_w8_s<TY, IOPT>(sRG + row_off + alg, 0, wc, &a);
+        t8q2_w8_s<TY, IOPT>(sRU + row_off + alu, 0, wc, &b);
         t8q2_store_w(sWG, sSG, 0, &a, wr, wc);
         t8q2_store_w(sWU, sSU, 0, &b, wr, wc);
     }
@@ -801,8 +838,8 @@ __device__ __forceinline__ void t8q2_body_gu_v3(
             const bool more = (sub + 1) < 8; // スーパーブロックをまたぐ先読みはしない
             T8Q2W a, b;
             if (more) {
-                t8q2_w8_s<TY>(rg, sub + 1, wc, &a);
-                t8q2_w8_s<TY>(ru, sub + 1, wc, &b);
+                t8q2_w8_s<TY, IOPT>(rg, sub + 1, wc, &a);
+                t8q2_w8_s<TY, IOPT>(ru, sub + 1, wc, &b);
             }
 
             const int k0 = st << 5;
@@ -874,8 +911,8 @@ __device__ __forceinline__ void t8q2_body_gu_v3(
             const unsigned char* ru2 =
                 sRU + (size_t)nstage * (64u * LD) + row_off + alu2;
             T8Q2W a, b;
-            t8q2_w8_s<TY>(rg2, 0, wc, &a);
-            t8q2_w8_s<TY>(ru2, 0, wc, &b);
+            t8q2_w8_s<TY, IOPT>(rg2, 0, wc, &a);
+            t8q2_w8_s<TY, IOPT>(ru2, 0, wc, &b);
             t8q2_store_w(sWG, sSG, ((nsb * 8) & 1), &a, wr, wc);
             t8q2_store_w(sWU, sSU, ((nsb * 8) & 1), &b, wr, wc);
             __syncthreads();
@@ -1299,6 +1336,36 @@ dno_exp_tc8q3_gu_iq3xxs_bm256_tok(
 {
     t8q2_body_gu_v3m2<1, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in, n_out,
                                row_bytes, ro_base);
+}
+
+// ---------------------------------------------------------------------------
+// task 4661: `DENNO_PF_EXP_GU_OPT` の gu。v3 (BM=128 / 256 スレッド /
+// 非 BYTOK) と起動形は同じで、IQ2_S のデコードだけ整数の固定小数点になる
+// (IQ3_XXS は元から表引きで変換を使わないので v3 と同一のコード)。
+// 出力は丸めだけが変わる (md5 は変わりうる)。
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 2)
+dno_exp_tc8q3_gu_iq2s_opt(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3<0, false, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in,
+                                    n_out, row_bytes, ro_base);
+}
+
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 2)
+dno_exp_tc8q3_gu_iq3xxs_opt(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3<1, false, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in,
+                                    n_out, row_bytes, ro_base);
 }
 
 extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 3)

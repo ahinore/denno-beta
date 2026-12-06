@@ -1197,6 +1197,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_EXP_GLUE_OPT",
         parse: crate::model::exp_pf::exp_glue_opt_from_value,
     },
+    // task 4661: prefill expert の gu (IQ2_S / IQ3_XXS) の dequant を整数の
+    // 固定小数点へ置き換える版 (`kernels_exp_iq_tc8q3.cu` の
+    // `dno_exp_tc8q3_gu_*_opt`)。丸めだけが変わる。**既定 off** (lab の A/B 待ち)。
+    OffGate {
+        env: "DENNO_PF_EXP_GU_OPT",
+        parse: crate::model::exp_pf::pf_exp_gu_opt_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

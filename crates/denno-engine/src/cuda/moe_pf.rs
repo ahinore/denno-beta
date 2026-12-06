@@ -4035,6 +4035,7 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             let has_gu256;
             let has_tok;
             let has_tok256;
+            let has_opt;
             {
                 let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
                 if ptx_entry_params(&text, "dno_exp_tc8q3_quant") != Some(TC8Q3_QUANT_NARGS) {
@@ -4071,6 +4072,11 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                 has_tok256 = ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq2s_bm256_tok")
                     == Some(TC8Q3_GU_NARGS)
                     && ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq3xxs_bm256_tok")
+                        == Some(TC8Q3_GU_NARGS);
+                // task 4661: 整数 dequant 版 (無ければゲートが on でも従来版)。
+                has_opt = ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq2s_opt")
+                    == Some(TC8Q3_GU_NARGS)
+                    && ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq3xxs_opt")
                         == Some(TC8Q3_GU_NARGS);
             }
             let lib = lib().ok()?;
@@ -4119,6 +4125,12 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             } else {
                 None
             };
+            // task 4661: 整数 dequant 版の gu (無ければゲートが on でも従来版)。
+            let gu_opt: Option<[CUfunction; 2]> = if has_opt {
+                get(&TC8Q3_GU_OPT_NAMES).and_then(|v| v.try_into().ok())
+            } else {
+                None
+            };
             // task 4416: `DENNO_KERNEL_ATTR=1` のとき JIT 後の regs / local_bytes を
             // 出す (BM=256 版が 1 ブロック/SM に収まるか、スピルが出ていないか)。
             for (i, name) in TC8Q3_GU_NAMES.iter().enumerate() {
@@ -4137,6 +4149,7 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                 gu256,
                 gu_tok,
                 gu256_tok,
+                gu_opt,
             })
         })
         .as_ref()
@@ -5280,7 +5293,7 @@ fn moe_experts_iq_pf_layer_stream_io(
                             // BM=128 の grid / blockDim で起動すると、256 行タイルの
                             // うち半分しか計算されず出力が壊れる (lab t4416c の
                             // c2000_cold が `!!!!` になった原因)。
-                            let (gu_base, gu_tile) = match gu2 {
+                            let (gu_base, mut gu_tile) = match gu2 {
                                 Some(f) if max_m >= EXTC8_BM2 => {
                                     (f, tc8q_gu_tile(true, max_m, tc.bm()))
                                 }
@@ -5289,6 +5302,9 @@ fn moe_experts_iq_pf_layer_stream_io(
                             // task 4451: BYTOK 版 (`DENNO_PF_EXP_GLUE_OPT`)。
                             // BM=256 を選んだ回は BM=256 の BYTOK 版と対で選ぶ
                             // (起動形とカーネルは必ず対。task 4416 の不発と同じ)。
+                            // task 4661: `DENNO_PF_EXP_GU_OPT` は BM=128 /
+                            // 非 BYTOK の v3 と同じ起動形の `_opt` を使う
+                            // (カーネルと起動形は必ず対。BM=256 版とは排他)。
                             let gu_launch = if tok_q {
                                 let tok = if gu_tile.0 == EXTC8_BM2 {
                                     tc.gu_bm256_tok(slot_g)
@@ -5296,6 +5312,14 @@ fn moe_experts_iq_pf_layer_stream_io(
                                     tc.gu_tok(slot_g)
                                 };
                                 tok.unwrap_or(gu_base)
+                            } else if crate::model::exp_pf::pf_exp_gu_opt_on() {
+                                match tc.gu_opt(slot_g) {
+                                    Some(f) => {
+                                        gu_tile = tc8q_gu_tile(false, max_m, tc.bm());
+                                        f
+                                    }
+                                    None => gu_base,
+                                }
                             } else {
                                 gu_base
                             };
