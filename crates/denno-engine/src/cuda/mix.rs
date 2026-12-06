@@ -6899,7 +6899,14 @@ pub fn maybe_gpu_mix_q_chain_into(
     // task 464: 前回 defer した鎖がまだ流れていれば、scratch (`stage` / `hx`) を
     // 上書きする前に待つ。実際には直後の GDN submission が同期しているので
     // ここで待つことはほぼ無い (イベントは完了済み)。
-    if let Err(err) = mix_pending_drain() {
+    // task 4475: `DENNO_DEC_MIX_NOSYNC2` の回は**待たない**。鎖は null ストリーム
+    // なので順序で守られ、defer はホストに何も書いていない (詳細は
+    // [`mix_nosync2_skip_drain`] の節)。印だけ落として次の record に任せる。
+    if mix_nosync2_skip_drain() {
+        if MIX_PENDING_EV.with(|c| c.replace(false)) {
+            MIX_NOSYNC2_HITS.fetch_add(1, AO::Relaxed);
+        }
+    } else if let Err(err) = mix_pending_drain() {
         mix_gpu_broken_once(&format!("mix pending wait: {err:#}"));
         return false;
     }
@@ -9529,6 +9536,75 @@ thread_local! {
 
 /// defer した層数 (発火の証拠 `[mix-nowait]`)。
 static MIX_NOWAIT_HITS: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// task 4475: defer した鎖の drain 待ちを省く (`DENNO_DEC_MIX_NOSYNC2`)
+// ---------------------------------------------------------------------------
+//
+// `DENNO_MIX_NOWAIT` の defer 回は鎖の末尾でイベントを打つだけで待たないが、
+// **次の鎖の入口** ([`mix_pending_drain`]) で `seg_ev::wait(8)` を 1 回待つ。
+// decode 1 トークンではこれが 48 回 (36 ssm + 12 full の attn mix) あり、
+// `DENNO_DEC_SYNC_AUDIT` の `mix_chain` 97/tok のうち 48/tok を占める。
+//
+// 実際には待つ必要が無い:
+// - 鎖は null ストリームに積むので、次の鎖の H2D とカーネルは**同じストリームの
+//   順序**で前の鎖の後ろに並ぶ (scratch の上書きも順序で守られる)。
+// - defer は `!zc_out` の回だけなので、前の鎖はホストのメモリに 1 バイトも
+//   書いていない (D2H も hc_mixed の pinned 書き込みも無い) = ホストが読む値が無い。
+// - defer した鎖の直後の消費者は必ず null ストリームを drain している
+//   (ssm は GDN submission 末尾のブロッキング D2H、full は attention の
+//   `ctx.sync()`)。よって前の鎖は次の鎖の入口の時点で完了している。
+//
+// 例外は xn の H2D を別ストリームへ出す `DENNO_MIX_ZC_H2D_STREAM` (既定 off)。
+// その回は順序がストリームで保証されないので従来どおり待つ。
+// **既定 off** (採否は lab の A/B で決める)。
+pub const MIX_NOSYNC2_ENV: &str = "DENNO_DEC_MIX_NOSYNC2";
+
+/// [`MIX_NOSYNC2_ENV`] の解釈 (純関数)。既定 off。
+pub fn mix_nosync2_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// `DENNO_DEC_MIX_NOSYNC2` が有効か (プロセスで 1 回だけ env を読む)。
+pub fn mix_nosync2_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // リテラル既定は `bool_or(.., false)` の形で書く (既定台帳の走査が読む)。
+        denno_telemetry::env_parse::bool_or(std::env::var(MIX_NOSYNC2_ENV).ok().as_deref(), false)
+    })
+}
+
+/// 鎖の入口で前回の defer を待たずに済ませるか (実値)。
+///
+/// xn の H2D を別ストリームへ出す回 (`DENNO_MIX_ZC_H2D_STREAM`) だけは
+/// ストリーム順序が効かないので待つ。
+pub(crate) fn mix_nosync2_skip_drain() -> bool {
+    mix_nosync2_enabled() && !mix_zc_h2d_stream()
+}
+
+/// drain を省いた回数 (発火の証拠 `[dec-mix-nosync2]`)。
+static MIX_NOSYNC2_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// [`MIX_NOSYNC2_HITS`] の行 (ゲート on で 1 回も通らなければ `None`)。
+pub fn mix_nosync2_line() -> Option<String> {
+    mix_nosync2_line_with(
+        mix_nosync2_enabled(),
+        MIX_NOSYNC2_HITS.load(Ordering::Relaxed),
+    )
+}
+
+/// [`mix_nosync2_line`] の本体 (テストで両側を踏めるように引数で受ける)。
+pub(crate) fn mix_nosync2_line_with(on: bool, skipped: u64) -> Option<String> {
+    if !on || skipped == 0 {
+        return None;
+    }
+    Some(format!("[dec-mix-nosync2] skipped_drains={skipped}"))
+}
+
+/// 積算を 0 に戻す (リクエスト終端)。
+pub fn mix_nosync2_reset() {
+    MIX_NOSYNC2_HITS.store(0, Ordering::Relaxed);
+}
 
 /// 前回 defer した鎖の完了を待つ (scratch を上書きする前に呼ぶ)。
 fn mix_pending_drain() -> Result<()> {

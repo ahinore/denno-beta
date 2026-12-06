@@ -3528,6 +3528,26 @@ pub fn dec_moe_devchain_reset() {
     router_devchain::devchain_reset();
 }
 
+// ---- task 4475: defer した鎖の drain 待ちを省く (`DENNO_DEC_MIX_NOSYNC2`) ----
+//
+// 解釈関数 (`mix::mix_nosync2_from_value`) は `pub use self::mix::*` で
+// `crate::cuda::mix_nosync2_from_value` として見える (gate_audit はそこを指す)。
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_mix_nosync2_enabled() -> bool {
+    mix::mix_nosync2_enabled()
+}
+
+/// 発火の証拠の行 (`[dec-mix-nosync2]`。1 回も通らなければ `None`)。
+pub fn dec_mix_nosync2_line() -> Option<String> {
+    mix::mix_nosync2_line()
+}
+
+/// 積算を 0 に戻す (リクエスト単位で読む)。
+pub fn dec_mix_nosync2_reset() {
+    mix::mix_nosync2_reset();
+}
+
 
 /// ホストの `Vec<u8>` の一部へ `u64` の列を書く (prologue の詰め込み)。
 pub(crate) fn put_u64s(dst: &mut [u8], src: &[u64]) {

@@ -120,6 +120,7 @@ mod task4430_dec_layer_graph_is_wired;
 mod task4450_dec_nosync_mix_is_wired;
 mod task4455_dec_moe_devchain_is_wired;
 mod task4460_dec_mix_opt3_is_wired;
+mod task4475_dec_mix_nosync2_is_wired;
 mod task448_flashdec_tile_kernel_and_wiring;
 mod task457_pf_elem_kernel_and_wiring;
 mod task460_flashdec_combine_gate_kernel_and_wiring;

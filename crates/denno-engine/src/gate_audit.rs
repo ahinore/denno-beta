@@ -967,6 +967,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_LAYER_GRAPH",
         parse: crate::cuda::dec_layer_graph::parse_enabled,
     },
+    // task 4475: defer した mix 鎖の drain 待ち (`seg_ev::wait(8)`) を省く。
+    // 鎖は null ストリームなので順序で守られ、defer はホストに何も書いていない
+    // (値・発行順は不変。同期の本数だけが減る。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_MIX_NOSYNC2",
+        parse: crate::cuda::mix_nosync2_from_value,
+    },
     // task 4460: k 分割 GEMM (`dno_mix_sk_q8_0`) の共有メモリ行 stride を
     // 32 -> 33 にして 16-way の銀行衝突を消す (`dno_mix_sk_q8_0p`。値はビット一致)。
     // ncu t4460a は shared の excessive wavefront 87% / Est. Speedup 81.9% と

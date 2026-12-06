@@ -190,6 +190,37 @@ pub fn dec_moe_devchain_reset() {
     crate::cuda::dec_moe_devchain_reset();
 }
 
+/// task 4475: defer した mix 鎖の drain 待ちを省いた回数の行
+/// (`DENNO_DEC_MIX_NOSYNC2=1` のときだけ 1 行 = 分岐が発火した証拠)。
+pub fn dec_mix_nosync2_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_mix_nosync2_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_mix_nosync2_line`] の積算を 0 に戻す。
+pub fn dec_mix_nosync2_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_mix_nosync2_reset();
+}
+
+/// task 4475: 起動 1 行 (lab の COND が env を届けたかを確かめる)。
+///
+/// 例: `[flash] dec-mix-nosync2: off (DENNO_DEC_MIX_NOSYNC2)`。
+pub fn dec_mix_nosync2_boot_line() -> String {
+    #[cfg(feature = "cuda")]
+    {
+        let on = crate::cuda::dec_mix_nosync2_enabled();
+        return format!(
+            "[flash] dec-mix-nosync2: {} (DENNO_DEC_MIX_NOSYNC2)",
+            if on { "on" } else { "off" }
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    "[flash] dec-mix-nosync2: off (cuda feature 無し)".to_string()
+}
+
 /// task 4450: decode の同期・ブロッキングコピーのサイト別台帳
 /// (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行)。
 pub fn dec_sync_audit_line() -> Option<String> {
