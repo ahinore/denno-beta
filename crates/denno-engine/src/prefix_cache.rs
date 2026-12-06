@@ -113,8 +113,16 @@ impl PrefixCache {
     }
 
     /// 全エントリの重み合計 (KV トークン数 + GDN 状態のトークン換算)
+    ///
+    /// P4484: 合計も飽和加算にする。エントリ単体の重みは P4264 で飽和済みだが、
+    /// 合計を素の `sum()` で取ると、極端な `kv_len` を持つ複数エントリで `usize`
+    /// がラップし、合計が小さく見えて eviction が走らなくなる (予算超過のまま
+    /// 残る)。飽和なら必ず上限を超えるので LRU eviction が機能する。
+    /// 通常入力 (重みの合計が `usize` に収まる) では値は完全不変。
     pub fn total_weight(&self) -> usize {
-        self.entries.iter().map(|e| self.weight_of(e)).sum()
+        self.entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(self.weight_of(e)))
     }
 
     /// エントリ 1 つの重み。GDN 状態スナップショットはそのバイト数を
