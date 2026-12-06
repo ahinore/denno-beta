@@ -288,7 +288,11 @@ pub fn discover_shard_paths(path: &Path) -> Result<Vec<PathBuf>, GgufError> {
             "split シャードのディレクトリを読めない {dir:?}: {e}"
         ))
     })?;
-    let mut found: Vec<Option<PathBuf>> = vec![None; total as usize];
+    // task 4604: 同じ index の候補を全部集めてから判定する。`read_dir` の列挙順は
+    // ファイルシステム依存なので、その場で最初の重複を返すとエラー本文 (どの 2 本を
+    // 名指しするか) が実行ごとに変わりうる。候補をパス順に並べてから最小の 2 本を
+    // 名指しすることで、重複エラーも決定的にする (fail-closed は従来どおり)。
+    let mut found: Vec<Vec<PathBuf>> = vec![Vec::new(); total as usize];
     for entry in entries {
         let entry =
             entry.map_err(|e| GgufError(format!("split シャードの列挙に失敗 {dir:?}: {e}")))?;
@@ -305,18 +309,22 @@ pub fn discover_shard_paths(path: &Path) -> Result<Vec<PathBuf>, GgufError> {
         if !p.is_file() {
             continue;
         }
-        let slot = &mut found[(i - 1) as usize];
-        if let Some(prev) = slot {
+        found[(i - 1) as usize].push(p);
+    }
+    for (i, cands) in found.iter_mut().enumerate() {
+        cands.sort();
+        if cands.len() > 1 {
             return err(format!(
-                "split シャード番号 {i} が重複: {:?} と {:?}",
-                prev, p
+                "split シャード番号 {} が重複: {:?} と {:?}",
+                i + 1,
+                cands[0],
+                cands[1]
             ));
         }
-        *slot = Some(p);
     }
     let mut paths = Vec::with_capacity(total as usize);
-    for (i, slot) in found.into_iter().enumerate() {
-        match slot {
+    for (i, mut cands) in found.into_iter().enumerate() {
+        match cands.pop() {
             Some(p) => paths.push(p),
             None => {
                 let missing = format!(
