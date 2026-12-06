@@ -3210,7 +3210,14 @@ pub(crate) fn q8_i8mma_gemm(
             let bm = pf_q8_i8mma_variant_bm(variant);
             // task 4611: w3 の最適化版 (既定 off、PTX に無ければ w3 へ)。
             let f = if variant == 2 && pf_i8w3_opt_on() {
-                fns.w3o.or(fns.w3)
+                let f = fns.w3o.or(fns.w3);
+                if fns.w3o.is_some() {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        eprintln!("[pf-ssm-i8] w3 の最適化版 (w3o) を使う (DENNO_PF_I8W3_OPT)");
+                    });
+                }
+                f
             } else if variant == 2 {
                 fns.w3
             } else {
