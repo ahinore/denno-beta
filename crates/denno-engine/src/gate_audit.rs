@@ -1137,6 +1137,14 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_EXP_GLUE_OPT",
         parse: crate::model::exp_pf::exp_glue_opt_from_value,
     },
+    // task 4432: prefill attention v9 (直接 mma.sync.m16n8k16 + ldmatrix +
+    // cp.async の FA2、GQA の 2 head で K/V を共有)。PTX は
+    // `kernels_attn_pf9.ptx` を実行時読み込みする。既定 off
+    // (lab で v7 と比べて採否を決めるまで)。
+    OffGate {
+        env: "DENNO_PF_ATTN9",
+        parse: crate::cuda::pf_attn_pf9_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

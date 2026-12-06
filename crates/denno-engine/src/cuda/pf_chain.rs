@@ -5544,6 +5544,12 @@ pub fn pf_full_out(
             // task 3876: v6 (K/V タイルの連結読み) は v4 と同じ行数・同じ smem なので
             // att の行数を丸めない。v5 (80 行) のときだけ BQ 倍数へ丸める。
             // task 4236: v7 (16 warp) が撃てるなら最優先。撃てなければ v6 -> v4 へ。
+            // task 4432: v9 (直接 mma.sync の FA2) が撃てるなら v7 より先。
+            let v9f = if v4kv.is_some() && pf_attn_pf9_shape_ok(heads, group, dh) {
+                pf_attn_pf9_kernels()
+            } else {
+                None
+            };
             let v7f = if v4kv.is_some() && dh == ATTN_PF7_DH {
                 pf_attn_pf7_kernels()
             } else {
@@ -5630,7 +5636,109 @@ pub fn pf_full_out(
                     &mut scale_c as *mut _ as *mut c_void,
                 ];
                 let v4f = if v4kv.is_some() { pf_attn_pf4_kernels() } else { None };
-                if let Some(fns) = v7f {
+                if let Some(fns) = v9f {
+                    // task 4432: 診断 (`DENNO_PF_ATTN9_CHECK=1`) のときは、同じ入力で
+                    // v7 を先に撃って attention の出力を取り、v9 との差を 1 行出す。
+                    let mut done = false;
+                    if pf_attn_pf9_check_from_value(
+                        std::env::var("DENNO_PF_ATTN9_CHECK").ok().as_deref(),
+                    ) {
+                        if let Some(f7) = v7f {
+                            unsafe {
+                                ctx.launch_async(
+                                    f7.attn7,
+                                    (heads as u32, nt.div_ceil(ATTN_PF7_BQ) as u32, 1),
+                                    (ATTN_PF7_THREADS as u32, 1, 1),
+                                    ATTN_PF7_SMEM_BYTES as u32,
+                                    &mut args,
+                                )?;
+                            }
+                            pf_chain_sync(ctx)?;
+                            let refv: Vec<f32> = attb.to_vec(att_rows * qd)?;
+                            unsafe {
+                                ctx.launch_async(
+                                    fns.attn9,
+                                    (
+                                        (heads / ATTN_PF9_G) as u32,
+                                        nt.div_ceil(ATTN_PF9_BQ) as u32,
+                                        1,
+                                    ),
+                                    (ATTN_PF9_THREADS as u32, 1, 1),
+                                    ATTN_PF9_SMEM_BYTES as u32,
+                                    &mut args,
+                                )?;
+                            }
+                            pf_chain_sync(ctx)?;
+                            let gotv: Vec<f32> = attb.to_vec(att_rows * qd)?;
+                            let (mx, nan, inf, bad) = pf_attn_pf9_diff(&refv, &gotv);
+                            eprintln!(
+                                "[pf-attn9-check] nt={nt} qd={qd} max_abs={mx:.3e} nan={nan} inf={inf} bad(>1e-3)={bad}"
+                            );
+                            // task 4432: `DENNO_PF_ATTN9_DUMP=<dir>` のときは最初の
+                            // 1 回だけ、q / K/V の bf16 ミラー / v7 と v9 の出力を
+                            // そのまま置く (オフラインで参照と突き合わせるため)。
+                            if let Ok(dir) = std::env::var("DENNO_PF_ATTN9_DUMP") {
+                                static DUMPED: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if !dir.is_empty()
+                                    && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let as_bytes = |v: &[f32]| -> Vec<u8> {
+                                        let mut b = Vec::with_capacity(v.len() * 4);
+                                        for x in v {
+                                            b.extend_from_slice(&x.to_le_bytes());
+                                        }
+                                        b
+                                    };
+                                    let qv: Vec<f32> = qb.to_vec(nt * qd).unwrap_or_default();
+                                    let _ = std::fs::write(format!("{dir}/q.f32"), as_bytes(&qv));
+                                    let _ = std::fs::write(
+                                        format!("{dir}/ref.f32"),
+                                        as_bytes(&refv),
+                                    );
+                                    let _ = std::fs::write(
+                                        format!("{dir}/got.f32"),
+                                        as_bytes(&gotv),
+                                    );
+                                    let kb = pf_attn_dump_dev_bytes(
+                                        kptr,
+                                        t_total * kv_dim * 2,
+                                    )
+                                    .unwrap_or_default();
+                                    let vb = pf_attn_dump_dev_bytes(
+                                        vptr,
+                                        t_total * kv_dim * 2,
+                                    )
+                                    .unwrap_or_default();
+                                    let _ = std::fs::write(format!("{dir}/k.u16"), kb);
+                                    let _ = std::fs::write(format!("{dir}/v.u16"), vb);
+                                    let meta = format!(
+                                        "nt={nt}\nqd={qd}\nheads={heads}\ngroup={group}\ndh={dh}\nkv_dim={kv_dim}\nt_total={t_total}\npos0={pos0}\nscale={scale:?}\nmax_abs={mx:?}\n"
+                                    );
+                                    let _ = std::fs::write(format!("{dir}/meta.txt"), meta);
+                                    eprintln!("[pf-attn9-check] dumped {dir}");
+                                }
+                            }
+                            done = true;
+                        }
+                    }
+                    if !done {
+                        unsafe {
+                            ctx.launch_async(
+                                fns.attn9,
+                                (
+                                    (heads / ATTN_PF9_G) as u32,
+                                    nt.div_ceil(ATTN_PF9_BQ) as u32,
+                                    1,
+                                ),
+                                (ATTN_PF9_THREADS as u32, 1, 1),
+                                ATTN_PF9_SMEM_BYTES as u32,
+                                &mut args,
+                            )?;
+                        }
+                    }
+                } else if let Some(fns) = v7f {
                     unsafe {
                         ctx.launch_async(
                             fns.attn7,
