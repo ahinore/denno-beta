@@ -115,6 +115,20 @@ impl GgufValue {
             _ => None,
         }
     }
+    /// 非負の整数として読む。負の符号付き整数は `None`。
+    ///
+    /// [`Self::as_u64`] は既存契約 (2 の補数で u64 に写す) を保つため、
+    /// 個数・次元のように負値が意味を持たないキーではこちらを使う
+    /// (task 4529: `-1` が `u64::MAX` に化けて上限検査をすり抜けるのを防ぐ)。
+    pub fn as_u64_nonneg(&self) -> Option<u64> {
+        match self {
+            GgufValue::I8(v) => u64::try_from(*v).ok(),
+            GgufValue::I16(v) => u64::try_from(*v).ok(),
+            GgufValue::I32(v) => u64::try_from(*v).ok(),
+            GgufValue::I64(v) => u64::try_from(*v).ok(),
+            other => other.as_u64(),
+        }
+    }
     pub fn as_f32(&self) -> Option<f32> {
         match self {
             GgufValue::F32(v) => Some(*v),
@@ -1575,7 +1589,7 @@ impl GgufFile {
         let kv = |key: &str| {
             self.metadata
                 .get(&format!("{arch}.{key}"))
-                .and_then(|v| v.as_u64())
+                .and_then(|v| v.as_u64_nonneg())
                 .map(|v| v as usize)
         };
 
