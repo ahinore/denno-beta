@@ -709,3 +709,48 @@ GDN スキャンの GPU カーネル(`kernels/gdn.cu` + `kernels_gdn.ptx`)は **
 - chunked は **GPU 専用**(CPU の forward 経路からは呼ばれない)ため、CPU の契約「逐次 == バッチ prefill bit 一致」は不変。単一 chunk は逐次 AR と bit 一致・複数 chunk は数学的に等価(丸め順のみ異なる)。GPU 上の chunked 経路も決定論(同一入力 → bit 一致)をテストで担保
 - 数学の根拠: delta rule の 1 ステップは S への**線形**写像 S ← eg·(I − βkkᵀ)·S + βkvᵀ なので chunk をまたぐ依存を「ローカル遷移の計算」と「状態の伝播」に分解できる。k は L2 正規化(‖k‖≈1)・β ∈ (0,1)・eg = exp(g) < 1 で各因子のスペクトルノルム ≤ 1 → M は縮小写像となり丸め誤差が増幅しない
 - **C4(デバイス常駐 decode chain・2026-10-16)**: decode (n==1) は `forward_decode_chain`(model/qwen35.rs)が GDN 層/Full 層を `chain_q35_gdn_scan`/`chain_q35_fullattn` で 1 ステップ完結させる。GDN 状態ミラーは KvMirror 拡張(ping-pong 2 面・`gdn_pos` で層ごとに seed 判定)— `dno_gdn_scan` は in/out 別ポインタ前提のため in==out エイリアスは禁止(nv>nk で複数ブロックが同一 conv チャネルを共有する)。**s50 から GDN 新状態はステップ毎にホストへ戻さない**(GPU ミラーが権威・ステップ毎 D2H ~75MB/step を削減)— `chain_q35_gdn_flush_pending` が「ホスト状態が実際に必要になる時点」(次の prefill 冒頭・CPU フォールバック時) に同期 D2H 1 回で回復する(転送は bit そのまま・pending 中のミラーは LRU エビクト対象外・回復不能時は要求を落とす)。kernels_elem.ptx に新カーネル(dno_matvec_f32/dno_qknorm_rope_pi/dno_attn_gate_mul)が無い(未再生成)場合は chain 不発動(lazy fetch が None をキャッシュ・GPU_BROKEN にはしない)。GPU 実機検証は人間対応
+
+
+## 13. 最新の推論アーキテクチャ（2026-12 時点：`qwen4exp` / Blackwell CUDA / Intel Xe2 / 監査基盤）
+
+P19 時点（§12）の Qwen3.5 密モデル経路から、現在は **512 expert スパース MoE＋3:1 GDN/Full ハイブリッド＋4 本並列残差ストリーム（Hyper-Connections）** を備えた `qwen4exp` 経路（`serve-flash`：対象 **Qwen3.8-Flash-Next** / **Qwen4-35B-A3B**）が主軸となっている。
+
+### 13.1 `qwen4exp` 層構成と 3 階層 expert キャッシュ
+
+```
+入力トークン
+  → PLE / N-gram SSD テーブル参照 (ple.rs, 層 2)
+  → 48 層ループ (12 Hybrid Block × 4 層: 36 SSM/GDN 層 + 12 Full Attention 層)
+      ├─ Hyper-Connections 4 並列残差ストリーム mix / combine (model/hyper.rs, hc=4)
+      ├─ Mixer 段:
+      │    ├─ SSM 層 (36 層): Gated DeltaNet (chunk-64 GPU scan / 逐次 decode)
+      │    └─ Full 層 (12 層): Q/K norm + 部分 NeoX RoPE + FlashAttention / QSA (qwen4exp_qsa.rs)
+      └─ MoE FFN 段:
+           ├─ Router (512 expert → top-10 選択、昇順決定論合算)
+           ├─ Shared expert (常駐 Q8_0)
+           └─ 3 階層 Expert キャッシュ: VRAM (22 GB slab LRU) → RAM → SSD pread
+  → lm_head / optional MTP (nextn, model/mtp.rs)
+```
+
+### 13.2 CUDA 最適化アーキテクチャ（RTX 5090 / Blackwell `sm_120`）
+
+| 経路 | 主要カーネル・機構 | 既定ゲート / 特徴 |
+|---|---|---|
+| **Prefill MoE Expert** | `kernels_exp_iq_tc8q3.cu` (`tc8q3` INT8 Tensor Core `mma.sync`) | オンザフライ復号 (`IQ2_S`/`IQ3_XXS`/`IQ4_NL`/`Q2_0`)＋**`DENNO_PF_EXP_GLUE_OPT`** (`BYTOK` トークン単位 1 回量子化で 68.9→6.9 GB・ビット一致) |
+| **Prefill Full Attention** | `kernels_attn_pf9.cu` (`dno_attention_prefill9`) | **`DENNO_PF_ATTN9`**: `wmma.m16n16k16` QK＋レジスタ常駐 softmax/PV＋`cp.async`＋2-head GQA 共有（14k `full -12%`・0 OOM） |
+| **Prefill GDN (SSM)** | `kernels_gdn_pf_c64.cu` (`scan_opt3` + `wy_opt4`) | **`DENNO_PF_GDN_OPT4`**: chunk-64 スキャン最適化＋`sK`/`sQ` stride 136 による 32-way smem バンク衝突解消（ビット一致） |
+| **Turn-2 KV 再利用** | f32 KV ミラー 1 行 D2D 保持 | **`DENNO_PF_TURN2_OPT2`**: 2 ターン目 H2D を `695 → 0.08 MB` へ削減（2k `0.17 s` / 8k `0.19〜0.20 s`） |
+| **Decode 経路** | `mix_qchain` (`dn7`/`up4f`) + `dno_dec_exp_sum` | **`DENNO_DEC_EXP_SUM_ZC`**（pinned 直書き）・**`DENNO_MIX_NOWAIT`** 遅延待機。現在短文 `8.50 ms/tok`（`117.6 tok/s`、純 GPU 時間 `4.49 ms/tok`） |
+| **VRAM 厳格規律** | `DENNO_EXPERT_VRAM_MB=22000` + `DENNO_GPU_WEIGHT_MB=12000` | 14k `depth8kaux` での余裕 ~23 MiB を守るため、常駐 VRAM 追加 0・既存一時スクラッチ再利用を原則化 |
+
+### 13.3 Intel Arc Pro B60 バックエンド（Xe2 / Level Zero / OpenCL、`arc-port`）
+
+ブランチ `arc-port` では Intel Arc Pro B60（24 GB VRAM、Xe2 アーキテクチャ）向けに Level Zero / OpenCL バックエンド（`crates/denno-engine/src/ze/`・`kernels_xe/`）を独立実装している。
+
+- **INT8 XMX (DPAS) 統一パイプライン**: 行 1 スケール量子化＋`int32` 累算の `pf_gemm_q8_i8hm2` を `ssm` / `full` / `mix` / `shared` の全主要投影へ展開し、bf16 gate 化・因果マスク外出し `pf_attn20`・単一ハンドル `pf_iq_gemm` と合わせて **14k prefill `11.35 s`（`1,235 tok/s`）・c2000 `3.76 s`（`1,018 tok/s`）・decode 約 `30 ms/tok`（約 `33.3 tok/s`）** を `DEVICE_LOST = 0`・`spill = 0` で達成している。
+
+### 13.4 ゲート台帳・配線テスト・セキュリティ堅牢化
+
+- **単一情報源のゲート管理**: 800 超の環境変数ゲートを `env_gates.rs` / `gate_audit.rs` で集中管理し、`gen-env-gates` で [ENV_GATES.md](ENV_GATES.md) を自動生成する。配線不変条件は `crates/denno-engine/tests/kernel_wiring/` にモジュール分割して per-file で検証する。
+- **入力境界・セキュリティ保護**: `GgufTokenizer` の本文に対する特殊トークン注入保護、`safetensors` / `MtpFile` の重複テンソル名拒否、`denno-view` のパストラバーサル・SSE 分断衛生、`prefix_cache` の飽和重み会計、2 vCPU CI での決定論ループバック検証を標準テストへ組み込んでいる。
+- 2026-11-18〜12-06 の詳細な開発経緯は [第10巻 開発史](history/86_blackwell_xe2_evolution.md) を参照。

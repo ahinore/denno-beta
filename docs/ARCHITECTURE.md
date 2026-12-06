@@ -422,6 +422,17 @@ The top-level discipline is: same input, same output. Concretely:
   see [NUMERIC_POLICY.en.md](NUMERIC_POLICY.en.md) and
   [NUMERIC_POLICY.ja.md](NUMERIC_POLICY.ja.md).
 
+### 5.8 Hardware Backends: Blackwell CUDA (`main`) and Intel Xe2 (`arc-port`)
+
+As of December 2026 (`qwen4exp` serving **Qwen3.8-Flash-Next** and **Qwen4-35B-A3B**), the inference engine spans two custom GPU backends in addition to the CPU reference path:
+
+- **CUDA (`sm_90` / `sm_120`, RTX 5090 — `crates/denno-engine/src/cuda/`, `kernels/`)**:
+  - *Prefill*: `tc8q3` INT8 Tensor Core quantized expert GEMMs (`IQ2_S`/`IQ3_XXS`/`IQ4_NL`/`Q2_0`) with single per-token activation quantization (`DENNO_PF_EXP_GLUE_OPT`, `BYTOK`, bit-identical), register-resident FlashAttention-2 with `wmma` QK and 2-head GQA sharing (`DENNO_PF_ATTN9`), bank-conflict-free chunk-64 GDN scan/WY (`DENNO_PF_GDN_OPT4`), and 1-row D2D f32 KV mirror retention (`DENNO_PF_TURN2_OPT2`, `0.17 s / 0.19–0.20 s` turn-2 prefill). All prefill optimizations enforce zero extra persistent VRAM (`depth8kaux` 0 OOM).
+  - *Decode*: `mix_qchain` (`dn7`/`up4f`), router GEMV chaining, and zero-copy pinned expert sum (`DENNO_DEC_EXP_SUM_ZC`), achieving `8.50 ms/tok` (`117.6 tok/s`, single-run `119.0 tok/s`) with `4.49 ms/tok` pure GPU kernel busy time.
+- **Intel Xe2 (`arc-port`, Intel Arc Pro B60 24 GB — Level Zero / OpenCL)**:
+  - Unified INT8 XMX (DPAS) `int32`-accumulated GEMMs across `ssm`, `full`, `mix` (with bf16 gate), and `shared` expert chains, single-handle `pf_iq_gemm` for quantized experts, and hoisted causal-mask `pf_attn20` (`DEVICE_LOST = 0`, `spill = 0`), reaching `11.35 s` (`1,235 tok/s`) on 14k prefill and `~30 ms/tok` (`~33.3 tok/s`) unprofiled decode.
+- **Gate Registry & Hardening**: 800+ gates are centrally audited via `env_gates.rs`, `gate_audit.rs`, [ENV_GATES.md](ENV_GATES.md), and modular `tests/kernel_wiring/` suites, alongside security/fuzz audits across tokenizer injection, `safetensors`/`MtpFile` headers, `prefix_cache` accounting, and `denno-view` proxy sanitization. See [Volume 10](history/en/86_blackwell_xe2_evolution.md) for the full progression.
+
 ---
 
 ## 6. Telemetry Bus

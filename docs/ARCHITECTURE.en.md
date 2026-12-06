@@ -710,3 +710,48 @@ Route selection (`cuda::gdn_scan_batch` is the single entry point, requires dk =
 - The chunked path is **GPU-only** (never called from the CPU forward paths), so the CPU contract "sequential == batch prefill bit-identical" is unchanged. A single chunk is bit-identical to sequential AR; multiple chunks are mathematically equivalent (only rounding order differs). The GPU chunked path is also deterministic (same input → bit-identical), covered by tests
 - Mathematical basis: one delta-rule step is a **linear** map on S, S ← eg·(I − βkkᵀ)·S + βkvᵀ, so the cross-chunk dependency decomposes into "local transition computation" and "state propagation". k is L2-normalized (‖k‖≈1), β ∈ (0,1), eg = exp(g) < 1 — every factor has spectral norm ≤ 1, so M is a contraction and rounding error is not amplified
 - **C4 (device-resident decode chain, 2026-10-16)**: decode (n==1) completes in one step via `forward_decode_chain` (model/qwen35.rs), which routes GDN layers through `chain_q35_gdn_scan` and full-attention layers through `chain_q35_fullattn`. The GDN state mirror extends KvMirror (ping-pong pair; per-layer seed decision via `gdn_pos`) — `dno_gdn_scan` requires separate in/out pointers, so in==out aliasing is forbidden (multiple blocks share the same conv channels when nv>nk). **Since s50, new GDN states are no longer copied back to the host per step** (the GPU mirror is authoritative · removes the per-step D2H of ~75MB/step) — `chain_q35_gdn_flush_pending` recovers them with a single synchronous D2H at "the moment the host state is actually needed" (top of the next prefill · on CPU fallback) (the transfer is bit-for-bit · a mirror with pending state is excluded from LRU eviction · unrecoverable cases drop the request). If kernels_elem.ptx lacks the new kernels (not yet regenerated: dno_matvec_f32 / dno_qknorm_rope_pi / dno_attn_gate_mul), the chain stays inactive (lazy fetch caches None, no GPU_BROKEN). Real-GPU verification is a human task
+
+
+## 13. Latest Inference Architecture (as of 2026-12: `qwen4exp`, Blackwell CUDA, Intel Xe2, and Audit Infrastructure)
+
+Beyond the dense/hybrid Qwen3.5 path documented in §12, the primary serving path today is `serve-flash` (`qwen4exp`), targeting **Qwen3.8-Flash-Next** and **Qwen4-35B-A3B** (512-expert sparse MoE, 3:1 GDN/full-attention hybrid, 4-stream Hyper-Connections, and optional PLE/MTP).
+
+### 13.1 `qwen4exp` Topology and 3-Tier Expert Caching
+
+```
+Input tokens
+  → PLE / N-gram SSD table lookup (ple.rs, layer 2)
+  → 48-layer trunk (12 hybrid blocks × 4 layers: 36 SSM/GDN + 12 Full Attention)
+      ├─ 4-stream Hyper-Connections mix / combine (model/hyper.rs, hc=4)
+      ├─ Mixer stage:
+      │    ├─ SSM layers (36): Gated DeltaNet (chunk-64 GPU scan / recurrent decode)
+      │    └─ Full layers (12): Q/K norm + partial NeoX RoPE + FlashAttention / QSA (qwen4exp_qsa.rs)
+      └─ MoE FFN stage:
+           ├─ Router (512 experts → top-10 selection, ascending index accumulation)
+           ├─ Shared expert (resident Q8_0)
+           └─ 3-tier Expert Cache: VRAM (22 GB slab LRU) → RAM → SSD pread
+  → lm_head / optional MTP (nextn, model/mtp.rs)
+```
+
+### 13.2 CUDA Optimization Pipeline (RTX 5090 / Blackwell `sm_120`)
+
+| Path | Core kernels / mechanism | Default gate & highlights |
+|---|---|---|
+| **Prefill MoE Experts** | `kernels_exp_iq_tc8q3.cu` (`tc8q3` INT8 Tensor Core `mma.sync`) | On-the-fly dequant (`IQ2_S`/`IQ3_XXS`/`IQ4_NL`/`Q2_0`) + **`DENNO_PF_EXP_GLUE_OPT`** (`BYTOK` single per-token quantization, `68.9 → 6.9 GB` DRAM read, bit-identical) |
+| **Prefill Full Attention** | `kernels_attn_pf9.cu` (`dno_attention_prefill9`) | **`DENNO_PF_ATTN9`**: `wmma.m16n16k16` QK + register-resident softmax/PV + `cp.async` + 2-head GQA sharing (`14k full -12%`, 0 OOM) |
+| **Prefill GDN (SSM)** | `kernels_gdn_pf_c64.cu` (`scan_opt3` + `wy_opt4`) | **`DENNO_PF_GDN_OPT4`**: chunk-64 scan optimization + stride-136 `sK`/`sQ` padding eliminating 32-way smem bank conflicts (bit-identical) |
+| **Turn-2 KV Reuse** | f32 KV mirror 1-row D2D retention | **`DENNO_PF_TURN2_OPT2`**: cuts turn-2 H2D from `695 → 0.08 MB` (`0.17 s` at 2k / `0.19–0.20 s` at 8k) |
+| **Decode Path** | `mix_qchain` (`dn7`/`up4f`) + `dno_dec_exp_sum` | **`DENNO_DEC_EXP_SUM_ZC`** (zero-copy pinned write) + **`DENNO_MIX_NOWAIT`** deferred waits; `8.50 ms/tok` (`117.6 tok/s`, `4.49 ms/tok` pure GPU compute) |
+| **Zero-Extra-VRAM Discipline** | `DENNO_EXPERT_VRAM_MB=22000` + `DENNO_GPU_WEIGHT_MB=12000` | Preserves ~23 MiB headroom at 14k layer 36 (`depth8kaux` 0 OOM) by reusing transient scratch with zero persistent VRAM additions |
+
+### 13.3 Intel Arc Pro B60 Backend (Xe2 / Level Zero / OpenCL, `arc-port`)
+
+On branch `arc-port`, a native Level Zero / OpenCL backend (`crates/denno-engine/src/ze/`, `kernels_xe/`) targets 24 GB Intel Arc Pro B60 (Xe2):
+
+- **Unified INT8 XMX (DPAS) pipeline**: Per-row single-scale INT8 packing with `int32` accumulation (`pf_gemm_q8_i8hm2`) across `ssm`, `full`, `mix`, and `shared` projections, paired with bf16 gate mix, hoisted causal-mask `pf_attn20`, and single-handle `pf_iq_gemm`, reaching **14k prefill `11.35 s` (`1,235 tok/s`), c2000 `3.76 s` (`1,018 tok/s`), and ~`30 ms/tok` (~`33.3 tok/s`) unprofiled decode** with `DEVICE_LOST = 0` and `spill = 0`.
+
+### 13.4 Gate Registry, Modular Wiring Tests, and Security Hardening
+
+- **Single-source gate registry**: 800+ environment gates are tracked in `env_gates.rs` / `gate_audit.rs` and rendered into [ENV_GATES.md](ENV_GATES.md) via `gen-env-gates`. Kernel wiring invariants live in modular suites under `crates/denno-engine/tests/kernel_wiring/`.
+- **Boundary & security hardening**: `GgufTokenizer` control-token injection protection, `safetensors`/`MtpFile` duplicate-tensor-name rejection, `denno-view` path-traversal & SSE chunk-splitting guards, saturating `prefix_cache` weight accounting, and 2-vCPU deterministic server loopback suites.
+- For the full 2026-11-18 to 12-06 timeline and rejected-approach catalog, see [Volume 10](history/en/86_blackwell_xe2_evolution.md).

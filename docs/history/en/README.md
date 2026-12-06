@@ -25,6 +25,7 @@ order runs "features → models → performance → quality → verification".
 | 7 [`60_quality.md`](60_quality.md) | Measured isolation of broken output. Fake turns, repetition collapse, thinking modes, stop conditions | s53–s56b, P4-1/P4-4 |
 | 8 [`70_infra.md`](70_infra.md) | How it was measured, and when a number can be trusted. Anchors, cold A/B, measurement windows | everything from P7.5 on |
 | 9 [`85_flash_next_autonomous.md`](85_flash_next_autonomous.md) | 17 days in which a team of agents sped up Flash-Next around the clock. Decode 167 → 15.3 ms/tok, 3,826-token prefill 135 → 2.44 s, the default model switch, the Intel GPU port, measurements on 2026-11-17 | task 98 on to 382, `arc-port` |
+| 10 [`86_blackwell_xe2_evolution.md`](86_blackwell_xe2_evolution.md) | Blackwell (RTX 5090) optimization, Intel Arc Pro B60 Xe2 port, and 5-agent autonomous development. RTX 5090 decode 15.3 → 8.50 ms/tok (117.6 tok/s), 14k prefill 6.30 → 3.17–3.21 s (4,367–4,422 tok/s), turn-2 0.17/0.19 s, Arc Pro B60 14k 11.35 s (1,235 tok/s) & ~30 ms/tok decode (~33.3 tok/s), security & CI hardening | 2026-11-18 to 12-06, tasks 4300–4509, `arc-port` |
 | Appendix A [`90_phase_index.md`](90_phase_index.md) | Every phase in date order (machine-generated index) | 143 phases |
 | Appendix B [`80_licenses.md`](80_licenses.md) | Ledger of the external implementations consulted and their licences | P19 |
 

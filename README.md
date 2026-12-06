@@ -4,14 +4,30 @@
 
 English | [日本語](README.ja.md)
 
-An Anthropic Messages API–compatible LLM server written in Rust. Every inference kernel, CPU and CUDA, is written from scratch; no existing library such as candle is used. The main target today is **Qwen3.8-Flash-Next** (a sparse MoE with 512 experts): its 84–111 GB of weights run on a PC with 32 GB of VRAM and 64 GB of RAM.
+An Anthropic Messages API–compatible LLM server written in Rust. Every inference kernel, CPU and CUDA, is written from scratch; no existing library such as candle is used. The main targets today are **Qwen3.8-Flash-Next** (a 512-expert sparse MoE, 84–111 GB of weights running on 32 GB VRAM + 64 GB RAM) and **Qwen4-35B-A3B** (same hybrid MoE architecture).
 
 - Experts are cached in VRAM, then RAM, then SSD, and only the ones the router picks are pulled up
 - At temperature 0 the same input always gives the same output (checked in CI)
 - A browser viewer, [denno-view](docs/VIEWER.en.md), shows inference as it runs
-- An Intel Arc Pro B60 port is in progress on branch `arc-port`
+- A native Intel Arc Pro B60 (Xe2 / Level Zero / OpenCL) port runs on branch `arc-port` (`1,235 tok/s` 14k prefill, `~33.3 tok/s` decode, `DEVICE_LOST = 0`)
 
 ## Current performance
+
+### Latest measurements (2026-12-06)
+
+Measured on `serve-flash` with `temperature: 0`, 1 request at a time, cold KV (`reuse=0`) vs turn-2 prefix reuse:
+
+| Machine / Branch | Model / Weights | Short Decode (tok/s / TPOT) | `c2000` Cold Prefill (3,826 tok) | `c8000` Cold Prefill (14,018 tok) | Turn-2 KV-Reuse TTFT (2k / 8k) |
+|---|---|---|---|---|---|
+| **RTX 5090 32 GB** (`main`, `c36cd1cde4`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **117.6 tok/s** (8.50 ms/tok; best **119.0 tok/s**) | **2,694 tok/s** (1.42 s) | **4,367 tok/s** (3.21 s median; best **4,422 tok/s** / 3.17 s) | **0.17 s** / **0.19–0.20 s** |
+| **Intel Arc Pro B60 24 GB** (`arc-port`) | Qwen3.8-Flash-Next `IQ3_S` | **~33.3 tok/s** (~30 ms/tok unprofiled) | **1,018 tok/s** (3.76 s) | **1,235 tok/s** (11.35 s, `DEVICE_LOST = 0`) | — |
+
+- **RTX 5090 highlights (Dec 2026):** `tc8q3` INT8 Tensor Core expert GEMMs + single per-token activation quantization (`DENNO_PF_EXP_GLUE_OPT`, bit-identical), register-resident FlashAttention-2 (`DENNO_PF_ATTN9`) + bank-conflict-free chunk-64 GDN (`DENNO_PF_GDN_OPT4`), and 1-row D2D f32 KV mirror retention (`DENNO_PF_TURN2_OPT2`, H2D `695 → 0.08 MB`). 14k pure GPU busy time is down to `~2.23 s` with `0 OOM` under `depth8kaux`, and post-14k decode runs at `97–100 tok/s` (`10.05–10.30 ms/tok`).
+- **Intel Arc Pro B60 highlights (`arc-port`, Dec 2026):** unified INT8 XMX (DPAS) `int32`-accumulated GEMMs across `ssm`, `full`, `mix` (bf16 gate), and `shared` expert chains plus hoisted causal-mask `pf_attn20` (`DEVICE_LOST = 0`, `spill = 0`).
+- See [Volume 10 of the development history](docs/history/en/86_blackwell_xe2_evolution.md) and [Architecture (§13)](docs/ARCHITECTURE.en.md) for the full breakdown.
+
+### Historical baseline (`llama-bench` format, 2026-11-24)
+
 
 Standard `llama-bench`-style prompt processing (`pp512`, `pp2048`, `pp8192`) and 128-token generation (`tg128` at context depths `d0`, `d2048`, `d8192`), measured one request at a time over `/v1/messages` with `"stream": true` and `temperature: 0` on Qwen3.8-Flash-Next (revision `f5d175de`). All values are warm medians using identical natural-language prompts across machines, with the KV prefix cache flushed (`reuse=0`) before each cold-KV run; `pp` throughput is computed from end-to-end SSE **TTFT** (`input_tokens / TTFT`) and `tg128` from SSE inter-token latency (**TPOT**).
 
@@ -97,7 +113,7 @@ print(c.messages.create(model="qwen3.8-flash-next", max_tokens=256,
 
 - `"stream": true` returns SSE. `GET /v1/models` and `GET /health` are also there.
 - There is no `/v1/chat/completions` yet.
-- Requests are handled one at a time. A continued conversation reuses the earlier KV cache, so the reply starts in about 0.8 s on RTX 5090 Q3 (even at 2k–8k context).
+- Requests are handled one at a time. A continued conversation reuses the earlier KV cache, so the reply starts in about 0.17–0.20 s on RTX 5090 Q3 (even at 2k–8k context).
 
 ### 4. Inspect inference with the 2D viewer (`denno-view`)
 

@@ -4,14 +4,30 @@
 
 [English](README.md) | 日本語
 
-Rust で書いた Anthropic Messages API 互換の LLM サーバー。推論カーネルは CPU 版も CUDA 版もすべて自前で書いていて、candle などの既存ライブラリは使っていない。いまの主な対象は **Qwen3.8-Flash-Next**(512 expert のスパース MoE)で、重み 84〜111 GB のモデルを VRAM 32 GB・RAM 64 GB の PC で動かす。
+Rust で書いた Anthropic Messages API 互換の LLM サーバー。推論カーネルは CPU 版も CUDA 版もすべて自前で書いていて、candle などの既存ライブラリは使っていない。いまの主な対象は **Qwen3.8-Flash-Next**（512 expert のスパース MoE、重み 84〜111 GB を VRAM 32 GB・RAM 64 GB の PC で動作）および同一系アーキテクチャの **Qwen4-35B-A3B**。
 
 - expert を VRAM → RAM → SSD の順にキャッシュし、router が選んだものだけを引き上げる
 - temperature 0 なら同じ入力に対して毎回同じ出力になる(CI で確認している)
 - 推論の様子をブラウザで見られるビューア [denno-view](docs/VIEWER.ja.md) がある
-- Intel Arc Pro B60 向けの版をブランチ `arc-port` で移植中
+- Intel Arc Pro B60（Xe2 / Level Zero / OpenCL）向けネイティブ版をブランチ `arc-port` で開発中（14k prefill **1,235 tok/s**、decode 約 **33.3 tok/s**、`DEVICE_LOST = 0`）
 
 ## 現時点の性能
+
+### 最新実測（2026-12-06）
+
+`serve-flash` 上で `temperature: 0`・1 リクエストずつ計測した値（cold KV `reuse=0` および 2 ターン目プレフィックス再利用）：
+
+| 機材 / ブランチ | モデル / 重み | 短文生成 Decode (tok/s / TPOT) | `c2000` Cold Prefill (3,826 tok) | `c8000` Cold Prefill (14,018 tok) | 2 ターン目 KV 再利用 TTFT (2k / 8k) |
+|---|---|---|---|---|---|
+| **RTX 5090 32 GB** (`main`, `c36cd1cde4`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **117.6 tok/s**（8.50 ms/tok、単発最良 **119.0 tok/s**） | **2,694 tok/s**（1.42 s） | **4,367 tok/s**（3.21 s 中央値、単発最良 **4,422 tok/s** / 3.17 s） | **0.17 s** / **0.19〜0.20 s** |
+| **Intel Arc Pro B60 24 GB** (`arc-port`) | Qwen3.8-Flash-Next `IQ3_S` | **約 33.3 tok/s**（計器無し約 30 ms/tok） | **1,018 tok/s**（3.76 s） | **1,235 tok/s**（11.35 s、`DEVICE_LOST = 0`） | — |
+
+- **RTX 5090 の主な改善（2026-12）:** `tc8q3` INT8 Tensor Core 量子化 expert GEMM＋トークン単位 1 回量子化（`DENNO_PF_EXP_GLUE_OPT`、ビット一致）、レジスタ常駐 FlashAttention-2（`DENNO_PF_ATTN9`）＋バンク衝突解消 chunk-64 GDN（`DENNO_PF_GDN_OPT4`）、f32 KV ミラー 1 行 D2D 保持（`DENNO_PF_TURN2_OPT2`、H2D `695 → 0.08 MB`）。14k 純 GPU 時間は約 `2.23 s`（`depth8kaux` 0 OOM）、14k 長文後の decode も `97〜100 tok/s`（`10.05〜10.30 ms/tok`）。
+- **Intel Arc Pro B60 の主な改善（`arc-port`、2026-12）:** `ssm` / `full` / `mix`（bf16 gate 併用）/ `shared` expert の全段へ INT8 XMX (DPAS) `int32` 累算 GEMM を展開＋因果マスク外出し `pf_attn20`（`DEVICE_LOST = 0`・`spill = 0`）。
+- 詳細な経緯は [開発史 第10巻](docs/history/86_blackwell_xe2_evolution.md)、最新の実装構成は [アーキテクチャ解説（§13）](docs/ARCHITECTURE.ja.md) を参照。
+
+### 過去の基準計測（`llama-bench` 形式、2026-11-24）
+
 
 `llama-bench` 形式の標準ベンチマーク（プロンプト処理 `pp512` / `pp2048` / `pp8192` と、文脈長 `d0` / `d2048` / `d8192` での 128 トークン生成 `tg128`）を、Qwen3.8-Flash-Next（リビジョン `f5d175de`）に対して `/v1/messages`（`"stream": true`、`temperature: 0`、1 リクエストずつ）で計測した値。全機材で同一の自然言語プロンプトを使い、各回の前に KV プレフィックスキャッシュをフラッシュして `reuse=0` の温まった状態の中央値を取った。`pp` の tok/s は SSE 計測の **TTFT**（`input_tokens / TTFT`）、`tg128` は SSE トークン間隔（**TPOT**）から算出している。
 
@@ -97,7 +113,7 @@ print(c.messages.create(model="qwen3.8-flash-next", max_tokens=256,
 
 - `"stream": true` にすると SSE で返る。ほかに `GET /v1/models`、`GET /health` がある。
 - `/v1/chat/completions` はまだ無い。
-- リクエストは 1 本ずつ処理する。続きの会話は前回の KV キャッシュを使い回すので、RTX 5090 Q3 では 2k〜8k 文脈でも応答開始まで約 0.8 s しかかからない。
+- リクエストは 1 本ずつ処理する。続きの会話は前回の KV キャッシュを使い回すので、RTX 5090 Q3 では 2k〜8k 文脈でも応答開始まで約 0.17〜0.20 s しかかからない。
 
 ### 4. 2D ビューア（`denno-view`）で推論を見る・介入する
 
