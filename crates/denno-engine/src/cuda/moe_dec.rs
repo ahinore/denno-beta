@@ -426,7 +426,13 @@ fn moe_gemv_seg_run(jobs: &mut [SegJob<'_>], seg: &[u32], m_max: usize, x: &[f32
             }
             // 3. 同期は 1 回だけ (gate と up が同じ同期で終わる)
             let _t_sync = crate::model::seg_prof::stamp();
-            ctx.sync()?;
+            // task 4450: `DENNO_DEC_NOSYNC_MIX` では文脈全体を drain せず、
+            // null ストリームのイベント 1 本だけを待つ (読むのは下の D2H だけ)。
+            if crate::cuda::dec_nosync_mix_enabled() {
+                ctx.sync_stream()?;
+            } else {
+                ctx.sync()?;
+            }
             crate::model::seg_prof::add(crate::model::seg_prof::PH_SYNC, _t_sync);
         }
         if prof {
@@ -731,8 +737,19 @@ pub(crate) mod seg_ev {
         let Some(es) = lib().ok().and_then(|l| l.event_sync) else {
             return Ok(());
         };
-        check(unsafe { es(ev) }, "cuEventSynchronize (seg lay)")?;
-        Ok(())
+        // task 4450: サイト別の同期台帳 (`DENNO_DEC_SYNC_AUDIT`)。off は分岐 1 回。
+        let t = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
+        let r = check(unsafe { es(ev) }, "cuEventSynchronize (seg lay)");
+        if let Some(t) = t {
+            // slot 8 = mix 鎖、slot 7 = sync_stream (`DEC_SYNC_SLOT`)、他は seg 経路。
+            let site = match i {
+                8 => crate::model::dec_sync_audit::site::MIX_CHAIN,
+                crate::cuda::DEC_SYNC_SLOT => crate::model::dec_sync_audit::site::DEC_SYNC_STREAM,
+                _ => crate::model::dec_sync_audit::site::SEG_WAIT,
+            };
+            crate::model::dec_sync_audit::note(site, t.elapsed().as_nanos() as u64);
+        }
+        r
     }
 
     /// 2 イベント間の ns (取れなければ `None`)。
@@ -2135,7 +2152,8 @@ pub fn moe_experts_iq_layer_miss_up(
             )?;
         }
         crate::prof::mark_d2h_src(crate::prof::D2H_SRC_LINEAR);
-        sync_default_or_ctx(ctx, dec_overlap_enabled())?;
+        // task 4480: `DENNO_DEC_DEFWAIT_CUT` では null ストリームを 1 発で待つ。
+        sync_layer_defwait(ctx, dec_overlap_enabled())?;
         let pin = sc.hpin.as_ref().expect("確保済み");
         out_h.resize(nh_all, 0.0);
         out_h.copy_from_slice(&pin.as_slice::<f32>()[..nh_all]);
@@ -2496,10 +2514,18 @@ pub(crate) fn shared_overlap_drain(s: &mut SharedOverlapState) -> bool {
         return false;
     }
     let ev = s.ev_done.as_ref().map(|e| e.0);
+    // task 4450: shared expert の重なり drain をサイト別に数える。
+    let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
     let mut ok = match ev {
         Some(ev) => (unsafe { event_sync(ev) }) == CUDA_SUCCESS,
         None => true,
     };
+    if let Some(ta) = ta {
+        crate::model::dec_sync_audit::note(
+            crate::model::dec_sync_audit::site::SHARED_OVERLAP,
+            ta.elapsed().as_nanos() as u64,
+        );
+    }
     if !ok {
         // ストリームの完了が取れない: デバイス全体で drain する (取りこぼし防止)。
         ok = unsafe { ctx_sync() } == CUDA_SUCCESS;

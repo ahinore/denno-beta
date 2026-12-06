@@ -153,6 +153,131 @@ pub fn dec_sync_stream_reset() {
     crate::cuda::dec_sync_stream_reset();
 }
 
+/// task 4450: `DENNO_DEC_NOSYNC_MIX` の発火行 (on で 1 回でも通ったときだけ)。
+pub fn dec_nosync_mix_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_nosync_mix_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// task 4460: `DENNO_DEC_MIX_OPT3` の発火行 (on で 1 回でも通ったときだけ)。
+pub fn dec_mix_opt3_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_mix_opt3_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_mix_opt3_line`] の積算を 0 に戻す。
+pub fn dec_mix_opt3_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::mix_sk_p_reset();
+}
+
+/// task 4455: decode のルータ選択をデバイスで回した回数の行
+/// (`DENNO_DEC_MOE_DEVCHAIN=1` のときだけ 1 行 = 分岐が発火した証拠)。
+pub fn dec_moe_devchain_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_moe_devchain_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_moe_devchain_line`] の積算を 0 に戻す。
+pub fn dec_moe_devchain_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_moe_devchain_reset();
+}
+
+/// task 4475: defer した mix 鎖の drain 待ちを省いた回数の行
+/// (`DENNO_DEC_MIX_NOSYNC2=1` のときだけ 1 行 = 分岐が発火した証拠)。
+pub fn dec_mix_nosync2_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_mix_nosync2_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_mix_nosync2_line`] の積算を 0 に戻す。
+pub fn dec_mix_nosync2_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_mix_nosync2_reset();
+}
+
+/// task 4475: 起動 1 行 (lab の COND が env を届けたかを確かめる)。
+///
+/// 例: `[flash] dec-mix-nosync2: off (DENNO_DEC_MIX_NOSYNC2)`。
+pub fn dec_mix_nosync2_boot_line() -> String {
+    #[cfg(feature = "cuda")]
+    {
+        let on = crate::cuda::dec_mix_nosync2_enabled();
+        return format!(
+            "[flash] dec-mix-nosync2: {} (DENNO_DEC_MIX_NOSYNC2)",
+            if on { "on" } else { "off" }
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    "[flash] dec-mix-nosync2: off (cuda feature 無し)".to_string()
+}
+
+/// task 4500: mix の待ちの API を減らした回数の行
+/// (`DENNO_DEC_MIX_HOST_OPT=1` のときだけ 1 行 = 分岐が発火した証拠)。
+pub fn dec_mix_host_opt_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_mix_host_opt_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_mix_host_opt_line`] の積算を 0 に戻す。
+pub fn dec_mix_host_opt_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_mix_host_opt_reset();
+}
+
+/// task 4500: 起動 1 行 (lab の COND が env を届けたかを確かめる)。
+///
+/// 例: `[flash] dec-mix-host-opt: off (DENNO_DEC_MIX_HOST_OPT)`。
+pub fn dec_mix_host_opt_boot_line() -> String {
+    #[cfg(feature = "cuda")]
+    {
+        let on = crate::cuda::dec_mix_host_opt_on();
+        return format!(
+            "[flash] dec-mix-host-opt: {} (DENNO_DEC_MIX_HOST_OPT)",
+            if on { "on" } else { "off" }
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    "[flash] dec-mix-host-opt: off (cuda feature 無し)".to_string()
+}
+
+/// task 4450: decode の同期・ブロッキングコピーのサイト別台帳
+/// (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行)。
+pub fn dec_sync_audit_line() -> Option<String> {
+    crate::model::dec_sync_audit::stats_line()
+}
+
+/// task 4480: 層ごとの待ちを 1 発に畳んだ回数 (`DENNO_DEC_DEFWAIT_CUT=1` のときだけ)。
+pub fn dec_defwait_line() -> Option<String> {
+    crate::model::dec_defwait::stats_line()
+}
+
+/// [`dec_defwait_line`] の積算を 0 に戻す。
+pub fn dec_defwait_reset() {
+    crate::model::dec_defwait::reset();
+}
+
+/// task 4480: 起動 1 行 (lab の COND が env を届けたかを確かめる)。
+pub fn dec_defwait_boot_line() -> String {
+    crate::model::dec_defwait::boot_line_with(crate::model::dec_defwait::enabled())
+}
+
+/// [`dec_sync_audit_line`] の積算を 0 に戻す。
+pub fn dec_sync_audit_reset() {
+    crate::model::dec_sync_audit::reset();
+}
+
 /// task 4272: ssm 層の CUDA Graph の捕獲/再生の行
 /// (`DENNO_DEC_SSM_GRAPH=1` のときだけ。1 回も通らなければ `None`)。
 pub fn dec_ssm_graph_line() -> Option<String> {
@@ -166,6 +291,36 @@ pub fn dec_ssm_graph_line() -> Option<String> {
 pub fn dec_ssm_graph_reset() {
     #[cfg(feature = "cuda")]
     crate::cuda::dec_graph::stats_reset();
+}
+
+/// task 4385: full attention 層の CUDA Graph の捕獲/再生の行
+/// (`DENNO_DEC_FULL_GRAPH=1` のときだけ。1 回も通らなければ `None`)。
+pub fn dec_full_graph_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_full_graph::stats_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_full_graph_line`] の積算を 0 に戻す。
+pub fn dec_full_graph_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_full_graph::stats_reset();
+}
+
+/// task 4430: mix 鎖の CUDA Graph の捕獲/再生の行
+/// (`DENNO_DEC_LAYER_GRAPH=1` のときだけ。1 回も通らなければ `None`)。
+pub fn dec_layer_graph_line() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::cuda::dec_layer_graph::stats_line();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// [`dec_layer_graph_line`] の積算を 0 に戻す。
+pub fn dec_layer_graph_reset() {
+    #[cfg(feature = "cuda")]
+    crate::cuda::dec_layer_graph::stats_reset();
 }
 
 /// prefill の pinned 転送の集計行 (積んでいるときだけ)。

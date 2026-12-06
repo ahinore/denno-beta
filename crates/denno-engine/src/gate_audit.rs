@@ -38,6 +38,11 @@
 //! 専用カーネルへ。値は `gemm_iq_z` とビット一致)。これも **PTX を読まない**
 //! (CPU のカーネル選択だけ) ので [`DEFAULT_ON_GATES`] には載せない。既定 on は
 //! `model::pf_m1::cpu2_on` と kernel_invariants が固定する。
+//!
+//! task 4500 で `DENNO_DEC_MIX_HOST_OPT` が既定 on になった (mix の待ちの API を
+//! 2 発減らす。値はビット一致)。これも PTX を読まない (ホストの API 呼び出しだけ)
+//! ので [`DEFAULT_ON_GATES`] には載せず、`cuda::dec_mix_host_opt_on` と
+//! `tests/kernel_wiring/task4500_*.rs` が既定 on を固定する。
 
 // task 3584: 環境変数名の全登録簿。`gate_audit` の一部として再公開する。
 pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_DEFAULTS, KNOWN_ENV_GATES};
@@ -986,10 +991,61 @@ pub struct OffGate {
 /// [`default_off_gate_probe`] が未設定で false を返すことを実行時に確かめる。
 #[cfg(feature = "cuda")]
 pub const DEFAULT_OFF_GATES: &[OffGate] = &[
+    // task 4420: decode 中に触れた expert を prefill の追い出しから守る
+    // (VRAM は増やさない。lab の A/B で採否を決める)。
+    OffGate {
+        env: "DENNO_DEC_EXP_HIT2",
+        parse: crate::model::expert_vram::dec_exp_hit2_from_value,
+    },
+    // task 4430: decode の mix 鎖 (H2D → down/up GEMV → hc_mixed → ルータ
+    // GEMV → D2H) を層ごとに CUDA Graph 1 発へ畳む (VRAM 0 追加。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_LAYER_GRAPH",
+        parse: crate::cuda::dec_layer_graph::parse_enabled,
+    },
+    // task 4475: defer した mix 鎖の drain 待ち (`seg_ev::wait(8)`) を省く。
+    // 鎖は null ストリームなので順序で守られ、defer はホストに何も書いていない
+    // (値・発行順は不変。同期の本数だけが減る。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_MIX_NOSYNC2",
+        parse: crate::cuda::mix_nosync2_from_value,
+    },
+    // task 4460: k 分割 GEMM (`dno_mix_sk_q8_0`) の共有メモリ行 stride を
+    // 32 -> 33 にして 16-way の銀行衝突を消す (`dno_mix_sk_q8_0p`。値はビット一致)。
+    // ncu t4460a は shared の excessive wavefront 87% / Est. Speedup 81.9% と
+    // 出した。既定 off (採否は lab の A/B で決める)。
+    OffGate {
+        env: "DENNO_DEC_MIX_OPT3",
+        parse: crate::cuda::dec_mix_opt3_from_value,
+    },
+    // task 4455: decode のルータ softmax + top-k をデバイスで回し、ホストへは
+    // k 個の index / 重み / rowsum だけ降ろす (値は丸め順だけが変わる。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_MOE_DEVCHAIN",
+        parse: crate::cuda::router_devchain::devchain_from_value,
+    },
+    // task 4450: decode の層間の待ち (mix → ssm / full / moe) を文脈全体の drain
+    // から null ストリームのイベント 1 本へ狭める (値・発行順は不変。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_NOSYNC_MIX",
+        parse: crate::cuda::dec_nosync_mix_from_value,
+    },
+    // task 4480: decode の層ごとの待ち (full attn 12 + expert 46) を
+    // `cuStreamSynchronize` 1 発に畳む (待つ範囲と値は不変。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_DEFWAIT_CUT",
+        parse: crate::model::dec_defwait::from_value,
+    },
     // task 4080: decode の expert 和を 4 アキュムレータ版で回す (足す順が変わる)。
     OffGate {
         env: "DENNO_DEC_EXP_SUM4",
         parse: crate::model::exp_iq::exp_sum4_from_value,
+    },
+    // task 4425: ssm の out / full の wo 投影を、重み 1 行を 4 バイトで協調ロード
+    // してから 4 レーンで読む版 (dn7c) で撃つ (VRAM 0 追加、値は dn7 とビット一致)。
+    OffGate {
+        env: "DENNO_DEC_OUT_COAL",
+        parse: crate::cuda::dec_out_coal_from_value,
     },
     OffGate {
         env: "DENNO_CUDA_KV_BF16",

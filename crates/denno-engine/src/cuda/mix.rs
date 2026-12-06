@@ -7,7 +7,6 @@
 
 use super::*;
 
-
 /// task 230: `DENNO_PF_MIXKEEP` の解釈 (純関数)。**task 317 で既定 on**。
 ///
 /// on にすると、full attention 層の attn mix は `mixed` を D2H せず、直後の
@@ -26,17 +25,14 @@ pub(crate) fn pf_mix_keep_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 #[cfg(test)]
 static PF_MIX_KEEP_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 
 /// テスト用: ゲートを強制する (0 = env に戻す)。
 #[cfg(test)]
 pub(crate) fn pf_mix_keep_set_for_test(v: u8) {
     PF_MIX_KEEP_FORCE.store(v, Ordering::Relaxed);
 }
-
 
 /// task 230: full 層の attn mix を D2H しないか (`DENNO_PF_MIXKEEP`、**task 317 で既定 on**)。
 pub(crate) fn pf_mix_keep_on() -> bool {
@@ -51,7 +47,6 @@ pub(crate) fn pf_mix_keep_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| pf_mix_keep_from_value(std::env::var("DENNO_PF_MIXKEEP").ok().as_deref()))
 }
-
 
 /// task 317: `DENNO_PF_MIXKEEP_SSM` の解釈 (純関数)。**既定 on**。
 ///
@@ -74,17 +69,14 @@ pub(crate) fn pf_mix_keep_ssm_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 #[cfg(test)]
 static PF_MIX_KEEP_SSM_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 
 /// テスト用: ssm 側のゲートを強制する (0 = env に戻す)。
 #[cfg(test)]
 pub(crate) fn pf_mix_keep_ssm_set_for_test(v: u8) {
     PF_MIX_KEEP_SSM_FORCE.store(v, Ordering::Relaxed);
 }
-
 
 /// task 317: ssm 層の attn mix を D2H しないか (`DENNO_PF_MIXKEEP_SSM`、**既定 on**)。
 pub(crate) fn pf_mix_keep_ssm_on() -> bool {
@@ -102,7 +94,6 @@ pub(crate) fn pf_mix_keep_ssm_on() -> bool {
     })
 }
 
-
 thread_local! {
     /// task 209: 「このホスト側ポインタの `mixed` はデバイスの `mixed` と同一」の記録。
     pub(crate) static PF_MIXED_CUR: std::cell::Cell<(*const f32, usize, usize)> =
@@ -113,14 +104,12 @@ thread_local! {
     pub(crate) static PF_MIXED_DEV_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-
 /// ホスト側の `mixed` がデバイスの `mixed` と同じ内容であることを記録する
 /// (`pf_take_mixed` の直後に呼ぶ)。
 pub fn pf_mixed_mark(host: *const f32, nt: usize, e: usize) {
     PF_MIXED_CUR.with(|c| c.set((host, nt, e)));
     PF_MIXED_DEV_ONLY.with(|c| c.set(false));
 }
-
 
 /// task 230: ホストへ降ろさずに「デバイスの `mixed` だけが正」と記録する。
 ///
@@ -132,20 +121,17 @@ pub fn pf_mixed_keep_dev(host: *const f32, nt: usize, e: usize) {
     PF_MIXED_DEV_ONLY.with(|c| c.set(true));
 }
 
-
 /// 記録を消す (非常駐経路へ落ちたとき・リクエストの終わり)。
 pub fn pf_mixed_mark_clear() {
     PF_MIXED_CUR.with(|c| c.set((std::ptr::null(), 0, 0)));
     PF_MIXED_DEV_ONLY.with(|c| c.set(false));
 }
 
-
 /// このホスト配列が「D2H していない (デバイスだけが正)」か。
 pub(crate) fn pf_mixed_dev_only(host: *const f32, nt: usize, e: usize) -> bool {
     let m = PF_MIXED_CUR.with(|c| c.get());
     pf_mixed_mark_matches(m, host, nt, e) && PF_MIXED_DEV_ONLY.with(|c| c.get())
 }
-
 
 /// D2H していない `mixed` をホストへ降ろし、記録を「同一」に戻す。
 ///
@@ -162,7 +148,8 @@ pub(crate) fn pf_mixed_restore_host(host: *mut f32, nt: usize, e: usize) -> bool
         let d = c.borrow();
         match d.mixed.as_ref() {
             Some(b) if b.bytes() >= nt * e * 4 => unsafe {
-                b.to_slice(std::slice::from_raw_parts_mut(host, nt * e)).is_ok()
+                b.to_slice(std::slice::from_raw_parts_mut(host, nt * e))
+                    .is_ok()
             },
             _ => false,
         }
@@ -173,7 +160,6 @@ pub(crate) fn pf_mixed_restore_host(host: *mut f32, nt: usize, e: usize) -> bool
     ok
 }
 
-
 /// 記録が (host, nt, e) と一致するか (純関数・テスト用)。
 pub(crate) fn pf_mixed_mark_matches(
     mark: (*const f32, usize, usize),
@@ -183,7 +169,6 @@ pub(crate) fn pf_mixed_mark_matches(
 ) -> bool {
     !mark.0.is_null() && std::ptr::eq(mark.0, host) && mark.1 == nt && mark.2 == e
 }
-
 
 /// この `xs` をデバイスの `mixed` から読んでよいなら、そのデバイスポインタ。
 ///
@@ -204,7 +189,6 @@ pub(crate) fn pf_mixed_dev_in_ptr(host: *const f32, nt: usize, e: usize) -> Opti
     })
 }
 
-
 /// `DENNO_PF_MIX_TC` の値の解釈 (純関数)。明示的な偽値だけ off。
 ///
 /// **既定 on** (lab t222b で採用): 14,018 の mix の gpu が 1,061 → 792 ms、
@@ -216,7 +200,6 @@ pub(crate) fn pf_mix_tc_from_value(v: Option<&str>) -> bool {
         None => true,
     }
 }
-
 
 /// prefill の hc mix (BF16 の down / up) を sn3 のテンソルコア GEMM で回すか
 /// (**既定 on**。`0` で切る)。
@@ -233,7 +216,6 @@ pub(crate) fn pf_mix_tc_on() -> bool {
     *ON.get_or_init(|| pf_mix_tc_from_value(std::env::var("DENNO_PF_MIX_TC").ok().as_deref()))
 }
 
-
 /// `DENNO_PF_MIX_Q8TC` の値の解釈 (純関数)。未設定は既定 on、明示的な真値だけ on。
 ///
 /// **既定 on** (lab t301a で採用)。UD-Q4_K_XL の hc mix は **Q8_0** の
@@ -247,7 +229,6 @@ pub(crate) fn pf_mix_q8_tc_from_value(v: Option<&str>) -> bool {
         None => true,
     }
 }
-
 
 /// prefill の hc mix のうち **Q8_0 の重み** (UD-Q4_K_XL) を sn3 で回すか
 /// (**既定 on**。`DENNO_PF_MIX_Q8TC=0` で切る)。
@@ -270,7 +251,6 @@ static PF_MIX_TC_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 #[cfg(test)]
 static PF_MIX_Q8TC_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-
 #[cfg(test)]
 pub(crate) fn set_pf_mix_q8_tc_for_test(v: Option<bool>) {
     PF_MIX_Q8TC_FORCE.store(
@@ -282,7 +262,6 @@ pub(crate) fn set_pf_mix_q8_tc_for_test(v: Option<bool>) {
         Ordering::Relaxed,
     );
 }
-
 
 #[cfg(test)]
 pub(crate) fn set_pf_mix_tc_for_test(v: Option<bool>) {
@@ -296,7 +275,6 @@ pub(crate) fn set_pf_mix_tc_for_test(v: Option<bool>) {
     );
 }
 
-
 /// task 307: `DENNO_ROUTER_IN_MIX` の解釈 (純関数)。**既定 on** (task 307 で採否。
 /// lab t307b で router 行 1.15 → 0.18 ms/token、decode -2.0%、md5 SAME)。
 ///
@@ -308,7 +286,6 @@ pub(crate) fn parse_router_in_mix(raw: Option<&str>) -> bool {
         Some("0") | Some("off") | Some("false") | Some("no")
     )
 }
-
 
 /// task 307: ルータ GEMV を mix の鎖に載せるか (env から 1 回だけ読む)。
 ///
@@ -326,7 +303,6 @@ pub fn router_in_mix_on() -> bool {
     *ON.get_or_init(|| parse_router_in_mix(std::env::var("DENNO_ROUTER_IN_MIX").ok().as_deref()))
 }
 
-
 // task 364: テスト用のゲート強制 (None = env の解釈)。
 #[cfg(test)]
 thread_local! {
@@ -334,31 +310,43 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-
 /// task 364: `DENNO_ROUTER_IN_MIX` をテストから固定する。
 #[cfg(test)]
 pub(crate) fn router_in_mix_set_for_test(v: Option<bool>) {
     ROUTER_IN_MIX_FORCE.with(|c| c.set(v));
 }
 
-
 /// task 364: [`ROUTER_IN_QCHAIN_HITS`] を読む。
 pub(crate) fn router_in_mix_qchain_hits() -> u64 {
     ROUTER_IN_QCHAIN_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
-
 
 /// task 364: 計数を 0 に戻す (リクエスト終端)。
 pub(crate) fn router_in_mix_qchain_reset() {
     ROUTER_IN_QCHAIN_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-
 /// task 307: この層の FFN mix の鎖にルータ GEMV を載せる (decode の層入口で呼ぶ)。
 ///
 /// `false` = 載せない (ゲート off・形が合わない)。載らなかった場合は従来どおり
 /// `maybe_gpu_router_gemv_begin` が H2D + 起動 + D2H を行う (数値は同じ).
 pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
+    router_in_mix_arm_with_topk(uid, bytes, k, n, 0, usize::MAX)
+}
+
+/// task 4455: [`router_in_mix_arm`] に top-k の k (`n_expert_used`) を渡す版。
+///
+/// `k_topk` が 0 か `DENNO_DEC_MOE_DEVCHAIN` off のときは従来どおり鎖の末尾で
+/// 全 logits を D2H する。on なら鎖の末尾に `dno_router_softmax_topk` を 1 発
+/// 積み、k 個の index / 重み / rowsum だけを降ろす。
+pub fn router_in_mix_arm_with_topk(
+    uid: u64,
+    bytes: &[u8],
+    k: usize,
+    n: usize,
+    k_topk: usize,
+    il: usize,
+) -> bool {
     if !router_in_mix_on() {
         return false;
     }
@@ -371,6 +359,15 @@ pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
     if !q8 && !f32_ok {
         return false;
     }
+    // task 4455: デバイス選択の前提 (k <= 32 / ne <= 1024) を満たさない回は
+    // 0 にして従来の D2H 経路へ (計画は enqueue 側でも同じ条件を見る)。
+    let k_topk = if crate::cuda::router_devchain::devchain_enabled()
+        && crate::cuda::router_devchain::plan_ok(n, k_topk)
+    {
+        k_topk
+    } else {
+        0
+    };
     ROUTER_ARM.with(|c| {
         *c.borrow_mut() = Some(RouterArm {
             uid,
@@ -379,13 +376,14 @@ pub fn router_in_mix_arm(uid: u64, bytes: &[u8], k: usize, n: usize) -> bool {
             k,
             n,
             q8,
+            k_topk,
+            il,
             layer: dec_kprof::cur_layer(),
             pos: dec_kprof::cur_pos(),
         })
     });
     true
 }
-
 
 /// task 307: トークンの入口でルータの控えを落とす (層 0 の入口で呼ぶ)。
 ///
@@ -402,7 +400,6 @@ pub fn router_in_mix_token_start() {
     });
 }
 
-
 /// task 364: 控え (`ROUTER_ARM`) がこの形・この層で消費できる状態か (**取らない**)。
 ///
 /// [`router_in_mix_enqueue`] と同じ条件を読むだけの判定。qchain の入口で
@@ -416,6 +413,35 @@ pub(crate) fn router_in_mix_armed_for(k: usize) -> bool {
     })
 }
 
+/// task 4430: 控え (`ROUTER_ARM`) の指紋を **消費せずに** 読む。
+///
+/// グラフのキーに使う。鎖が実際に載せられる回だけ `(uid, k, n)` を返し、
+/// 載らない回は `(0, 0, 0)` (= ルータは鎖の外)。
+pub(crate) fn router_in_mix_armed_peek(k: usize) -> (u64, usize, usize) {
+    ROUTER_ARM.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|job| {
+                job.k == k && job.layer == dec_kprof::cur_layer() && job.pos == dec_kprof::cur_pos()
+            })
+            .map(|job| (job.uid, job.k, job.n))
+            .unwrap_or((0, 0, 0))
+    })
+}
+
+/// task 4430: GEMV の種別を指紋用の整数へ (分岐が変わったら捕獲し直す)。
+pub(crate) fn mix_gemv_tag(g: MixGemv) -> u64 {
+    match g {
+        MixGemv::Old => 0,
+        MixGemv::Seg => 1,
+        MixGemv::Blk => 2,
+        MixGemv::R8 => 3,
+        MixGemv::V5 => 4,
+        MixGemv::Dn5 => 5,
+        MixGemv::Dn6 => 6,
+        MixGemv::Dn7 => 7,
+    }
+}
 
 /// task 307: mix の鎖の末尾にルータ GEMV を 1 発積む (鎖の中から呼ぶ)。
 ///
@@ -471,11 +497,31 @@ fn router_in_mix_enqueue(
                 rows,
             )?;
             let ho = ho.as_ref().expect("ensure 済み");
-            unsafe {
-                check(
-                    (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
-                    "cuMemcpyDtoHAsync (router in mix q8)",
-                )?;
+            // task 4430: mix 鎖のグラフ再生中はグラフが D2H する (ここでは撃たない)。
+            // task 4455: デバイス選択 (`DENNO_DEC_MOE_DEVCHAIN`) の回は、logits を
+            // 降ろさずに top-k の結果 (k 個 + rowsum) だけを降ろす。
+            if !dec_graph::suppressed() {
+                let dev_ok = crate::cuda::router_devchain::enqueue(
+                    ctx,
+                    dout.ptr(),
+                    job.il,
+                    job.n,
+                    job.k_topk,
+                )
+                .unwrap_or(false);
+                if !dev_ok {
+                    unsafe {
+                        check(
+                            (l.memcpy_dtoh_async)(
+                                ho.ptr,
+                                dout.ptr(),
+                                job.n * 4,
+                                std::ptr::null_mut(),
+                            ),
+                            "cuMemcpyDtoHAsync (router in mix q8)",
+                        )?;
+                    }
+                }
             }
             Ok(())
         });
@@ -494,7 +540,8 @@ fn router_in_mix_enqueue(
     };
     let f_seq = matvec_f32_fn(ctx);
     let f_red = matvec_f32_r_fn(ctx);
-    let use_reduce = router_gpu_reduce_enabled() && router_use_reduce_kernel(job.k, job.n, f_red.is_some());
+    let use_reduce =
+        router_gpu_reduce_enabled() && router_use_reduce_kernel(job.k, job.n, f_red.is_some());
     let Some(f) = (if use_reduce { f_red } else { f_seq }) else {
         return 0;
     };
@@ -522,15 +569,24 @@ fn router_in_mix_enqueue(
         unsafe {
             ctx.launch_async(f, (job.n as u32, 1, 1), (thr, 1, 1), 0, &mut args)?;
             let ho = ho.as_ref().expect("ensure 済み");
-            check(
-                (l.memcpy_dtoh_async)(
-                    ho.ptr,
+            // task 4430: グラフ再生中はグラフが D2H する。
+            // task 4455: デバイス選択の回は logits を降ろさず top-k の結果だけ降ろす。
+            if !dec_graph::suppressed() {
+                let dev_ok = crate::cuda::router_devchain::enqueue(
+                    ctx,
                     dout.ptr(),
-                    job.n * 4,
-                    std::ptr::null_mut(),
-                ),
-                "cuMemcpyDtoHAsync (router in mix)",
-            )?;
+                    job.il,
+                    job.n,
+                    job.k_topk,
+                )
+                .unwrap_or(false);
+                if !dev_ok {
+                    check(
+                        (l.memcpy_dtoh_async)(ho.ptr, dout.ptr(), job.n * 4, std::ptr::null_mut()),
+                        "cuMemcpyDtoHAsync (router in mix)",
+                    )?;
+                }
+            }
         }
         crate::prof::mark_d2h_src(crate::prof::D2H_SRC_LINEAR);
         Ok(())
@@ -544,7 +600,6 @@ fn router_in_mix_enqueue(
         Err(_) => 0,
     }
 }
-
 
 // ===========================================================================
 // task 110: hc mix (hc_down / hc_up) の BF16 GEMV を GPU へ (decode 96 回/token)
@@ -575,25 +630,20 @@ fn router_in_mix_enqueue(
 
 /// task 110: hc mix BF16 経路のスコープド恒久ラッチ (s49 / task 69 とは独立。
 /// 本経路の失敗で他の GPU 経路を落とさない)。
-static MIX_GPU_BROKEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
+static MIX_GPU_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// task 110: hc mix BF16 経路の入口に入った回数 (テスト専用)。
 /// 「ゲートを足したが分岐が通っていない」を GPU 無しで検出するために、
 /// `cuda_enabled()` の判定より**前**で数える (task 69 の ROUTER_GPU_ATTEMPTS
 /// と同じ流儀)。
 #[cfg(test)]
-static MIX_GPU_ATTEMPTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
+static MIX_GPU_ATTEMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// task 110: [`MIX_GPU_ATTEMPTS`] を読む (テスト専用)。
 #[cfg(test)]
 pub(crate) fn mix_gpu_attempts() -> usize {
     MIX_GPU_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
-
 
 /// task 110: hc mix BF16 経路の失敗 warning (1 行だけ。ラッチは swap で 1 回保証)。
 fn mix_gpu_broken_once(msg: &str) {
@@ -602,7 +652,6 @@ fn mix_gpu_broken_once(msg: &str) {
         tracing::warn!("CUDA hc mix BF16 GPU disabled, using CPU: {msg}");
     }
 }
-
 
 /// task 110: BF16 重みを f32 に展開する (行ごとに [`crate::kquant::dequant_row_into`]
 /// を通す = BF16 -> f32 変換の定義を 1 か所に保つ。BF16 は f32 の上位 16bit なので
@@ -622,7 +671,6 @@ pub(crate) fn mix_expand_bf16(bytes: &[u8], k: usize, n: usize) -> Vec<f32> {
     out
 }
 
-
 /// task 110: 展開済み f32 重みの常駐エントリ (s49 の LMV32_W と同じ方針:
 /// eviction 無し・uid key。解放は [`mix_gpu_unregister`] が `GgufLinear::drop` から)。
 ///
@@ -636,13 +684,11 @@ pub(crate) struct MixGpuW {
     bf16: bool,
 }
 
-
 /// task 152: 常駐重みのポインタ (モードは呼び出し側が先に決めている)。
 #[derive(Clone, Copy)]
 pub(crate) struct MixW {
     pub(crate) ptr: CUdeviceptr,
 }
-
 
 /// task 152: `DENNO_MIX_BF16` の解釈 (純関数)。明示的な真値だけ on。
 /// 既定は [`MIX_BF16_DEFAULT`] (lab の採否で決める)。
@@ -654,19 +700,19 @@ pub(crate) fn mix_bf16_from_value(v: Option<&str>, default_on: bool) -> bool {
     }
 }
 
-
 /// task 152: BF16 のまま読むカーネルを使うか (`DENNO_MIX_BF16`)。
 fn mix_bf16_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        mix_bf16_from_value(std::env::var("DENNO_MIX_BF16").ok().as_deref(), MIX_BF16_DEFAULT)
+        mix_bf16_from_value(
+            std::env::var("DENNO_MIX_BF16").ok().as_deref(),
+            MIX_BF16_DEFAULT,
+        )
     })
 }
 
-
 static MIX_GPU_W: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, MixGpuW>>> =
     OnceLock::new();
-
 
 /// task 110: hc mix 用スクラッチ。ルータの RouterScratch と分ける (mix down は
 /// x=41KB/out=1.3KB、up は x=1.3KB/out=41KB と交互に来るが grow-only なので
@@ -698,7 +744,6 @@ pub(crate) struct MixGpuScratch {
     cev: Option<CopyEvent>,
 }
 
-
 thread_local! {
     pub(crate) static MIX_GPU_SC: std::cell::RefCell<MixGpuScratch> =
         std::cell::RefCell::new(MixGpuScratch {
@@ -718,7 +763,6 @@ thread_local! {
             cev: None,
         });
 }
-
 
 /// task 431: H2D 専用の非ブロッキングストリーム + 完了イベントを用意する
 /// (`DENNO_MIX_ZC=stream` のときだけ呼ばれる)。作れなければ `None` = 従来経路。
@@ -750,14 +794,12 @@ fn mix_h2s_ensure(s: &mut MixGpuScratch) -> Option<(CUstream, CUevent)> {
     Some((st, ev))
 }
 
-
 /// task 121: mix GPU で並列リダクション版 (`dno_matvec_f32_r`) に切り替える
 /// 「長い行」の閾値 (k >= n × この比)。実測 (swift15-abl IQ3_S・128 tok・main) では
 /// down (k=10240, n=320) が 281 us/行列とほぼ直列 (1 ブロック = 1 行で k を 1
 /// スレッドが舐めるため並列度が n しかない) で、up (k=320, n=10240) は 55
 /// us/行列と n 側に並列度が足りている。比 1.0 = k が n 以上なら `_r` を使う。
 const MIX_REDUCE_MIN_RATIO: f64 = 1.0;
-
 
 /// task 121: mix GPU matvec のカーネル選択 (純関数・GPU 無しで検証可)。
 /// true = `dno_matvec_f32_r` (block 256・k をスレッド分割して warp shuffle の
@@ -771,7 +813,6 @@ const MIX_REDUCE_MIN_RATIO: f64 = 1.0;
 pub(crate) fn mix_use_reduce_kernel(k: usize, n: usize, has_r: bool) -> bool {
     has_r && n > 0 && (k as f64) >= (n as f64) * MIX_REDUCE_MIN_RATIO
 }
-
 
 /// task 110 (task 121 で長い行を並列リダクション版に): hc mix BF16 (m==1) の
 /// GEMV を GPU で実行する。
@@ -939,7 +980,6 @@ pub fn maybe_gpu_mix_bf16_into(
     }
 }
 
-
 /// task 145: prefill の hc mix (BF16 重み) を **m トークンまとめて** GPU で回す。
 ///
 /// `out[t * n + r] = dot(bf16 を f32 展開した行 r, xs[t])`。
@@ -1038,11 +1078,7 @@ pub fn maybe_gpu_mix_bf16_batch_into(
             ctx.sync()?;
             // D2H は同期コピーで `out` へ直接 (中間 Vec / pinned を作らない)。
             check(
-                (lib.memcpy_dtoh)(
-                    out.as_mut_ptr() as *mut c_void,
-                    dout.ptr(),
-                    bytes_out,
-                ),
+                (lib.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, dout.ptr(), bytes_out),
                 "cuMemcpyDtoH (mix batch)",
             )?;
             crate::prof::mark_d2h_src(crate::prof::D2H_SRC_LINEAR);
@@ -1060,7 +1096,6 @@ pub fn maybe_gpu_mix_bf16_batch_into(
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // task 186: prefill hc mix の down / up 用 GEMM (`kernels_mix_pf.cu`、既定 off)
@@ -1093,7 +1128,6 @@ pub(crate) const MIX_PF_THREADS: usize = 128;
 /// 新しいカーネルを使う最小トークン数 (それ未満は既存カーネルのほうが速い)。
 pub const MIX_PF_MIN_TOK: usize = 64;
 
-
 /// task 186: `kernels_mix_pf.cu` の関数一式。
 pub(crate) struct MixPfKernels {
     #[allow(dead_code)]
@@ -1101,12 +1135,10 @@ pub(crate) struct MixPfKernels {
     gemm: CUfunction,
 }
 
-
 // 生ハンドル (PfKernels と同じ規約)。
 unsafe impl Send for MixPfKernels {}
 
 unsafe impl Sync for MixPfKernels {}
-
 
 /// PTX の置き場所。`DENNO_MIX_PF_PTX` があればそれ、無ければクレートの
 /// `kernels/kernels_mix_pf.ptx`。
@@ -1118,7 +1150,6 @@ fn mix_pf_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_pf.ptx"),
     }
 }
-
 
 /// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
 /// **current context を張った後に呼ぶこと**。
@@ -1140,7 +1171,8 @@ fn mix_pf_kernels() -> Option<&'static MixPfKernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[mix-pf] cuModuleLoadData 失敗 → 従来の GEMM へ");
                 return None;
             }
@@ -1161,7 +1193,6 @@ fn mix_pf_kernels() -> Option<&'static MixPfKernels> {
     .as_ref()
 }
 
-
 /// task 186: `DENNO_PF_MIX_FAST` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
 pub(crate) fn mix_pf_fast_from_value(v: Option<&str>) -> bool {
     match v {
@@ -1170,13 +1201,11 @@ pub(crate) fn mix_pf_fast_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// ゲートが on か (プロセスで 1 回だけ読む)。
 pub(crate) fn mix_pf_fast_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| mix_pf_fast_from_value(std::env::var("DENNO_PF_MIX_FAST").ok().as_deref()))
 }
-
 
 /// task 186: その形を新しいカーネルで回してよいか (純関数)。
 ///
@@ -1185,7 +1214,6 @@ pub(crate) fn mix_pf_fast_on() -> bool {
 pub(crate) fn mix_pf_ok(k: usize, n: usize, nt: usize, bf16: bool) -> bool {
     bf16 && k > 0 && n >= MIX_PF_BN && nt >= MIX_PF_MIN_TOK
 }
-
 
 // ---------------------------------------------------------------------------
 // task 189: mix の inject (n = hc <= 8) を 1 スレッド 1 出力の GEMV で回す
@@ -1205,7 +1233,6 @@ pub(crate) const MIX_INJ_MAX_N: usize = 8;
 /// これ未満のトークン数は従来カーネル (起動のほうが高い)。
 pub const MIX_INJ_MIN_TOK: usize = 32;
 
-
 fn mix_inj_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_INJ_PTX") {
         Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
@@ -1215,19 +1242,16 @@ fn mix_inj_ptx_path() -> std::path::PathBuf {
     }
 }
 
-
 pub(crate) struct MixInjKernels {
     #[allow(dead_code)]
     module: CUmodule,
     gemv: CUfunction,
 }
 
-
 // 生ハンドル (MixPfKernels / PfKernels と同じ規約)。
 unsafe impl Send for MixInjKernels {}
 
 unsafe impl Sync for MixInjKernels {}
-
 
 /// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
 /// **current context を張った後に呼ぶこと**。
@@ -1249,7 +1273,8 @@ fn mix_inj_kernels() -> Option<&'static MixInjKernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[mix-inj] cuModuleLoadData 失敗 → 従来の GEMM へ");
                 return None;
             }
@@ -1270,7 +1295,6 @@ fn mix_inj_kernels() -> Option<&'static MixInjKernels> {
     .as_ref()
 }
 
-
 /// task 189: `DENNO_PF_MIX_INJ` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
 pub(crate) fn mix_inj_from_value(v: Option<&str>) -> bool {
     match v {
@@ -1279,13 +1303,11 @@ pub(crate) fn mix_inj_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// 新しい inject GEMV を使うか (`DENNO_PF_MIX_INJ`、既定 off。lab で決める)。
 pub(crate) fn mix_inj_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| mix_inj_from_value(std::env::var("DENNO_PF_MIX_INJ").ok().as_deref()))
 }
-
 
 /// task 189: その形を新しいカーネルで回してよいか (純関数)。
 ///
@@ -1293,7 +1315,6 @@ pub(crate) fn mix_inj_on() -> bool {
 pub(crate) fn mix_inj_ok(k: usize, n: usize, nt: usize, bf16: bool) -> bool {
     bf16 && k > 0 && n >= 1 && n <= MIX_INJ_MAX_N && nt >= MIX_INJ_MIN_TOK
 }
-
 
 #[cfg(test)]
 mod mix_inj_tests {
@@ -1328,7 +1349,6 @@ mod mix_inj_tests {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // task 195: mix の down / up を **n 方向に細かく割る** 新しい GEMM
 // ---------------------------------------------------------------------------
@@ -1355,7 +1375,6 @@ pub(crate) const MIX_SPLIT_BM: usize = 32;
 /// スレッド数 (カーネルの MXS_THREADS)。
 pub(crate) const MIX_SPLIT_THREADS: usize = 128;
 
-
 fn mix_split_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_SPLIT_PTX") {
         Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
@@ -1364,7 +1383,6 @@ fn mix_split_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_split.ptx"),
     }
 }
-
 
 /// task 195: `kernels_mix_split.cu` の関数一式。
 ///
@@ -1377,12 +1395,10 @@ pub(crate) struct MixSplitKernels {
     gemm_split: CUfunction,
 }
 
-
 // 生ハンドル (MixPfKernels / PfKernels と同じ規約)。
 unsafe impl Send for MixSplitKernels {}
 
 unsafe impl Sync for MixSplitKernels {}
-
 
 /// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
 /// **current context を張った後に呼ぶこと**。
@@ -1404,7 +1420,8 @@ fn mix_split_kernels() -> Option<&'static MixSplitKernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[mix-split] cuModuleLoadData 失敗 → 従来の GEMM へ");
                 return None;
             }
@@ -1419,15 +1436,11 @@ fn mix_split_kernels() -> Option<&'static MixSplitKernels> {
                 return None;
             }
             log_kernel_attr(lib, gemm_split, "dno_mix_split_gemm");
-            Some(MixSplitKernels {
-                module,
-                gemm_split,
-            })
+            Some(MixSplitKernels { module, gemm_split })
         }
     })
     .as_ref()
 }
-
 
 /// task 195: `DENNO_PF_MIX_SPLIT` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
 ///
@@ -1439,13 +1452,11 @@ pub(crate) fn mix_split_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// 新しい n 分割 GEMM を使うか (`DENNO_PF_MIX_SPLIT`。task 198 で既定 on)。
 pub(crate) fn mix_split_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| mix_split_from_value(std::env::var("DENNO_PF_MIX_SPLIT").ok().as_deref()))
 }
-
 
 /// task 195: その形を n 分割カーネルで回してよいか (純関数)。
 ///
@@ -1454,7 +1465,6 @@ pub(crate) fn mix_split_on() -> bool {
 pub(crate) fn mix_split_ok(k: usize, n: usize, nt: usize, bf16: bool) -> bool {
     bf16 && k > 0 && n >= MIX_SPLIT_BN && nt >= MIX_SPLIT_BM
 }
-
 
 // ---------------------------------------------------------------------------
 // task 195: mix の inject を **k 方向にレーン分割**する GEMV
@@ -1471,7 +1481,6 @@ pub(crate) const MIX_INJ2_THREADS: usize = 256;
 /// この n 以下を新しいカーネルで回す (inject の実形は hc=4)。
 pub(crate) const MIX_INJ2_MAX_N: usize = 8;
 
-
 fn mix_inj2_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_INJ2_PTX") {
         Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
@@ -1481,19 +1490,16 @@ fn mix_inj2_ptx_path() -> std::path::PathBuf {
     }
 }
 
-
 pub(crate) struct MixInj2Kernels {
     #[allow(dead_code)]
     module: CUmodule,
     gemv2: CUfunction,
 }
 
-
 // 生ハンドル (MixPfKernels / PfKernels と同じ規約)。
 unsafe impl Send for MixInj2Kernels {}
 
 unsafe impl Sync for MixInj2Kernels {}
-
 
 /// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
 /// **current context を張った後に呼ぶこと**。
@@ -1515,7 +1521,8 @@ fn mix_inj2_kernels() -> Option<&'static MixInj2Kernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[mix-inj2] cuModuleLoadData 失敗 → 従来の GEMM へ");
                 return None;
             }
@@ -1536,7 +1543,6 @@ fn mix_inj2_kernels() -> Option<&'static MixInj2Kernels> {
     .as_ref()
 }
 
-
 /// task 195: `DENNO_PF_MIX_INJ2` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
 ///
 /// **既定 on** (lab t195a: -2.4%/-1.8%。丸め順が変わる = md5 DIFF はこのゲート由来)。
@@ -1547,13 +1553,11 @@ pub(crate) fn mix_inj2_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// 新しい inject GEMV (k 分割) を使うか (`DENNO_PF_MIX_INJ2`。task 198 で既定 on)。
 pub(crate) fn mix_inj2_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| mix_inj2_from_value(std::env::var("DENNO_PF_MIX_INJ2").ok().as_deref()))
 }
-
 
 /// task 195: その形を k 分割の inject で回してよいか (純関数)。
 ///
@@ -1562,7 +1566,6 @@ pub(crate) fn mix_inj2_on() -> bool {
 pub(crate) fn mix_inj2_ok(k: usize, n: usize, nt: usize, bf16: bool) -> bool {
     bf16 && k > 0 && n >= 1 && n <= MIX_INJ2_MAX_N && nt >= 1
 }
-
 
 #[cfg(test)]
 mod mix_split_inj2_tests {
@@ -1715,7 +1718,6 @@ mod mix_split_inj2_tests {
     }
 }
 
-
 #[cfg(test)]
 mod mix_pf_tests {
     use super::*;
@@ -1747,7 +1749,6 @@ mod mix_pf_tests {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // task 189: mix 1 呼び出しの段ごとの内訳 (`DENNO_PF_MIX_KPROF=1`・既定 off)
 // ---------------------------------------------------------------------------
@@ -1777,7 +1778,15 @@ pub mod pf_mix_kprof {
     pub const D2H: usize = 8;
     pub const N: usize = 9;
     pub const NAMES: [&str; N] = [
-        "norm", "down", "lo", "up", "mixed", "inj", "sync_own", "sync_other", "d2h",
+        "norm",
+        "down",
+        "lo",
+        "up",
+        "mixed",
+        "inj",
+        "sync_own",
+        "sync_other",
+        "d2h",
     ];
 
     pub(crate) static NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -1984,7 +1993,6 @@ pub mod pf_mix_kprof {
     }
 }
 
-
 /// task 189: `DENNO_PF_MIX_STAGE` の解釈 (純関数)。`0`/`off`/`false`/`no`/空だけが off。
 pub(crate) fn mix_stage_from_value(v: Option<&str>) -> bool {
     match v {
@@ -1993,14 +2001,12 @@ pub(crate) fn mix_stage_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// task 189: mix / combine の同期を**自ストリームだけ**にするか
 /// (`DENNO_PF_MIX_STAGE`、既定 off。lab の結果で決める)。
 pub(crate) fn mix_stage_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| mix_stage_from_value(std::env::var("DENNO_PF_MIX_STAGE").ok().as_deref()))
 }
-
 
 /// task 233: 直前の `pf_mix` の出力 (`d.mixed`) を置き場の `start` 行目へ D2D で写す。
 #[cfg(feature = "cuda")]
@@ -2042,7 +2048,6 @@ pub fn pf_lm_park_mixed(start: usize, nt: usize, e: usize) -> bool {
     })
 }
 
-
 /// task 233: 置き場の `start` 行目から `nt` 行ぶんの入力 (`[nt][e]` f32) の先頭。
 #[cfg(feature = "cuda")]
 pub fn pf_lm_mixed_ptr(start: usize, nt: usize, e: usize) -> Option<CUdeviceptr> {
@@ -2057,7 +2062,6 @@ pub fn pf_lm_mixed_ptr(start: usize, nt: usize, e: usize) -> Option<CUdeviceptr>
         Some(b.ptr() + off as u64)
     })
 }
-
 
 /// task 233: 置き場の mixed を丸ごとホストへ戻す (デバイス経路を諦めたとき用)。
 #[cfg(feature = "cuda")]
@@ -2074,7 +2078,6 @@ pub fn pf_lm_take_mixed(out: &mut [f32]) -> bool {
     })
 }
 
-
 /// task 3786: `DENNO_PF_MIX_D2H` の値の解釈 (純関数)。**明示的な真値だけ on**。
 ///
 /// 既定 off で入れて lab で測り、Target を満たしたら既定 on にする。
@@ -2085,17 +2088,14 @@ pub(crate) fn pf_mix_d2h_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 #[cfg(test)]
 static PF_MIX_D2H_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 
 /// テスト用: ゲートを強制する (0 = env に戻す)。
 #[cfg(test)]
 pub(crate) fn pf_mix_d2h_set_for_test(v: u8) {
     PF_MIX_D2H_FORCE.store(v, Ordering::Relaxed);
 }
-
 
 /// task 3786: turn2 prefill の mix の D2H を減らすか (`DENNO_PF_MIX_D2H`)。
 ///
@@ -2118,11 +2118,8 @@ pub(crate) fn pf_mix_d2h_on() -> bool {
         }
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        pf_mix_d2h_from_value(std::env::var("DENNO_PF_MIX_D2H").ok().as_deref())
-    })
+    *ON.get_or_init(|| pf_mix_d2h_from_value(std::env::var("DENNO_PF_MIX_D2H").ok().as_deref()))
 }
-
 
 thread_local! {
     /// task 3786: mix の D2H 専用の pinned バウンス (grow-only、スレッドごと 1 本)。
@@ -2130,7 +2127,6 @@ thread_local! {
     static PF_MIX_D2H_PIN: std::cell::RefCell<Option<PinMem>> =
         const { std::cell::RefCell::new(None) };
 }
-
 
 /// task 3786: `mixed` を pinned バウンスへ非同期で落とし、1 回だけ待って写す。
 ///
@@ -2172,7 +2168,6 @@ fn pf_mix_d2h_pinned(b: &DevBuffer, out: &mut [f32]) -> bool {
     })
 }
 
-
 /// task 3786: `mixed` をホストへ落とす本体 (`out` の長さぶん)。
 ///
 /// `pinned` が true なら [`pf_mix_d2h_pinned`] を先に試し、だめなら従来経路。
@@ -2197,7 +2192,6 @@ fn pf_mix_d2h_into(b: &DevBuffer, out: &mut [f32], pinned: bool) -> bool {
         Err(_) => false,
     }
 }
-
 
 /// task 154: デバイスの `mixed` (`[nt][n_embd]`) をホストへ戻す。
 pub fn pf_take_mixed(out: &mut [f32]) -> bool {
@@ -2240,7 +2234,6 @@ pub(crate) const PF_MIX_FASTSIG_MIN_TOK: usize = 32;
 /// fast sigmoid 版を使ってよい hc の上限 (inject と同じ 8)。
 pub(crate) const PF_MIX_FASTSIG_MAX_HC: usize = 8;
 
-
 /// `DENNO_PF_MIX_NORMP` の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
 ///
 /// lab t457b で採択 (mix 段の GPU busy 242.6/243.4 -> 211.4/211.7 ms = -13%)。
@@ -2254,13 +2247,11 @@ pub(crate) fn pf_mix_normp_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// norm の二乗和分担版を使うか (既定 on。切り戻しは `DENNO_PF_MIX_NORMP=0`)。
 pub(crate) fn pf_mix_normp_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| pf_mix_normp_from_value(std::env::var("DENNO_PF_MIX_NORMP").ok().as_deref()))
 }
-
 
 /// その e を分担版で回してよいか (純関数)。
 ///
@@ -2269,7 +2260,6 @@ pub(crate) fn pf_mix_normp_on() -> bool {
 pub(crate) fn pf_mix_normp_ok(e: usize) -> bool {
     e > 0 && e <= PF_ELEM_NORM_THREADS * PF_ELEM_MAX_PER
 }
-
 
 /// `DENNO_PF_MIX_FASTSIG` の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
 ///
@@ -2284,7 +2274,6 @@ pub(crate) fn pf_mix_fastsig_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// mixed の fast sigmoid 版を使うか (既定 on。切り戻しは `DENNO_PF_MIX_FASTSIG=0`)。
 pub(crate) fn pf_mix_fastsig_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2293,12 +2282,10 @@ pub(crate) fn pf_mix_fastsig_on() -> bool {
     })
 }
 
-
 /// その形を fast sigmoid 版で回してよいか (純関数)。
 pub(crate) fn pf_mix_fastsig_ok(e: usize, hc: usize, nt: usize) -> bool {
     e > 0 && hc >= 1 && hc <= PF_MIX_FASTSIG_MAX_HC && nt >= PF_MIX_FASTSIG_MIN_TOK
 }
-
 
 /// task 3636: 小さい nt の hc mix down GEMM を k 分割するゲート
 /// (`DENNO_PF_SMALL_SPLITK`、**既定 on**。`=0` で従来経路)。
@@ -2488,17 +2475,15 @@ pub(crate) fn pf_small_splitk2_launch(
         &mut rb_c as *mut _ as *mut c_void,
         &mut s_c as *mut _ as *mut c_void,
     ];
-    let grid = (
-        n_out.div_ceil(PF_SPLITK_ROWS) as u32,
-        1,
-        nsplit as u32,
-    );
+    let grid = (n_out.div_ceil(PF_SPLITK_ROWS) as u32, 1, nsplit as u32);
+    // task 4460: `DENNO_DEC_MIX_OPT3` なら共有メモリのパディング版 (値は同じ)。
+    let (sk_fn, sk_smem) = mix_sk_pick(fns);
     unsafe {
         ctx.launch_async(
-            fns.sk,
+            sk_fn,
             grid,
             (PF_SPLITK_ROWS as u32, 16, 1),
-            (PF_SPLITK_ROWS * 32 * 4) as u32,
+            sk_smem,
             &mut args,
         )
         .map_err(|e| anyhow::anyhow!("pf_sk2 gemm launch: {e:#}"))?;
@@ -2529,13 +2514,81 @@ pub(crate) fn pf_small_splitk2_launch(
 /// task 3666: k 分割の一般 GEMM を撃った回数 (発火の証拠)。
 pub(crate) static PF_SK2_CALLS: AtomicU64 = AtomicU64::new(0);
 
-
 /// `kernels_mix_sk.cu` の関数一式。
 pub(crate) struct MixSkKernels {
     #[allow(dead_code)]
     module: CUmodule,
     sk: CUfunction,
+    /// task 4460: 共有メモリの行 stride を 33 にした版 (銀行衝突なし)。
+    /// PTX に無ければ null (呼び出し側は `sk` へ落ちる)。
+    sk_p: CUfunction,
     reduce: CUfunction,
+}
+
+/// task 4460: `dno_mix_sk_q8_0` の 16 行タイル (`.cu` の SK_ROWS)。
+pub(crate) const MIX_SK_ROWS: usize = 16;
+
+/// task 4460: パディング版の行 stride (`.cu` の `32 + 1`)。
+pub(crate) const MIX_SK_ROW_STRIDE: usize = 33;
+
+/// `DENNO_DEC_MIX_OPT3` の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
+///
+/// task 4460: 共有メモリの銀行衝突を消した k 分割 GEMM (`dno_mix_sk_q8_0p`) を
+/// 撃つ。値は従来の `dno_mix_sk_q8_0` とビット一致 (段取りの stride だけが違う)。
+pub fn dec_mix_opt3_from_value(v: Option<&str>) -> bool {
+    // リテラル既定は `bool_or(.., false)` の形で書く (既定台帳の走査が読む)。
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ読む)。
+pub fn dec_mix_opt3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // task 4480: 既定台帳 (`KNOWN_ENV_DEFAULTS`) の走査は `env::var(..)` の直後の
+    // リテラル既定を読む。`from_value` 経由だと「リテラル既定なし」に見えて
+    // `env_gate_defaults_3654` が赤になるので、ここに `bool_or(.., false)` を直書きする
+    // (解釈は `dec_mix_opt3_from_value` と同じ)。
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_DEC_MIX_OPT3").ok().as_deref(), false)
+    })
+}
+
+/// task 4460: パディング版の k 分割 GEMM (`dno_mix_sk_q8_0p`) を撃った回数
+/// (分岐が発火した証拠。`[mix-opt3]` に出る)。
+pub static MIX_SK_P_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// task 4460: パディング版を撃った回数。
+pub fn mix_sk_p_hits() -> u64 {
+    MIX_SK_P_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// task 4460: 集計を 0 に戻す。
+pub fn mix_sk_p_reset() {
+    MIX_SK_P_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// task 4460: ゲートが on で 1 回でもパディング版が走ったときの 1 行
+/// (`DENNO_DEC_MIX_OPT3=1` のときだけ)。PTX にエントリが無ければ 0 のままで
+/// 行は出ない (= 静かに従来の `sk` へ落ちたことが分かる)。
+pub fn dec_mix_opt3_line() -> Option<String> {
+    if !dec_mix_opt3_on() {
+        return None;
+    }
+    let n = mix_sk_p_hits();
+    if n == 0 {
+        return None;
+    }
+    Some(format!("[mix-opt3] sk_p={n}"))
+}
+
+/// task 4460: k 分割 GEMM に撃つ (関数, 動的共有メモリのバイト数) を選ぶ。
+///
+/// ゲート off / PTX にパディング版が無いときは従来の `sk` と 16x32x4 B。
+pub(crate) fn mix_sk_pick(fns: &MixSkKernels) -> (CUfunction, u32) {
+    if dec_mix_opt3_on() && !fns.sk_p.is_null() {
+        MIX_SK_P_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (fns.sk_p, (MIX_SK_ROWS * MIX_SK_ROW_STRIDE * 4) as u32);
+    }
+    (fns.sk, (MIX_SK_ROWS * 32 * 4) as u32)
 }
 
 unsafe impl Send for MixSkKernels {}
@@ -2571,7 +2624,8 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[mix-sk] cuModuleLoadData 失敗 → 従来の GEMM へ");
                 return None;
             }
@@ -2595,9 +2649,29 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
                 tracing::info!("[mix-sk] PTX に dno_mix_sk_reduce が無い → 従来の GEMM へ");
                 return None;
             }
+            // task 4460: パディング版は任意 (無ければ `DENNO_DEC_MIX_OPT3` は
+            // 静かに従来の `sk` を使う)。
+            let mut sk_p: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut sk_p,
+                module,
+                b"dno_mix_sk_q8_0p\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                sk_p = std::ptr::null_mut();
+                tracing::info!("[mix-sk] PTX に dno_mix_sk_q8_0p が無い → OPT3 は従来の sk");
+            }
             log_kernel_attr(lib, sk, "dno_mix_sk_q8_0");
+            if !sk_p.is_null() {
+                log_kernel_attr(lib, sk_p, "dno_mix_sk_q8_0p");
+            }
             log_kernel_attr(lib, reduce, "dno_mix_sk_reduce");
-            Some(MixSkKernels { module, sk, reduce })
+            Some(MixSkKernels {
+                module,
+                sk,
+                sk_p,
+                reduce,
+            })
         }
     })
     .as_ref()
@@ -2738,7 +2812,8 @@ fn mix_tcsk_kernels() -> Option<&'static MixTcskKernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[mix-tcsk] cuModuleLoadData 失敗 → sn3 へ");
                 return None;
             }
@@ -2948,9 +3023,7 @@ pub(crate) fn pf_mix_fuse_on() -> bool {
         }
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        pf_mix_fuse_from_value(std::env::var("DENNO_PF_MIX_FUSE").ok().as_deref())
-    })
+    *ON.get_or_init(|| pf_mix_fuse_from_value(std::env::var("DENNO_PF_MIX_FUSE").ok().as_deref()))
 }
 
 /// 融合経路に回す nt の上限 (`DENNO_PF_MIX_FUSE_MAX`、既定 64)。
@@ -3091,7 +3164,8 @@ fn mix_fuse_kernels() -> Option<&'static MixFuseKernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[mix-fuse] cuModuleLoadData 失敗 → 従来の鎖へ");
                 return None;
             }
@@ -3735,12 +3809,14 @@ pub fn pf_mix(
                                 nsplit as u32,
                             );
                             pf_log_grid(tag, grid, 256);
+                            // task 4460: パディング版 (値は従来の sk とビット一致)。
+                            let (sk_fn, sk_smem) = mix_sk_pick(fns);
                             unsafe {
                                 ctx.launch_async(
-                                    fns.sk,
+                                    sk_fn,
                                     grid,
                                     (PF_SPLITK_ROWS as u32, 16, 1),
-                                    (PF_SPLITK_ROWS * 32 * 4) as u32,
+                                    sk_smem,
                                     &mut args,
                                 )
                                 .map_err(|e| format!("mix_sk gemm launch: {e:#}"))?;
@@ -3946,7 +4022,6 @@ pub fn pf_mix(
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // task 218: 残差の平均の記録 / ステアリング (`kernels_steer.cu`)
 // ---------------------------------------------------------------------------
@@ -3970,19 +4045,12 @@ pub(crate) struct SteerKernels {
     pub(crate) proj: CUfunction,
 }
 
-
 // 生ハンドル (PfKernels と同じ規約)。
 unsafe impl Send for SteerKernels {}
 
 unsafe impl Sync for SteerKernels {}
 
-
-const STEER_NAMES: [&[u8]; 3] = [
-    b"dno_steer_acc\0",
-    b"dno_steer_sub\0",
-    b"dno_steer_proj\0",
-];
-
+const STEER_NAMES: [&[u8]; 3] = [b"dno_steer_acc\0", b"dno_steer_sub\0", b"dno_steer_proj\0"];
 
 /// PTX の置き場所。`DENNO_STEER_PTX` があればそれ、無ければクレートの
 /// `kernels/kernels_steer.ptx`。
@@ -4000,7 +4068,6 @@ fn steer_ptx_path() -> std::path::PathBuf {
             .join("kernels_steer.ptx"),
     }
 }
-
 
 /// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
 /// **current context を張った後に呼ぶこと**。
@@ -4022,7 +4089,8 @@ pub(crate) fn steer_kernels() -> Option<&'static SteerKernels> {
         let lib = lib().ok()?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
-            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
                 tracing::info!("[steer] cuModuleLoadData 失敗 → ホスト側で記録/適用");
                 return None;
             }
@@ -4051,7 +4119,6 @@ pub(crate) fn steer_kernels() -> Option<&'static SteerKernels> {
     .as_ref()
 }
 
-
 /// デバイス側の作業域 (加算域は複数リクエストに跨って残す)。
 pub(crate) struct SteerDev {
     pub(crate) acc: Option<DevBuffer>, // [n_layer][hc][e]
@@ -4060,7 +4127,6 @@ pub(crate) struct SteerDev {
     hc: usize,
     e: usize,
 }
-
 
 impl SteerDev {
     pub(crate) const fn new() -> Self {
@@ -4086,12 +4152,10 @@ impl SteerDev {
     }
 }
 
-
 thread_local! {
     pub(crate) static STEER_DEV: std::cell::RefCell<SteerDev> =
         const { std::cell::RefCell::new(SteerDev::new()) };
 }
-
 
 /// task 152: BF16 のまま読む mix カーネルの既定値 (**on**)。
 ///
@@ -4100,23 +4164,26 @@ thread_local! {
 /// `DENNO_MIX_BF16=0` で従来の f32 展開経路に戻せる。
 pub(crate) const MIX_BF16_DEFAULT: bool = true;
 
-
 /// `MIX_GPU_W` の登録・形状検査・初回の同期 H2D を 1 箇所にまとめたもの
 /// ([`maybe_gpu_mix_bf16_into`] と同じ規約)。uid は `GgufLinear` のもの。
 ///
 /// task 152: `want_bf16` のときは生バイト (BF16) をそのまま上げる。既に逆の
 /// モードで載っている uid を要求されたら **エラー**にする (黙って別解釈の
 /// バイト列で計算しない。呼び出し側は CPU へ落ちる)。
-pub(crate) fn mix_gpu_weight(uid: u64, bytes: &[u8], k: usize, n: usize, want_bf16: bool) -> Result<MixW> {
+pub(crate) fn mix_gpu_weight(
+    uid: u64,
+    bytes: &[u8],
+    k: usize,
+    n: usize,
+    want_bf16: bool,
+) -> Result<MixW> {
     let reg = MIX_GPU_W.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut map = match reg.lock() {
         Ok(g) => g,
         Err(_) => bail!("hc mix weight registry poisoned"),
     };
     match map.get(&uid) {
-        Some(w) if w.k == k && w.n == n && w.bf16 == want_bf16 => Ok(MixW {
-            ptr: w.buf.ptr(),
-        }),
+        Some(w) if w.k == k && w.n == n && w.bf16 == want_bf16 => Ok(MixW { ptr: w.buf.ptr() }),
         Some(_) => bail!("uid 重複: uid={uid} に別の形状/モード (k={k}, n={n}, bf16={want_bf16})"),
         None => {
             let (buf, tag) = if want_bf16 {
@@ -4134,7 +4201,11 @@ pub(crate) fn mix_gpu_weight(uid: u64, bytes: &[u8], k: usize, n: usize, want_bf
             tracing::info!(
                 "[mix-gpu] uid={uid} bf16 mix k={k} n={n} {:.1} MB ({}・常駐)",
                 buf.bytes() as f64 / 1e6,
-                if want_bf16 { "BF16 のまま" } else { "f32 展開済み" }
+                if want_bf16 {
+                    "BF16 のまま"
+                } else {
+                    "f32 展開済み"
+                }
             );
             let p = buf.ptr();
             debug_assert_eq!(
@@ -4145,12 +4216,19 @@ pub(crate) fn mix_gpu_weight(uid: u64, bytes: &[u8], k: usize, n: usize, want_bf
                     crate::mem_audit::TAG_MIX_F32
                 }
             );
-            map.insert(uid, MixGpuW { buf, k, n, bf16: want_bf16 });
+            map.insert(
+                uid,
+                MixGpuW {
+                    buf,
+                    k,
+                    n,
+                    bf16: want_bf16,
+                },
+            );
             Ok(MixW { ptr: p })
         }
     }
 }
-
 
 /// task 138: `DENNO_MIX_UP_REDUCE` の値を解釈する (純関数・テスト用)。
 /// **既定 on** で、明示的な偽値だけ切る (切ると逐次版 = 従来の丸め順)。
@@ -4164,7 +4242,6 @@ pub(crate) fn mix_up_reduce_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// task 138: チェーン経路の up GEMV に並列リダクション版 (`dno_matvec_f32_r`)
 /// を使う (`DENNO_MIX_UP_REDUCE`、**既定 on**。`=0` で逐次版に戻る)。
 /// up の形は k < n (320 x 5120) で、逐次版は 1 ブロック 1 スレッドのため
@@ -4176,7 +4253,6 @@ fn mix_up_reduce_enabled() -> bool {
         mix_up_reduce_from_value(std::env::var("DENNO_MIX_UP_REDUCE").ok().as_deref())
     })
 }
-
 
 /// task 138: hc mix (BF16) の **down → lo_apply → up を 1 回の同期に畳む**。
 ///
@@ -4336,13 +4412,7 @@ pub fn maybe_gpu_mix_bf16_chain_into(
                 &mut kc2 as *mut _ as *mut c_void,
                 &mut nc2 as *mut _ as *mut c_void,
             ];
-            ctx.launch_async(
-                f_up,
-                (n2 as u32, 1, 1),
-                (up_thr, 1, 1),
-                0,
-                &mut args2,
-            )?;
+            ctx.launch_async(f_up, (n2 as u32, 1, 1), (up_thr, 1, 1), 0, &mut args2)?;
             check(
                 (lib.memcpy_dtoh_async)(ho.ptr, dout.ptr(), bytes_out, std::ptr::null_mut()),
                 "cuMemcpyDtoHAsync (mix chain)",
@@ -4364,7 +4434,6 @@ pub fn maybe_gpu_mix_bf16_chain_into(
         }
     }
 }
-
 
 /// task 150: `dno_hc_mixed_f32` (hc_mixed の device 版) を PTX から取る。
 /// 未収録 (旧 PTX) は `None` を返し、呼び出し側は従来経路へ落ちる (ラッチしない)。
@@ -4392,7 +4461,6 @@ fn hc_mixed_f32_fn(ctx: &CudaCtx) -> Option<CUfunction> {
     .as_ref()
     .map(|h| h.0)
 }
-
 
 /// task 150: hc mix の **down → lo_apply → up → hc_mixed** を 1 回の同期に畳む。
 ///
@@ -4541,13 +4609,7 @@ pub fn maybe_gpu_mix_bf16_chain2_into(
         dec_kprof::step("mix_h2d_pack", || {
             hx.as_mut_slice::<f32>()[..k1].copy_from_slice(x)
         });
-        let _kp_cp = dec_kprof::op_begin(
-            || "H2D@a".to_string(),
-            (0, 0, 0),
-            (0, 0, 0),
-            0,
-            k1 * 4,
-        );
+        let _kp_cp = dec_kprof::op_begin(|| "H2D@a".to_string(), (0, 0, 0), (0, 0, 0), 0, k1 * 4);
         unsafe {
             check(
                 (lib.memcpy_htod_async)(
@@ -4595,23 +4657,11 @@ pub fn maybe_gpu_mix_bf16_chain2_into(
                 &mut invc2 as *mut _ as *mut c_void,
             ];
             let grid = (e.div_ceil(MIXED_THREADS).max(1) as u32, 1, 1);
-            ctx.launch_async(
-                f_mixed,
-                grid,
-                (MIXED_THREADS as u32, 1, 1),
-                0,
-                &mut args3,
-            )?;
+            ctx.launch_async(f_mixed, grid, (MIXED_THREADS as u32, 1, 1), 0, &mut args3)?;
             // task 307: ルータ GEMV を鎖の末尾に 1 発積む (D2H は下の mixed と
             // 同じ 1 回の同期でまとめる)。載らなければ 0 = 従来経路。
             let _ = router_in_mix_enqueue(ctx, dm.ptr(), e, &mut router_w);
-            let kp_cp = dec_kprof::op_begin(
-                || "D2H@a".to_string(),
-                (0, 0, 0),
-                (0, 0, 0),
-                0,
-                e * 4,
-            );
+            let kp_cp = dec_kprof::op_begin(|| "D2H@a".to_string(), (0, 0, 0), (0, 0, 0), 0, e * 4);
             check(
                 (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), e * 4, std::ptr::null_mut()),
                 "cuMemcpyDtoHAsync (mix chain2)",
@@ -4638,7 +4688,6 @@ pub fn maybe_gpu_mix_bf16_chain2_into(
     }
 }
 
-
 /// task 282: `DENNO_MIX_QK` — 量子型 mix の fused chain (task 266) の中で
 /// **1 行 = 1 warp の高速 GEMV** (`kernels_seg_k.ptx`) を使う。
 ///
@@ -4653,7 +4702,6 @@ pub fn maybe_gpu_mix_bf16_chain2_into(
 /// 小さすぎる)。down (行数 320 / k 10240) と up を別々に A/B できるようにする。
 /// 丸め順が変わる (warp の木) ので切り戻しは `DENNO_MIX_QK=0`。
 pub const MIX_QK_ENV: &str = "DENNO_MIX_QK";
-
 
 /// task 282: mix の GEMV 種別。`Old` = 従来の `plan_moe_gemv` (v3 形)、
 /// `Seg` = `kernels_seg_k.cu` の 1 行 1 warp、`Blk` = 同ファイルの 1 行 1 ブロック
@@ -4693,7 +4741,6 @@ pub enum MixGemv {
     Dn7,
 }
 
-
 /// [`MIX_QK_ENV`] の解釈 (純関数)。返り値は `(down, up)` の種別。
 ///
 /// - 未設定 / 未知: `(Dn5, V5)` = 既定 (task 418。down だけ dn5 の新カーネル)
@@ -4725,9 +4772,7 @@ pub fn mix_qk_from_value(v: Option<&str>) -> (MixGemv, MixGemv) {
         // (`mix_dn6_rows_from_value` が rows を決める。値は dn5 と同一)。
         Some("dn6") | Some("d6") | Some("dn6r1") | Some("dn6r2") | Some("dn6r4")
         | Some("dn6r6") | Some("dn6r8") | Some("d6r1") | Some("d6r2") | Some("d6r4")
-        | Some("d6r6") | Some("d6r8") => {
-            (MixGemv::Dn6, MixGemv::V5)
-        }
+        | Some("d6r6") | Some("d6r8") => (MixGemv::Dn6, MixGemv::V5),
         // task 286 の形へ明示的に戻す逃げ道 (task 418 の切り戻し)。
         Some("1") | Some("both") | Some("v5") => (MixGemv::V5, MixGemv::V5),
         // task 422: lab t422b で短い decode 12.9 -> 12.5 (-3.1%)、14k 後 -4.1%、
@@ -4744,19 +4789,16 @@ pub fn mix_qk_from_value(v: Option<&str>) -> (MixGemv, MixGemv) {
     }
 }
 
-
 /// [`MIX_QK_ENV`] をプロセスで 1 回だけ読む。`(down, up)` の種別。
 pub fn mix_qk_enabled() -> (MixGemv, MixGemv) {
     static ON: OnceLock<(MixGemv, MixGemv)> = OnceLock::new();
     *ON.get_or_init(|| mix_qk_from_value(std::env::var(MIX_QK_ENV).ok().as_deref()))
 }
 
-
 /// gate_audit の台帳用 (既定 on のゲート)。どちらかが seg_k 系なら true。
 pub fn mix_qk_gate_on() -> bool {
     mix_qk_enabled() != (MixGemv::Old, MixGemv::Old)
 }
-
 
 /// task 422: dn6 が選ばれているか (gate_audit の台帳用)。
 /// mix の down (`DENNO_MIX_QK=dn6`) か GDN (`DENNO_GDN_DEC_GEMV=dn6`) の
@@ -4765,10 +4807,8 @@ pub fn mix_dn6_gate_on() -> bool {
     matches!(mix_qk_enabled().0, MixGemv::Dn6 | MixGemv::Dn7) || gdn_dec_gemv_dn6_on()
 }
 
-
 /// task 282: 高速 GEMV が実際に撃たれた回数 (診断用。プロセス通算)。
 static MIX_QK_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 
 /// task 282: 高速 GEMV 用の前置きバッファのレイアウト (純関数)。
 ///
@@ -4780,10 +4820,8 @@ pub fn mix_qk_layout() -> (usize, usize, usize, usize, usize) {
     (0, 8, 16, 32, 48)
 }
 
-
 /// task 282: 高速 GEMV の前置き (`[wptr_d][wptr_u][seg_d][seg_u]`) のバイト数。
 pub(crate) const MIX_QK_PROLOGUE: usize = 48;
-
 
 /// task 286: [`mix_v5_plan`] の形の部分だけを取り出した純関数。
 /// 返り値は `(lanes, rows_per_block, grid)`。形が合わなければ `None`。
@@ -4813,7 +4851,6 @@ pub fn mix_v5_shape(n_in: usize, n_out: usize) -> Option<(usize, usize, u32)> {
     }
     Some((lanes, rows, n_out.div_ceil(rows) as u32))
 }
-
 
 /// task 286: mix の Q8_0 GEMV を v5 形 (`dno_gemv_q8_0_v5`) で回すときの
 /// 起動計画。形が合わない / PTX が無いときは `None` (呼び出し側は Blk/R8 へ)。
@@ -4847,7 +4884,6 @@ pub(crate) fn mix_v5_plan(
         grid,
     })
 }
-
 
 /// task 286: [`mix_v5_plan`] の計画を 1 本積む (v5 は引数 8 本。`lanes=1` でも
 /// `rows_per_block` / `lanes` を渡す = 6 本で撃つと未定義値になる)。
@@ -4884,7 +4920,6 @@ fn launch_mix_v5(
     }
 }
 
-
 // ===========================================================================
 // task 418: mix の down (Q8_0) を 1 ブロック 1 行・1 レーン 1 対で読む
 // (`DENNO_MIX_QK=dn5`)
@@ -4904,14 +4939,11 @@ fn launch_mix_v5(
 /// 新カーネルの名前。
 const MIX_DN5_KERNEL_NAME: &str = "dno_mix_gemv_q8_0_dn5";
 
-
 /// 新カーネルの引数の数 (w, x, out, n_in, n_out, row_bytes)。
 const MIX_DN5_NARGS: usize = 6;
 
-
 /// `.cu` の `part[8]` (warp の部分和の上限)。
 const MIX_DN5_MAX_WARPS: usize = 8;
-
 
 pub(crate) struct MixDn5Kernels {
     #[allow(dead_code)]
@@ -4919,14 +4951,11 @@ pub(crate) struct MixDn5Kernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixDn5Kernels {}
 
 unsafe impl Sync for MixDn5Kernels {}
 
-
 static MIX_DN5_KERNELS: OnceLock<Option<MixDn5Kernels>> = OnceLock::new();
-
 
 fn mix_dn5_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_DN5_PTX") {
@@ -4936,7 +4965,6 @@ fn mix_dn5_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_dn5.ptx"),
     }
 }
-
 
 /// 新カーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_dn5_kernels() -> Option<&'static MixDn5Kernels> {
@@ -4979,12 +5007,10 @@ fn mix_dn5_kernels() -> Option<&'static MixDn5Kernels> {
         .as_ref()
 }
 
-
 /// 新カーネルが載っているか (テスト / 診断用)。
 pub fn mix_dn5_loaded() -> bool {
     mix_dn5_kernels().is_some()
 }
-
 
 /// 形の門番 (純関数)。`.cu` の前提は
 /// 「Q8_0 / n_in % 64 == 0 / 対の数 np = n_in / 64 が 32 の倍数 / np/32 <= 8」。
@@ -5003,7 +5029,6 @@ pub fn mix_dn5_warps(n_in: usize) -> Option<usize> {
     }
     Some(warps)
 }
-
 
 /// 新カーネルを 1 本積む (grid = n_out、block = 32 * warps)。
 fn launch_mix_dn5(
@@ -5038,22 +5063,18 @@ fn launch_mix_dn5(
     }
 }
 
-
 /// task 418: dn5 の down を撃った回数 (診断。`[mix-qchain]` の `dn5=` に出る)。
 static MIX_DN5_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 
 /// task 418: dn5 の down を撃った回数。
 pub fn mix_dn5_hits() -> u64 {
     MIX_DN5_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// task 418: 集計を 0 に戻す (リクエスト終端)。
 pub fn mix_dn5_reset() {
     MIX_DN5_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 // ===========================================================================
 // task 422: `dno_mix_gemv_q8_0_dn6` — dn5 を「1 ブロック = rows 行」に一般化
@@ -5075,20 +5096,16 @@ pub fn mix_dn5_reset() {
 /// 新カーネルの名前。
 const MIX_DN6_KERNEL_NAME: &str = "dno_mix_gemv_q8_0_dn6";
 
-
 /// 新カーネルの引数の数 (w, x, out, n_in, n_out, row_bytes, rows)。
 const MIX_DN6_NARGS: usize = 7;
-
 
 /// `.cu` の `part[8][8]` (warp の部分和 / 行の上限)。
 const MIX_DN6_MAX_WARPS: usize = 8;
 
 const MIX_DN6_MAX_ROWS: usize = 8;
 
-
 /// 1 ブロックのスレッド上限 (rows * 32 * warps)。
 const MIX_DN6_MAX_THREADS: usize = 1024;
-
 
 pub(crate) struct MixDn6Kernels {
     #[allow(dead_code)]
@@ -5096,14 +5113,11 @@ pub(crate) struct MixDn6Kernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixDn6Kernels {}
 
 unsafe impl Sync for MixDn6Kernels {}
 
-
 static MIX_DN6_KERNELS: OnceLock<Option<MixDn6Kernels>> = OnceLock::new();
-
 
 fn mix_dn6_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_DN6_PTX") {
@@ -5113,7 +5127,6 @@ fn mix_dn6_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_dn6.ptx"),
     }
 }
-
 
 /// 新カーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 pub(crate) fn mix_dn6_kernels() -> Option<&'static MixDn6Kernels> {
@@ -5156,12 +5169,10 @@ pub(crate) fn mix_dn6_kernels() -> Option<&'static MixDn6Kernels> {
         .as_ref()
 }
 
-
 /// 新カーネルが載っているか (テスト / 診断用)。
 pub fn mix_dn6_loaded() -> bool {
     mix_dn6_kernels().is_some()
 }
-
 
 /// 形の門番 (純関数)。`.cu` の前提は
 /// 「Q8_0 / n_in % 64 == 0 / 対の数 np = n_in / 64 が 1 以上 /
@@ -5180,7 +5191,6 @@ pub fn mix_dn6_warps(n_in: usize) -> Option<usize> {
     }
     Some(warps)
 }
-
 
 /// 起動形 (純関数)。`Some((warps, rows))` なら撃てる。
 ///
@@ -5202,7 +5212,6 @@ pub fn mix_dn6_plan(n_in: usize, n_out: usize, want_rows: usize) -> Option<(usiz
     }
     Some((warps, rows))
 }
-
 
 /// 新カーネルを 1 本積む (grid = ceil(n_out / rows)、block = 32 * warps * rows)。
 pub(crate) fn launch_mix_dn6(
@@ -5234,22 +5243,18 @@ pub(crate) fn launch_mix_dn6(
     unsafe { ctx.launch_async(k.f, (grid, 1, 1), (block, 1, 1), 0, &mut args) }
 }
 
-
 /// task 422: dn6 を撃った回数 (診断。`[mix-qchain]` の `dn6=` に出る)。
 pub(crate) static MIX_DN6_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 
 /// task 422: dn6 を撃った回数。
 pub fn mix_dn6_hits() -> u64 {
     MIX_DN6_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// task 422: 集計を 0 に戻す。
 pub fn mix_dn6_reset() {
     MIX_DN6_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 /// `DENNO_MIX_QK` / `DENNO_GDN_DEC_GEMV` の値から dn6 の rows を決める (純関数)。
 ///
@@ -5268,15 +5273,11 @@ pub fn mix_dn6_rows_from_value(v: Option<&str>) -> usize {
     }
 }
 
-
 /// dn6 の rows (mix の down 用。env から 1 回だけ読む)。
 fn mix_dn6_rows() -> usize {
     static R: OnceLock<usize> = OnceLock::new();
-    *R.get_or_init(|| {
-        mix_dn6_rows_from_value(std::env::var(MIX_QK_ENV).ok().as_deref())
-    })
+    *R.get_or_init(|| mix_dn6_rows_from_value(std::env::var(MIX_QK_ENV).ok().as_deref()))
 }
-
 
 // ===========================================================================
 // task 496: dn6 の**レーン詰め**版 (`dno_mix_gemv_q8_0_dn8`、`DENNO_GDN_DEC_GEMV=dn8`)
@@ -5298,19 +5299,15 @@ fn mix_dn6_rows() -> usize {
 /// 新カーネルの名前。
 const MIX_DN8_KERNEL_NAME: &str = "dno_mix_gemv_q8_0_dn8";
 
-
 /// 新カーネルの引数の数 (w, x, out, n_in, n_out, row_bytes, rows)。
 const MIX_DN8_NARGS: usize = 7;
-
 
 /// 1 ブロックのスレッド上限 (items = rows * np)。
 const MIX_DN8_MAX_THREADS: usize = 1024;
 
-
 /// 1 ブロックが持つ行数の上限 (`.cu` は rows を引数で受けるだけなので自由。
 /// t496a で rows 2 -> 4 -> 8 が単調に良かったので 16 まで試せるようにする)。
 const MIX_DN8_MAX_ROWS: usize = 16;
-
 
 /// 1 ブロックのスレッド数上限 (レジスタの都合)。
 ///
@@ -5321,10 +5318,8 @@ const MIX_DN8_MAX_ROWS: usize = 16;
 /// で通っているので、それを上限にする。
 const MIX_DN8_MAX_BLOCK: usize = 640;
 
-
 /// shared の上限 (x の詰め物込み。48 KiB を超える形は dn6 へ)。
 const MIX_DN8_MAX_SHMEM: usize = 48 * 1024;
-
 
 /// dn8 の起動形 (純関数 [`mix_dn8_plan`] の結果)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5341,21 +5336,17 @@ pub struct MixDn8Plan {
     pub grid: usize,
 }
 
-
 pub(crate) struct MixDn8Kernels {
     #[allow(dead_code)]
     module: CUmodule,
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixDn8Kernels {}
 
 unsafe impl Sync for MixDn8Kernels {}
 
-
 static MIX_DN8_KERNELS: OnceLock<Option<MixDn8Kernels>> = OnceLock::new();
-
 
 fn mix_dn8_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_DN8_PTX") {
@@ -5365,7 +5356,6 @@ fn mix_dn8_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_dn8.ptx"),
     }
 }
-
 
 /// 新カーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 pub(crate) fn mix_dn8_kernels() -> Option<&'static MixDn8Kernels> {
@@ -5408,12 +5398,10 @@ pub(crate) fn mix_dn8_kernels() -> Option<&'static MixDn8Kernels> {
         .as_ref()
 }
 
-
 /// 新カーネルが載っているか (テスト / 診断用)。
 pub fn mix_dn8_loaded() -> bool {
     mix_dn8_kernels().is_some()
 }
-
 
 /// 形の門番 (純関数)。dn6 よりレーンが埋まる形だけを受ける。
 ///
@@ -5422,7 +5410,6 @@ pub fn mix_dn8_loaded() -> bool {
 pub fn mix_dn8_plan(n_in: usize, n_out: usize, want_rows: usize) -> Option<MixDn8Plan> {
     mix_dn8_plan_with(n_in, n_out, want_rows, false)
 }
-
 
 /// [`mix_dn8_plan`] の本体。`allow_full` は「np が 32 の倍数の形 (dn6 で既に
 /// レーンが 100% 埋まる形) でも dn8 を使う」か。
@@ -5482,7 +5469,6 @@ pub fn mix_dn8_plan_with(
     })
 }
 
-
 /// dn8 を 1 本積む (grid = plan.grid、block = plan.block、shmem = plan.shmem)。
 pub(crate) fn launch_mix_dn8(
     ctx: &CudaCtx,
@@ -5518,22 +5504,18 @@ pub(crate) fn launch_mix_dn8(
     }
 }
 
-
 /// task 496: dn8 を撃った回数 (診断。`[mix-qchain]` の `dn8=` に出る)。
 pub(crate) static MIX_DN8_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 
 /// task 496: dn8 を撃った回数。
 pub fn mix_dn8_hits() -> u64 {
     MIX_DN8_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// task 496: 集計を 0 に戻す。
 pub fn mix_dn8_reset() {
     MIX_DN8_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 // ===========================================================================
 // task 2435: MTP 検証の **多列** (m = 2..4) Q8_0 GEMV (`DENNO_CUDA_DEC_MT_MCOL`、既定 off)
@@ -5654,8 +5636,7 @@ pub fn mix_mcol_from_value(v: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) static MIX_MCOL_FORCE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
+pub(crate) static MIX_MCOL_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// テスト用: ゲートを強制する (None = env の解釈)。
 #[cfg(test)]
@@ -5681,9 +5662,7 @@ pub(crate) fn mix_mcol_on() -> bool {
         }
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        mix_mcol_from_value(std::env::var("DENNO_CUDA_DEC_MT_MCOL").ok().as_deref())
-    })
+    *ON.get_or_init(|| mix_mcol_from_value(std::env::var("DENNO_CUDA_DEC_MT_MCOL").ok().as_deref()))
 }
 
 /// 起動形の門番 (純関数)。
@@ -5837,21 +5816,17 @@ const MIX_DN7_MAX_THREADS: usize = 1024;
 /// 1 レーンが担当する要素数 (`.cu` の `16 * sub`)。
 const MIX_DN7_LANES: usize = 4;
 
-
 pub(crate) struct MixDn7Kernels {
     #[allow(dead_code)]
     module: CUmodule,
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixDn7Kernels {}
 
 unsafe impl Sync for MixDn7Kernels {}
 
-
 static MIX_DN7_KERNELS: OnceLock<Option<MixDn7Kernels>> = OnceLock::new();
-
 
 fn mix_dn7_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_DN7_PTX") {
@@ -5861,7 +5836,6 @@ fn mix_dn7_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_dn7.ptx"),
     }
 }
-
 
 /// 新カーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 pub(crate) fn mix_dn7_kernels() -> Option<&'static MixDn7Kernels> {
@@ -5904,12 +5878,10 @@ pub(crate) fn mix_dn7_kernels() -> Option<&'static MixDn7Kernels> {
         .as_ref()
 }
 
-
 /// 新カーネルが載っているか (テスト / 診断用)。
 pub fn mix_dn7_loaded() -> bool {
     mix_dn7_kernels().is_some()
 }
-
 
 /// 起動形 (純関数)。`Some((rows, threads))` なら撃てる。
 ///
@@ -5935,7 +5907,6 @@ pub fn mix_dn7_plan(n_in: usize, n_out: usize) -> Option<(usize, usize)> {
     }
     Some((rows, per_row))
 }
-
 
 /// 新カーネルを 1 本積む (grid = ceil(n_out / rows)、block = rows * np * 4)。
 pub(crate) fn launch_mix_dn7(
@@ -5974,22 +5945,276 @@ pub(crate) fn launch_mix_dn7(
     }
 }
 
-
 /// dn7 を撃った回数 (診断。`[mix-qchain]` の `dn7=` に出る)。
 static MIX_DN7_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 
 /// dn7 を撃った回数。
 pub fn mix_dn7_hits() -> u64 {
     MIX_DN7_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// 集計を 0 に戻す。
 pub fn mix_dn7_reset() {
     MIX_DN7_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+// ===========================================================================
+// task 4425: dn7 の協調ロード版 (`DENNO_DEC_OUT_COAL`、既定 off)
+// ===========================================================================
+//
+// REPORT_P4355 の ncu t4355b: `dno_mix_gemv_q8_0_dn7` は ssm の out 投影
+// (k=6144 / n=2560、1 層 16.7 MB) を 14.0 us/層で撃ち、DRAM 1.01-1.19 TB/s
+// (57.7%) で **global load sector の 71% が無駄**だった。Q8_0 の 1 ブロックは
+// 34 バイトなので、4 レーン分割の各レーンは 2 バイトロード x 8 本で 16 バイトを
+// 読む (warp 1 命令が 544 バイトに散る)。dn8 (1 レーン) は 4 バイトで読めるが
+// スレッド数が 1/4 になり P4355 で +17.2% 負けた。
+//
+// `kernels_mix_dn7c.cu` は**読み方だけ**を変える: 重み 1 行をブロックの全
+// スレッドが 4 バイトずつ協調ロードして shared へ置き (warp 1 命令 = 128 バイト
+// 連続 = 無駄セクタ 0)、そのあと各レーンが shared から 16 バイト読む。
+// 積和・縮約・部分和の足し方は dn7 と同一なので **値は dn7 とビット一致**。
+// VRAM は 0 追加 (既存の重みをその場で読むだけ。shared は 1 ブロック
+// row_bytes + 1 KB)。
+//
+// ゲート `DENNO_DEC_OUT_COAL` は既定 off。on でも形 (Q8_0 / np が 8 の倍数 /
+// row_bytes % 4 == 0 / threads <= 1024) か PTX が無ければ dn7 へ落ちる。
+
+/// 協調ロード版のカーネル名 (`kernels_mix_dn7c.cu`)。
+const MIX_DN7C_KERNEL_NAME: &str = "dno_gemv_q8_0_dn7c";
+
+/// 引数の数 (w, x, out, n_in, n_out, row_bytes, rows)。
+const MIX_DN7C_NARGS: usize = 7;
+
+/// 1 ブロックのスレッド上限。
+const MIX_DN7C_MAX_THREADS: usize = 1024;
+
+/// 1 ブロックの行数上限 (`.cu` の `part[8][32]`)。
+const MIX_DN7C_MAX_ROWS: usize = 8;
+
+/// warp 数の上限 (`.cu` の `part[8][32]` の第 2 次元)。
+const MIX_DN7C_MAX_WARPS: usize = 32;
+
+/// shared の上限 (staging + 部分和)。
+const MIX_DN7C_MAX_SHMEM: usize = 48 * 1024;
+
+/// 1 レーンが担当する要素数 (`.cu` の `16 * sub`)。dn7 と同じ。
+const MIX_DN7C_LANES: usize = 4;
+
+pub(crate) struct MixDn7cKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    f: CUfunction,
+}
+
+unsafe impl Send for MixDn7cKernels {}
+
+unsafe impl Sync for MixDn7cKernels {}
+
+static MIX_DN7C_KERNELS: OnceLock<Option<MixDn7cKernels>> = OnceLock::new();
+
+fn mix_dn7c_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_MIX_DN7C_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_mix_dn7c.ptx"),
+    }
+}
+
+/// 協調ロード版を取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
+pub(crate) fn mix_dn7c_kernels() -> Option<&'static MixDn7cKernels> {
+    MIX_DN7C_KERNELS
+        .get_or_init(|| {
+            let path = mix_dn7c_ptx_path();
+            let mut image = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let text = String::from_utf8_lossy(&image).to_string();
+            if ptx_entry_params(&text, MIX_DN7C_KERNEL_NAME) != Some(MIX_DN7C_NARGS) {
+                eprintln!(
+                    "[mix-dn7c] PTX の引数が {MIX_DN7C_NARGS} 本でない → dn7 へ。\
+                     `bash build_ptx.sh mix_dn7c` で再生成する"
+                );
+                return None;
+            }
+            image.push(0);
+            let lib = lib().ok()?;
+            unsafe {
+                let mut module: CUmodule = std::ptr::null_mut();
+                if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut cname = MIX_DN7C_KERNEL_NAME.as_bytes().to_vec();
+                cname.push(0);
+                let mut f: CUfunction = std::ptr::null_mut();
+                if (lib.module_get_function)(&mut f, module, cname.as_ptr() as *const c_char)
+                    != CUDA_SUCCESS
+                {
+                    eprintln!("[mix-dn7c] PTX に {MIX_DN7C_KERNEL_NAME} が無い → dn7 へ");
+                    return None;
+                }
+                Some(MixDn7cKernels { module, f })
+            }
+        })
+        .as_ref()
+}
+
+/// 協調ロード版が載っているか (テスト / 診断用)。
+pub fn mix_dn7c_loaded() -> bool {
+    mix_dn7c_kernels().is_some()
+}
+
+/// 起動形 (純関数)。`Some((rows, threads, shmem))` なら撃てる。
+///
+/// `.cu` の前提は「Q8_0 / n_in % 64 == 0 / np = n_in/64 が 8 の倍数
+/// (1 行 np*4 スレッドが 32 の倍数) / row_bytes = np*68 が 4 の倍数 /
+/// rows*per_row <= 1024 / warp 数 <= 32 / rows*row_bytes <= 48 KiB」。
+/// 実形 (n_in = 6,144) は np = 96 で 1 行 384 スレッド・12 warp・6,528 B。
+pub fn mix_dn7c_plan(n_in: usize, n_out: usize, want_rows: usize) -> Option<(usize, usize, usize)> {
+    if n_in == 0 || n_out == 0 || n_in % 64 != 0 {
+        return None;
+    }
+    let np = n_in / 64;
+    if np == 0 || np % 8 != 0 {
+        return None;
+    }
+    let per_row = np * MIX_DN7C_LANES;
+    let row_bytes = np * 68;
+    // 4 バイト読み (協調ロード) の前提。np が 8 の倍数なら自動的に満たす。
+    if row_bytes % 4 != 0 {
+        return None;
+    }
+    let rows = want_rows.clamp(1, MIX_DN7C_MAX_ROWS);
+    let threads = per_row * rows;
+    if threads > MIX_DN7C_MAX_THREADS || per_row / 32 > MIX_DN7C_MAX_WARPS {
+        return None;
+    }
+    let shmem = row_bytes * rows;
+    if shmem > MIX_DN7C_MAX_SHMEM {
+        return None;
+    }
+    if n_out.div_ceil(rows) > u32::MAX as usize {
+        return None;
+    }
+    Some((rows, threads, shmem))
+}
+
+/// 協調ロード版を 1 本積む (grid = ceil(n_out / rows)、block = rows * np * 4)。
+pub(crate) fn launch_mix_dn7c(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    o: CUdeviceptr,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    rows: usize,
+    threads: usize,
+    shmem: usize,
+) -> Result<()> {
+    let k = mix_dn7c_kernels().ok_or_else(|| anyhow!("dn7c のカーネルが無い"))?;
+    let (mut pw, mut px, mut po) = (w, x, o);
+    let (mut ni, mut no, mut rb) = (n_in as c_int, n_out as c_int, row_bytes as c_int);
+    let mut rw = rows as c_int;
+    let mut args = [
+        &mut pw as *mut _ as *mut c_void,
+        &mut px as *mut _ as *mut c_void,
+        &mut po as *mut _ as *mut c_void,
+        &mut ni as *mut _ as *mut c_void,
+        &mut no as *mut _ as *mut c_void,
+        &mut rb as *mut _ as *mut c_void,
+        &mut rw as *mut _ as *mut c_void,
+    ];
+    unsafe {
+        ctx.launch_async(
+            k.f,
+            (n_out.div_ceil(rows) as u32, 1, 1),
+            (threads as u32, 1, 1),
+            shmem as u32,
+            &mut args,
+        )
+    }
+}
+
+/// `DENNO_DEC_OUT_COAL` の解釈 (純関数。未設定 / 未知は false = 既定 off)。
+pub fn dec_out_coal_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// 協調ロード版を使うか (プロセスで 1 回だけ env を読む)。
+///
+/// 既定はリテラル `false` (env_gate_defaults_3654 が読み取りサイトの
+/// リテラル既定と台帳 [`crate::env_gates::KNOWN_ENV_DEFAULTS`] の一致を見る)。
+pub fn dec_out_coal_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // 1 行のまま (env_gate_defaults_3654 が読み取りサイトのリテラル既定を
+    // 行単位で読む)。
+    #[rustfmt::skip]
+    let f = || denno_telemetry::env_parse::bool_or(std::env::var("DENNO_DEC_OUT_COAL").ok().as_deref(), false);
+    *ON.get_or_init(f)
+}
+
+/// dn7 系のどちらで撃ったか (`[mix-qchain]` の `o7=` / `f7=` の内訳)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Dn7Flavor {
+    /// 従来の dn7 (`dno_mix_gemv_q8_0_dn7`)。
+    Dn7,
+    /// 協調ロード版 (`dno_gemv_q8_0_dn7c`、`DENNO_DEC_OUT_COAL=1`)。
+    Dn7c,
+}
+
+/// task 4425: out 投影 (ssm の out / full 層の wo) を dn7 系で 1 発撃つ。
+///
+/// `DENNO_DEC_OUT_COAL` が on で協調ロード版の形と PTX が揃っていれば dn7c、
+/// 無ければ dn7。撃てたら種別を返す (呼び出し側が計数を分けて付ける)。
+pub(crate) fn launch_dn7_out_proj(
+    ctx: &CudaCtx,
+    w: CUdeviceptr,
+    x: CUdeviceptr,
+    o: CUdeviceptr,
+    ty: crate::kquant::GgmlType,
+    k: usize,
+    n: usize,
+) -> Result<Option<Dn7Flavor>> {
+    if ty != crate::kquant::GgmlType::Q8_0 {
+        return Ok(None);
+    }
+    let Some(rb) = gguf_row_bytes(ty, k) else {
+        return Ok(None);
+    };
+    if dec_out_coal_on() {
+        if let Some((rows, threads, shmem)) = mix_dn7c_plan(k, n, 1) {
+            if mix_dn7c_kernels().is_some() {
+                launch_mix_dn7c(ctx, w, x, o, k, n, rb, rows, threads, shmem)?;
+                MIX_DN7C_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Some(Dn7Flavor::Dn7c));
+            }
+        }
+    }
+    if let Some((rows, threads)) = mix_dn7_plan(k, n) {
+        if mix_dn7_kernels().is_some() {
+            launch_mix_dn7(ctx, w, x, o, k, n, rb, rows, threads)?;
+            return Ok(Some(Dn7Flavor::Dn7));
+        }
+    }
+    Ok(None)
+}
+
+/// 協調ロード版を撃った回数 (発火の証拠)。
+static MIX_DN7C_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 協調ロード版を撃った回数。
+pub fn mix_dn7c_hits() -> u64 {
+    MIX_DN7C_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 集計を 0 に戻す。
+pub fn mix_dn7c_reset() {
+    MIX_DN7C_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 
 // ===========================================================================
 // task 437: mix の up を 1 対 = 4 レーンで回す (`DENNO_MIX_UPQ8=u4` / `u4f` / `u4w`)
@@ -6008,46 +6233,35 @@ pub fn mix_dn7_reset() {
 /// 1 対 = 4 レーンの up (JC=6、exp は glibc ビット一致)。
 const MIX_UP4_KERNEL: &str = "dno_mix_upmix_q8_up4";
 
-
 /// 同上で exp だけ `__expf` (比較用)。
 const MIX_UP4_KERNEL_F: &str = "dno_mix_upmix_q8_up4f";
-
 
 /// 同上で JC=12 (1 ブロック 960 スレッド)。
 const MIX_UP4_KERNEL_W: &str = "dno_mix_upmix_q8_up4w";
 
-
 /// 同上で JC=4 (1 ブロック 320 スレッド、grid 1.5 倍) + exp は SFU。
 const MIX_UP4_KERNEL_X: &str = "dno_mix_upmix_q8_up4x";
-
 
 /// 引数の数 (lo, w, xn, out, n_in, e, inv_hc, row_bytes)。
 const MIX_UP4_NARGS: usize = 8;
 
-
 /// `.cu` の JC=6 (1 ブロック 24 行 = 480 スレッド)。
 pub(crate) const MIX_UP4_JC: usize = 6;
-
 
 /// `.cu` の JC=6 のスレッド数。
 pub(crate) const MIX_UP4_THREADS: u32 = 480;
 
-
 /// `.cu` の JC=12 (1 ブロック 48 行 = 960 スレッド)。
 pub(crate) const MIX_UP4_JC_W: usize = 12;
-
 
 /// `.cu` の JC=12 のスレッド数。
 pub(crate) const MIX_UP4_THREADS_W: u32 = 960;
 
-
 /// `.cu` の JC=4 (1 ブロック 16 行 = 320 スレッド)。
 pub(crate) const MIX_UP4_JC_X: usize = 4;
 
-
 /// `.cu` の JC=4 のスレッド数。
 pub(crate) const MIX_UP4_THREADS_X: u32 = 320;
-
 
 pub(crate) struct MixUp4Kernels {
     #[allow(dead_code)]
@@ -6058,14 +6272,11 @@ pub(crate) struct MixUp4Kernels {
     up4x: CUfunction,
 }
 
-
 unsafe impl Send for MixUp4Kernels {}
 
 unsafe impl Sync for MixUp4Kernels {}
 
-
 static MIX_UP4_KERNELS: OnceLock<Option<MixUp4Kernels>> = OnceLock::new();
-
 
 fn mix_up4_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_UP4_PTX") {
@@ -6075,7 +6286,6 @@ fn mix_up4_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_up4.ptx"),
     }
 }
-
 
 /// 3 本とも載ったときだけ `Some` (1 本でも欠けたら従来の融合版へ落とす)。
 fn mix_up4_kernels() -> Option<&'static MixUp4Kernels> {
@@ -6132,19 +6342,16 @@ fn mix_up4_kernels() -> Option<&'static MixUp4Kernels> {
         .as_ref()
 }
 
-
 /// 1 対 = 4 レーンの up が載っているか (テスト / 診断用)。
 pub fn mix_up4_loaded() -> bool {
     mix_up4_kernels().is_some()
 }
-
 
 /// 台帳 (`gate_audit::DEFAULT_ON_GATES`) 用の bool。
 /// 1 対 = 4 レーンの up を選ぶ値 (u4 / u4f / u4w / u4x) のときだけ true。
 pub fn mix_up4_gate_on() -> bool {
     mix_up4_plan(mix_upq8_on()).is_some()
 }
-
 
 /// `mix_upq8_on()` の 3/4/5/6 を (種類 0=u4 1=u4f 2=u4w 3=u4x, JC, threads) へ。
 /// 0/1/2 とその他は `None` (従来経路)。
@@ -6158,20 +6365,16 @@ pub fn mix_up4_plan(v: u8) -> Option<(u8, usize, u32)> {
     }
 }
 
-
 static MIX_UP4_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 
 /// 1 対 = 4 レーンの up を撃った回数 (診断。`[mix-upq8] up4=` に出る)。
 pub fn mix_up4_hits() -> u64 {
     MIX_UP4_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 pub fn mix_up4_reset() {
     MIX_UP4_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 // ===========================================================================
 // task 382: mix の silu + up + hc_mixed を 1 本に畳む (`DENNO_MIX_UPQ8`)
@@ -6192,22 +6395,17 @@ pub fn mix_up4_reset() {
 /// 融合版のカーネル名。
 const MIX_UPQ8_KERNEL_NAME: &str = "dno_mix_upmix_q8_0";
 
-
 /// 融合版の引数の数 (lo, w, xn, out, n_in, e, inv_hc, row_bytes)。
 const MIX_UPQ8_NARGS: usize = 8;
-
 
 /// `.cu` の UPQ8_JC (1 ブロックが受け持つ e の数)。
 const MIX_UPQ8_JC: usize = 6;
 
-
 /// `.cu` の UPQ8_LANES (1 レーン = 1 対 = 64 要素)。
 const MIX_UPQ8_LANES: usize = 5;
 
-
 /// `.cu` の UPQ8_THREADS。
 const MIX_UPQ8_THREADS: u32 = 128;
-
 
 pub(crate) struct MixUpq8Kernels {
     #[allow(dead_code)]
@@ -6215,14 +6413,11 @@ pub(crate) struct MixUpq8Kernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixUpq8Kernels {}
 
 unsafe impl Sync for MixUpq8Kernels {}
 
-
 static MIX_UPQ8_KERNELS: OnceLock<Option<MixUpq8Kernels>> = OnceLock::new();
-
 
 fn mix_upq8_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_UPQ8_PTX") {
@@ -6232,7 +6427,6 @@ fn mix_upq8_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_upmix_q8.ptx"),
     }
 }
-
 
 /// 融合版のカーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_upq8_kernels() -> Option<&'static MixUpq8Kernels> {
@@ -6266,7 +6460,9 @@ fn mix_upq8_kernels() -> Option<&'static MixUpq8Kernels> {
                 if (lib.module_get_function)(&mut f, module, cname.as_ptr() as *const c_char)
                     != CUDA_SUCCESS
                 {
-                    eprintln!("[mix-upq8] PTX に {MIX_UPQ8_KERNEL_NAME} が無い → 従来の 3 本経路へ");
+                    eprintln!(
+                        "[mix-upq8] PTX に {MIX_UPQ8_KERNEL_NAME} が無い → 従来の 3 本経路へ"
+                    );
                     return None;
                 }
                 Some(MixUpq8Kernels { module, f })
@@ -6275,18 +6471,15 @@ fn mix_upq8_kernels() -> Option<&'static MixUpq8Kernels> {
         .as_ref()
 }
 
-
 /// 融合版が載っているか (テスト / 診断用)。
 pub fn mix_upq8_loaded() -> bool {
     mix_upq8_kernels().is_some()
 }
 
-
 /// 形の門番 (純関数)。`.cu` の前提 (n_in = 64 * 5、hc = 4) と同じ。
 pub fn mix_upq8_shape_ok(n_in: usize, e: usize, hc: usize) -> bool {
     n_in == 64 * MIX_UPQ8_LANES && e > 0 && hc == 4
 }
-
 
 /// `DENNO_MIX_UPQ8` の解釈 (純関数)。0 = 従来経路 / 1 = 融合 / 2 = 比較 /
 /// 3 = 1 対 4 レーン (u4) / 4 = 同 (exp だけ SFU、**既定**) / 5 = 同 (JC=12) /
@@ -6300,7 +6493,6 @@ pub fn mix_upq8_shape_ok(n_in: usize, e: usize, hc: usize) -> bool {
 /// u4f は exp だけ `__expf` (SFU、f32 で 2 ULP 程度) なので、glibc 一致の exp で
 /// 回したいときは `DENNO_MIX_UPQ8=u4`、従来の融合版は `=1`、3 本経路は `=0`。
 const MIX_UPQ8_DEFAULT: u8 = 4;
-
 
 pub fn mix_upq8_from_value(v: Option<&str>) -> u8 {
     match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
@@ -6316,9 +6508,7 @@ pub fn mix_upq8_from_value(v: Option<&str>) -> u8 {
     }
 }
 
-
 pub const MIX_UPQ8_ENV: &str = "DENNO_MIX_UPQ8";
-
 
 /// ゲートの実値 (プロセスで 1 回だけ env を読む)。
 pub fn mix_upq8_on() -> u8 {
@@ -6330,18 +6520,15 @@ pub fn mix_upq8_on() -> u8 {
     *ON.get_or_init(|| mix_upq8_from_value(std::env::var(MIX_UPQ8_ENV).ok().as_deref()))
 }
 
-
 /// 台帳 (`gate_audit::DEFAULT_ON_GATES`) 用の bool。
 pub fn mix_upq8_gate_on() -> bool {
     mix_upq8_on() != 0
 }
 
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static MIX_UPQ8_FORCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
-
 
 /// テスト用: ゲートの強制 (`None` = env の解釈)。
 #[cfg(test)]
@@ -6350,20 +6537,16 @@ pub(crate) fn mix_upq8_set_for_test(v: Option<u8>) {
     MIX_UPQ8_FORCE.with(|c| c.set(v));
 }
 
-
 static MIX_UPQ8_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 
 /// 融合カーネルを撃った回数 (診断。`PROFILE` の `[mix-upq8]` 行)。
 pub fn mix_upq8_hits() -> u64 {
     MIX_UPQ8_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 pub fn mix_upq8_reset() {
     MIX_UPQ8_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 /// `=check` の比較結果を積む (鎖を回したスレッドがそのまま呼ぶ)。
 fn mix_upq8_note_check(worst: f64, worst_ref: f64, bad: u64, n: u64) {
@@ -6377,7 +6560,6 @@ fn mix_upq8_note_check(worst: f64, worst_ref: f64, bad: u64, n: u64) {
         s.3 += n;
     });
 }
-
 
 /// `=check` の集計を 1 行で取り出す (積んでいなければ None)。取り出すと 0 に戻る。
 pub fn mix_upq8_check_line() -> Option<String> {
@@ -6395,7 +6577,6 @@ pub fn mix_upq8_check_line() -> Option<String> {
         v.0, v.1, v.2, v.3
     ))
 }
-
 
 // ===========================================================================
 // task 382: mix の鎖から H2D / D2H を消す (`DENNO_MIX_ZC`)
@@ -6427,7 +6608,6 @@ pub fn mix_zc_from_value(v: Option<&str>) -> (bool, bool) {
     }
 }
 
-
 /// task 431: `DENNO_MIX_ZC` の第 3 の指定 — **xn の H2D を専用の
 /// 非ブロッキングストリームへ出す** (純関数)。
 ///
@@ -6454,9 +6634,7 @@ pub fn mix_zc_h2d_stream_from_value(v: Option<&str>) -> bool {
     )
 }
 
-
 pub const MIX_ZC_ENV: &str = "DENNO_MIX_ZC";
-
 
 /// ゲートの実値 (プロセスで 1 回だけ env を読む)。
 pub fn mix_zc_enabled() -> (bool, bool) {
@@ -6468,19 +6646,16 @@ pub fn mix_zc_enabled() -> (bool, bool) {
     *ON.get_or_init(|| mix_zc_from_value(std::env::var(MIX_ZC_ENV).ok().as_deref()))
 }
 
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static MIX_ZC_FORCE: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
 }
-
 
 /// テスト用: ゲートの強制 (`None` = env の解釈)。
 #[cfg(test)]
 pub(crate) fn mix_zc_set_for_test(v: Option<(bool, bool)>) {
     MIX_ZC_FORCE.with(|c| c.set(v));
 }
-
 
 /// task 431: H2D を別ストリームへ出すかの実値 (プロセスで 1 回だけ env を読む)。
 pub fn mix_zc_h2d_stream() -> bool {
@@ -6492,12 +6667,10 @@ pub fn mix_zc_h2d_stream() -> bool {
     *ON.get_or_init(|| mix_zc_h2d_stream_from_value(std::env::var(MIX_ZC_ENV).ok().as_deref()))
 }
 
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static MIX_ZC_H2S_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
-
 
 /// テスト用: [`mix_zc_h2d_stream`] の強制 (`None` = env の解釈)。
 #[cfg(test)]
@@ -6505,7 +6678,6 @@ thread_local! {
 pub(crate) fn mix_zc_h2d_stream_set_for_test(v: Option<bool>) {
     MIX_ZC_H2S_FORCE.with(|c| c.set(v));
 }
-
 
 // ===========================================================================
 // task 1617: ゼロコピーで **ホストの pinned を GPU カーネルの入力にしない**
@@ -6536,7 +6708,6 @@ pub(crate) fn mix_zc_h2d_stream_set_for_test(v: Option<bool>) {
 /// 1 MiB を超える形は H2D 1 本 (k * 4 バイト) のほうが常に安い。
 pub const MIX_ZC_HOST_READ_CAP: usize = 1 << 20;
 
-
 /// task 1617: ホストの pinned を入力に使う向き (zc_x) を許すか (純関数)。
 ///
 /// 実形 (down k=10,240 / n=320、up k=320 / n=10,240) はどちらも 13 MB の
@@ -6545,12 +6716,8 @@ pub fn mix_zc_x_ok(k: usize, n_rows: usize) -> bool {
     if k == 0 || n_rows == 0 {
         return true;
     }
-    (k as u128)
-        .saturating_mul(n_rows as u128)
-        .saturating_mul(4)
-        <= MIX_ZC_HOST_READ_CAP as u128
+    (k as u128).saturating_mul(n_rows as u128).saturating_mul(4) <= MIX_ZC_HOST_READ_CAP as u128
 }
-
 
 /// task 1617: GPU 側の控え (`gdn_x_in_mix_arm` / `full_x_in_mix_take`) に
 /// 渡してよいか (純関数)。zc_out の `mixed` はホストの pinned なので渡さない。
@@ -6558,13 +6725,11 @@ pub fn mix_zc_arm_host_ptr_ok(zc_out: bool) -> bool {
     !zc_out
 }
 
-
 /// task 1617: 実際に defer するか (純関数)。zc_out の回はホストに値があるので
 /// 後ろ倒しにしない (控えを禁じた側と併用できない)。
 pub fn mix_zc_effective_defer(defer: bool, zc_out: bool) -> bool {
     defer && !zc_out
 }
-
 
 static MIX_ZC_X_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -6576,18 +6741,15 @@ static MIX_ZC_GUARD_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// task 431: xn の H2D を別ストリームへ出した回数 (発火の証拠)。
 static MIX_H2S_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-
 /// task 431: 別ストリームへ出した H2D の回数 (診断)。
 pub fn mix_h2s_hits() -> u64 {
     MIX_H2S_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// task 431: 計数を 0 に戻す (リクエスト終端)。
 pub fn mix_h2s_reset() {
     MIX_H2S_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 /// 実際に H2D を省いた回数 / D2H を省いた回数 (診断)。
 pub fn mix_zc_hits() -> (u64, u64) {
@@ -6598,7 +6760,6 @@ pub fn mix_zc_hits() -> (u64, u64) {
     )
 }
 
-
 pub fn mix_zc_reset() {
     use std::sync::atomic::Ordering as AO;
     MIX_ZC_X_HITS.store(0, AO::Relaxed);
@@ -6606,30 +6767,25 @@ pub fn mix_zc_reset() {
     MIX_ZC_GUARD_HITS.store(0, AO::Relaxed);
 }
 
-
 /// task 1617: ゼロコピーの門番が損な形を落とした回数 (診断)。
 pub fn mix_zc_guard_hits() -> u64 {
     MIX_ZC_GUARD_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
-
 
 /// task 1617: 門番の計数を 1 つ進める。
 pub(crate) fn note_mix_zc_guard() {
     MIX_ZC_GUARD_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-
 /// task 282: `[mix-qchain]` 行に出す高速 GEMV の発火回数。
 pub fn mix_qk_hits() -> u64 {
     MIX_QK_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// task 282: 集計を 0 に戻す (リクエスト終端)。
 pub fn mix_qk_reset() {
     MIX_QK_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 /// task 266: hc mix が **量子型** (Q8_0 / Q5_1 / Q4_K / Q5_K) のときの
 /// **down → lo_apply(silu) → up → hc_mixed を 1 回の同期に畳む**経路。
@@ -6723,6 +6879,9 @@ pub fn maybe_gpu_mix_q_chain_into(
     let Some(f_silu) = mdk.lo_silu else {
         return false;
     };
+    // task 4500: ホスト仕事の内訳 (`DENNO_GDN_DEC_KPROF` の step 表)。
+    // off は `active()` の thread-local 読み 1 回で `Instant` を取らない。
+    let t_look = dec_kprof::active().then(std::time::Instant::now);
     let wd = match weights_for_gguf(down_uid, down_ty, down_bytes, k1, n1) {
         Ok(w) => w.buf.ptr(),
         Err(err) => {
@@ -6740,6 +6899,11 @@ pub fn maybe_gpu_mix_q_chain_into(
     let Some(lib) = lib().ok() else {
         return false;
     };
+    // task 4500: ここまでが重み/関数の解決 (`mix_wlook`)。1 呼び出しあたりの
+    // コストが読めれば、ホスト仕事の内訳が台帳の `cpu` と突き合わせられる。
+    if let Some(t) = t_look {
+        dec_kprof::note_since("mix_wlook", t);
+    }
     const MIXED_THREADS: usize = 256;
     // task 282: 高速 GEMV の前置きレイアウト (重みポインタ 2 + segment 2 + xn)。
     let (off_wd, off_wu, off_sd, off_su, off_x) = mix_qk_layout();
@@ -6749,7 +6913,14 @@ pub fn maybe_gpu_mix_q_chain_into(
     // task 464: 前回 defer した鎖がまだ流れていれば、scratch (`stage` / `hx`) を
     // 上書きする前に待つ。実際には直後の GDN submission が同期しているので
     // ここで待つことはほぼ無い (イベントは完了済み)。
-    if let Err(err) = mix_pending_drain() {
+    // task 4475: `DENNO_DEC_MIX_NOSYNC2` の回は**待たない**。鎖は null ストリーム
+    // なので順序で守られ、defer はホストに何も書いていない (詳細は
+    // [`mix_nosync2_skip_drain`] の節)。印だけ落として次の record に任せる。
+    if mix_nosync2_skip_drain() {
+        if MIX_PENDING_EV.with(|c| c.replace(false)) {
+            MIX_NOSYNC2_HITS.fetch_add(1, AO::Relaxed);
+        }
+    } else if let Err(err) = mix_pending_drain() {
         mix_gpu_broken_once(&format!("mix pending wait: {err:#}"));
         return false;
     }
@@ -6792,8 +6963,7 @@ pub fn maybe_gpu_mix_q_chain_into(
         // task 282: mix の GEMV を向きごとに選ぶ (`DENNO_MIX_QK`)。
         // seg_k 系は Q8_0 のときだけ (mix の実型)。形が合わなければ旧 GEMV。
         let (want_down, want_up) = mix_qk_enabled();
-        let q8 = down_ty == crate::kquant::GgmlType::Q8_0
-            && up_ty == crate::kquant::GgmlType::Q8_0;
+        let q8 = down_ty == crate::kquant::GgmlType::Q8_0 && up_ty == crate::kquant::GgmlType::Q8_0;
         let rd = gguf_row_bytes(down_ty, k1);
         let ru = gguf_row_bytes(up_ty, n1);
         let kern = if q8 { seg_k_kernels() } else { None };
@@ -6915,6 +7085,106 @@ pub fn maybe_gpu_mix_q_chain_into(
             dm.as_ref().unwrap(),
         );
         let (hx, ho) = (hx.as_mut().unwrap(), ho.as_mut().unwrap());
+        // デバイス側の xn の置き場所 (down が高速なら前置きバッファの末尾)。
+        // task 4430: グラフの指紋に要るので H2D より前へ出した (値は同じ)。
+        let xdev = if zc_x {
+            xmap.as_ref().expect("確保済み").dev
+        } else if fast_down {
+            stage.as_ref().expect("確保済み").ptr() + off_x as u64
+        } else {
+            dx.ptr()
+        };
+        // task 382: silu + up + hc_mixed を 1 本に畳む (`DENNO_MIX_UPQ8`)。
+        // 形 (n1 = 320 / hc = 4 / Q8_0 / v5) と PTX が揃ったときだけ。
+        // task 4430: グラフの指紋に要るので H2D より前へ出した (値は同じ)。
+        let upq8 = fu_pre.unwrap_or(0);
+        let loaded = fu_pre.is_some() && mix_upq8_kernels().is_some();
+        // task 437: 1 対 = 4 レーンの up (u4 / u4f / u4w) が載っていればそちら。
+        let up4_plan = if fu_pre.is_some() && mix_up4_kernels().is_some() {
+            mix_up4_plan(upq8)
+        } else {
+            None
+        };
+        // fu_use: 融合版 (従来 or 1 対 4 レーン) を出力に使う / fu_chk: 従来経路の出力と比べるだけ。
+        let fu_use = (loaded && upq8 == 1) || up4_plan.is_some();
+        let fu_chk = loaded && upq8 == 2;
+        let fu = fu_use || fu_chk;
+        // ---- task 4430: mix 鎖 (H2D -> GEMV 列 -> D2H) をグラフ 1 発に ------
+        //
+        // ここから D2H の直後までが「同期を挟まない連続起動」。重み・scratch・
+        // pinned のポインタは層とサイト (attn / ffn) ごとに固定なので、区間
+        // まるごとを 1 本の `cuGraphLaunch` に置き換えられる。同期 (イベント
+        // 待ち / GDN への後ろ倒し) は区間の外に残す。
+        // zc / 比較モード / 別ストリーム H2D / 計測中は従来の起動のまま。
+        let lg_on = dec_layer_graph::usable()
+            && !zc_x
+            && !zc_out
+            && !fu_chk
+            && h2s.is_none()
+            && !dec_profiler_busy();
+        let mut lg_key = [0u64; 40];
+        let mut lg_n = 0usize;
+        macro_rules! lgpush {
+            ($v:expr) => {{
+                if lg_n < lg_key.len() {
+                    lg_key[lg_n] = $v as u64;
+                    lg_n += 1;
+                }
+            }};
+        }
+        if lg_on {
+            lgpush!(down_uid);
+            lgpush!(up_uid);
+            lgpush!(down_ty as u32);
+            lgpush!(up_ty as u32);
+            lgpush!(k1);
+            lgpush!(n1);
+            lgpush!(n2);
+            lgpush!(e);
+            lgpush!(hc);
+            lgpush!(stage.as_ref().map(|s| s.ptr()).unwrap_or(0));
+            lgpush!(dx.ptr());
+            lgpush!(dlo.ptr());
+            lgpush!(dout.ptr());
+            lgpush!(dm.ptr());
+            lgpush!(hx.ptr as u64);
+            lgpush!(ho.ptr as u64);
+            lgpush!(xdev);
+            lgpush!(mix_gemv_tag(down_kind));
+            lgpush!(mix_gemv_tag(up_kind));
+            lgpush!(fu_use);
+            lgpush!(need_stage);
+            lgpush!(defer);
+            // 鎖の末尾に載るルータ GEMV の指紋 (載らない回は 0)。
+            let (ru, rk, rn) = router_in_mix_armed_peek(e);
+            lgpush!(ru);
+            lgpush!(rk);
+            lgpush!(rn);
+        }
+        let lg_key = &lg_key[..lg_n];
+        let lg_action = if lg_on {
+            dec_layer_graph::begin(lg_key)
+        } else {
+            dec_graph::Action::Direct
+        };
+        let mut lg_suppress: Option<dec_graph::SuppressGuard> = None;
+        let mut lg_cap: Option<dec_graph::Capture> = None;
+        // 再生の回は区間の起動を握りつぶし、**ホストの詰め替え (hstage) が
+        // 済んだあと**で 1 発撃つ。先に撃つとグラフの H2D が詰め替え前の
+        // バイト列を読む (デコードが壊れる)。
+        let mut lg_replay = false;
+        match lg_action {
+            dec_graph::Action::Replay => {
+                lg_suppress = Some(dec_graph::SuppressGuard::new());
+                lg_replay = true;
+            }
+            dec_graph::Action::Capture => {
+                lg_cap = dec_layer_graph::begin_capture();
+            }
+            dec_graph::Action::Direct => {}
+        }
+        // 再生の回は H2D / D2H もグラフが行う (ここでは撃たない)。
+        let lg_skip = lg_replay;
         // task 431: 実際に積んだ H2D の本数 (0 ならイベントを待たせない)。
         let mut h2d_copies = 0usize;
         if need_stage && zc_x {
@@ -6945,16 +7215,18 @@ pub fn maybe_gpu_mix_q_chain_into(
                 0,
                 MIX_QK_PROLOGUE + k1 * 4,
             );
-            unsafe {
-                check(
-                    (lib.memcpy_htod_async)(
-                        st.ptr(),
-                        hs.ptr as *const c_void,
-                        MIX_QK_PROLOGUE + k1 * 4,
-                        h2d_stream,
-                    ),
-                    "cuMemcpyHtoDAsync (mix qk)",
-                )?;
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_htod_async)(
+                            st.ptr(),
+                            hs.ptr as *const c_void,
+                            MIX_QK_PROLOGUE + k1 * 4,
+                            h2d_stream,
+                        ),
+                        "cuMemcpyHtoDAsync (mix qk)",
+                    )?;
+                }
             }
             dec_kprof::op_end(kp_cp);
             h2d_copies += 1;
@@ -6962,23 +7234,20 @@ pub fn maybe_gpu_mix_q_chain_into(
             dec_kprof::step("mix_h2d_pack", || {
                 hx.as_mut_slice::<f32>()[..k1].copy_from_slice(xn)
             });
-            let kp_cp = dec_kprof::op_begin(
-                || "H2D@a".to_string(),
-                (0, 0, 0),
-                (0, 0, 0),
-                0,
-                k1 * 4,
-            );
-            unsafe {
-                check(
-                    (lib.memcpy_htod_async)(
-                        dx.ptr(),
-                        hx.ptr as *const c_void,
-                        k1 * 4,
-                        h2d_stream,
-                    ),
-                    "cuMemcpyHtoDAsync (mix q chain)",
-                )?;
+            let kp_cp =
+                dec_kprof::op_begin(|| "H2D@a".to_string(), (0, 0, 0), (0, 0, 0), 0, k1 * 4);
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_htod_async)(
+                            dx.ptr(),
+                            hx.ptr as *const c_void,
+                            k1 * 4,
+                            h2d_stream,
+                        ),
+                        "cuMemcpyHtoDAsync (mix q chain)",
+                    )?;
+                }
             }
             dec_kprof::op_end(kp_cp);
             h2d_copies += 1;
@@ -6989,23 +7258,20 @@ pub fn maybe_gpu_mix_q_chain_into(
             dec_kprof::step("mix_h2d_pack", || {
                 hx.as_mut_slice::<f32>()[..k1].copy_from_slice(xn)
             });
-            let kp_cp = dec_kprof::op_begin(
-                || "H2D@a".to_string(),
-                (0, 0, 0),
-                (0, 0, 0),
-                0,
-                k1 * 4,
-            );
-            unsafe {
-                check(
-                    (lib.memcpy_htod_async)(
-                        dx.ptr(),
-                        hx.ptr as *const c_void,
-                        k1 * 4,
-                        h2d_stream,
-                    ),
-                    "cuMemcpyHtoDAsync (mix q chain)",
-                )?;
+            let kp_cp =
+                dec_kprof::op_begin(|| "H2D@a".to_string(), (0, 0, 0), (0, 0, 0), 0, k1 * 4);
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_htod_async)(
+                            dx.ptr(),
+                            hx.ptr as *const c_void,
+                            k1 * 4,
+                            h2d_stream,
+                        ),
+                        "cuMemcpyHtoDAsync (mix q chain)",
+                    )?;
+                }
             }
             dec_kprof::op_end(kp_cp);
             h2d_copies += 1;
@@ -7030,14 +7296,6 @@ pub fn maybe_gpu_mix_q_chain_into(
                 }
             }
         }
-        // デバイス側の xn の置き場所 (down が高速なら前置きバッファの末尾)。
-        let xdev = if zc_x {
-            xmap.as_ref().expect("確保済み").dev
-        } else if fast_down {
-            stage.as_ref().expect("確保済み").ptr() + off_x as u64
-        } else {
-            dx.ptr()
-        };
         // 1. down (量子 GEMV, デバイス内)
         if fast_down {
             let st = stage.as_ref().expect("確保済み");
@@ -7071,8 +7329,7 @@ pub fn maybe_gpu_mix_q_chain_into(
                         // 1 行 = 1 ブロック (256 スレッド)。k を 8 warp に分ける。
                         let f = kern.and_then(|k| k.mix_rowblk).expect("検査済み");
                         let (mut pw, mut px, mut po) = (wd, xdev, dlo.ptr());
-                        let (mut ni, mut no, mut rb) =
-                            (k1 as c_int, n1 as c_int, rb_d as c_int);
+                        let (mut ni, mut no, mut rb) = (k1 as c_int, n1 as c_int, rb_d as c_int);
                         let mut args = [
                             &mut pw as *mut _ as *mut c_void,
                             &mut px as *mut _ as *mut c_void,
@@ -7118,20 +7375,6 @@ pub fn maybe_gpu_mix_q_chain_into(
                 return Err(anyhow!("down の GEMV 計画が無い"));
             }
         }
-        // task 382: silu + up + hc_mixed を 1 本に畳む (`DENNO_MIX_UPQ8`)。
-        // 形 (n1 = 320 / hc = 4 / Q8_0 / v5) と PTX が揃ったときだけ。
-        let upq8 = fu_pre.unwrap_or(0);
-        let loaded = fu_pre.is_some() && mix_upq8_kernels().is_some();
-        // task 437: 1 対 = 4 レーンの up (u4 / u4f / u4w) が載っていればそちら。
-        let up4_plan = if fu_pre.is_some() && mix_up4_kernels().is_some() {
-            mix_up4_plan(upq8)
-        } else {
-            None
-        };
-        // fu_use: 融合版 (従来 or 1 対 4 レーン) を出力に使う / fu_chk: 従来経路の出力と比べるだけ。
-        let fu_use = (loaded && upq8 == 1) || up4_plan.is_some();
-        let fu_chk = loaded && upq8 == 2;
-        let fu = fu_use || fu_chk;
         if fu_chk {
             Scratch::ensure(dchk, e * 4)?;
             Scratch::ensure_pin(hchk, e * 4)?;
@@ -7195,17 +7438,17 @@ pub fn maybe_gpu_mix_q_chain_into(
         }
         // 2. lo_apply (silu(v * inv_hc)) — in-place (融合版では fused が中で行う)
         if !fu_use {
-        unsafe {
-            let (mut pv, mut nc) = (dlo.ptr(), n1 as c_int);
-            let mut invc = inv_hc;
-            let mut args = [
-                &mut pv as *mut _ as *mut c_void,
-                &mut nc as *mut _ as *mut c_void,
-                &mut invc as *mut _ as *mut c_void,
-            ];
-            let grid = n1.div_ceil(THREADS_Q).max(1) as u32;
-            ctx.launch_async(f_silu, (grid, 1, 1), (THREADS_Q as u32, 1, 1), 0, &mut args)?;
-        }
+            unsafe {
+                let (mut pv, mut nc) = (dlo.ptr(), n1 as c_int);
+                let mut invc = inv_hc;
+                let mut args = [
+                    &mut pv as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                    &mut invc as *mut _ as *mut c_void,
+                ];
+                let grid = n1.div_ceil(THREADS_Q).max(1) as u32;
+                ctx.launch_async(f_silu, (grid, 1, 1), (THREADS_Q as u32, 1, 1), 0, &mut args)?;
+            }
         }
         // 3. up (量子 GEMV)
         if !fu_use && fast_up {
@@ -7315,18 +7558,14 @@ pub fn maybe_gpu_mix_q_chain_into(
         // そのまま読む)。降ろさないので下のイベント待ちも要らない。
         let mut d2h_done = false;
         if !zc_out && !defer {
-            let kp_cp = dec_kprof::op_begin(
-                || "D2H@a".to_string(),
-                (0, 0, 0),
-                (0, 0, 0),
-                0,
-                e * 4,
-            );
-            unsafe {
-                check(
-                    (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), e * 4, std::ptr::null_mut()),
-                    "cuMemcpyDtoHAsync (mix q chain)",
-                )?;
+            let kp_cp = dec_kprof::op_begin(|| "D2H@a".to_string(), (0, 0, 0), (0, 0, 0), 0, e * 4);
+            if !lg_skip {
+                unsafe {
+                    check(
+                        (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), e * 4, std::ptr::null_mut()),
+                        "cuMemcpyDtoHAsync (mix q chain)",
+                    )?;
+                }
             }
             d2h_done = true;
             dec_kprof::op_end(kp_cp);
@@ -7334,13 +7573,7 @@ pub fn maybe_gpu_mix_q_chain_into(
         }
         // task 382: 比較モードでは融合版の出力も戻す (同じ待ちで 1 本増やすだけ)。
         if fu_chk {
-            let kp_cp = dec_kprof::op_begin(
-                || "D2H@a".to_string(),
-                (0, 0, 0),
-                (0, 0, 0),
-                0,
-                e * 4,
-            );
+            let kp_cp = dec_kprof::op_begin(|| "D2H@a".to_string(), (0, 0, 0), (0, 0, 0), 0, e * 4);
             unsafe {
                 check(
                     (lib.memcpy_dtoh_async)(
@@ -7358,6 +7591,34 @@ pub fn maybe_gpu_mix_q_chain_into(
         if fast_down || fast_up {
             MIX_QK_HITS.fetch_add(1, AO::Relaxed);
         }
+        // ---- task 4430: 再生 / 捕獲の後始末 ----------------------------------
+        // 再生はここで 1 発 (ホストの詰め替えと inject GEMV の手前)。
+        if lg_replay && !dec_layer_graph::launch(lg_key) {
+            dec_layer_graph::note_capture_failed();
+            bail!("mix layer graph: 再生に失敗");
+        }
+        // ---- task 4430: 捕獲の後始末 ----------------------------------------
+        // 捕獲は実行しないので、成功したらここで 1 回だけ再生する (この回の
+        // 結果をそのまま使う)。失敗したらこの回は鎖を実行していないので、
+        // 呼び出し側を従来の 2 往復経路へ落とす (`capture_failed`)。
+        if let Some(c) = lg_cap.take() {
+            match c.end() {
+                Ok(exec) => {
+                    if exec.launch().is_ok() {
+                        dec_layer_graph::store(lg_key, exec);
+                    } else {
+                        dec_layer_graph::note_capture_failed();
+                        bail!("mix layer graph: 捕獲後の初回再生に失敗");
+                    }
+                }
+                Err(e) => {
+                    dec_layer_graph::note_capture_failed();
+                    bail!("mix layer graph: 捕獲の実体化に失敗: {e:#}");
+                }
+            }
+        }
+        // 再生の suppress はここまで (inject GEMV はグラフの外で普通に走る)。
+        drop(lg_suppress);
         // task 282: GPU の鎖が走っている間にホストの inject GEMV を済ませる
         // (待ちに隠れる。値は従来と 1 ビットも変わらない)。
         if let Some(f) = pre_wait.as_deref_mut() {
@@ -7371,12 +7632,37 @@ pub fn maybe_gpu_mix_q_chain_into(
         // submission が同じ null ストリームの最後で待つ)。イベントが張れない
         // 環境だけは降ろし直してから文脈同期する (defer しない)。
         let mut deferred = false;
-        if seg_ev::record_raw(8) {
+        // task 4500: `DENNO_DEC_MIX_HOST_OPT` はホストの API 呼び出しを減らす
+        // (値・発行順・待つ範囲は不変)。詳細は `dec_mix_host_opt_on` の節。
+        if dec_mix_host_opt_on() {
+            if defer && !mix_zc_h2d_stream() {
+                // (a) イベントを打たない。鎖は null ストリームに積まれ、次の鎖も
+                // 消費者も同じストリームなので順序で守られる (task 4475 と同じ根拠)。
+                deferred = true;
+                MIX_PENDING_EV.with(|c| c.set(false));
+                DEC_MIX_HOST_OPT_HITS.fetch_add(1, AO::Relaxed);
+            } else if ctx.sync_stream_api()? {
+                // (b) record + wait の 2 発 -> `cuStreamSynchronize` 1 発。
+                DEC_MIX_HOST_OPT_HITS.fetch_add(1, AO::Relaxed);
+            } else if seg_ev::record_raw(8) {
+                dec_kprof::step("mix_wait", || seg_ev::wait(8))?;
+            } else if defer && !zc_out && !d2h_done {
+                unsafe {
+                    check(
+                        (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), e * 4, std::ptr::null_mut()),
+                        "cuMemcpyDtoHAsync (mix q chain defer 落ち)",
+                    )?;
+                }
+                ctx.sync()?;
+            } else {
+                ctx.sync()?;
+            }
+        } else if seg_ev::record_raw(8) {
             if defer {
                 deferred = true;
                 MIX_PENDING_EV.with(|c| c.set(true));
             } else {
-                seg_ev::wait(8)?;
+                dec_kprof::step("mix_wait", || seg_ev::wait(8))?;
             }
         } else {
             if defer && !zc_out && !d2h_done {
@@ -7462,12 +7748,18 @@ pub fn maybe_gpu_mix_q_chain_into(
             true
         }
         Err(e) => {
-            mix_gpu_broken_once(&format!("mix q chain failed: {e:#}"));
-            false
+            if dec_layer_graph::capture_failed() {
+                // task 4430: グラフの捕獲に失敗した回。鎖は 1 本も撃っていない
+                // (捕獲は実行しない) ので、この回だけ従来の 2 往復経路へ落ちる。
+                // `mix_gpu_broken_once` は立てない (GPU 経路自体は健全)。
+                false
+            } else {
+                mix_gpu_broken_once(&format!("mix q chain failed: {e:#}"));
+                false
+            }
         }
     }
 }
-
 
 /// task 110: hc mix BF16 展開重みの常駐を解放する (`GgufLinear::drop` から)。
 /// 載っていない uid は触らない。MIX_GPU_W が未初期化 (一度も GPU に載せていない)
@@ -7480,7 +7772,6 @@ pub fn mix_gpu_unregister(uid: u64) {
         map.remove(&uid);
     }
 }
-
 
 // ===========================================================================
 // task 184: mix の norm / inject をデバイスへ (`DENNO_MIX_DEC_DEV`)
@@ -7509,7 +7800,6 @@ pub(crate) fn mix_dec_dev_from_value(v: Option<&str>, default_on: bool) -> bool 
     }
 }
 
-
 /// task 184: mix の norm / inject をデバイスで回すか (`DENNO_MIX_DEC_DEV`)。
 ///
 /// lab t184a (depth8k) で採否 yes: 128 トークンの生 decode 秒が
@@ -7517,7 +7807,6 @@ pub(crate) fn mix_dec_dev_from_value(v: Option<&str>, default_on: bool) -> bool 
 /// = -1.3..-2.0%。単独でも効き、3 ゲート同時でも加算的だった (mix 単独 -1.8%)。
 /// 戻すのは `DENNO_MIX_DEC_DEV=0`。
 pub(crate) const MIX_DEC_DEV_DEFAULT: bool = true;
-
 
 pub(crate) fn mix_dec_dev_enabled() -> bool {
     #[cfg(test)]
@@ -7533,26 +7822,21 @@ pub(crate) fn mix_dec_dev_enabled() -> bool {
     })
 }
 
-
 // テスト用: ゲートの強制 (None = env の解釈)。
 #[cfg(test)]
 thread_local! {
     pub(crate) static MIX_DEC_DEV_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-
 #[cfg(test)]
 pub(crate) fn mix_dec_dev_set_for_test(v: Option<bool>) {
     MIX_DEC_DEV_FORCE.with(|c| c.set(v));
 }
 
-
 /// task 184: chain3 の入口に入った回数 (テスト専用)。ゲートを足したが分岐が
 /// 通っていない、を GPU 無しで検出するために `cuda_enabled()` の判定より前に数える。
 #[cfg(test)]
-static MIX_DEV_ATTEMPTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
+static MIX_DEV_ATTEMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// task 184: [`MIX_DEV_ATTEMPTS`] を読む (テスト専用)。
 #[cfg(test)]
@@ -7560,13 +7844,11 @@ pub(crate) fn mix_dev_attempts() -> usize {
     MIX_DEV_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// task 184: 入口のカウンタを 0 に戻す (テスト専用)。
 #[cfg(test)]
 pub(crate) fn mix_dev_attempts_reset() {
     MIX_DEV_ATTEMPTS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-
 
 pub(crate) struct MixDevKernels {
     #[allow(dead_code)]
@@ -7578,14 +7860,11 @@ pub(crate) struct MixDevKernels {
     lo_silu: Option<CUfunction>,
 }
 
-
 unsafe impl Send for MixDevKernels {}
 
 unsafe impl Sync for MixDevKernels {}
 
-
 static MIX_DEV_KERNELS: OnceLock<Option<MixDevKernels>> = OnceLock::new();
-
 
 fn mix_dev_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_DEV_PTX") {
@@ -7595,7 +7874,6 @@ fn mix_dev_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_dev.ptx"),
     }
 }
-
 
 /// mix_dev のカーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_dev_kernels() -> Option<&'static MixDevKernels> {
@@ -7625,11 +7903,8 @@ fn mix_dev_kernels() -> Option<&'static MixDevKernels> {
                 }
                 let get = |name: &[u8]| -> Option<CUfunction> {
                     let mut f: CUfunction = std::ptr::null_mut();
-                    let r = (lib.module_get_function)(
-                        &mut f,
-                        module,
-                        name.as_ptr() as *const c_char,
-                    );
+                    let r =
+                        (lib.module_get_function)(&mut f, module, name.as_ptr() as *const c_char);
                     if r == CUDA_SUCCESS {
                         Some(f)
                     } else {
@@ -7651,7 +7926,6 @@ fn mix_dev_kernels() -> Option<&'static MixDevKernels> {
         .as_ref()
 }
 
-
 // ---------------------------------------------------------------------------
 // task 192: mix の norm と inject を 1 本に畳んだ `kernels_mix_dev2.cu`。
 //
@@ -7663,10 +7937,8 @@ fn mix_dev_kernels() -> Option<&'static MixDevKernels> {
 /// mix の fold 版のカーネル名。
 pub(crate) const MIX_FOLD_KERNEL_NAME: &str = "dno_mix_norm_inj";
 
-
 /// fold 版の引数の数 (x, gamma, out, w, inj, e, hc, k, eps)。
 pub(crate) const MIX_FOLD_NARGS: usize = 9;
-
 
 /// `DENNO_MIX_DEC_FOLD` の解釈 (純関数)。
 ///
@@ -7681,7 +7953,6 @@ pub(crate) fn parse_mix_dec_fold(raw: Option<&str>) -> bool {
         Some("0") | Some("off") | Some("false") | Some("no")
     )
 }
-
 
 /// `DENNO_MIX_DEC_UPW` の解釈 (純関数)。
 ///
@@ -7698,13 +7969,11 @@ pub(crate) fn parse_mix_dec_upw(raw: Option<&str>) -> bool {
     )
 }
 
-
 /// up を 1 warp = 1 行の版で回すか (`DENNO_MIX_DEC_UPW`)。
 pub(crate) fn mix_dec_upw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_mix_dec_upw(std::env::var("DENNO_MIX_DEC_UPW").ok().as_deref()))
 }
-
 
 /// task 216: `DENNO_DEC_MIX_UPW` の解釈 (純関数)。
 ///
@@ -7722,14 +7991,12 @@ pub(crate) fn parse_dec_mix_upw(raw: Option<&str>) -> bool {
     )
 }
 
-
 /// task 216: up を uint4 版で回すか (`DENNO_DEC_MIX_UPW`)。
 /// task 221 で既定 on。`gate_audit` の台帳から参照するので pub(crate)。
 pub(crate) fn dec_mix_upw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_dec_mix_upw(std::env::var("DENNO_DEC_MIX_UPW").ok().as_deref()))
 }
-
 
 /// task 216: `DENNO_DEC_MIX_DOWNW` の解釈 (純関数)。
 ///
@@ -7742,15 +8009,11 @@ pub(crate) fn parse_dec_mix_downw(raw: Option<&str>) -> bool {
     )
 }
 
-
 /// task 216: down を uint4 版で回すか (`DENNO_DEC_MIX_DOWNW`)。
 fn dec_mix_downw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_dec_mix_downw(std::env::var("DENNO_DEC_MIX_DOWNW").ok().as_deref())
-    })
+    *ON.get_or_init(|| parse_dec_mix_downw(std::env::var("DENNO_DEC_MIX_DOWNW").ok().as_deref()))
 }
-
 
 /// task 216: `DENNO_DEC_MIX_DTHR` の解釈 (純関数)。
 ///
@@ -7765,13 +8028,11 @@ pub(crate) fn parse_dec_mix_dthr(raw: Option<&str>) -> usize {
     }
 }
 
-
 /// task 216: down のスレッド数 (`DENNO_DEC_MIX_DTHR`、既定 256)。
 fn dec_mix_dthr() -> usize {
     static THR: OnceLock<usize> = OnceLock::new();
     *THR.get_or_init(|| parse_dec_mix_dthr(std::env::var("DENNO_DEC_MIX_DTHR").ok().as_deref()))
 }
-
 
 /// task 216: `DENNO_DEC_MIX_UPMIX` の解釈 (純関数)。
 ///
@@ -7783,7 +8044,6 @@ pub(crate) fn parse_dec_mix_upmix(raw: Option<&str>) -> bool {
     parse_dec_mix_upmix_ver(raw) != 0
 }
 
-
 /// task 216: `DENNO_DEC_MIX_UPMIX` の版。0 = off、1 = uint4 版 (丸めが変わる)、
 /// 2 = **ビット一致**版 (`dno_mix_upmix2_bf16`。従来の up + hc_mixed と同値)。
 pub(crate) fn parse_dec_mix_upmix_ver(raw: Option<&str>) -> u8 {
@@ -7793,7 +8053,6 @@ pub(crate) fn parse_dec_mix_upmix_ver(raw: Option<&str>) -> u8 {
         _ => 0,
     }
 }
-
 
 /// task 216: `DENNO_DEC_MIX_INJHOST` の解釈 (純関数)。
 ///
@@ -7807,13 +8066,13 @@ pub(crate) fn parse_dec_mix_injhost(raw: Option<&str>) -> bool {
     )
 }
 
-
 /// task 216: inj をホストで先に作るか (`DENNO_DEC_MIX_INJHOST`)。
 pub(crate) fn dec_mix_injhost_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_dec_mix_injhost(std::env::var("DENNO_DEC_MIX_INJHOST").ok().as_deref()))
+    *ON.get_or_init(|| {
+        parse_dec_mix_injhost(std::env::var("DENNO_DEC_MIX_INJHOST").ok().as_deref())
+    })
 }
-
 
 /// task 216: up + hc_mixed の融合版の版 (`DENNO_DEC_MIX_UPMIX`、既定 0)。
 fn dec_mix_upmix_ver() -> u8 {
@@ -7823,14 +8082,12 @@ fn dec_mix_upmix_ver() -> u8 {
     })
 }
 
-
 /// task 216: up + hc_mixed の融合版で回すか (`DENNO_DEC_MIX_UPMIX`)。
 #[allow(dead_code)]
 fn dec_mix_upmix_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_dec_mix_upmix(std::env::var("DENNO_DEC_MIX_UPMIX").ok().as_deref()))
 }
-
 
 /// task 342: decode の mix 本線 (chain3) の `hc_mixed` のブロック幅
 /// (`DENNO_DEC_MIX_HCBLK`、既定 32)。切り戻しは `DENNO_DEC_MIX_HCBLK=256`。
@@ -7850,7 +8107,6 @@ fn dec_mix_upmix_on() -> bool {
 /// mix 段の gpu 2.71-2.75 -> 2.61-2.64 ms/token (-3〜-4%)、decode 中央値 -0.5%。
 pub const DEC_MIX_HCBLK_ENV: &str = "DENNO_DEC_MIX_HCBLK";
 
-
 /// [`DEC_MIX_HCBLK_ENV`] の解釈 (純関数)。32..=1024 の 32 の倍数だけ受け付け、
 /// それ以外 (未設定・数でない・範囲外) は 32 (task 342 の採否後の既定)。
 pub fn parse_dec_mix_hcblk(raw: Option<&str>) -> usize {
@@ -7860,20 +8116,17 @@ pub fn parse_dec_mix_hcblk(raw: Option<&str>) -> usize {
     }
 }
 
-
 /// task 342: `hc_mixed` のブロック幅 (`DENNO_DEC_MIX_HCBLK`)。
 fn dec_mix_hcblk() -> usize {
     static ON: OnceLock<usize> = OnceLock::new();
     *ON.get_or_init(|| parse_dec_mix_hcblk(std::env::var(DEC_MIX_HCBLK_ENV).ok().as_deref()))
 }
 
-
 /// hc 方向を畳んだ norm+inject を使うか (`DENNO_MIX_DEC_FOLD`)。
 pub(crate) fn mix_dec_fold_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_mix_dec_fold(std::env::var("DENNO_MIX_DEC_FOLD").ok().as_deref()))
 }
-
 
 /// task 275: `DENNO_DEC_MIX_NORM_PAR` の解釈 (純関数)。`"1"` / `"true"` / `"on"` だけが真。
 fn parse_mix_norm_par(raw: Option<&str>) -> bool {
@@ -7885,7 +8138,6 @@ fn parse_mix_norm_par(raw: Option<&str>) -> bool {
     )
 }
 
-
 /// task 275: norm を hc ブロックへ割り、inject を down の epilogue へ移すか
 /// (`DENNO_DEC_MIX_NORM_PAR`)。**既定 off** (採否は lab で決める)。
 ///
@@ -7895,11 +8147,8 @@ fn parse_mix_norm_par(raw: Option<&str>) -> bool {
 /// inject は down の epilogue へ移せる。起動回数は増えない。
 fn mix_norm_par_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_mix_norm_par(std::env::var("DENNO_DEC_MIX_NORM_PAR").ok().as_deref())
-    })
+    *ON.get_or_init(|| parse_mix_norm_par(std::env::var("DENNO_DEC_MIX_NORM_PAR").ok().as_deref()))
 }
-
 
 /// task 299: mix の grouped RMS 正規化をホストで済ませるか
 /// (`DENNO_MIX_NORM_HOST`)。**task 307 で既定 on** (lab t299b で mix 行
@@ -7918,7 +8167,6 @@ fn mix_norm_host_on() -> bool {
     *ON.get_or_init(|| parse_mix_norm_host(std::env::var("DENNO_MIX_NORM_HOST").ok().as_deref()))
 }
 
-
 /// [`mix_norm_host_on`] の解釈 (純関数。**明示的な偽値だけ off** = 既定 on)。
 pub(crate) fn parse_mix_norm_host(raw: Option<&str>) -> bool {
     !matches!(
@@ -7926,7 +8174,6 @@ pub(crate) fn parse_mix_norm_host(raw: Option<&str>) -> bool {
         Some("0") | Some("off") | Some("false") | Some("no")
     )
 }
-
 
 /// task 299: ホスト正規化の経路に入れる形か。
 ///
@@ -7941,13 +8188,19 @@ fn mix_norm_host_ready(hc: usize, down_thr: u32) -> bool {
         && mix_dev3_kernels().is_some()
 }
 
-
 /// task 299: `x[hc][e]` の grouped RMS 正規化 (`out = (x * inv) * gamma`) をホストで。
 ///
 /// 要素ごとの式は `dno_mix_norm` と同じ (`__fmul_rn` / `__fadd_rn` 相当の
 /// 丸め)。二乗和だけは 8 本の累積器で足す (順序は固定 = 決定性は保つ)。
 /// `out` は `x` と別でも同一でもよい (縮約が終わるまで書かない)。
-pub(crate) fn mix_norm_host_into(x: &[f32], gamma: &[f32], e: usize, hc: usize, eps: f32, out: &mut [f32]) {
+pub(crate) fn mix_norm_host_into(
+    x: &[f32],
+    gamma: &[f32],
+    e: usize,
+    hc: usize,
+    eps: f32,
+    out: &mut [f32],
+) {
     debug_assert_eq!(x.len(), e.saturating_mul(hc), "x は [hc][e]");
     debug_assert_eq!(gamma.len(), x.len(), "gamma は [hc][e]");
     debug_assert!(out.len() >= x.len(), "out が [hc][e] より短い");
@@ -7979,7 +8232,6 @@ pub(crate) fn mix_norm_host_into(x: &[f32], gamma: &[f32], e: usize, hc: usize, 
     }
 }
 
-
 /// task 204: mix の D2H 待ちを `cuCtxSynchronize` から null ストリームの
 /// イベント 1 本へ (`DENNO_DEC_ONEVNT`・既定 off)。
 fn mix_onevnt_on() -> bool {
@@ -7987,21 +8239,17 @@ fn mix_onevnt_on() -> bool {
     *ON.get_or_init(|| parse_dec_onevnt(std::env::var("DENNO_DEC_ONEVNT").ok().as_deref()))
 }
 
-
 pub(crate) struct MixFoldKernels {
     #[allow(dead_code)]
     module: CUmodule,
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixFoldKernels {}
 
 unsafe impl Sync for MixFoldKernels {}
 
-
 static MIX_FOLD_KERNELS: OnceLock<Option<MixFoldKernels>> = OnceLock::new();
-
 
 fn mix_fold_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_FOLD_PTX") {
@@ -8011,7 +8259,6 @@ fn mix_fold_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_dev2.ptx"),
     }
 }
-
 
 /// fold 版のカーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_fold_kernels() -> Option<&'static MixFoldKernels> {
@@ -8054,14 +8301,12 @@ fn mix_fold_kernels() -> Option<&'static MixFoldKernels> {
         .as_ref()
 }
 
-
 /// fold 版が載っているか (テスト専用)。
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn mix_fold_loaded() -> bool {
     mix_fold_kernels().is_some()
 }
-
 
 // ---------------------------------------------------------------------------
 // task 275: down の epilogue に inject の内積を足した版 (`kernels_mix_dev3.cu`)。
@@ -8075,10 +8320,8 @@ pub(crate) fn mix_fold_loaded() -> bool {
 /// down+inject 版のカーネル名。
 const MIX_DEV3_KERNEL_NAME: &str = "dno_mix_down_bf16_inj";
 
-
 /// down+inject 版の引数の数 (x, w, out, k, n, inv_hc, wi, inj, ki, hc)。
 const MIX_DEV3_NARGS: usize = 10;
-
 
 pub(crate) struct MixDev3Kernels {
     #[allow(dead_code)]
@@ -8086,14 +8329,11 @@ pub(crate) struct MixDev3Kernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixDev3Kernels {}
 
 unsafe impl Sync for MixDev3Kernels {}
 
-
 static MIX_DEV3_KERNELS: OnceLock<Option<MixDev3Kernels>> = OnceLock::new();
-
 
 fn mix_dev3_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_DEV3_PTX") {
@@ -8103,7 +8343,6 @@ fn mix_dev3_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_dev3.ptx"),
     }
 }
-
 
 /// down+inject 版のカーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_dev3_kernels() -> Option<&'static MixDev3Kernels> {
@@ -8146,14 +8385,12 @@ fn mix_dev3_kernels() -> Option<&'static MixDev3Kernels> {
         .as_ref()
 }
 
-
 /// down+inject 版が載っているか (テスト専用)。
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn mix_dev3_loaded() -> bool {
     mix_dev3_kernels().is_some()
 }
-
 
 // ---------------------------------------------------------------------------
 // task 327: inject を down の**追加ブロック**で回す版 (`kernels_mix_inj3.cu`)。
@@ -8170,10 +8407,8 @@ pub(crate) fn mix_dev3_loaded() -> bool {
 /// inject を追加ブロックで回す版のカーネル名。
 pub(crate) const MIX_INJ3_KERNEL_NAME: &str = "dno_mix_down_bf16_inj3";
 
-
 /// その引数の数 (x, w, out, k, n, inv_hc, wi, inj, ki, hc)。
 pub(crate) const MIX_INJ3_NARGS: usize = 10;
-
 
 pub(crate) struct MixInj3Kernels {
     #[allow(dead_code)]
@@ -8181,14 +8416,11 @@ pub(crate) struct MixInj3Kernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixInj3Kernels {}
 
 unsafe impl Sync for MixInj3Kernels {}
 
-
 static MIX_INJ3_KERNELS: OnceLock<Option<MixInj3Kernels>> = OnceLock::new();
-
 
 fn mix_inj3_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_INJ3_PTX") {
@@ -8198,7 +8430,6 @@ fn mix_inj3_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_inj3.ptx"),
     }
 }
-
 
 /// [`MIX_INJ3_KERNEL_NAME`] の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
 ///
@@ -8211,13 +8442,11 @@ pub(crate) fn parse_dec_mix_injsep(raw: Option<&str>) -> bool {
     )
 }
 
-
 /// task 327: inject を追加ブロックで回すか (`DENNO_DEC_MIX_INJSEP`・既定 on)。
 pub(crate) fn mix_injsep_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_dec_mix_injsep(std::env::var("DENNO_DEC_MIX_INJSEP").ok().as_deref()))
 }
-
 
 /// inject を追加ブロックで回す版のカーネルを取得する
 /// (初回だけ PTX を読む。失敗は `None` を焼き付ける → epilogue 版へ)。
@@ -8261,7 +8490,6 @@ fn mix_inj3_kernels() -> Option<&'static MixInj3Kernels> {
         .as_ref()
 }
 
-
 // ---------------------------------------------------------------------------
 // task 192: mix の up 投影 (BF16) を 1 warp = 1 行で回す `kernels_mix_up.cu`。
 //
@@ -8273,14 +8501,11 @@ fn mix_inj3_kernels() -> Option<&'static MixInj3Kernels> {
 /// up 版のカーネル名。
 pub(crate) const MIX_UP_KERNEL_NAME: &str = "dno_mix_up_bf16";
 
-
 /// up 版の引数の数 (w, x, out, k, n)。
 pub(crate) const MIX_UP_NARGS: usize = 5;
 
-
 /// up 版の 1 ブロックの行数 (`kernels_mix_up.cu` の DNO_MIXUP_WARPS)。
 const MIX_UP_ROWS: usize = 8;
-
 
 pub(crate) struct MixUpKernels {
     #[allow(dead_code)]
@@ -8288,14 +8513,11 @@ pub(crate) struct MixUpKernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixUpKernels {}
 
 unsafe impl Sync for MixUpKernels {}
 
-
 static MIX_UP_KERNELS: OnceLock<Option<MixUpKernels>> = OnceLock::new();
-
 
 fn mix_up_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_UP_PTX") {
@@ -8305,7 +8527,6 @@ fn mix_up_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_up.ptx"),
     }
 }
-
 
 /// up 版のカーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_up_kernels() -> Option<&'static MixUpKernels> {
@@ -8348,14 +8569,12 @@ fn mix_up_kernels() -> Option<&'static MixUpKernels> {
         .as_ref()
 }
 
-
 /// up 版が載っているか (テスト専用)。
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn mix_up_loaded() -> bool {
     mix_up_kernels().is_some()
 }
-
 
 // ---------------------------------------------------------------------------
 // task 216: mix の down 投影 (BF16 + silu) を uint4 読みで回す
@@ -8375,14 +8594,11 @@ pub(crate) fn mix_up_loaded() -> bool {
 /// down 版のカーネル名。
 const MIX_DOWN_KERNEL_NAME: &str = "dno_mix_down_bf16";
 
-
 /// down 版の引数の数 (x, w, out, k, n, inv_hc)。
 const MIX_DOWN_NARGS: usize = 6;
 
-
 /// down 版の 1 ブロックのスレッド数 (`kernels_mix_down.cu` の既定)。
 const MIX_DOWN_THREADS: usize = 512;
-
 
 pub(crate) struct MixDownKernels {
     #[allow(dead_code)]
@@ -8390,14 +8606,11 @@ pub(crate) struct MixDownKernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixDownKernels {}
 
 unsafe impl Sync for MixDownKernels {}
 
-
 static MIX_DOWN_KERNELS: OnceLock<Option<MixDownKernels>> = OnceLock::new();
-
 
 fn mix_down_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_DOWN_PTX") {
@@ -8407,7 +8620,6 @@ fn mix_down_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_down.ptx"),
     }
 }
-
 
 /// down 版のカーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_down_kernels() -> Option<&'static MixDownKernels> {
@@ -8450,14 +8662,12 @@ fn mix_down_kernels() -> Option<&'static MixDownKernels> {
         .as_ref()
 }
 
-
 /// down 版が載っているか (テスト専用)。
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn mix_down_loaded() -> bool {
     mix_down_kernels().is_some()
 }
-
 
 // ---------------------------------------------------------------------------
 // task 216: mix の up と hc_mixed を 1 本に畳む `kernels_mix_upmix.cu`。
@@ -8472,18 +8682,14 @@ pub(crate) fn mix_down_loaded() -> bool {
 /// upmix 版のカーネル名。
 const MIX_UPMIX_KERNEL_NAME: &str = "dno_mix_upmix_bf16";
 
-
 /// upmix 版の引数の数 (lo, w, xn, out, k, n, e, hc, inv_hc)。
 const MIX_UPMIX_NARGS: usize = 9;
-
 
 /// upmix 版が 1 ブロックで受け持つ e の数 (`.cu` の DNO_UPMIX_EPB)。
 const MIX_UPMIX_EPB: usize = 2;
 
-
 /// upmix 版が前提にする hc (`.cu` の DNO_UPMIX_HC)。
 const MIX_UPMIX_HC: usize = 4;
-
 
 pub(crate) struct MixUpmixKernels {
     #[allow(dead_code)]
@@ -8491,14 +8697,11 @@ pub(crate) struct MixUpmixKernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixUpmixKernels {}
 
 unsafe impl Sync for MixUpmixKernels {}
 
-
 static MIX_UPMIX_KERNELS: OnceLock<Option<MixUpmixKernels>> = OnceLock::new();
-
 
 fn mix_upmix_ptx_path() -> std::path::PathBuf {
     match std::env::var("DENNO_MIX_UPMIX_PTX") {
@@ -8508,7 +8711,6 @@ fn mix_upmix_ptx_path() -> std::path::PathBuf {
             .join("kernels_mix_upmix.ptx"),
     }
 }
-
 
 /// upmix 版のカーネルを取得する (初回だけ PTX を読む。失敗は `None` を焼き付ける)。
 fn mix_upmix_kernels() -> Option<&'static MixUpmixKernels> {
@@ -8551,7 +8753,6 @@ fn mix_upmix_kernels() -> Option<&'static MixUpmixKernels> {
         .as_ref()
 }
 
-
 /// upmix 版が載っているか (テスト専用)。
 #[cfg(test)]
 #[allow(dead_code)]
@@ -8559,14 +8760,11 @@ pub(crate) fn mix_upmix_loaded() -> bool {
     mix_upmix_kernels().is_some()
 }
 
-
 /// task 216: ビット一致版のカーネル名 (`DENNO_DEC_MIX_UPMIX=2`)。
 const MIX_UPMIX2_KERNEL_NAME: &str = "dno_mix_upmix2_bf16";
 
-
 /// ビット一致版の引数の数 (upmix と同じ 9 本)。
 const MIX_UPMIX2_NARGS: usize = 9;
-
 
 pub(crate) struct MixUpmix2Kernels {
     #[allow(dead_code)]
@@ -8574,14 +8772,11 @@ pub(crate) struct MixUpmix2Kernels {
     f: CUfunction,
 }
 
-
 unsafe impl Send for MixUpmix2Kernels {}
 
 unsafe impl Sync for MixUpmix2Kernels {}
 
-
 static MIX_UPMIX2_KERNELS: OnceLock<Option<MixUpmix2Kernels>> = OnceLock::new();
-
 
 /// ビット一致版のカーネルを取得する (同じ `kernels_mix_upmix.ptx` から別エントリを
 /// 読む。初回だけ。失敗は `None` を焼き付ける)。
@@ -8625,14 +8820,12 @@ fn mix_upmix2_kernels() -> Option<&'static MixUpmix2Kernels> {
         .as_ref()
 }
 
-
 /// ビット一致版が載っているか (テスト専用)。
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn mix_upmix2_loaded() -> bool {
     mix_upmix2_kernels().is_some()
 }
-
 
 /// norm 重み (host の `[hc][e]` f32) の常駐。キーは (ポインタ, 長さ) で、
 /// 内容の指紋 (16 点サンプル) が変われば載せ替える。
@@ -8645,10 +8838,8 @@ pub(crate) struct MixNormW {
     fp: u64,
 }
 
-
 static MIX_NORM_W: OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), MixNormW>>> =
     OnceLock::new();
-
 
 /// 16 点サンプル + 長さ + ポインタの指紋 (内容が違えば必ず変わる実用上の鍵)。
 pub(crate) fn mix_norm_fingerprint(norm: &[f32], ptr: usize) -> u64 {
@@ -8668,7 +8859,6 @@ pub(crate) fn mix_norm_fingerprint(norm: &[f32], ptr: usize) -> u64 {
     h = h.wrapping_mul(0x0000_0100_0000_01b3);
     h
 }
-
 
 /// norm 重みを VRAM に載せて (初回だけ) ポインタを返す。
 fn mix_norm_weight(norm: &[f32]) -> Result<CUdeviceptr> {
@@ -8690,7 +8880,6 @@ fn mix_norm_weight(norm: &[f32]) -> Result<CUdeviceptr> {
     map.insert(key, MixNormW { buf, fp });
     Ok(ptr)
 }
-
 
 /// task 184: decode の hc mix を norm から inject まで 1 回の submission で閉じる。
 ///
@@ -8798,15 +8987,12 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
     // (k が 8 の倍数のときだけ。形が違えば従来カーネルへ)。
     // task 216: 同じ版を `DENNO_DEC_MIX_UPW` 単独でも選べるようにした
     // (task 213 は fold と束ねて測っていたので、up だけの効果が分かれていなかった)。
-    let up_fast = if upmix.is_none()
-        && (mix_dec_upw_on() || dec_mix_upw_on())
-        && up_reduce
-        && k2 % 8 == 0
-    {
-        mix_up_kernels().map(|k| k.f)
-    } else {
-        None
-    };
+    let up_fast =
+        if upmix.is_none() && (mix_dec_upw_on() || dec_mix_upw_on()) && up_reduce && k2 % 8 == 0 {
+            mix_up_kernels().map(|k| k.f)
+        } else {
+            None
+        };
     let f_up = if up_fast.is_some() {
         up_fast
     } else if up_reduce {
@@ -8916,13 +9102,7 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
                 hx.as_mut_slice::<f32>()[..k1].copy_from_slice(x);
             }
         });
-        let _kp_cp = dec_kprof::op_begin(
-            || "H2D@a".to_string(),
-            (0, 0, 0),
-            (0, 0, 0),
-            0,
-            k1 * 4,
-        );
+        let _kp_cp = dec_kprof::op_begin(|| "H2D@a".to_string(), (0, 0, 0), (0, 0, 0), 0, k1 * 4);
         unsafe {
             check(
                 (lib.memcpy_htod_async)(
@@ -8950,7 +9130,10 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
                 None
             };
             // task 299: `norm_host` のときは正規化済みの x を上げてあるので撃たない。
-            debug_assert!(!norm_host || down_inj.is_some(), "norm_host は down_inj 経路が前提");
+            debug_assert!(
+                !norm_host || down_inj.is_some(),
+                "norm_host は down_inj 経路が前提"
+            );
             if down_inj.is_some() {
                 // 1. grouped RMS 正規化だけ (grid = hc = ブロックごとに 1 ストリーム)。
                 //    inject は 3. の down の epilogue で回す (x は読み取りのみ)。
@@ -8974,10 +9157,7 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
                 }
             } else if let Some(f_fold) = folded {
                 let (mut px, mut pg, mut po) = (dx.ptr(), wpg, dx.ptr());
-                let (mut pw, mut pi) = (
-                    wpj.unwrap_or(0),
-                    if wpj.is_some() { pinj } else { 0 },
-                );
+                let (mut pw, mut pi) = (wpj.unwrap_or(0), if wpj.is_some() { pinj } else { 0 });
                 let (mut ec, mut hcc, mut kc) = (e as c_int, hc as c_int, k1 as c_int);
                 let mut epsc = eps;
                 let mut args = [
@@ -9155,12 +9335,7 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
                 (e + hc) * 4,
             );
             check(
-                (lib.memcpy_dtoh_async)(
-                    ho.ptr,
-                    dm.ptr(),
-                    (e + hc) * 4,
-                    std::ptr::null_mut(),
-                ),
+                (lib.memcpy_dtoh_async)(ho.ptr, dm.ptr(), (e + hc) * 4, std::ptr::null_mut()),
                 "cuMemcpyDtoHAsync (mix chain3)",
             )?;
             dec_kprof::op_end(kp_cp);
@@ -9200,7 +9375,6 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // task 392 (2/n): mix 鎖が作った `mixed` のデバイスコピーを GDN の入力に使う
 // (`DENNO_GDN_X_MIX`)
@@ -9217,7 +9391,6 @@ pub fn maybe_gpu_mix_bf16_chain3_into(
 // 従来どおり H2D する (fail closed)。
 pub const GDN_X_MIX_ENV: &str = "DENNO_GDN_X_MIX";
 
-
 /// [`GDN_X_MIX_ENV`] の解釈 (純関数)。**既定 on** (lab t392c で採否 yes)。
 ///
 /// 明示的な偽値 (`0` / `off` / `false` / `no`) だけ切る。
@@ -9227,7 +9400,6 @@ pub(crate) fn gdn_x_mix_from_value(v: Option<&str>) -> bool {
         Some("0") | Some("off") | Some("false") | Some("no")
     )
 }
-
 
 /// `DENNO_GDN_X_MIX` が有効か (プロセスで 1 回だけ env を読む)。
 pub(crate) fn gdn_x_mix_on() -> bool {
@@ -9240,7 +9412,6 @@ static GDN_X_MIX_HITS: AtomicU64 = AtomicU64::new(0);
 
 static GDN_X_MIX_MISS: AtomicU64 = AtomicU64::new(0);
 
-
 /// 直前の mix 鎖が作った `mixed` (デバイス) を控える。
 pub(crate) fn gdn_x_in_mix_arm(ptr: u64, n: usize) {
     if ptr == 0 || n == 0 {
@@ -9249,7 +9420,6 @@ pub(crate) fn gdn_x_in_mix_arm(ptr: u64, n: usize) {
     GDN_X_LEN.store(n as u64, Ordering::Relaxed);
     GDN_X_PTR.store(ptr, Ordering::Relaxed);
 }
-
 
 /// 控えを取り出す (1 回で消える)。要素数が合わなければ `None`。
 pub(crate) fn gdn_x_in_mix_take(n: usize) -> Option<u64> {
@@ -9261,18 +9431,15 @@ pub(crate) fn gdn_x_in_mix_take(n: usize) -> Option<u64> {
     (p != 0).then_some(p)
 }
 
-
 /// H2D を省いた層を 1 つ数える。
 pub(crate) fn note_gdn_x_mix_hit() {
     GDN_X_MIX_HITS.fetch_add(1, Ordering::Relaxed);
 }
 
-
 /// 控えが無くて H2D した層を 1 つ数える。
 pub(crate) fn note_gdn_x_mix_miss() {
     GDN_X_MIX_MISS.fetch_add(1, Ordering::Relaxed);
 }
-
 
 /// 1 リクエストぶんの 1 行 (ゲート on で 1 層も通らなければ `None`)。
 pub fn gdn_x_mix_line() -> Option<String> {
@@ -9283,15 +9450,15 @@ pub fn gdn_x_mix_line() -> Option<String> {
     )
 }
 
-
 /// [`gdn_x_mix_line`] の本体 (テストで両側を踏めるように引数で受ける)。
 pub(crate) fn gdn_x_mix_line_with(on: bool, hits: u64, miss: u64) -> Option<String> {
     if !on || (hits == 0 && miss == 0) {
         return None;
     }
-    Some(format!("[gdn-x-mix] no_h2d_layers={hits} h2d_layers={miss}"))
+    Some(format!(
+        "[gdn-x-mix] no_h2d_layers={hits} h2d_layers={miss}"
+    ))
 }
-
 
 /// 積算を 0 に戻す (リクエスト終端)。
 pub fn gdn_x_mix_reset() {
@@ -9300,7 +9467,6 @@ pub fn gdn_x_mix_reset() {
     GDN_X_PTR.store(0, Ordering::Relaxed);
     GDN_X_LEN.store(0, Ordering::Relaxed);
 }
-
 
 // ---------------------------------------------------------------------------
 // task 464: ssm 層の attn mix で鎖の待ちを GDN の同期へ後ろ倒しにする
@@ -9328,7 +9494,6 @@ pub fn gdn_x_mix_reset() {
 // step 11.37 -> 11.23、md5 全 SAME)。切り戻しは `DENNO_MIX_NOWAIT=0`。
 pub const MIX_NOWAIT_ENV: &str = "DENNO_MIX_NOWAIT";
 
-
 /// [`MIX_NOWAIT_ENV`] の解釈 (純関数)。**既定 on**、明示的な偽値だけ off。
 pub(crate) fn mix_nowait_from_value(v: Option<&str>) -> bool {
     !matches!(
@@ -9337,13 +9502,11 @@ pub(crate) fn mix_nowait_from_value(v: Option<&str>) -> bool {
     )
 }
 
-
 /// `DENNO_MIX_NOWAIT` が有効か (プロセスで 1 回だけ env を読む)。
 pub(crate) fn mix_nowait_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| mix_nowait_from_value(std::env::var(MIX_NOWAIT_ENV).ok().as_deref()))
 }
-
 
 // ---------------------------------------------------------------------------
 // task 468: full 層の attn mix も defer する (`DENNO_MIX_NOWAIT=full`)
@@ -9368,15 +9531,11 @@ pub(crate) fn mix_nowait_full_from_value(v: Option<&str>) -> bool {
     }
 }
 
-
 /// `DENNO_MIX_NOWAIT=full` (full 層も defer) か。プロセスで 1 回だけ読む。
 pub(crate) fn mix_nowait_full_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        mix_nowait_full_from_value(std::env::var(MIX_NOWAIT_ENV).ok().as_deref())
-    })
+    *ON.get_or_init(|| mix_nowait_full_from_value(std::env::var(MIX_NOWAIT_ENV).ok().as_deref()))
 }
-
 
 /// 直前の鎖が残した `mixed` (デバイス) を 1 回だけ取り出す。
 ///
@@ -9386,7 +9545,6 @@ pub(crate) fn full_x_in_mix_take(n: usize) -> Option<u64> {
     gdn_x_in_mix_take(n)
 }
 
-
 /// full 層で H2D を省いた層数の行 (1 層も通らなければ `None`)。
 pub fn mix_nowait_full_line() -> Option<String> {
     mix_nowait_full_line_with(
@@ -9394,7 +9552,6 @@ pub fn mix_nowait_full_line() -> Option<String> {
         crate::cuda::dec_full_dev::x_dev_hits(),
     )
 }
-
 
 /// [`mix_nowait_full_line`] の本体 (テストで両側を踏めるように引数で受ける)。
 pub(crate) fn mix_nowait_full_line_with(on: bool, layers: u64) -> Option<String> {
@@ -9404,12 +9561,10 @@ pub(crate) fn mix_nowait_full_line_with(on: bool, layers: u64) -> Option<String>
     Some(format!("[mix-nowait-full] layers={layers}"))
 }
 
-
 /// 積算を 0 に戻す (リクエスト終端)。
 pub fn mix_nowait_full_reset() {
     crate::cuda::dec_full_dev::x_dev_reset();
 }
-
 
 thread_local! {
     /// 前回 defer した鎖のイベントをまだ待っていない (= 次の鎖の入口で待つ)。
@@ -9418,10 +9573,139 @@ thread_local! {
     pub(crate) static MIX_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-
 /// defer した層数 (発火の証拠 `[mix-nowait]`)。
 static MIX_NOWAIT_HITS: AtomicU64 = AtomicU64::new(0);
 
+// ---------------------------------------------------------------------------
+// task 4475: defer した鎖の drain 待ちを省く (`DENNO_DEC_MIX_NOSYNC2`)
+// ---------------------------------------------------------------------------
+//
+// `DENNO_MIX_NOWAIT` の defer 回は鎖の末尾でイベントを打つだけで待たないが、
+// **次の鎖の入口** ([`mix_pending_drain`]) で `seg_ev::wait(8)` を 1 回待つ。
+// decode 1 トークンではこれが 48 回 (36 ssm + 12 full の attn mix) あり、
+// `DENNO_DEC_SYNC_AUDIT` の `mix_chain` 97/tok のうち 48/tok を占める。
+//
+// 実際には待つ必要が無い:
+// - 鎖は null ストリームに積むので、次の鎖の H2D とカーネルは**同じストリームの
+//   順序**で前の鎖の後ろに並ぶ (scratch の上書きも順序で守られる)。
+// - defer は `!zc_out` の回だけなので、前の鎖はホストのメモリに 1 バイトも
+//   書いていない (D2H も hc_mixed の pinned 書き込みも無い) = ホストが読む値が無い。
+// - defer した鎖の直後の消費者は必ず null ストリームを drain している
+//   (ssm は GDN submission 末尾のブロッキング D2H、full は attention の
+//   `ctx.sync()`)。よって前の鎖は次の鎖の入口の時点で完了している。
+//
+// 例外は xn の H2D を別ストリームへ出す `DENNO_MIX_ZC_H2D_STREAM` (既定 off)。
+// その回は順序がストリームで保証されないので従来どおり待つ。
+// **既定 off** (採否は lab の A/B で決める)。
+pub const MIX_NOSYNC2_ENV: &str = "DENNO_DEC_MIX_NOSYNC2";
+
+/// [`MIX_NOSYNC2_ENV`] の解釈 (純関数)。既定 off。
+pub fn mix_nosync2_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// `DENNO_DEC_MIX_NOSYNC2` が有効か (プロセスで 1 回だけ env を読む)。
+pub fn mix_nosync2_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // リテラル既定は `bool_or(.., false)` の形で書く (既定台帳の走査が読む)。
+        denno_telemetry::env_parse::bool_or(std::env::var(MIX_NOSYNC2_ENV).ok().as_deref(), false)
+    })
+}
+
+/// 鎖の入口で前回の defer を待たずに済ませるか (実値)。
+///
+/// xn の H2D を別ストリームへ出す回 (`DENNO_MIX_ZC_H2D_STREAM`) だけは
+/// ストリーム順序が効かないので待つ。
+pub(crate) fn mix_nosync2_skip_drain() -> bool {
+    mix_nosync2_enabled() && !mix_zc_h2d_stream()
+}
+
+/// drain を省いた回数 (発火の証拠 `[dec-mix-nosync2]`)。
+static MIX_NOSYNC2_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// [`MIX_NOSYNC2_HITS`] の行 (ゲート on で 1 回も通らなければ `None`)。
+pub fn mix_nosync2_line() -> Option<String> {
+    mix_nosync2_line_with(
+        mix_nosync2_enabled(),
+        MIX_NOSYNC2_HITS.load(Ordering::Relaxed),
+    )
+}
+
+/// [`mix_nosync2_line`] の本体 (テストで両側を踏めるように引数で受ける)。
+pub(crate) fn mix_nosync2_line_with(on: bool, skipped: u64) -> Option<String> {
+    if !on || skipped == 0 {
+        return None;
+    }
+    Some(format!("[dec-mix-nosync2] skipped_drains={skipped}"))
+}
+
+/// 積算を 0 に戻す (リクエスト終端)。
+pub fn mix_nosync2_reset() {
+    MIX_NOSYNC2_HITS.store(0, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// task 4500: decode mix のホスト仕事を削る (`DENNO_DEC_MIX_HOST_OPT`)
+// ---------------------------------------------------------------------------
+// lab t4500a の `[dec-kprof-avg]` step 表 (mix band、1 呼び出しあたりの平均):
+//   mix_norm 3.1us / mix_inj4 4.2us / mix_evrec 1.2us / mix_h2d_pack 0.8us /
+//   mix_wlook 0.7us / mix_pack 0.4us / mix_alloc 0.3us / mix_drain 0.1us。
+// `mix_wait` は非 defer の 49 回/token にだけ乗り 23.3us/回 = 1.1 ms/token。
+// 台帳の `cpu` 列 (1.84 ms/tok) の 6 割はこの **GPU の完了待ち**で、ホストの
+// 要素演算ではない (計器は `seg_ev::wait` を sync に積んでいなかった)。
+//
+// ここでは値・発行順・待つ範囲を変えずにホストの API 呼び出しを減らす:
+//   (a) defer の回は `cuEventRecord` を打たない。鎖は null ストリームに積まれ、
+//       次の鎖も消費者も同じストリームなので順序で守られる (task 4475 と同じ根拠)。
+//       defer は `!zc_out` の回だけなので、前の鎖はホストのメモリに書いていない。
+//   (b) 非 defer の回は `cuEventRecord` + `cuEventSynchronize` の 2 発を
+//       `cuStreamSynchronize` 1 発へ畳む (待つ範囲は同じ = null ストリーム)。
+//       台帳の `sync` 列にも正しく乗る (従来は `cpu` に落ちていた)。
+// **既定 on** (lab t4500b で採否 yes: 短い decode が交互の対の 3/4 で
+// -0.31 ms/tok、`[q4ledger] mix` の wall も 2.24 -> 2.08。値はビット一致)。
+// 切り戻しは `DENNO_DEC_MIX_HOST_OPT=0`。
+pub const DEC_MIX_HOST_OPT_ENV: &str = "DENNO_DEC_MIX_HOST_OPT";
+
+/// [`DEC_MIX_HOST_OPT_ENV`] の解釈 (純関数)。**既定 on**、明示的な偽値だけ off。
+pub fn dec_mix_host_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+/// `DENNO_DEC_MIX_HOST_OPT` が有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_mix_host_opt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // リテラル既定は `bool_or(.., true)` の形で書く (既定台帳の走査が読む)。
+        denno_telemetry::env_parse::bool_or(std::env::var(DEC_MIX_HOST_OPT_ENV).ok().as_deref(), true)
+    })
+}
+
+/// 短絡した回数 (発火の証拠 `[dec-mix-host-opt]`)。
+static DEC_MIX_HOST_OPT_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// 短絡した回数。
+pub fn dec_mix_host_opt_hits() -> u64 {
+    DEC_MIX_HOST_OPT_HITS.load(Ordering::Relaxed)
+}
+
+/// 積算を 0 に戻す (リクエスト終端)。
+pub fn dec_mix_host_opt_reset() {
+    DEC_MIX_HOST_OPT_HITS.store(0, Ordering::Relaxed);
+}
+
+/// [`DEC_MIX_HOST_OPT_ENV`] の発火行 (ゲート on で 1 回も通らなければ `None`)。
+pub fn dec_mix_host_opt_line() -> Option<String> {
+    dec_mix_host_opt_line_with(dec_mix_host_opt_on(), dec_mix_host_opt_hits())
+}
+
+/// [`dec_mix_host_opt_line`] の本体 (テストで両側を踏めるように引数で受ける)。
+pub(crate) fn dec_mix_host_opt_line_with(on: bool, hits: u64) -> Option<String> {
+    if !on || hits == 0 {
+        return None;
+    }
+    Some(format!("[dec-mix-host-opt] short_circuits={hits}"))
+}
 
 /// 前回 defer した鎖の完了を待つ (scratch を上書きする前に呼ぶ)。
 fn mix_pending_drain() -> Result<()> {
@@ -9431,14 +9715,12 @@ fn mix_pending_drain() -> Result<()> {
     Ok(())
 }
 
-
 /// 直前の鎖が defer したか (読むと消える)。
 ///
 /// `true` のとき `out` (mixed) はホストへ降ろされていない = ホスト値は不定。
 pub(crate) fn mix_take_deferred() -> bool {
     MIX_DEFERRED.with(|c| c.replace(false))
 }
-
 
 /// 控え (`mixed` のデバイスコピー) が要素数 `n` で置かれているか (消費しない)。
 ///
@@ -9447,7 +9729,6 @@ pub(crate) fn gdn_x_in_mix_armed(n: usize) -> bool {
     GDN_X_LEN.load(Ordering::Relaxed) == n as u64 && GDN_X_PTR.load(Ordering::Relaxed) != 0
 }
 
-
 /// defer した層数の行 (ゲート on で 1 層も通らなければ `None`)。
 pub fn mix_nowait_line() -> Option<String> {
     mix_nowait_line_with(
@@ -9455,7 +9736,6 @@ pub fn mix_nowait_line() -> Option<String> {
         GDN_X_MIX_HITS.load(Ordering::Relaxed),
     )
 }
-
 
 /// [`mix_nowait_line`] の本体 (テストで両側を踏めるように引数で受ける)。
 pub(crate) fn mix_nowait_line_with(deferred: u64, alias_hits: u64) -> Option<String> {
@@ -9467,7 +9747,6 @@ pub(crate) fn mix_nowait_line_with(deferred: u64, alias_hits: u64) -> Option<Str
     ))
 }
 
-
 /// 積算を 0 に戻す (リクエスト終端)。
 ///
 /// `MIX_PENDING_EV` は残す (defer した鎖がまだ流れているかもしれないので、次の
@@ -9476,7 +9755,6 @@ pub fn mix_nowait_reset() {
     MIX_NOWAIT_HITS.store(0, Ordering::Relaxed);
     MIX_DEFERRED.with(|c| c.set(false));
 }
-
 
 #[cfg(test)]
 mod mix_mcol_tests {
@@ -9566,9 +9844,8 @@ mod mix_mcol_tests {
         let d0 = f16_bits(cur[0] & 0xffff);
         let d1 = f16_bits((cur[8] >> 16) & 0xffff);
         let (mut a0, mut a1, mut a2, mut a3) = (0f32, 0f32, 0f32, 0f32);
-        let i8at = |word: u32, byte: u32| -> f32 {
-            (((word >> (byte * 8)) & 0xff) as u8 as i8) as f32
-        };
+        let i8at =
+            |word: u32, byte: u32| -> f32 { (((word >> (byte * 8)) & 0xff) as u8 as i8) as f32 };
         for j in 0..32u32 {
             let t = (i8at(cur[((2 + j) >> 2) as usize], (2 + j) & 3) * d0) * xv[j as usize];
             match j & 3 {
@@ -9725,7 +10002,6 @@ mod mix_mcol_tests {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // task 3636: 小さい nt の hc mix down を k 分割するゲートの検査
 // ---------------------------------------------------------------------------
@@ -9759,7 +10035,11 @@ mod mix_sk_tests {
         assert_eq!(pf_splitk_plan(19, 10240, 320, false), None);
         assert_eq!(pf_splitk_plan(0, 10240, 320, true), None);
         assert_eq!(pf_splitk_plan(19, 10240, 0, true), None);
-        assert_eq!(pf_splitk_plan(19, 100, 320, true), None, "k が 32 の倍数でない");
+        assert_eq!(
+            pf_splitk_plan(19, 100, 320, true),
+            None,
+            "k が 32 の倍数でない"
+        );
         // 分割しすぎない (1 分割あたり 2 ブロック以上)。
         assert_eq!(pf_splitk_plan(19, 128, 320, true), Some(2));
     }
@@ -9771,7 +10051,12 @@ mod mix_sk_tests {
         let want = nt * lr * s * 4;
         assert_eq!(want, 19 * 320 * 8 * 4);
         // `pf_begin` の確保式と同じであること (定数がずれたら気づく)。
-        assert_eq!(want, nt.saturating_mul(lr).saturating_mul(PF_SPLITK_NSPLIT).saturating_mul(4));
+        assert_eq!(
+            want,
+            nt.saturating_mul(lr)
+                .saturating_mul(PF_SPLITK_NSPLIT)
+                .saturating_mul(4)
+        );
     }
 
     /// カーネルのソースと Rust 側の定数・entry 名が一致している。
@@ -9794,14 +10079,16 @@ mod mix_sk_tests {
             "SK_ROWS が PF_SPLITK_ROWS と違う"
         );
         // 縮約は s の昇順 (決定論)。ループの向きが変わったら気づく。
-        assert!(cu.contains("for (int s = 0; s < nsplit; ++s)"), "reduce の順が変わった");
+        assert!(
+            cu.contains("for (int s = 0; s < nsplit; ++s)"),
+            "reduce の順が変わった"
+        );
         assert!(
             cu.contains("part[((size_t)blockIdx.z * nt + t) * n_out + row0 + tx]"),
             "部分和の書き込み形が変わった"
         );
     }
 }
-
 
 /// task 4056: hc mix down の k 分割テンソルコア GEMM (ゲート・計画・配線)。
 #[cfg(test)]
@@ -9907,7 +10194,6 @@ mod mix_tcsk_tests {
     }
 }
 
-
 /// task 3666: 一般の Q8_0 射影の k 分割 (ゲート・計画・部分和の量)。
 #[cfg(test)]
 mod mix_sk2_tests {
@@ -9918,7 +10204,10 @@ mod mix_sk2_tests {
     fn mix_sk2_gate_is_on_by_default() {
         assert!(pf_small_splitk2_from_value(None), "未設定が既定 on でない");
         for v in ["0", "off", "false", "no", "", " OFF "] {
-            assert!(!pf_small_splitk2_from_value(Some(v)), "{v:?} が on になった");
+            assert!(
+                !pf_small_splitk2_from_value(Some(v)),
+                "{v:?} が on になった"
+            );
         }
         for v in ["1", "on", "true", "yes", " ON "] {
             assert!(pf_small_splitk2_from_value(Some(v)), "{v:?} が off のまま");
@@ -9968,7 +10257,6 @@ mod mix_sk2_tests {
     }
 }
 
-
 /// task 3811: テスト専用 — デバイスの `inj` (`[nt][hc]`) をホストへ戻す。
 #[cfg(test)]
 pub(crate) fn pf_take_inj_for_test(out: &mut [f32]) -> bool {
@@ -9980,7 +10268,6 @@ pub(crate) fn pf_take_inj_for_test(out: &mut [f32]) -> bool {
         }
     })
 }
-
 
 /// task 3811: `DENNO_PF_MIX_FUSE` の純関数と、融合カーネルと鎖の突き合わせ。
 #[cfg(test)]
@@ -10057,7 +10344,9 @@ mod mix_fuse_tests {
 
     /// 決定的な擬似乱数 (テスト用。外部 crate を使わない)。
     fn lcg(seed: &mut u64) -> u32 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*seed >> 33) as u32
     }
 
@@ -10123,12 +10412,33 @@ mod mix_fuse_tests {
             eprintln!("CUDA デバイスが無いので省略");
             return;
         };
-        assert!(pf_begin(nt, hc, e, lr), "pf_begin が false (PTX か context が無い)");
+        assert!(
+            pf_begin(nt, hc, e, lr),
+            "pf_begin が false (PTX か context が無い)"
+        );
         assert!(pf_upload_res(&res), "pf_upload_res が false");
         let (down, up, inject) = (
-            PfLin { uid: 3811_0001, ty: crate::kquant::GgmlType::Q8_0, blocks: &wd, k: kx, n: lr },
-            PfLin { uid: 3811_0002, ty: crate::kquant::GgmlType::Q8_0, blocks: &wu, k: lr, n: kx },
-            PfLin { uid: 3811_0003, ty: crate::kquant::GgmlType::F32, blocks: &wi_bytes, k: kx, n: hc },
+            PfLin {
+                uid: 3811_0001,
+                ty: crate::kquant::GgmlType::Q8_0,
+                blocks: &wd,
+                k: kx,
+                n: lr,
+            },
+            PfLin {
+                uid: 3811_0002,
+                ty: crate::kquant::GgmlType::Q8_0,
+                blocks: &wu,
+                k: lr,
+                n: kx,
+            },
+            PfLin {
+                uid: 3811_0003,
+                ty: crate::kquant::GgmlType::F32,
+                blocks: &wi_bytes,
+                k: kx,
+                n: hc,
+            },
         );
 
         // 1) 従来の鎖。
@@ -10212,5 +10522,40 @@ mod mix_fuse_tests {
             }
         }
         pf_mix_fuse_tt_set_for_test(0);
+    }
+}
+
+#[cfg(test)]
+mod dec_mix_host_opt_tests {
+    use super::*;
+
+    /// task 4500: `DENNO_DEC_MIX_HOST_OPT` の真理値表。**既定 on**。
+    #[test]
+    fn task4500_host_opt_gate_truth_table() {
+        for on in ["1", "on", "true", "yes", " TRUE ", ""] {
+            assert!(dec_mix_host_opt_from_value(Some(on)), "{on:?} を off と読んだ");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!dec_mix_host_opt_from_value(Some(off)), "{off:?} を on と読んだ");
+        }
+        assert!(dec_mix_host_opt_from_value(None), "既定が off");
+    }
+
+    /// task 4500: 発火行はゲート on かつ 1 回以上でだけ出る。
+    #[test]
+    fn task4500_host_opt_line_needs_hits() {
+        assert!(dec_mix_host_opt_line_with(false, 5).is_none(), "off で行が出た");
+        assert!(dec_mix_host_opt_line_with(true, 0).is_none(), "0 回で行が出た");
+        let line = dec_mix_host_opt_line_with(true, 7).expect("行が出ない");
+        assert_eq!(line, "[dec-mix-host-opt] short_circuits=7");
+    }
+
+    /// task 4500: 積算は reset で 0 に戻る (リクエスト終端の契約)。
+    #[test]
+    fn task4500_host_opt_hits_reset() {
+        DEC_MIX_HOST_OPT_HITS.store(3, Ordering::Relaxed);
+        assert_eq!(dec_mix_host_opt_hits(), 3);
+        dec_mix_host_opt_reset();
+        assert_eq!(dec_mix_host_opt_hits(), 0);
     }
 }

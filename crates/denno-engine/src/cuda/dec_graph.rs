@@ -204,7 +204,23 @@ impl Capture {
     }
 
     /// 捕獲を閉じて実体化する。成功したら再生可能な [`GraphExec`] を返す。
-    pub(crate) fn end(mut self) -> Result<GraphExec> {
+    pub(crate) fn end(self) -> Result<GraphExec> {
+        let (graph, exec) = self.end_with_graph()?;
+        if let Ok(lib) = lib() {
+            unsafe {
+                if let Some(gd) = lib.graph_destroy {
+                    let _ = gd(graph);
+                }
+            }
+        }
+        Ok(exec)
+    }
+
+    /// task 4385: [`Self::end`] の「グラフ本体を残す」版。
+    ///
+    /// 実体化のあとで `cuGraphGetNodes` を読むために使う (呼び出し側が
+    /// `cuGraphDestroy` する)。実体化に失敗したらグラフはここで壊す。
+    pub(crate) fn end_with_graph(mut self) -> Result<(CUgraph, GraphExec)> {
         let lib = lib()?;
         let (Some(end_cap), Some(inst), Some(destroy_stream)) = (
             lib.stream_end_capture,
@@ -231,13 +247,7 @@ impl Capture {
             }
             return Err(e);
         }
-        // 実体化できたらグラフ本体は不要。
-        unsafe {
-            if let Some(gd) = lib.graph_destroy {
-                let _ = gd(graph);
-            }
-        }
-        Ok(GraphExec { exec })
+        Ok((graph, GraphExec { exec }))
     }
 }
 
@@ -280,6 +290,11 @@ impl GraphExec {
             bail!("cuGraphLaunch が無い");
         };
         unsafe { check(l(self.exec, std::ptr::null_mut()), "cuGraphLaunch") }
+    }
+
+    /// task 4385: 生ハンドル (`cuGraphExecKernelNodeSetParams` に渡す)。
+    pub(crate) fn raw(&self) -> CUgraphExec {
+        self.exec
     }
 }
 

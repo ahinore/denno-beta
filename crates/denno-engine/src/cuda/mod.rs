@@ -58,6 +58,13 @@ pub(crate) mod dec_argmax;
 // task 4272: ssm (GDN) 層 1 本ぶんの起動列を CUDA Graph で畳む
 // (`DENNO_DEC_SSM_GRAPH`、既定 off)。必要なシンボルが無ければ静かに従来の起動へ。
 pub(crate) mod dec_graph;
+// task 4385: decode の full attention 12 層の起動列を 2 つの区間に分けて
+// CUDA Graph にする (`DENNO_DEC_FULL_GRAPH`、既定 off)。動的な引数 (pos/len) は
+// 再生のたびに `cuGraphExecKernelNodeSetParams` で差し替える。
+pub(crate) mod dec_full_graph;
+// task 4430: decode の mix 鎖 (H2D → down/up GEMV → hc_mixed → ルータ GEMV →
+// D2H) を層ごとに CUDA Graph 1 発へ畳む (`DENNO_DEC_LAYER_GRAPH`、既定 off)。
+pub(crate) mod dec_layer_graph;
 /// task 3025: 多トークン検証の expert 重複除去カーネル (`kernels_exp_mt.ptx`)。
 pub(crate) mod exp_mt;
 pub(crate) mod gdn;
@@ -79,6 +86,7 @@ pub(crate) use self::pf_preup::*;
 pub(crate) mod pdl;
 // task 860: Q/K 正規化 + RoPE + KV 行追記の融合 (`DENNO_CUDA_FUSED_QKV_POST`)。
 pub(crate) mod qkv_post;
+pub(crate) mod router_devchain;
 #[cfg(test)] mod tests;
 
 pub use self::attn::*;
@@ -208,6 +216,11 @@ pub(crate) type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> CUresult;
 
 pub(crate) type FnCuStreamWaitEvent = unsafe extern "C" fn(CUstream, CUevent, u32) -> CUresult;
 
+// task 4480: null ストリームの完了待ちを 1 発で行う (`DENNO_DEC_DEFWAIT_CUT`)。
+// `cuEventRecord` + `cuEventSynchronize` の 2 発の代わりに使う。待つ範囲は同じ
+// (null ストリームに積んだ仕事の完了) で、値・発行順は変えない。
+pub(crate) type FnCuStreamSync = unsafe extern "C" fn(CUstream) -> CUresult;
+
 pub(crate) type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, u32) -> CUresult;
 
 pub(crate) type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> CUresult;
@@ -301,6 +314,8 @@ pub(crate) struct CudaLib {
     stream_create: Option<FnCuStreamCreate>,
     stream_destroy: Option<FnCuStreamDestroy>,
     stream_wait_event: Option<FnCuStreamWaitEvent>,
+    // task 4480: null ストリーム 1 本の完了待ち (`cuStreamSynchronize`)。
+    stream_sync: Option<FnCuStreamSync>,
     event_create: Option<FnCuEventCreate>,
     event_destroy: Option<FnCuEventDestroy>,
     event_record: Option<FnCuEventRecord>,
@@ -325,6 +340,11 @@ pub(crate) struct CudaLib {
     graph_launch: Option<dec_graph::FnCuGraphLaunch>,
     graph_exec_destroy: Option<dec_graph::FnCuGraphExecDestroy>,
     graph_destroy: Option<dec_graph::FnCuGraphDestroy>,
+    // task 4385: グラフのノードを読んで引数だけ差し替える 3 本 (任意)。
+    // 1 本でも欠けたら `dec_full_graph::graph_available()` が false = 従来の起動へ。
+    graph_get_nodes: Option<dec_full_graph::FnCuGraphGetNodes>,
+    graph_kernel_node_get_params: Option<dec_full_graph::FnCuGraphKernelNodeGetParams>,
+    graph_exec_kernel_node_set_params: Option<dec_full_graph::FnCuGraphExecKernelNodeSetParams>,
 }
 
 
@@ -742,6 +762,9 @@ unsafe fn open_libcuda() -> Result<CudaLib> {
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuStreamDestroy>(p) }),
         stream_wait_event: sym_opt(handle, "cuStreamWaitEvent")
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuStreamWaitEvent>(p) }),
+        // task 4480: 無ければ `None` = 呼び出し側は従来のイベント待ちへ (fail closed)。
+        stream_sync: sym_opt(handle, "cuStreamSynchronize")
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuStreamSync>(p) }),
         event_create: sym_opt(handle, "cuEventCreate")
             .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnCuEventCreate>(p) }),
         event_destroy: sym_opt(handle, "cuEventDestroy_v2")
@@ -787,6 +810,16 @@ unsafe fn open_libcuda() -> Result<CudaLib> {
         graph_destroy: sym_opt(handle, "cuGraphDestroy").map(|p| unsafe {
             std::mem::transmute::<*mut c_void, dec_graph::FnCuGraphDestroy>(p)
         }),
+        // task 4385: ノードの列挙と引数の差し替え (任意。無ければ従来の起動へ)。
+        graph_get_nodes: sym_opt(handle, "cuGraphGetNodes")
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, dec_full_graph::FnCuGraphGetNodes>(p) }),
+        graph_kernel_node_get_params: sym_opt(handle, "cuGraphKernelNodeGetParams").map(|p| unsafe {
+            std::mem::transmute::<*mut c_void, dec_full_graph::FnCuGraphKernelNodeGetParams>(p)
+        }),
+        graph_exec_kernel_node_set_params: sym_opt(handle, "cuGraphExecKernelNodeSetParams")
+            .map(|p| unsafe {
+                std::mem::transmute::<*mut c_void, dec_full_graph::FnCuGraphExecKernelNodeSetParams>(p)
+            }),
     })
 }
 
@@ -3401,8 +3434,52 @@ pub fn dec_sync_stream_from_value(v: Option<&str>) -> bool {
 pub fn dec_sync_stream_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // task 4450: `DENNO_DEC_NOSYNC_MIX` も同じ待ち範囲の狭め方を要求する。
         dec_sync_stream_from_value(std::env::var(DEC_SYNC_STREAM_ENV).ok().as_deref())
+            || dec_nosync_mix_enabled()
     })
+}
+
+// ---- task 4450: decode の層間の待ちを文脈全体の drain から null ストリームへ ---
+//
+// decode の層間の受け渡し (mix → ssm / full / moe) は、ホストが読むのは null
+// ストリームの非同期コピーが書いた pinned バッファだけなのに、`sync_decode()` が
+// 既定で `cuCtxSynchronize` (文脈**全体**の drain) を通る。背景の expert 上げ直し
+// (非ブロッキングストリーム) と shared expert の side stream まで待ってしまう。
+//
+// `DENNO_DEC_NOSYNC_MIX=1` は `dec_sync_stream_enabled()` を真にして、decode の
+// `sync_decode()` を null ストリームのイベント 1 本に絞る。値・発行順は変えない
+// (待つ相手だけが変わる)。**既定 off** (lab で採否を決める)。
+
+/// `DENNO_DEC_NOSYNC_MIX` — decode の層間の待ちを null ストリームへ狭める。
+pub const DEC_NOSYNC_MIX_ENV: &str = "DENNO_DEC_NOSYNC_MIX";
+
+/// [`DEC_NOSYNC_MIX_ENV`] の解釈 (純関数)。既定 off。
+pub fn dec_nosync_mix_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_nosync_mix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // リテラル既定は `bool_or(.., false)` の形で書く (既定台帳の走査が読む)。
+        denno_telemetry::env_parse::bool_or(std::env::var(DEC_NOSYNC_MIX_ENV).ok().as_deref(), false)
+    })
+}
+
+/// task 4450: ゲートが on で 1 回でも null ストリーム待ちが通ったときの 1 行
+/// (分岐が発火した証拠)。`[dec-nosync-mix]` を出す。
+pub fn dec_nosync_mix_line() -> Option<String> {
+    if !dec_nosync_mix_enabled() {
+        return None;
+    }
+    let ev = DEC_SYNC_EVENTS.load(std::sync::atomic::Ordering::Relaxed);
+    if ev == 0 {
+        return None;
+    }
+    let fb = DEC_SYNC_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+    Some(format!("[dec-nosync-mix] sync_stream={ev} fallback={fb}"))
 }
 
 
@@ -3437,6 +3514,60 @@ pub(crate) fn dec_sync_stream_line_with(on: bool) -> Option<String> {
 pub fn dec_sync_stream_reset() {
     DEC_SYNC_EVENTS.store(0, Ordering::Relaxed);
     DEC_SYNC_FALLBACKS.store(0, Ordering::Relaxed);
+}
+
+// ---- task 4455: decode のルータ選択をデバイスで (`DENNO_DEC_MOE_DEVCHAIN`) ----
+
+/// `DENNO_DEC_MOE_DEVCHAIN` の解釈 (純関数。既定 off)。
+pub fn dec_moe_devchain_from_value(v: Option<&str>) -> bool {
+    router_devchain::devchain_from_value(v)
+}
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_moe_devchain_enabled() -> bool {
+    router_devchain::devchain_enabled()
+}
+
+/// 発火の証拠の行 (`[dec-moe-devchain]`。1 回も通らなければ `None`)。
+pub fn dec_moe_devchain_line() -> Option<String> {
+    router_devchain::devchain_line()
+}
+
+/// 積算を 0 に戻す (リクエスト単位で読む)。
+pub fn dec_moe_devchain_reset() {
+    router_devchain::devchain_reset();
+}
+
+// ---- task 4475: defer した鎖の drain 待ちを省く (`DENNO_DEC_MIX_NOSYNC2`) ----
+//
+// 解釈関数 (`mix::mix_nosync2_from_value`) は `pub use self::mix::*` で
+// `crate::cuda::mix_nosync2_from_value` として見える (gate_audit はそこを指す)。
+
+/// ゲートが有効か (プロセスで 1 回だけ env を読む)。
+pub fn dec_mix_nosync2_enabled() -> bool {
+    mix::mix_nosync2_enabled()
+}
+
+/// 発火の証拠の行 (`[dec-mix-nosync2]`。1 回も通らなければ `None`)。
+pub fn dec_mix_nosync2_line() -> Option<String> {
+    mix::mix_nosync2_line()
+}
+
+/// 積算を 0 に戻す (リクエスト単位で読む)。
+pub fn dec_mix_nosync2_reset() {
+    mix::mix_nosync2_reset();
+}
+
+// ---- task 4500: mix の待ちの API を減らす (`DENNO_DEC_MIX_HOST_OPT`) ----
+
+/// 発火の証拠の行 (`[dec-mix-host-opt]`。1 回も通らなければ `None`)。
+pub fn dec_mix_host_opt_line() -> Option<String> {
+    mix::dec_mix_host_opt_line()
+}
+
+/// 積算を 0 に戻す (リクエスト単位で読む)。
+pub fn dec_mix_host_opt_reset() {
+    mix::dec_mix_host_opt_reset();
 }
 
 
@@ -5638,8 +5769,16 @@ pub fn sync_default_stream() -> bool {
         }
         let ev = slot.as_ref().expect("直前に作った").0;
         let t = crate::model::q4ledger::stamp();
+        // task 4450: 既定ストリームのイベント待ちをサイト別に数える。
+        let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
         let ok = unsafe { record(ev, std::ptr::null_mut()) } == CUDA_SUCCESS
             && unsafe { esync(ev) } == CUDA_SUCCESS;
+        if let Some(ta) = ta {
+            crate::model::dec_sync_audit::note(
+                crate::model::dec_sync_audit::site::DEFAULT_WAIT,
+                ta.elapsed().as_nanos() as u64,
+            );
+        }
         if ok {
             crate::model::q4ledger::note_sync(t);
         }
@@ -5657,6 +5796,27 @@ pub(crate) fn sync_default_or_ctx(ctx: &CudaCtx, scoped: bool) -> Result<()> {
         return Ok(());
     }
     ctx.sync()
+}
+
+
+/// task 4480: expert 層の待ち (`DENNO_DEC_DEFWAIT_CUT`)。
+///
+/// ゲート on のとき、null ストリームのイベント 1 本 (`cuEventRecord` +
+/// `cuEventSynchronize` の 2 発) ではなく、同じ null ストリームを
+/// `cuStreamSynchronize` 1 発で待つ。待つ仕事は同じ (このスレッドが null
+/// ストリームへ積んだカーネルと非同期コピー) で、値・発行順は変えない。
+///
+/// `scoped == false` (`DENNO_DEC_OVERLAP=0`) は文脈全体を待つ従来の意味を
+/// そのまま残す (ゲートは重ね打ち経路だけを対象にする)。
+pub(crate) fn sync_layer_defwait(ctx: &CudaCtx, scoped: bool) -> Result<()> {
+    if scoped && crate::model::dec_defwait::enabled() {
+        if ctx.sync_stream_api()? {
+            crate::model::dec_defwait::note_exp();
+            return Ok(());
+        }
+        crate::model::dec_defwait::note_fallback();
+    }
+    sync_default_or_ctx(ctx, scoped)
 }
 
 
@@ -9786,6 +9946,42 @@ pub(crate) fn note_dn7_full_hit() {
 /// task 504: GDN の out 1 本を撃ったことを数える。
 pub(crate) fn note_dn7_out_hit() {
     DN7_OUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+/// task 4425: 協調ロード版 (dn7c) で full 層の wo を撃った回数
+/// (`[mix-qchain]` の `c7=` に出る)。
+static DN7C_FULL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// task 4425: 協調ロード版で GDN の out を撃った回数。
+static DN7C_OUT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+/// task 4425: 協調ロード版で撃った回数 `(full, out)` (発火の証拠)。
+pub fn dn7c_dec_hits() -> (u64, u64) {
+    (
+        DN7C_FULL_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        DN7C_OUT_HITS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+
+/// task 4425: 集計を 0 に戻す。
+pub fn dn7c_dec_reset() {
+    DN7C_FULL_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    DN7C_OUT_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+/// task 4425: 協調ロード版で full 層の wo を撃ったことを数える。
+pub(crate) fn note_dn7c_full_hit() {
+    DN7C_FULL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+/// task 4425: 協調ロード版で GDN の out を撃ったことを数える。
+pub(crate) fn note_dn7c_out_hit() {
+    DN7C_OUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 

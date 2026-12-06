@@ -188,12 +188,15 @@ pub fn line() -> Option<String> {
     let evict = crate::model::expert_vram::evictions();
     let cpu_ms = MISS_CPU_NS.load(Ordering::Relaxed) as f64 / 1e6 / tokens as f64;
     let wait_ms = MISS_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6 / tokens as f64;
+    // task 4420: decode-hot 保護の台帳 (プロセス積算。off なら 0 のまま)。
+    let (hot_n, hot_marked, hot_fb) = crate::model::expert_vram::hot_stats();
     Some(format!(
         "[dec-hit] tokens={tokens} routed={routed} hits={hits} rate={rate:.3} \
          miss_cpu={miss_cpu} miss_other={miss_other} unacct={unacct} \
          layer_min={lmin:.3} layer_med={lmed:.3} layer_max={lmax:.3} \
          resident={resident} evict_total={evict} \
-         miss_cpu_ms_tok={cpu_ms:.3} miss_wait_ms_tok={wait_ms:.3}"
+         miss_cpu_ms_tok={cpu_ms:.3} miss_wait_ms_tok={wait_ms:.3} \
+         hot={hot_n} hot_marked={hot_marked} hot_fb={hot_fb}"
     ))
 }
 

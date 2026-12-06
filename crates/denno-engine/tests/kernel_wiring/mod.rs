@@ -22,6 +22,7 @@
 //! 「自分の新しいファイル」と「この一覧の 1 行」だけで済む。
 
 mod dec_argmax_kernel_is_wired;
+mod dec_full_graph_is_wired;
 mod dec_kv_bf16_only_wiring;
 mod exp_iq_ld2_gate_is_wired;
 mod exp_iq_ld2_kernels_are_wired;
@@ -117,13 +118,22 @@ mod task4387_gdn_pf_c64_scan_opt3_is_wired;
 mod task4396_q8_i8mma5_pack5_scratch_is_wired;
 mod task4411_bg_dma_is_wired;
 mod task4416_bm256_is_wired;
+mod task4420_dec_exp_hit2_is_wired;
+mod task4425_dec_out_coal_gemv_is_wired;
+mod task4430_dec_layer_graph_is_wired;
 mod task4432_pf_attn_v9_is_wired;
 mod task4441_gdn_pf_c64_opt4_is_wired;
 mod task4446_exp_copymt_is_wired;
+mod task4450_dec_nosync_mix_is_wired;
 mod task4451_exp_glue_opt_is_wired;
 mod task4452_pf_attn_v9_parity_is_wired;
+mod task4455_dec_moe_devchain_is_wired;
+mod task4460_dec_mix_opt3_is_wired;
+mod task4475_dec_mix_nosync2_is_wired;
 mod task4476_bundle_promotes_attn9_and_gdn_opt4;
+mod task4480_dec_defwait_cut_is_wired;
 mod task448_flashdec_tile_kernel_and_wiring;
+mod task4500_dec_mix_host_opt_is_wired;
 mod task457_pf_elem_kernel_and_wiring;
 mod task460_flashdec_combine_gate_kernel_and_wiring;
 mod task461_pf_ple_kernel_and_wiring;

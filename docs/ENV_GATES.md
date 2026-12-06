@@ -36,7 +36,7 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 805 names.
+Total: 817 names.
 
 ## PF (284)
 
@@ -327,6 +327,86 @@ Total: 805 names.
 | `DENNO_PF_WORK_SLIM_UD` | `crates/denno-engine/src/model/pf_pool.rs` | - |
 | `DENNO_PF_XFER_DBG` | `crates/denno-engine/src/model/q4ledger.rs` | off |
 
+## DEC (75)
+
+| Variable | Read in | Default |
+| --- | --- | --- |
+| `DENNO_DEC_DEFWAIT_CUT` | `crates/denno-engine/src/model/dec_defwait.rs` | off |
+| `DENNO_DEC_DEV_PTX` | `crates/denno-engine/src/cuda/attn.rs` | - |
+| `DENNO_DEC_EPI_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
+| `DENNO_DEC_EXPGU` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_EXP_COMB_DEV` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_EXP_D2H_STREAM` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_EXP_DN2` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_EXP_HIT2` | `crates/denno-engine/src/model/expert_vram.rs` | off |
+| `DENNO_DEC_EXP_HOSTFAST` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_EXP_IQ_LD2` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
+| `DENNO_DEC_EXP_SUM4` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
+| `DENNO_DEC_EXP_SUM_ZC` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_FA_DN8` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_FA_LONG` | `crates/denno-engine/src/cuda/attn.rs` | - |
+| `DENNO_DEC_FA_SHORT` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_FULL_GRAPH` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
+| `DENNO_DEC_FUSE_MOE` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_FUSE_MOE_PTX` | `crates/denno-engine/src/cuda/moe_pf.rs` | - |
+| `DENNO_DEC_GDN_V3` | `crates/denno-engine/src/cuda/gdn.rs` | - |
+| `DENNO_DEC_GDN_V3_SPLIT` | `crates/denno-engine/src/cuda/gdn.rs` | - |
+| `DENNO_DEC_HEAD_FAST` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_HIT` | `crates/denno-engine/src/model/dec_hit.rs` | - |
+| `DENNO_DEC_KV_BF16_CHUNK` | `crates/denno-engine/src/cuda/attn.rs` | - |
+| `DENNO_DEC_KV_BF16_ONLY` | `crates/denno-engine/src/cuda/attn.rs` | - |
+| `DENNO_DEC_KV_BF16_WAVES` | `crates/denno-engine/src/cuda/attn.rs` | - |
+| `DENNO_DEC_LAYER_GRAPH` | `crates/denno-engine/src/cuda/dec_layer_graph.rs` | - |
+| `DENNO_DEC_LRU_SAMPLE` | `crates/denno-engine/src/model/cache_policy.rs` | - |
+| `DENNO_DEC_MISS_FAST` | `crates/denno-engine/src/model/exp_miss_up.rs` | - |
+| `DENNO_DEC_MISS_PROBE` | `crates/denno-engine/src/model/exp_miss_up.rs` | - |
+| `DENNO_DEC_MISS_READ` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
+| `DENNO_DEC_MISS_SERIAL` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_MISS_SPAWN` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_MISS_STATS` | `crates/denno-engine/src/model/exp_miss_up.rs` | - |
+| `DENNO_DEC_MISS_UP` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
+| `DENNO_DEC_MIX_DOWNW` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MIX_DTHR` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MIX_HCBLK` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MIX_HOST_OPT` | `crates/denno-engine/src/cuda/mix.rs` | on |
+| `DENNO_DEC_MIX_INJHOST` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MIX_INJSEP` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MIX_NORM_PAR` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MIX_NOSYNC2` | `crates/denno-engine/src/cuda/mix.rs` | off |
+| `DENNO_DEC_MIX_OPT3` | `crates/denno-engine/src/cuda/mix.rs` | off |
+| `DENNO_DEC_MIX_UPMIX` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MIX_UPW` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_MOE_DEVCHAIN` | `crates/denno-engine/src/cuda/router_devchain.rs` | off |
+| `DENNO_DEC_NOSYNC_MIX` | `crates/denno-engine/src/cuda/mod.rs` | off |
+| `DENNO_DEC_ONEVNT` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_DEC_OUT_COAL` | `crates/denno-engine/src/cuda/mix.rs` | off |
+| `DENNO_DEC_OVERLAP` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_PIN_SMALL` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_PLE_PAR` | `crates/denno-engine/src/ple.rs` | - |
+| `DENNO_DEC_PREF` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
+| `DENNO_DEC_PREF_CHUNKS` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
+| `DENNO_DEC_PREF_MAX` | `crates/denno-engine/src/model/exp_markov.rs` | - |
+| `DENNO_DEC_PREF_THREADS` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
+| `DENNO_DEC_PREF_TOUCH` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
+| `DENNO_DEC_PRO_ASYNC` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
+| `DENNO_DEC_ROUTER_EARLY` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_ROUTER_Q8` | `crates/denno-engine/src/model/linear_gguf.rs` | - |
+| `DENNO_DEC_ROUTER_TOPK_FAST` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
+| `DENNO_DEC_SH2` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
+| `DENNO_DEC_SH_GU` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
+| `DENNO_DEC_SH_PREBIND` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_SH_V5` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_SSM_GRAPH` | `crates/denno-engine/src/cuda/dec_graph.rs` | - |
+| `DENNO_DEC_SYNC_AUDIT` | `crates/denno-engine/src/model/dec_sync_audit.rs` | off |
+| `DENNO_DEC_SYNC_STREAM` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_DEC_UD_SYNC` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
+| `DENNO_DEC_UD_SYNC_LEDGER` | `crates/denno-engine/src/model/dec_ud_sync.rs` | - |
+| `DENNO_DEC_UP_STREAM` | `crates/denno-engine/src/model/exp_pf.rs` | - |
+| `DENNO_DEC_UP_WORKER` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
+| `DENNO_DEC_UP_WORKER_MAX` | `crates/denno-engine/src/model/exp_markov.rs` | - |
+
 ## EXPERT (73)
 
 | Variable | Read in | Default |
@@ -405,76 +485,7 @@ Total: 805 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` | - |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
 
-## DEC (64)
-
-| Variable | Read in | Default |
-| --- | --- | --- |
-| `DENNO_DEC_DEV_PTX` | `crates/denno-engine/src/cuda/attn.rs` | - |
-| `DENNO_DEC_EPI_PTX` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
-| `DENNO_DEC_EXPGU` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_EXP_COMB_DEV` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_EXP_D2H_STREAM` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_EXP_DN2` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_EXP_HOSTFAST` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_EXP_IQ_LD2` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
-| `DENNO_DEC_EXP_SUM4` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
-| `DENNO_DEC_EXP_SUM_ZC` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_FA_DN8` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_FA_LONG` | `crates/denno-engine/src/cuda/attn.rs` | - |
-| `DENNO_DEC_FA_SHORT` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_FUSE_MOE` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_FUSE_MOE_PTX` | `crates/denno-engine/src/cuda/moe_pf.rs` | - |
-| `DENNO_DEC_GDN_V3` | `crates/denno-engine/src/cuda/gdn.rs` | - |
-| `DENNO_DEC_GDN_V3_SPLIT` | `crates/denno-engine/src/cuda/gdn.rs` | - |
-| `DENNO_DEC_HEAD_FAST` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_HIT` | `crates/denno-engine/src/model/dec_hit.rs` | - |
-| `DENNO_DEC_KV_BF16_CHUNK` | `crates/denno-engine/src/cuda/attn.rs` | - |
-| `DENNO_DEC_KV_BF16_ONLY` | `crates/denno-engine/src/cuda/attn.rs` | - |
-| `DENNO_DEC_KV_BF16_WAVES` | `crates/denno-engine/src/cuda/attn.rs` | - |
-| `DENNO_DEC_LRU_SAMPLE` | `crates/denno-engine/src/model/cache_policy.rs` | - |
-| `DENNO_DEC_MISS_FAST` | `crates/denno-engine/src/model/exp_miss_up.rs` | - |
-| `DENNO_DEC_MISS_PROBE` | `crates/denno-engine/src/model/exp_miss_up.rs` | - |
-| `DENNO_DEC_MISS_READ` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
-| `DENNO_DEC_MISS_SERIAL` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_MISS_SPAWN` | `crates/denno-engine/src/model/exp_iq.rs` | - |
-| `DENNO_DEC_MISS_STATS` | `crates/denno-engine/src/model/exp_miss_up.rs` | - |
-| `DENNO_DEC_MISS_UP` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
-| `DENNO_DEC_MIX_DOWNW` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_MIX_DTHR` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_MIX_HCBLK` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_MIX_INJHOST` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_MIX_INJSEP` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_MIX_NORM_PAR` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_MIX_UPMIX` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_MIX_UPW` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_ONEVNT` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_DEC_OVERLAP` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_PIN_SMALL` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_PLE_PAR` | `crates/denno-engine/src/ple.rs` | - |
-| `DENNO_DEC_PREF` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
-| `DENNO_DEC_PREF_CHUNKS` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
-| `DENNO_DEC_PREF_MAX` | `crates/denno-engine/src/model/exp_markov.rs` | - |
-| `DENNO_DEC_PREF_THREADS` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
-| `DENNO_DEC_PREF_TOUCH` | `crates/denno-engine/src/model/exp_prefetch.rs` | - |
-| `DENNO_DEC_PRO_ASYNC` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
-| `DENNO_DEC_ROUTER_EARLY` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_ROUTER_Q8` | `crates/denno-engine/src/model/linear_gguf.rs` | - |
-| `DENNO_DEC_ROUTER_TOPK_FAST` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
-| `DENNO_DEC_SH2` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |
-| `DENNO_DEC_SH_GU` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
-| `DENNO_DEC_SH_PREBIND` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_SH_V5` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_SSM_GRAPH` | `crates/denno-engine/src/cuda/dec_graph.rs` | - |
-| `DENNO_DEC_SYNC_STREAM` | `crates/denno-engine/src/cuda/mod.rs` | - |
-| `DENNO_DEC_UD_SYNC` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
-| `DENNO_DEC_UD_SYNC_LEDGER` | `crates/denno-engine/src/model/dec_ud_sync.rs` | - |
-| `DENNO_DEC_UP_STREAM` | `crates/denno-engine/src/model/exp_pf.rs` | - |
-| `DENNO_DEC_UP_WORKER` | `crates/denno-engine/src/cuda/dec_argmax.rs` | - |
-| `DENNO_DEC_UP_WORKER_MAX` | `crates/denno-engine/src/model/exp_markov.rs` | - |
-
-## MIX (39)
+## MIX (40)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -488,6 +499,7 @@ Total: 805 names.
 | `DENNO_MIX_DEV_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN5_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN6_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_MIX_DN7C_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN7_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DN8_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_DOWN_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |

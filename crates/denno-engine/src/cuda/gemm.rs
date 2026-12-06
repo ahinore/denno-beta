@@ -6328,6 +6328,12 @@ pub(crate) struct RouterArm {
     pub(crate) n: usize,
     /// task 4265: ルータ重みが Q8_0 ブロックか (F32 は false)。
     pub(crate) q8: bool,
+    /// task 4455: この層の `n_expert_used` (top-k の k)。0 = デバイス選択を
+    /// しない (`DENNO_DEC_MOE_DEVCHAIN` off と同じ)。
+    pub(crate) k_topk: usize,
+    /// task 4455: 層番号 (`dec_kprof` は off のとき層を覚えないので、控えの
+    /// 照合にはこちらを使う)。
+    pub(crate) il: usize,
     pub(crate) layer: usize,
     pub(crate) pos: u64,
 }
@@ -6343,6 +6349,15 @@ thread_local! {
     pub(crate) static ROUTER_SYNCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+
+/// task 4455: ルータの控え (`ROUTER_FILLED` / `ROUTER_SYNCED`) を落とす。
+///
+/// デバイス側で選択を確定した回 (`DENNO_DEC_MOE_DEVCHAIN`) に、pinned の
+/// 古い logits を `begin` / `finish` が拾わないようにするためのもの。
+pub(crate) fn router_filled_clear() {
+    ROUTER_FILLED.with(|c| c.set((0, 0, 0)));
+    ROUTER_SYNCED.with(|c| c.set(false));
+}
 
 /// task 69 / 192: ルータ (f32・m=1) の GEMV を **同期せずに** 積む。
 ///

@@ -1911,7 +1911,9 @@ where
                 dec_exp_kprof::mark(dec_exp_kprof::D2H);
             } else {
                 // task 155: 逐次版も null ストリームぶんだけをイベントで待つ。
-                sync_default_or_ctx(ctx, dec_overlap_enabled())?;
+                // task 4480: `DENNO_DEC_DEFWAIT_CUT` では 1 発の
+                // `cuStreamSynchronize` へ (待つ範囲は同じ)。
+                sync_layer_defwait(ctx, dec_overlap_enabled())?;
             }
         }
         if fuse_dc {
@@ -1933,7 +1935,9 @@ where
                 } else {
                     // task 155: 待つのは null ストリーム (この層の expert GEMV と D2H)
                     // だけ。shared expert のサイドストリームは join まで待たない。
-                    sync_default_or_ctx(ctx, dec_overlap_enabled())?;
+                    // task 4480: `DENNO_DEC_DEFWAIT_CUT` では 1 発の
+                    // `cuStreamSynchronize` へ (待つ範囲は同じ)。
+                    sync_layer_defwait(ctx, dec_overlap_enabled())?;
                     // task 356: 専用ストリームへ出したコピーの完了 (通常はもう終わっている)。
                     if !exp_d2h_wait() {
                         bail!("cuEventSynchronize (iq layer d2h stream) が失敗");
@@ -2143,7 +2147,15 @@ pub(crate) fn exp_d2h_wait() -> bool {
         let Some(d) = b.as_ref() else {
             return false;
         };
+        // task 4450: expert 段の D2H 完了待ちをサイト別に数える。
+        let ta = crate::model::dec_sync_audit::enabled().then(std::time::Instant::now);
         let ok = unsafe { esync(d.done) } == CUDA_SUCCESS;
+        if let Some(ta) = ta {
+            crate::model::dec_sync_audit::note(
+                crate::model::dec_sync_audit::site::EXP_D2H,
+                ta.elapsed().as_nanos() as u64,
+            );
+        }
         if ok {
             if let Some(t) = t {
                 crate::model::exp_iq::note_d2h_stream_wait(t.elapsed().as_nanos() as u64);

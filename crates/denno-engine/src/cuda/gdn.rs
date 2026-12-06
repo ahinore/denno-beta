@@ -11094,6 +11094,8 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
             kpush!(gdn_chain3_on());
             kpush!(gdn_dec_v2_on());
             kpush!(gdn_out_dn7_on());
+            // task 4425: out 投影の dn7 / dn7c の切り替えも指紋に入れる。
+            kpush!(dec_out_coal_on());
             kpush!(req.ba_units.len());
         }
         let g_key = &g_key[..g_n];
@@ -11369,27 +11371,27 @@ pub fn gdn_decode_submit(req: &GdnDecodeReq) -> GdnDecodeRes {
         );
         // task 504: `DENNO_GDN_DEC_GEMV=dn8ao7` のときは out だけ dn7
         // (1 対 = 4 レーン) で撃つ。形が合わなければ下の dn8 / dn6 へ落ちる。
+        // task 4425: `DENNO_DEC_OUT_COAL=1` なら同じ形を協調ロード版 (dn7c) で
+        // 撃つ (値は dn7 とビット一致)。PTX か形が無ければ dn7 へ落ちる。
         let dn7_out = if gdn_out_dn7_on() {
-            dn7_dec_plan(req.out_unit.ty, req.out_unit.k, req.out_unit.n)
-        } else {
-            None
-        };
-        if let (Some((rows7, thr7)), Some(rb)) = (
-            dn7_out,
-            gguf_row_bytes(req.out_unit.ty, req.out_unit.k),
-        ) {
-            launch_mix_dn7(
+            launch_dn7_out_proj(
                 ctx,
                 ow.buf.ptr(),
                 e.y.ptr(),
                 e.out.ptr(),
+                req.out_unit.ty,
                 req.out_unit.k,
                 req.out_unit.n,
-                rb,
-                rows7,
-                thr7,
-            )?;
-            note_dn7_out_hit();
+            )?
+        } else {
+            None
+        };
+        if let Some(flavor) = dn7_out {
+            if flavor == Dn7Flavor::Dn7c {
+                note_dn7c_out_hit();
+            } else {
+                note_dn7_out_hit();
+            }
             stage_sync!("out_gemv");
         } else if let (Some(dp), Some(rb)) = (dn8_out, gguf_row_bytes(req.out_unit.ty, req.out_unit.k))
         {

@@ -1063,13 +1063,64 @@ fn prof_flash_q4(tag: &str, tok: usize, wall_ns: u64) {
     if let Some(line) = denno_engine::gpu_report::dec_sync_stream_line() {
         eprintln!("{line}");
     }
+    // task 4450: `DENNO_DEC_NOSYNC_MIX` の発火行 (on で 1 回でも通ったときだけ)。
+    // `dec_sync_stream_reset` がイベント数を 0 に戻すので、**reset の前に**出す。
+    if let Some(line) = denno_engine::gpu_report::dec_nosync_mix_line() {
+        eprintln!("{line}");
+    }
     denno_engine::gpu_report::dec_sync_stream_reset();
+    // task 4455: デバイス側ルータ選択の発火行 (`DENNO_DEC_MOE_DEVCHAIN=1` で
+    // 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_moe_devchain_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_moe_devchain_reset();
+    // task 4475: defer した mix 鎖の drain 待ちを省いた回数
+    // (`DENNO_DEC_MIX_NOSYNC2=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_mix_nosync2_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_mix_nosync2_reset();
+    // task 4500: mix の待ちの API を減らした回数
+    // (`DENNO_DEC_MIX_HOST_OPT=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_mix_host_opt_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_mix_host_opt_reset();
+    // task 4480: 層ごとの待ちを `cuStreamSynchronize` 1 発に畳んだ回数
+    // (`DENNO_DEC_DEFWAIT_CUT=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_defwait_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_defwait_reset();
+    // task 4460: k 分割 GEMM の共有メモリ パディング版の発火行
+    // (`DENNO_DEC_MIX_OPT3=1` で 1 回でも通ったときだけ)。積算はここで 0 に戻す。
+    if let Some(line) = denno_engine::gpu_report::dec_mix_opt3_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_mix_opt3_reset();
+    // task 4450: decode の同期・ブロッキングコピーのサイト別台帳
+    // (`DENNO_DEC_SYNC_AUDIT=1` のときだけ 1 行 = どのサイトが何回・何 ms か)。
+    if let Some(line) = denno_engine::gpu_report::dec_sync_audit_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_sync_audit_reset();
     // task 4272: ssm 層の CUDA Graph の捕獲/再生
     // (`DENNO_DEC_SSM_GRAPH=1` のときだけ 1 行 = 分岐が発火した証拠)。
+    if let Some(line) = denno_engine::gpu_report::dec_full_graph_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_full_graph_reset();
     if let Some(line) = denno_engine::gpu_report::dec_ssm_graph_line() {
         eprintln!("{line}");
     }
     denno_engine::gpu_report::dec_ssm_graph_reset();
+    // task 4430: mix 鎖の CUDA Graph の捕獲/再生
+    // (`DENNO_DEC_LAYER_GRAPH=1` のときだけ 1 行 = 分岐が発火した証拠)。
+    if let Some(line) = denno_engine::gpu_report::dec_layer_graph_line() {
+        eprintln!("{line}");
+    }
+    denno_engine::gpu_report::dec_layer_graph_reset();
     // task 1377: PDL 属性付きで発行できた回数 (`DENNO_CUDA_PDL=1` のときだけ
     // 1 行 = 分岐が発火した証拠。launches=0 なら 1 度も付いていない)。
     if let Some(line) = denno_engine::gpu_report::cuda_pdl_line() {
@@ -4690,6 +4741,15 @@ fn run_inner(cfg: FlashConfig) -> Result<()> {
     eprintln!("{}", denno_engine::model::seg_prof::seg_sum_pin_boot_line());
     // task 502: seg 層の和の D2H を非同期にするゲート (`DENNO_SEG_SUM_ASYNC`、既定 off)。
     eprintln!("{}", denno_engine::model::seg_prof::seg_sum_async_boot_line());
+    // task 4475: defer した mix 鎖の drain 待ちを省くゲート (`DENNO_DEC_MIX_NOSYNC2`、
+    // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
+    eprintln!("{}", denno_engine::gpu_report::dec_mix_nosync2_boot_line());
+    // task 4500: mix の待ちの API を減らすゲート (`DENNO_DEC_MIX_HOST_OPT`、
+    // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
+    eprintln!("{}", denno_engine::gpu_report::dec_mix_host_opt_boot_line());
+    // task 4480: decode の層ごとの待ちを 1 API 発に畳むゲート (`DENNO_DEC_DEFWAIT_CUT`、
+    // 既定 off)。lab の COND が env を届けたかを起動 1 行で確かめられるようにする。
+    eprintln!("{}", denno_engine::gpu_report::dec_defwait_boot_line());
     // task 213: 既定 on のゲートが必要とする PTX を起動時に監査する。
     // PTX が無いとその機能は**静かに**従来経路へ落ちる (REPORT_P204 の fold/upw)。
     // 起動は止めず、summary 1 行 + 欠落ごとに 1 行を出す。

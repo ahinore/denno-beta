@@ -490,6 +490,9 @@ pub(crate) mod dec_full_dev {
     /// 呼び出し側が要求を落とす = 黙って別経路で計算しない)。
     pub(crate) fn dev_input_ok(len: usize) -> bool {
         on() && cuda_enabled() && gpu_attention_enabled() && q4_gpu_attn_enabled()
+            // task 4385: グラフの区間が失敗したら、この経路はもう走らない
+            // (mix の鎖に defer させない = ホスト経路に必ず入力がある)。
+            && !dec_full_graph::failed()
             && len >= full_dec_attn_min()
             && len <= 65535
             && chain_ctx().is_some()
@@ -624,6 +627,35 @@ pub(crate) mod dec_full_dev {
             }
         };
         let qkv_ptr = st.qkv.as_ref().expect("ensure 済み").ptr();
+        // ---- task 4385: PRE 区間 (qkv GEMV + q/k 正規化 + RoPE) -----------
+        // 重みの初回 H2D と norm / scratch の確保は区間の外で済ませる
+        // (捕獲中の cuMemAlloc は許されない)。融合 qkv_post は起動列が違うので
+        // 区間にしない (既定 off)。
+        let kernels = dev_kernels()?;
+        Scratch::ensure(&mut st.qout, qd * 4)?;
+        Scratch::ensure(&mut st.gate, qd * 4)?;
+        Scratch::ensure(&mut st.kout, kv_dim * 4)?;
+        Scratch::ensure(&mut st.kv, 2 * kv_dim * 4)?;
+        upload_norms(st, a)?;
+        let (qout, gout, kout, kv) = (
+            st.qout.as_ref().expect("ensure 済み").ptr(),
+            st.gate.as_ref().expect("ensure 済み").ptr(),
+            st.kout.as_ref().expect("ensure 済み").ptr(),
+            st.kv.as_ref().expect("ensure 済み").ptr(),
+        );
+        let mut pre = if qkv_post::fused_qkv_post_on() {
+            dec_full_graph::Segment::direct()
+        } else {
+            let key = pre_key(a, x_ptr, qkv_ptr, qout, gout, kout, kv);
+            let n_units = a.qkv_units.len();
+            dec_full_graph::Segment::begin(
+                dec_graph::slot_for(a.cache_id, a.layer, 0),
+                &key,
+                n_units,
+                n_units + 1,
+            )
+        };
+        pre.start_capture();
         for u in a.qkv_units {
             let w = weights_for_gguf(u.uid, u.ty, u.blocks, u.k, u.n)?;
             // task 3917: dn8 (`DENNO_DEC_FA_DN8`) は 1 ブロック = rows * np 個の
@@ -738,13 +770,8 @@ pub(crate) mod dec_full_dev {
             && kv_q8::row_bytes(kv_dim).is_some()
             && fdt_shape_ok(a.dh, attn_fdec_tile());
 
-        // 2) q/k 正規化 + rope + gate 取り出し
-        let kernels = dev_kernels()?;
-        Scratch::ensure(&mut st.qout, qd * 4)?;
-        Scratch::ensure(&mut st.gate, qd * 4)?;
-        Scratch::ensure(&mut st.kout, kv_dim * 4)?;
-        Scratch::ensure(&mut st.kv, 2 * kv_dim * 4)?;
-        upload_norms(st, a)?;
+        // 2) q/k 正規化 + rope + gate 取り出し (確保と norm の H2D は PRE 区間の
+        //    手前で済ませてある)
         let half = a.n_rot / 2;
         let mut cs = [0f32; 2 * CS_MAX];
         {
@@ -755,12 +782,6 @@ pub(crate) mod dec_full_dev {
                 cs[j * 2 + 1] = ang.sin();
             }
         }
-        let (qout, gout, kout, kv) = (
-            st.qout.as_ref().expect("ensure 済み").ptr(),
-            st.gate.as_ref().expect("ensure 済み").ptr(),
-            st.kout.as_ref().expect("ensure 済み").ptr(),
-            st.kv.as_ref().expect("ensure 済み").ptr(),
-        );
         // task 860: 融合カーネル (`DENNO_CUDA_FUSED_QKV_POST`) が使える回は、
         // ミラーの 1 行を先に確保して K/V をカーネルから直接書く (D2D 2 本と
         // ホストの mirror_book が消える)。確保できない・起動に失敗した回は
@@ -854,6 +875,8 @@ pub(crate) mod dec_full_dev {
             }
         }
         kp_mark!("fd_prep");
+        // PRE 区間の終わり (捕獲なら実体化して 1 回再生する)。
+        pre.finish()?;
 
         // 3) KV ミラー 1 行を追記 (融合カーネルが直接書いた回は省く)。
         // task 2470: Q8 の門が開いている回は f32 ではなく Q8_0 のミラーへ積む
@@ -901,6 +924,25 @@ pub(crate) mod dec_full_dev {
         };
         kp_mark!("fd_mirror");
 
+        // ---- task 4385: POST 区間 (attention + combine + 出力ゲート + 出力投影) --
+        // scratch は区間の外で十分な大きさまで確保しておく (捕獲中の確保を避ける)。
+        // bf16 のミラーは attention が 3 本になる (chunk 付き 2 段 combine) ので
+        // 区間にしない (既定 off)。
+        Scratch::ensure(&mut st.out, a.wo_n * 4)?;
+        let optr = st.out.as_ref().expect("ensure 済み").ptr();
+        // task 4385: bf16 の KV ミラーでも区間にする (3 本目 = 2 段 combine の
+        // 区切りカーネルが入り得るので、動的な範囲は 0..3)。
+        let mut post = {
+            let (sout, spart, spart2) = pre_ensure_attn_scratch(a, qd)?;
+            let key = post_key(a, qout, gout, sout, spart, spart2, optr, kv_bf16);
+            dec_full_graph::Segment::begin(
+                dec_graph::slot_for(a.cache_id, a.layer, 1),
+                &key,
+                0,
+                3,
+            )
+        };
+        post.start_capture();
         // 4) attention (デバイス入力・出力)。task 460: 融合版 (combine + gate) を
         //    選んだときは a_gated = true で返る (下の出力ゲートを飛ばす)。
         let (aptr, a_gated) = attn_launch(
@@ -934,8 +976,6 @@ pub(crate) mod dec_full_dev {
         //    同じ形 (k=6144 Q8_0 / n=2560) が 51.2 -> 25.7 us。形が合わない・
         //    PTX が無いときは従来 (v3) の plan へ。
         let w_wo = weights_for_gguf(a.wo_uid, a.wo_ty, a.wo_blocks, a.wo_k, a.wo_n)?;
-        Scratch::ensure(&mut st.out, a.wo_n * 4)?;
-        let optr = st.out.as_ref().expect("ensure 済み").ptr();
         // task 3917: `DENNO_DEC_FA_DN8=all` の回は wo (n_in 6,144 / n_out 2,560) も
         // dn8 で撃つ (x を shared に 1 回だけ置いて rows 本で使い回す)。
         let mut wo_done = false;
@@ -962,29 +1002,34 @@ pub(crate) mod dec_full_dev {
         }
         // task 427: dn6 経路 (既定は v5)。形が合わなければ下の v5 / v4 へ落ちる。
         // task 504: `DENNO_FULL_DEC_FAST=dn7` なら先に dn7 (1 対 = 4 レーン)。
+        // task 4425: `DENNO_DEC_OUT_COAL=1` なら同じ形を協調ロード版 (dn7c) で
+        // 撃つ (値は dn7 とビット一致)。PTX か形が無ければ dn7 へ落ちる。
         let dn6_wo = if wo_done {
             None
         } else if full_dec_dn7_on() {
-            let dn7_wo = dn7_dec_plan(a.wo_ty, a.wo_k, a.wo_n);
-            if let (Some((rows7, thr7)), Some(rb)) = (dn7_wo, gguf_row_bytes(a.wo_ty, a.wo_k)) {
+            if let Some(rb) = gguf_row_bytes(a.wo_ty, a.wo_k) {
                 if w_wo.buf.bytes() != a.wo_n * rb {
                     bail!("出力投影の重みのバイト数が合わない");
                 }
-                launch_mix_dn7(
-                    ctx,
-                    w_wo.buf.ptr(),
-                    aptr,
-                    optr,
-                    a.wo_k,
-                    a.wo_n,
-                    rb,
-                    rows7,
-                    thr7,
-                )?;
-                note_dn7_full_hit();
-                None
-            } else {
-                dn6_gemv_plan(a.wo_ty, a.wo_k, a.wo_n, dn6_rows())
+            }
+            match launch_dn7_out_proj(
+                ctx,
+                w_wo.buf.ptr(),
+                aptr,
+                optr,
+                a.wo_ty,
+                a.wo_k,
+                a.wo_n,
+            )? {
+                Some(Dn7Flavor::Dn7c) => {
+                    note_dn7c_full_hit();
+                    None
+                }
+                Some(Dn7Flavor::Dn7) => {
+                    note_dn7_full_hit();
+                    None
+                }
+                None => dn6_gemv_plan(a.wo_ty, a.wo_k, a.wo_n, dn6_rows()),
             }
         } else {
             dn6_gemv_plan(a.wo_ty, a.wo_k, a.wo_n, dn6_rows())
@@ -1018,6 +1063,8 @@ pub(crate) mod dec_full_dev {
             launch_plan(ctx, &plan_wo, w_wo.buf.ptr(), aptr, optr, a.wo_k, a.wo_n)?;
         }
         kp_mark!("fd_wo");
+        // POST 区間の終わり。
+        post.finish()?;
 
         // 7) D2H 2 本 + 1 回の同期
         Scratch::ensure_pin(&mut st.pin_out, a.wo_n * 4)?;
@@ -1040,7 +1087,9 @@ pub(crate) mod dec_full_dev {
         kp_mark!("fd_d2h");
         // task 368: 読むのは null ストリームの非同期コピーが書いた pinned だけなので、
         // 待つ範囲を null ストリームに狭めてよい (`DENNO_DEC_SYNC_STREAM`、既定 off)。
-        ctx.sync_decode()?;
+        // task 4480: `DENNO_DEC_DEFWAIT_CUT` では同じ範囲を `cuStreamSynchronize`
+        // 1 発で待つ (文脈全体の drain をしない)。
+        ctx.sync_decode_defwait()?;
         kp_mark!("fd_sync");
         let out: Vec<f32> = st
             .pin_out
@@ -1058,6 +1107,164 @@ pub(crate) mod dec_full_dev {
         let v = kvh[kv_dim..].to_vec();
         kp_mark!("fd_tail");
         Ok(Out { out, k, v })
+    }
+
+    // ---- task 4385: 区間の指紋と、区間の外で済ませる確保 --------------------
+
+    /// PRE 区間 (qkv GEMV + q/k 正規化 + RoPE) の指紋。
+    ///
+    /// 重み・scratch・norm のポインタと形、GEMV の分岐 (どのカーネルを選ぶか) を
+    /// 全部入れる。1 つでも変わったら捕獲し直す (古いポインタのグラフを撃たない)。
+    /// `cs` (pos 依存) は**入れない** — 毎トークン変わるので、再生のたびに
+    /// `cuGraphExecKernelNodeSetParams` で差し替える。
+    fn pre_key(
+        a: &Call<'_>,
+        x_ptr: CUdeviceptr,
+        qkv: CUdeviceptr,
+        qout: CUdeviceptr,
+        gout: CUdeviceptr,
+        kout: CUdeviceptr,
+        kv: CUdeviceptr,
+    ) -> Vec<u64> {
+        let nkv = if a.group > 0 { a.heads / a.group } else { 0 };
+        let mut k = Vec::with_capacity(20 + a.qkv_units.len() * 6);
+        k.push(a.layer as u64);
+        k.push(a.cache_id);
+        k.push(x_ptr);
+        k.push(qkv);
+        k.push(qout);
+        k.push(gout);
+        k.push(kout);
+        k.push(kv);
+        k.push(a.heads as u64);
+        k.push(nkv as u64);
+        k.push(a.dh as u64);
+        k.push(a.n_rot as u64);
+        k.push((2 * a.heads * a.dh) as u64);
+        k.push(a.kv_dim as u64);
+        k.push(a.eps.to_bits() as u64);
+        // どのカーネルを選ぶかも指紋に入れる (分岐が変わったら捕獲し直す)。
+        k.push(fast_on() as u64);
+        k.push(dn6_rows() as u64);
+        k.push(fa_dn8_qkv() as u64);
+        k.push(full_dec_dn7_on() as u64);
+        // task 4425: out 投影の dn7 / dn7c の切り替えも指紋に入れる。
+        k.push(dec_out_coal_on() as u64);
+        k.push(a.qkv_units.len() as u64);
+        for u in a.qkv_units {
+            k.push(u.uid);
+            k.push(u.ty as u32 as u64);
+            k.push(u.blocks.as_ptr() as usize as u64);
+            k.push(u.k as u64);
+            k.push(u.n as u64);
+            k.push(u.out_row as u64);
+        }
+        k
+    }
+
+    /// POST 区間 (attention + combine + 出力ゲート + 出力投影) の指紋。
+    ///
+    /// K/V ミラーの行ポインタ (`len` 依存) と attention の `t`・分割数は
+    /// **入れない** — 再生のたびに引数を差し替える。分割数が変わると grid も
+    /// 変わるが、grid も `cuGraphExecKernelNodeSetParams` で一緒に差し替わる。
+    #[allow(clippy::too_many_arguments)]
+    fn post_key(
+        a: &Call<'_>,
+        qptr: CUdeviceptr,
+        gptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        part_ptr: CUdeviceptr,
+        part2_ptr: CUdeviceptr,
+        optr: CUdeviceptr,
+        kv_bf16: bool,
+    ) -> Vec<u64> {
+        let nkv = if a.group > 0 { a.heads / a.group } else { 0 };
+        let flashdec = attn_flashdec_enabled() && a.len >= attn_flashdec_min_ctx();
+        let mut k = Vec::with_capacity(28);
+        k.push(a.layer as u64);
+        k.push(a.cache_id);
+        k.push(qptr);
+        k.push(gptr);
+        k.push(out_ptr);
+        k.push(part_ptr);
+        k.push(part2_ptr);
+        k.push(optr);
+        // bf16 のミラー / 2 段 combine は起動本数が変わるので指紋に入れる。
+        k.push(kv_bf16 as u64);
+        k.push(dec_kv_bf16_only_on() as u64);
+        k.push(fa_long_chunk_splits(a.len, dec_kv_bf16_chunk()).min(2) as u64);
+        // 2 段 combine の区切りカーネルが入る回は起動本数が 1 本増える
+        // (lab t4385d でここを指紋に入れ忘れて 1 回だけ構造不一致になった)。
+        k.push(bf16_chunk_path(a) as u64);
+        k.push(a.heads as u64);
+        k.push(a.group as u64);
+        k.push(nkv as u64);
+        k.push(a.dh as u64);
+        k.push(a.kv_dim as u64);
+        k.push((a.heads * a.dh) as u64);
+        k.push(a.scale.to_bits() as u64);
+        // 経路の選択 (短い文脈の split / flashdec のどちらか) と融合の有無。
+        k.push(flashdec as u64);
+        k.push(attn_fdec_tile_on() as u64);
+        k.push(attn_fdec_cbg_on() as u64);
+        k.push(kv_q8::gate_on() as u64);
+        k.push(fast_on() as u64);
+        k.push(dn6_rows() as u64);
+        k.push(fa_dn8_wo() as u64);
+        k.push(full_dec_dn7_on() as u64);
+        // task 4425: wo 投影の dn7 / dn7c の切り替えも指紋に入れる。
+        k.push(dec_out_coal_on() as u64);
+        // 出力投影の重み (uid から同じポインタが決まる) と形。
+        k.push(a.wo_uid);
+        k.push(a.wo_ty as u32 as u64);
+        k.push(a.wo_k as u64);
+        k.push(a.wo_n as u64);
+        k.push(a.wo_blocks.as_ptr() as usize as u64);
+        k
+    }
+
+    /// bf16-only の長文脈で 2 段 combine の区切りカーネルが入るか
+    /// ([`attn_launch`] の `chunk_k` と同じ条件。ノード数が変わるので指紋に入れる)。
+    fn bf16_chunk_path(a: &Call<'_>) -> bool {
+        if !dec_kv_bf16_only_on() {
+            return false;
+        }
+        let n_kv = if a.group > 0 { a.heads / a.group } else { 0 };
+        if n_kv == 0 {
+            return false;
+        }
+        let waves = fa_long_waves(a.len, dec_kv_bf16_waves());
+        let chunk_keys = dec_bf16_only_chunk(a.len, n_kv, gemv_sm_count(), waves);
+        let (n_split, _) = q4_fdec_split_min(a.len, chunk_keys, DEC_BF16_ONLY_CHUNK_MIN);
+        let chunk_splits = fa_long_chunk_splits(a.len, dec_kv_bf16_chunk());
+        chunk_splits >= 2 && n_split > chunk_splits
+    }
+
+    /// attention の scratch (`out` / `part`) を区間の手前で上限まで確保し、
+    /// ポインタを返す。区間の中で確保し直されないようにするため、分割数の
+    /// 上限 ([`ATTN_FDEC_SPLIT_MAX`]) で見積もる。
+    fn pre_ensure_attn_scratch(
+        a: &Call<'_>,
+        qd: usize,
+    ) -> Result<(CUdeviceptr, CUdeviceptr, CUdeviceptr)> {
+        let part_bytes = a
+            .heads
+            .checked_mul(ATTN_FDEC_SPLIT_MAX)
+            .and_then(|v| v.checked_mul(a.dh + ATTN_FDEC_PART_EXTRA))
+            .and_then(|v| v.checked_mul(4))
+            .unwrap_or(0);
+        Q4ATTN_SCRATCH.with(|cell| -> Result<(CUdeviceptr, CUdeviceptr, CUdeviceptr)> {
+            let mut s = cell.borrow_mut();
+            Scratch::ensure(&mut s.out, qd * 4)?;
+            Scratch::ensure(&mut s.part, part_bytes)?;
+            // 2 段 combine (`fa_long_chunk_splits >= 2`、bf16-only の長文脈) 用。
+            Scratch::ensure(&mut s.part2, part_bytes)?;
+            Ok((
+                s.out.as_ref().expect("ensure 済み").ptr(),
+                s.part.as_ref().expect("ensure 済み").ptr(),
+                s.part2.as_ref().expect("ensure 済み").ptr(),
+            ))
+        })
     }
 
     /// norm 重みを層ごとに 1 回だけ上げる (ポインタが変われば上げ直す)。

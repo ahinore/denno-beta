@@ -477,6 +477,52 @@ impl ExpertGate {
 }
 
 // ---------------------------------------------------------------------------
+// task 4420: decode の hot expert を prefill の追い出しから守る (DENNO_DEC_EXP_HIT2)
+// ---------------------------------------------------------------------------
+//
+// 機序 (task 4420 の診断): prefill は 14k トークンで 1 万本規模の expert を
+// VRAM へ上げ、作業域の外部予約と合わせて decode の作業集合 (48 層 x k 本) を
+// 押し出す。decode は直後の数十トークンでそれを上げ直すので `[dec-hit]` の
+// rate が 0.965-0.971 まで落ち、`miss_wait_ms_tok` が 0.5-1.46 ms/tok になる。
+//
+// 対策: decode 中に触れた鍵へ hot の印を付け、追い出しの犠牲者を選ぶときに
+// hot でない 1 本を優先する。印は prefill の入口で全消しするので、守る集合は
+// 「直前の decode が触った集合」だけ。VRAM は 1 バイトも増えない (Slot の bool)。
+// 既定 off。頻度ゲート (`tinylfu`) の推定頻度より先に hot を見るので、
+// 「prefill が 1 回だけ使う expert (推定 15) が decode の多ヒット expert を
+// 押し出す」経路も止まる。
+
+/// `DENNO_DEC_EXP_HIT2`: decode-hot の印で prefill の追い出しを避ける。**既定 off**。
+pub const DEC_EXP_HIT2_ENV: &str = "DENNO_DEC_EXP_HIT2";
+
+/// [`DEC_EXP_HIT2_ENV`] の既定 (off。lab の A/B で採否を決める)。
+pub const DEFAULT_DEC_EXP_HIT2: bool = false;
+
+/// [`DEC_EXP_HIT2_ENV`] の解釈 (純関数)。**明示的な真値だけ on** (既定 off)。
+pub fn dec_exp_hit2_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// 保護を使うか (プロセスで 1 回だけ env を読む)。既定 off (リテラル)。
+pub fn dec_exp_hit2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var(DEC_EXP_HIT2_ENV).ok().as_deref(), false)
+    })
+}
+
+/// いま prefill の中か (task 4420)。prefill の入口で +1、出口で -1。
+///
+/// hot の印は prefill の間は付けず、入口で全消しする (守る集合を「直前の
+/// decode が触った集合」に限るため)。
+static IN_PREFILL_PHASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// prefill の中か (hot の印を付けるかの判定に使う)。
+pub fn in_prefill_phase() -> bool {
+    IN_PREFILL_PHASE.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+// ---------------------------------------------------------------------------
 // LRU (GPU 無しでテストできる中核)
 // ---------------------------------------------------------------------------
 
@@ -532,6 +578,8 @@ struct Slot<V> {
     value: V,
     bytes: usize,
     last_use: u64,
+    /// task 4420: decode 中に触れた (prefill の追い出しから守る) 印。
+    hot: bool,
 }
 
 /// `(key, value)` の LRU。追い出しは「最終使用の通し番号が最小」の 1 本から。
@@ -560,6 +608,14 @@ pub struct VramLru<K, V> {
     ring: Vec<K>,
     /// task 3867: 抽選の乱数状態 (決定的な LCG。プロセス内で再現する)。
     rng: u64,
+    /// task 4420: decode-hot の印で追い出しを避けるか (`DENNO_DEC_EXP_HIT2`)。
+    protect_dec: bool,
+    /// task 4420: いま hot の印が付いている本数。
+    hot_n: usize,
+    /// task 4420: hot の印を付けた回数 (プロセス積算。発火の証拠)。
+    hot_marked: u64,
+    /// task 4420: 犠牲者が hot しか居なかった回数 (保護の枯れ具合)。
+    hot_fallback: u64,
 }
 
 impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
@@ -591,7 +647,41 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
             sample,
             ring: Vec::new(),
             rng: 0x3867_0000_0000_0001,
+            protect_dec: false,
+            hot_n: 0,
+            hot_marked: 0,
+            hot_fallback: 0,
         }
+    }
+
+    /// task 4420: decode-hot の印で prefill の追い出しを避ける (`DENNO_DEC_EXP_HIT2`)。
+    ///
+    /// 既定は off (このコンストラクタの既定は env を見ない)。実経路は
+    /// [`ExpertVram::init`] が [`dec_exp_hit2_on`] を読んでここへ渡す。
+    pub fn with_dec_protect(mut self, on: bool) -> Self {
+        self.protect_dec = on;
+        self
+    }
+
+    /// task 4420: 保護が on か。
+    pub fn dec_protect(&self) -> bool {
+        self.protect_dec
+    }
+
+    /// task 4420: `(いま hot の本数, hot を付けた回数, hot しか居なかった追い出し回数)`。
+    pub fn hot_stats(&self) -> (usize, u64, u64) {
+        (self.hot_n, self.hot_marked, self.hot_fallback)
+    }
+
+    /// task 4420: hot の印を全部消す (prefill の入口で 1 回)。
+    pub fn clear_dec_hot(&mut self) {
+        if self.hot_n == 0 {
+            return;
+        }
+        for s in self.entries.values_mut() {
+            s.hot = false;
+        }
+        self.hot_n = 0;
     }
 
     /// task 3867: 犠牲者の抽選本数 (0 = 全件走査)。
@@ -667,10 +757,18 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
         if self.policy == CachePolicy::TinyLfu {
             self.freq.record(crate::model::cache_policy::key_hash(key));
         }
-        let slot = self.entries.get_mut(key)?;
-        self.clock = self.clock.saturating_add(1);
-        slot.last_use = self.clock;
-        self.stats.hits += 1;
+        // task 4420: decode 中に触れた鍵へ hot の印を付ける (prefill 中は付けない)。
+        let protect = self.protect_dec && !in_prefill_phase();
+        let this = &mut *self;
+        let slot = this.entries.get_mut(key)?;
+        if protect && !slot.hot {
+            slot.hot = true;
+            this.hot_n += 1;
+            this.hot_marked += 1;
+        }
+        this.clock = this.clock.saturating_add(1);
+        slot.last_use = this.clock;
+        this.stats.hits += 1;
         Some(&mut slot.value)
     }
 
@@ -804,14 +902,21 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
         );
         self.remove(&key);
         self.clock = self.clock.saturating_add(1);
+        // task 4420: decode 中に上げた 1 本は hot (prefill 中は付けない)。
+        let hot = self.protect_dec && !in_prefill_phase();
         self.entries.insert(
             key,
             Slot {
                 value,
                 bytes,
                 last_use: self.clock,
+                hot,
             },
         );
+        if hot {
+            self.hot_n += 1;
+            self.hot_marked += 1;
+        }
         self.used_bytes += bytes;
         self.stats.misses += 1;
         self.stats.upload_bytes = self.stats.upload_bytes.saturating_add(bytes as u64);
@@ -842,10 +947,18 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
     /// (緑 = 発火の証拠ではないので、発火と当たり数を数える)。
     pub fn touch_many_count(&mut self, keys: &[K]) -> usize {
         let mut n = 0usize;
+        let protect = self.protect_dec && !in_prefill_phase();
         for k in keys {
-            if let Some(s) = self.entries.get_mut(k) {
-                self.clock = self.clock.saturating_add(1);
-                s.last_use = self.clock;
+            let this = &mut *self;
+            if let Some(s) = this.entries.get_mut(k) {
+                this.clock = this.clock.saturating_add(1);
+                s.last_use = this.clock;
+                // task 4420: 触り直しも「decode が使っている」印にする。
+                if protect && !s.hot {
+                    s.hot = true;
+                    this.hot_n += 1;
+                    this.hot_marked += 1;
+                }
                 n += 1;
             }
         }
@@ -856,6 +969,9 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let slot = self.entries.remove(key)?;
         self.used_bytes = self.used_bytes.saturating_sub(slot.bytes);
+        if slot.hot {
+            self.hot_n = self.hot_n.saturating_sub(1);
+        }
         Some(slot.value)
     }
 
@@ -876,11 +992,14 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
     /// [`VramLru::victim`] の本体 (抽選 or 全件走査)。
     fn victim_inner(&mut self) -> Option<K> {
         let tiny = self.policy == CachePolicy::TinyLfu;
+        // task 4420: decode-hot の印が付いた 1 本は最後まで犠牲者にしない。
+        let protect = self.protect_dec;
         // task 3867: 抽選 (母集団から `sample` 本だけ引いて、その中の最冷 1 本)。
         // 全件走査は 11,300 本 x (key_hash + sketch 参照) で 1 回 300 us 級になり、
         // 呼び出し元が LRU のロックを持ったままなので decode の lookup が待たされる。
         if self.sample > 0 && self.ring.len() > self.sample {
-            let mut best: Option<(K, u8, u64)> = None;
+            // (key, hot, 頻度, 最終使用)。hot が先、次に頻度、最後に古さ。
+            let mut best: Option<(K, bool, u8, u64)> = None;
             let n = self.ring.len();
             let mut state = self.rng;
             for _ in 0..self.sample {
@@ -896,10 +1015,13 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
                 } else {
                     0
                 };
+                let hot = protect && slot.hot;
                 let lu = slot.last_use;
                 match best {
-                    None => best = Some((k, f, lu)),
-                    Some((_, bf, bt)) if f < bf || (f == bf && lu < bt) => best = Some((k, f, lu)),
+                    None => best = Some((k, hot, f, lu)),
+                    Some((_, bh, bf, bt)) if (hot, f, lu) < (bh, bf, bt) => {
+                        best = Some((k, hot, f, lu))
+                    }
                     _ => {}
                 }
             }
@@ -908,26 +1030,33 @@ impl<K: Eq + Hash + Copy, V> VramLru<K, V> {
             // remove した直後は消えた鍵だらけになる。抽選が全部外れて `None` を
             // 返すと `make_room` が 1 本も追い出さずに容量を超えるため、
             // その場合は全件走査へ落ちて必ず常駐している 1 本を返す。
-            if let Some((k, _, _)) = best {
+            if let Some((k, hot, _, _)) = best {
+                if hot {
+                    self.hot_fallback += 1;
+                }
                 return Some(k);
             }
         }
-        let mut best: Option<(K, u8, u64)> = None;
+        let mut best: Option<(K, bool, u8, u64)> = None;
         for (k, s) in self.entries.iter() {
             let f = if tiny {
                 self.freq.estimate(crate::model::cache_policy::key_hash(k))
             } else {
                 0
             };
+            let hot = protect && s.hot;
             match best {
-                None => best = Some((*k, f, s.last_use)),
-                Some((_, bf, bt)) if f < bf || (f == bf && s.last_use < bt) => {
-                    best = Some((*k, f, s.last_use))
+                None => best = Some((*k, hot, f, s.last_use)),
+                Some((_, bh, bf, bt)) if (hot, f, s.last_use) < (bh, bf, bt) => {
+                    best = Some((*k, hot, f, s.last_use))
                 }
                 _ => {}
             }
         }
-        best.map(|(k, _, _)| k)
+        if let Some((_, true, _, _)) = best {
+            self.hot_fallback += 1;
+        }
+        best.map(|(k, _, _, _)| k)
     }
 
     /// 追い出す順 (先頭から) の key 列。`lru` は古い順、`tinylfu` は
@@ -1879,9 +2008,10 @@ pub fn resident_by_layer() -> Vec<(u16, Vec<u16>)> {
 #[cfg(feature = "cuda")]
 pub use gpu::{
     acquire, acquire_deferred, acquire_host, acquire_soft, cache_usage, check_enabled, evictions,
-    fallback_breakdown, fallbacks, init, keys, lookup, lookup_many, lookup_many_into, note_check,
-    peek_many, policy, policy_line, policy_stats, resident_count, take_alloc_error, take_check,
-    touch_many, touch_many_count, Acquired, CheckAcc, ExpertDev, ExpertShape,
+    fallback_breakdown, fallbacks, hot_stats, init, keys, lookup, lookup_many, lookup_many_into,
+    note_check, peek_many, policy, policy_line, policy_stats, prefill_phase_guard, resident_count,
+    take_alloc_error, take_check, touch_many, touch_many_count, Acquired, CheckAcc, ExpertDev,
+    ExpertShape, PrefillPhaseGuard,
 };
 
 /// task 794: CUDA 無しのビルドには VRAM の expert キャッシュが無い (方針は `None`)。
@@ -1912,6 +2042,37 @@ pub fn resident_count() -> usize {
 #[cfg(not(feature = "cuda"))]
 pub fn evictions() -> u64 {
     0
+}
+
+/// task 4420: CUDA 無しのビルドには hot の印も無い。
+#[cfg(not(feature = "cuda"))]
+pub fn hot_stats() -> (usize, u64, u64) {
+    (0, 0, 0)
+}
+
+/// task 4420: CUDA 無しのビルドでは prefill の入口/出口の印だけを動かす。
+///
+/// hot の印は VRAM キャッシュ (cuda) の中にしか無いので、ここでは
+/// [`IN_PREFILL_PHASE`] の増減だけを行う (テストと CPU 経路の一貫性のため)。
+#[cfg(not(feature = "cuda"))]
+pub struct PrefillPhaseGuard {
+    was: bool,
+}
+
+#[cfg(not(feature = "cuda"))]
+impl Drop for PrefillPhaseGuard {
+    fn drop(&mut self) {
+        if !self.was {
+            IN_PREFILL_PHASE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// task 4420: prefill の入口で取るガード (Drop で出口)。
+#[cfg(not(feature = "cuda"))]
+pub fn prefill_phase_guard() -> PrefillPhaseGuard {
+    let was = IN_PREFILL_PHASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
+    PrefillPhaseGuard { was }
 }
 
 /// CUDA 無しのビルドには VRAM の expert キャッシュが無い (使用量は `None`)。
@@ -2218,11 +2379,21 @@ mod gpu {
                 crate::model::cache_policy::VICTIM_SAMPLE_ENV
             );
         }
-        let _ = CACHE.set(Mutex::new(VramLru::with_policy_sample(
-            super::effective_expert_cap(cap_bytes),
-            policy,
-            sample,
-        )));
+        let _ = CACHE.set(Mutex::new(
+            VramLru::with_policy_sample(
+                super::effective_expert_cap(cap_bytes),
+                policy,
+                sample,
+            )
+            .with_dec_protect(super::dec_exp_hit2_on()),
+        ));
+        // task 4420: 発火の証拠を 1 行 (既定 off なので普段は出ない)。
+        if super::dec_exp_hit2_on() {
+            eprintln!(
+                "[exp-vram] decode-hot 保護 = on ({})",
+                super::DEC_EXP_HIT2_ENV
+            );
+        }
     }
 
     /// task 794: いまの載せ替え方針 (未初期化なら `None`)。
@@ -2571,6 +2742,49 @@ mod gpu {
             Ok(g) => g.stats().evictions,
             Err(_) => 0,
         }
+    }
+
+    /// task 4420: decode-hot 保護の台帳 `(hot 本数, 付けた回数, hot しか居なかった回数)`。
+    ///
+    /// 1 リクエスト 1 回だけ呼ぶ (`[dec-hit]` の行)。未初期化なら 0。
+    pub fn hot_stats() -> (usize, u64, u64) {
+        let Some(c) = CACHE.get() else {
+            return (0, 0, 0);
+        };
+        match c.lock() {
+            Ok(g) => g.hot_stats(),
+            Err(_) => (0, 0, 0),
+        }
+    }
+
+    /// task 4420: prefill の入口で取るガード (Drop で出口)。
+    ///
+    /// 最外の入口で hot の印を全消しする (守る集合を「直前の decode が触った
+    /// 集合」に限る)。`DENNO_DEC_EXP_HIT2` が off でも増減だけは行う
+    /// (atomic 2 回/prefill で、判定は [`super::in_prefill_phase`])。
+    pub struct PrefillPhaseGuard {
+        was: bool,
+    }
+
+    impl Drop for PrefillPhaseGuard {
+        fn drop(&mut self) {
+            if !self.was {
+                super::IN_PREFILL_PHASE.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// task 4420: prefill の入口で取るガードを作る。
+    pub fn prefill_phase_guard() -> PrefillPhaseGuard {
+        let was = super::IN_PREFILL_PHASE.fetch_add(1, Ordering::Relaxed) > 0;
+        if !was {
+            if let Some(c) = CACHE.get() {
+                if let Ok(mut g) = c.lock() {
+                    g.clear_dec_hot();
+                }
+            }
+        }
+        PrefillPhaseGuard { was }
     }
 
     /// (LRU 使用中バイト, 外部予約バイト, 上限バイト)。未初期化なら `None`。
@@ -5177,5 +5391,119 @@ mod tests {
         c.insert(99, 100, ());
         assert_eq!(c.len(), 10);
         assert_eq!(c.stats().evictions, 1);
+    }
+
+    // ---- task 4420: DENNO_DEC_EXP_HIT2 (decode-hot の保護) ----------------
+
+    /// ゲートの真理値表: 未設定・空は off、明示的な真値だけ on。
+    #[test]
+    fn dec_exp_hit2_gate_defaults_off() {
+        assert!(!dec_exp_hit2_from_value(None));
+        assert!(!dec_exp_hit2_from_value(Some("")));
+        assert!(!dec_exp_hit2_from_value(Some("0")));
+        assert!(!dec_exp_hit2_from_value(Some("off")));
+        assert!(!dec_exp_hit2_from_value(Some("false")));
+        assert!(!dec_exp_hit2_from_value(Some("no")));
+        for v in ["1", "on", "true", "yes", " 1 "] {
+            assert!(dec_exp_hit2_from_value(Some(v)), "{v:?} は on");
+        }
+        assert!(!DEFAULT_DEC_EXP_HIT2, "既定は off");
+    }
+
+    /// 保護 off では hot の印を 1 つも付けない (従来と 1 バイトも変わらない)。
+    #[test]
+    fn dec_hot_is_inert_when_protect_is_off() {
+        let mut c: VramLru<u16, ()> = VramLru::with_policy_sample(300, CachePolicy::Lru, 0);
+        assert!(!c.dec_protect());
+        c.insert(1, 100, ());
+        c.insert(2, 100, ());
+        assert!(c.get_mut(&1).is_some());
+        assert_eq!(c.hot_stats(), (0, 0, 0), "off では印を付けない");
+        // 犠牲者は従来どおり最古 (2 を触っていないので 2 が最古)。
+        assert_eq!(c.victim(), Some(2));
+    }
+
+    /// 保護 on: decode で触った 1 本は、あとから来た候補の追い出しで残る。
+    #[test]
+    fn dec_hot_survives_eviction_pressure() {
+        let mut c: VramLru<u16, ()> =
+            VramLru::with_policy_sample(300, CachePolicy::Lru, 0).with_dec_protect(true);
+        assert!(c.dec_protect());
+        c.insert(1, 100, ());
+        c.insert(2, 100, ());
+        c.insert(3, 100, ());
+        // decode の insert も hot なので、まず印を落としてから触る
+        // (守る集合を「decode が触った 1 本」に絞る)。
+        c.clear_dec_hot();
+        // decode が 2 を 3 回使った (hot の印は 1 回目だけ数える)。
+        for _ in 0..3 {
+            assert!(c.get_mut(&2).is_some());
+        }
+        let (hot_n, marked, _) = c.hot_stats();
+        assert_eq!(hot_n, 1, "hot は 1 本");
+        assert!(marked >= 1, "印を付けた回数が 0");
+        // 新しい 1 本を載せるための犠牲者は hot でない 1 か 3。
+        let ev = c.make_room_for(&9, 100).expect("追い出して載る");
+        assert_eq!(ev.len(), 1);
+        assert_ne!(ev[0].0, 2, "hot の 2 を追い出した: {ev:?}");
+        c.insert(9, 100, ());
+        assert!(c.peek(&2).is_some(), "hot の 2 は残る");
+        // 新しい 9 も decode の insert なので hot (2 と 9 の 2 本)。
+        assert_eq!(c.hot_stats().0, 2, "追い出しで hot の本数は減らない");
+        assert_eq!(c.hot_stats().2, 0, "hot しか居ない状況ではない");
+    }
+
+    /// hot しか居なければ仕方なく hot を追い出し、`hot_fb` に数える。
+    #[test]
+    fn dec_hot_falls_back_when_everything_is_hot() {
+        let mut c: VramLru<u16, ()> =
+            VramLru::with_policy_sample(200, CachePolicy::Lru, 0).with_dec_protect(true);
+        c.insert(1, 100, ());
+        c.insert(2, 100, ());
+        assert!(c.get_mut(&1).is_some());
+        assert!(c.get_mut(&2).is_some());
+        assert_eq!(c.hot_stats().0, 2);
+        let ev = c.make_room_for(&9, 100).expect("追い出して載る");
+        assert_eq!(ev.len(), 1, "hot でも 1 本は追い出す");
+        assert_eq!(c.hot_stats().2, 1, "hot しか居なかった回数を数える");
+        assert_eq!(c.hot_stats().0, 1, "追い出した 1 本ぶん減る");
+    }
+
+    /// prefill の入口で印を全消しし、prefill 中は新しい印を付けない。
+    #[test]
+    fn dec_hot_is_cleared_at_prefill_entry_and_not_marked_inside() {
+        let mut c: VramLru<u16, ()> =
+            VramLru::with_policy_sample(300, CachePolicy::Lru, 0).with_dec_protect(true);
+        c.insert(1, 100, ());
+        c.insert(2, 100, ());
+        // decode の insert で 2 本とも hot。触っても増えないことを確かめる。
+        assert_eq!(c.hot_stats().0, 2);
+        assert!(c.get_mut(&1).is_some());
+        assert_eq!(c.hot_stats().0, 2);
+        {
+            let _g = prefill_phase_guard();
+            assert!(in_prefill_phase(), "prefill の中");
+            // prefill 中に触っても印は付かない (prefill が作業集合を守らない)。
+            assert!(c.get_mut(&2).is_some());
+            assert_eq!(c.hot_stats().0, 2, "prefill 中は増えない");
+        }
+        assert!(!in_prefill_phase(), "出口で戻る");
+        // 実経路ではガードが CACHE の印を消す。ここでは同じ操作を直接呼ぶ
+        // (このテストの LRU は CACHE ではないため)。
+        c.clear_dec_hot();
+        assert_eq!(c.hot_stats().0, 0, "全消し");
+        assert!(c.get_mut(&2).is_some());
+        assert_eq!(c.hot_stats().0, 1, "decode に戻れば付く");
+    }
+
+    /// decode 中に載せた 1 本も hot (dec-up-w の上げ直しを守る)。
+    #[test]
+    fn dec_hot_marks_inserted_entries_during_decode() {
+        let mut c: VramLru<u16, ()> =
+            VramLru::with_policy_sample(300, CachePolicy::Lru, 0).with_dec_protect(true);
+        c.insert(1, 100, ());
+        assert_eq!(c.hot_stats(), (1, 1, 0), "decode の insert は hot");
+        assert!(c.remove(&1).is_some());
+        assert_eq!(c.hot_stats().0, 0, "取り除いたら減る");
     }
 }
