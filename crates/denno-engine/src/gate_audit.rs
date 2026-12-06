@@ -961,6 +961,17 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_i8w3_opt_on,
     },
+    // task 4656: w3o の占有を上げる版 (`dno_gemm_tc_i8_w3p`)。1 ブロックの
+    // 出力行を 64 -> 32 にして smem 18,432 B / アキュムレータ 32 本 /
+    // `__launch_bounds__(256, 2)` とし、2 ブロック/SM (33.3%) を狙う。
+    // 数値は w3 とビット一致。既定 off。
+    GatePtx {
+        env: "DENNO_PF_I8W3_OPT2",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3p"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_i8w3_opt2_on,
+    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -1185,6 +1196,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_I8W3_OPT",
         parse: crate::cuda::pf_i8w3_opt_from_value,
+    },
+    // task 4656: 2 ブロック/SM 版 (`dno_gemm_tc_i8_w3p`)。数値は w3 と
+    // ビット一致。lab の A/B 待ちで既定 off。
+    OffGate {
+        env: "DENNO_PF_I8W3_OPT2",
+        parse: crate::cuda::pf_i8w3_opt2_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。

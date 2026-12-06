@@ -7947,6 +7947,9 @@ pub(crate) struct Q8I8MmaGemm {
     /// task 4611: w3 の最適化版 (barrier 半減 + A 断片の先読み、w3 とビット一致)。
     /// PTX に無ければ None (w3 へ落ちる)。
     w3o: Option<CUfunction>,
+    /// task 4656: 2 ブロック/SM 版 (出力行 32 / ブロック、w3 とビット一致)。
+    /// PTX に無ければ None (w3o / w3 へ落ちる)。
+    w3p: Option<CUfunction>,
 }
 
 

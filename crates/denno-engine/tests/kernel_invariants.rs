@@ -13598,3 +13598,77 @@ fn task4611_i8w3_opt_kernel_and_wiring() {
         .expect("DENNO_PF_I8W3_OPT が無い");
     assert!(iw > opt_at && iw > on_at, "DENNO_PF_I8W3_OPT が OPT_IN に無い");
 }
+
+// ---------------------------------------------------------------------------
+// task 4656: w3o の占有を上げる版 (`dno_gemm_tc_i8_w3p`、DENNO_PF_I8W3_OPT2)。
+// 出力行 32 / ブロック、smem 18,432 B、`__launch_bounds__(256, 2)`。
+// ---------------------------------------------------------------------------
+#[test]
+fn task4656_i8w3_opt2_kernel_and_wiring() {
+    let d = defines(Q8_I8MMA_SRC);
+    assert_eq!(eval_define("GI_P_BN", &d), 32, "GI_P_BN");
+    let smem = eval_define("GI_P_SMEM_BYTES", &d);
+    let expect = 2 * 32 * 272 + 2 * 8 * 32 * 2;
+    assert_eq!(expect, smem, "GI_P_SMEM_BYTES の見積りが違う");
+    assert!(
+        expect <= 32 * 1024,
+        "w3p の静的 smem {expect} B が 32 KiB を超える (2 ブロック/SM の条件)"
+    );
+    // 2 ブロック/SM を強制する launch bounds (<= 128 regs/thread)。
+    assert!(
+        Q8_I8MMA_SRC.contains(
+            "extern \"C\" __global__ void __launch_bounds__(256, 2) dno_gemm_tc_i8_w3p("
+        ),
+        "入口 dno_gemm_tc_i8_w3p が __launch_bounds__(256, 2) 付きで無い"
+    );
+    assert!(
+        Q8_I8MMA_SRC.contains("dno_gi_body2p<32, GI_P_BN>(w, xq, xs, out, nt, n_in, n_out, row_bytes);"),
+        "w3p が body2p を呼んでいない"
+    );
+
+    // body2p の中身: ステップの barrier は 1 回、j は NB/8 = 4 本、facc は 32 本。
+    let start = Q8_I8MMA_SRC.find("void dno_gi_body2p(").expect("body2p が無い");
+    let rest = &Q8_I8MMA_SRC[start..];
+    let body = &rest[..rest
+        .find("// task 4656: 2 ブロック/SM 版 (出力行 32 / ブロック")
+        .unwrap_or(rest.len())];
+    assert_eq!(
+        body.matches("__syncthreads();").count(),
+        1,
+        "body2p のステップ内 __syncthreads が 1 回でない"
+    );
+    assert!(body.contains("constexpr int NJ = NB / 8;"), "NJ が NB/8 でない");
+    assert!(body.contains("float facc[NJ][NTOK][4];"), "facc の形が違う");
+    assert!(body.contains("unsigned int an[NTOK][4];"), "A 断片の先読みが無い");
+    assert!(body.contains("if (wc == 0) {"), "行スケールの詰め直しが無い");
+    // 数値の流れは w3o と同じ (行スケールを b ループの外で 2 本読むだけ)。
+    assert_eq!(
+        body.matches("__half2float(xs[").count(),
+        2,
+        "行スケールの読みが 2 本でない"
+    );
+
+    // ホスト: 任意ロード、ゲート on のときだけ w3p を選ぶ分岐、grid は n_out / 32。
+    let gemm = include_str!("../src/cuda/gemm.rs");
+    assert!(gemm.contains("b\"dno_gemm_tc_i8_w3p\\0\""), "ホストが w3p を読んでいない");
+    assert!(
+        gemm.contains("if variant == 2 && pf_i8w3_opt2_on() && fns.w3p.is_some()"),
+        "ゲート on のとき w3p を選んでいない"
+    );
+    assert!(
+        gemm.contains("gx = (n_out / bn) as u32;"),
+        "w3p の grid.x が n_out / bn でない"
+    );
+    assert!(cuda_rs().contains("w3p: Option<CUfunction>"), "Q8I8MmaGemm に w3p の器が無い");
+
+    // ゲートの台帳: OPT_IN に載り、既定 off。
+    assert!(
+        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_I8W3_OPT2\""),
+        "gate_audit に DENNO_PF_I8W3_OPT2 が無い"
+    );
+    let env_gates = include_str!("../src/env_gates.rs");
+    assert!(
+        env_gates.contains("(\"DENNO_PF_I8W3_OPT2\", \"off\")"),
+        "KNOWN_ENV_DEFAULTS で DENNO_PF_I8W3_OPT2 が既定 off でない"
+    );
+}
