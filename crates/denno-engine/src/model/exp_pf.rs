@@ -2191,7 +2191,8 @@ pub fn pf_exp_bm256_on() -> bool {
 // 8 回の f32->s32 変換を撃つので、固定小数点の整数乗算 + シフトへ置き換える
 // (丸めだけが変わる。値の集合と f32 スケールは同じ)。
 //
-// 既定 on (lab t4661a で採択)。`DENNO_PF_EXP_GU_OPT=0` で切り戻せる。
+// 既定 on (lab t4661a で採択、t4661d で収録 PTX のまま再現)。
+// `DENNO_PF_EXP_GU_OPT=0` で切り戻せる。
 
 /// `DENNO_PF_EXP_GU_OPT`: prefill expert の gu (IQ2_S / IQ3_XXS) の
 /// dequant を整数の固定小数点へ置き換えるゲート (task 4661、既定 on)。
@@ -2199,6 +2200,8 @@ pub const PF_EXP_GU_OPT_ENV: &str = "DENNO_PF_EXP_GU_OPT";
 
 /// [`PF_EXP_GU_OPT_ENV`] の既定値 (on)。lab t4661a で採択
 /// (3,826 の gpu_busy -5〜-6%、experts 段 -9〜-13%。14k は -2.4% / -4.3%)。
+/// t4661d (HEAD、収録 PTX、load_before=5.94) でも 3,826 の gpu_busy -4.2 / -6.1%、
+/// experts 段 -7.4 / -10.6%、14k は gpu_busy -2.0% / experts -4.1%、decode 不変。
 pub const DEFAULT_PF_EXP_GU_OPT: bool = true;
 
 /// ゲートの解釈 (純関数)。未知 / 空は [`DEFAULT_PF_EXP_GU_OPT`]。
