@@ -39,6 +39,8 @@ import {
 // task 6004: 手続き型 Web Audio SFX (外部アセット無し・既定は消音)。
 import { createGameAudio } from './game_audio.mjs';
 import { parseGlb, computeCorticalShading } from './glb_loader.mjs';
+// task 6008: 3D 形状と LLM 機能の対訳ガイド (純データ / 純関数)。
+import { getAnatomyGuide, listAnatomyGuides, resolveGuideForHit } from './brain_anatomy_guide.mjs';
 
 // task 6003: ライブ LLM ブリッジ。DOM / Three.js には触らない純ロジック。
 import {
@@ -1020,6 +1022,11 @@ function createBrainScene(three, canvas, callbacks) {
   let disposed = false;
   let cortexTargetOpacity = 1;
   let lastSyncedSig = '';
+  // task 6008: 構造ガイドのハイライト / ホバー / 検査モード。
+  let inspectMode = false;
+  let highlight = null; // { mesh, material, prevMaterial, baseIntensity }
+  let lastHoverId = null;
+  let lastHoverAt = 0;
 
   function resize() {
     const parent = canvas.parentElement;
@@ -1275,19 +1282,64 @@ function createBrainScene(three, canvas, callbacks) {
       while (node && node.userData.needleId == null) node = node.parent;
       if (node && node.userData.needleId != null) return { kind: 'needle', id: node.userData.needleId };
     }
-    // 脳は左右両方の半球 (+ 小脳 / 脳幹) を対象にする。
-    const brainTargets = hemisphereMeshes.concat(cerebellumMeshes, [stem], extraSurfaceMeshes);
+    // 脳は左右両方の半球 (+ 小脳 / 脳幹)。Details で皮質が半透明のときは
+    // 深部構造 (脳梁 / 視床 / 海馬 / 扁桃体) も拾う。
+    const brainTargets = hemisphereMeshes
+      .concat(cerebellumMeshes, [stem], extraSurfaceMeshes)
+      .concat(detailsOpen ? deepInternalMeshes : []);
     const hits = raycaster.intersectObjects(brainTargets, false);
     if (hits.length === 0) return null;
     const hit = hits[0];
     const normal = hit.face
       ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize()
       : new THREE.Vector3(0, 0, 1);
+    const anatomyId = hit.object.userData && hit.object.userData.anatomyId;
     return {
-      kind: 'surface',
+      kind: anatomyId ? 'anatomy' : 'surface',
+      anatomyId: anatomyId || null,
       point: [hit.point.x, hit.point.y, hit.point.z],
       normal: [-normal.x, -normal.y, -normal.z],
     };
+  }
+
+  // task 6008: ホバー用の軽量レイキャスト。針は無視し、脳の形状だけを返す。
+  function hoverPick(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(ndc, camera);
+    const targets = hemisphereMeshes
+      .concat(cerebellumMeshes, [stem], extraSurfaceMeshes)
+      .concat(detailsOpen ? deepInternalMeshes : []);
+    const hits = raycaster.intersectObjects(targets, false);
+    if (hits.length === 0) return null;
+    const id = hits[0].object.userData && hits[0].object.userData.anatomyId;
+    return id ? { anatomyId: id } : null;
+  }
+
+  // task 6008: 選んだ 1 パーツだけを控えめな rim / emissive パルスで強調する。
+  // 共有マテリアルを汚さないよう、メッシュ単位でクローンして差し替える。
+  function clearHighlight() {
+    if (!highlight) return;
+    if (highlight.mesh) highlight.mesh.material = highlight.prevMaterial;
+    if (highlight.material && highlight.material.dispose) highlight.material.dispose();
+    highlight = null;
+  }
+
+  function setHighlight(anatomyId) {
+    const mesh = anatomyId ? anatomyMeshes.get(String(anatomyId)) : null;
+    if (highlight && highlight.mesh === mesh) return;
+    clearHighlight();
+    if (!mesh) return;
+    const guide = getAnatomyGuide(mesh.userData.anatomyId);
+    const prevMaterial = mesh.material;
+    const material = prevMaterial.clone();
+    const base = typeof material.emissiveIntensity === 'number' ? material.emissiveIntensity : 0;
+    if (material.emissive) material.emissive.set(guide ? guide.accentColor : '#ffffff');
+    material.emissiveIntensity = base + 0.35;
+    mesh.material = material;
+    highlight = { mesh, material, prevMaterial, baseIntensity: base };
   }
 
   let pointerDown = null;
@@ -1295,20 +1347,38 @@ function createBrainScene(three, canvas, callbacks) {
 
   function onPointerDown(event) {
     if (event.button !== 0) return;
-    pointerDown = { x: event.clientX, y: event.clientY, shift: event.shiftKey };
+    pointerDown = { x: event.clientX, y: event.clientY, shift: event.shiftKey, alt: event.altKey };
     if (event.shiftKey && selectedId != null) {
       aiming = { x: event.clientX, y: event.clientY };
       controls.enabled = false;
     }
+    if (callbacks.onHover) callbacks.onHover(null);
   }
 
   function onPointerMove(event) {
-    if (!aiming) return;
-    const dx = event.clientX - aiming.x;
-    const dy = event.clientY - aiming.y;
-    aiming.x = event.clientX;
-    aiming.y = event.clientY;
-    if (callbacks.onAim) callbacks.onAim(dy * 0.4, dx * 0.4);
+    if (aiming) {
+      const dx = event.clientX - aiming.x;
+      const dy = event.clientY - aiming.y;
+      aiming.x = event.clientX;
+      aiming.y = event.clientY;
+      if (callbacks.onAim) callbacks.onAim(dy * 0.4, dx * 0.4);
+      return;
+    }
+    if (pointerDown || !callbacks.onHover) return;
+    // ホバーは 50ms 間隔に間引く (毎フレームのレイキャストを避ける)。
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - lastHoverAt < 50) return;
+    lastHoverAt = now;
+    const found = hoverPick(event.clientX, event.clientY);
+    const id = found ? found.anatomyId : null;
+    if (id === lastHoverId) return;
+    lastHoverId = id;
+    callbacks.onHover(id, event.clientX, event.clientY);
+  }
+
+  function onPointerLeave() {
+    lastHoverId = null;
+    if (callbacks.onHover) callbacks.onHover(null);
   }
 
   function onPointerUp(event) {
@@ -1321,17 +1391,24 @@ function createBrainScene(three, canvas, callbacks) {
     if (!pointerDown) return;
     const moved = Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y);
     const wasShift = pointerDown.shift;
+    const wasAlt = pointerDown.alt;
     pointerDown = null;
     if (moved > 6 || wasShift) return;
     const found = pick(event.clientX, event.clientY);
     if (!found) return;
     if (found.kind === 'needle' && callbacks.onSelect) callbacks.onSelect(found.id);
+    if (found.kind === 'anatomy') {
+      // Alt+クリック or 検査モードでは針を刺さず、構造の解説を開く。
+      if ((wasAlt || inspectMode) && callbacks.onInspect) callbacks.onInspect(found.anatomyId);
+      else if (callbacks.onAdd) callbacks.onAdd(found.point, found.normal);
+    }
     if (found.kind === 'surface' && callbacks.onAdd) callbacks.onAdd(found.point, found.normal);
   }
 
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointerleave', onPointerLeave);
 
   let resizeObserver = null;
   if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
@@ -1360,6 +1437,10 @@ function createBrainScene(three, canvas, callbacks) {
       }
     }
     if (currentState) applyTwistAndSelection(currentState, time);
+    if (highlight && highlight.material) {
+      highlight.material.emissiveIntensity =
+        highlight.baseIntensity + 0.3 + 0.18 * Math.sin(time * 4.2);
+    }
     composer.render();
   }
 
@@ -1372,14 +1453,21 @@ function createBrainScene(three, canvas, callbacks) {
     setPulse,
     applyTwistAndSelection,
     resize,
+    // task 6008: 構造ガイドのハイライトと検査モード。
+    setHighlight,
+    setInspectMode(open) {
+      inspectMode = !!open;
+    },
     dispose() {
       disposed = true;
       cancelAnimationFrame(animationId);
+      clearHighlight();
       if (resizeObserver) resizeObserver.disconnect();
       if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('resize', resize);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       controls.dispose();
       disposeGroup(brain);
       disposeGroup(needleRoot);
@@ -1455,6 +1543,63 @@ function renderMapping(nodes, state) {
     line.appendChild(bar);
     line.appendChild(value);
     host.appendChild(line);
+  }
+}
+
+/**
+ * task 6008: Details パネル内の「3D 構造ガイド」一覧。
+ * 表在 (surface) と深部 (deep / subcortical) を分けて並べる。
+ */
+function renderAnatomyGuide(nodes, selectedGuideId, onPick) {
+  const host = nodes.guideHost;
+  if (!host) return;
+  clearChildren(host);
+  const guides = listAnatomyGuides();
+  const groups = [
+    { key: 'surface', label: 'surface · 表在構造' },
+    { key: 'deep', label: 'deep internal · 深部構造 (details で可視化)' },
+  ];
+  for (const g of groups) {
+    const rows = guides.filter((x) => (g.key === 'surface' ? x.group === 'surface' : x.group !== 'surface'));
+    if (rows.length === 0) continue;
+    const head = document.createElement('div');
+    head.className = 'anatomy-group';
+    head.textContent = g.label;
+    host.appendChild(head);
+    for (const guide of rows) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'anatomy-item' + (guide.id === selectedGuideId ? ' selected' : '');
+      btn.setAttribute('data-anatomy-id', guide.id);
+      const ja = document.createElement('span');
+      ja.className = 'anatomy-ja';
+      ja.textContent = guide.jaName;
+      const en = document.createElement('span');
+      en.className = 'anatomy-en';
+      en.textContent = guide.enName;
+      btn.appendChild(ja);
+      btn.appendChild(en);
+      btn.addEventListener('click', () => onPick(guide.id));
+      host.appendChild(btn);
+    }
+  }
+}
+
+/** task 6008: 選択した構造の解説カード (形状 / 解剖 / LLM / 針の効果)。 */
+function renderAnatomyCard(nodes, guide) {
+  if (!nodes.guideCard) return;
+  if (!guide) {
+    nodes.guideCard.hidden = true;
+    return;
+  }
+  nodes.guideCard.hidden = false;
+  setText(nodes.guideTitle, guide.jaName + ' · ' + guide.enName);
+  setText(nodes.guideShape, 'shape · ' + guide.shapeCue);
+  setText(nodes.guideAnatomy, 'anatomy · ' + guide.anatomyRole);
+  setText(nodes.guideLlm, 'LLM · ' + guide.llmRole);
+  setText(nodes.guideProbe, 'probe · ' + guide.probeEffect);
+  if (nodes.guideCard.style && guide.accentColor) {
+    nodes.guideCard.style.borderColor = guide.accentColor;
   }
 }
 
@@ -1603,6 +1748,19 @@ export async function mountGameScene(root, opts) {
     toolsClose: el(root, 'tools-close'),
     hud: el(root, 'needle-hud'),
     mapping: el(root, 'mapping-diagram'),
+    // task 6008: 3D 構造ガイド / ホバー解説 / 検査モード。
+    guideHost: el(root, 'anatomy-guide'),
+    guideCard: el(root, 'anatomy-card'),
+    guideTitle: el(root, 'anatomy-card-title'),
+    guideShape: el(root, 'anatomy-card-shape'),
+    guideAnatomy: el(root, 'anatomy-card-anatomy'),
+    guideLlm: el(root, 'anatomy-card-llm'),
+    guideProbe: el(root, 'anatomy-card-probe'),
+    tooltip: el(root, 'anatomy-tooltip'),
+    tooltipJa: el(root, 'anatomy-tooltip-ja'),
+    tooltipEn: el(root, 'anatomy-tooltip-en'),
+    tooltipLlm: el(root, 'anatomy-tooltip-llm'),
+    inspectToggle: el(root, 'inspect-toggle'),
     selected: el(root, 'needle-selected'),
     depth: el(root, 'needle-depth'),
     twist: el(root, 'needle-twist'),
@@ -1660,6 +1818,9 @@ export async function mountGameScene(root, opts) {
   let state = createGameState(options.stage || 'orchid');
   let selectedId = null;
   let detailsOpen = false;
+  // task 6008: 構造ガイドで選択中のパーツ / 検査モード。
+  let selectedGuideId = null;
+  let inspectMode = false;
   const aim = new Map();
   const meta = new Map();
 
@@ -1967,6 +2128,13 @@ export async function mountGameScene(root, opts) {
         selectedId = String(id);
         render();
       },
+      // task 6008: 3D 形状のホバー解説と、Alt+クリック / 検査モードの解説オープン。
+      onHover: (anatomyId, clientX, clientY) => {
+        showTooltip(anatomyId, clientX, clientY);
+      },
+      onInspect: (anatomyId) => {
+        openGuide(anatomyId);
+      },
       onAim: (deltaPitch, deltaYaw) => {
         if (selectedId == null) return;
         const current = aim.get(selectedId) || { pitch: 0, yaw: 0 };
@@ -2017,6 +2185,34 @@ export async function mountGameScene(root, opts) {
     state = updateNeedle(state, needle.id, { dir });
   }
 
+  // task 6008: 構造ガイドを開く (Details を開き、対象パーツをハイライト)。
+  function openGuide(id) {
+    const guide = resolveGuideForHit(id, null);
+    if (!guide) return;
+    selectedGuideId = guide.id;
+    detailsOpen = true;
+    render();
+  }
+
+  // task 6008: ホバー中の最小ツールチップ。viewport 左上基準の座標へ置く。
+  function showTooltip(id, clientX, clientY) {
+    if (!nodes.tooltip) return;
+    const guide = id ? resolveGuideForHit(id, null) : null;
+    if (!guide) {
+      nodes.tooltip.hidden = true;
+      return;
+    }
+    nodes.tooltip.hidden = false;
+    setText(nodes.tooltipJa, guide.jaName);
+    setText(nodes.tooltipEn, guide.enName);
+    setText(nodes.tooltipLlm, guide.llmRole);
+    if (nodes.tooltip.style && typeof clientX === 'number' && nodes.canvas) {
+      const rect = nodes.canvas.getBoundingClientRect();
+      nodes.tooltip.style.left = Math.round(clientX - rect.left + 14) + 'px';
+      nodes.tooltip.style.top = Math.round(clientY - rect.top + 14) + 'px';
+    }
+  }
+
   function render() {
     renderStageMeta();
     renderQuickAsks();
@@ -2028,6 +2224,12 @@ export async function mountGameScene(root, opts) {
     }
     renderVitals(nodes, state);
     renderMapping(nodes, state);
+    // task 6008: 3D 構造ガイド一覧と選択カード。
+    renderAnatomyGuide(nodes, selectedGuideId, openGuide);
+    renderAnatomyCard(nodes, selectedGuideId ? getAnatomyGuide(selectedGuideId) : null);
+    if (nodes.inspectToggle) {
+      nodes.inspectToggle.textContent = 'inspect: ' + (inspectMode ? 'on' : 'off');
+    }
     renderNeedles(nodes, state, selectedId, (id) => {
       selectedId = id;
       render();
@@ -2041,6 +2243,8 @@ export async function mountGameScene(root, opts) {
       scene3d.setDetails(detailsOpen);
       scene3d.sync(state, selectedId);
       scene3d.applyTwistAndSelection(state, 0);
+      scene3d.setInspectMode(inspectMode);
+      scene3d.setHighlight(detailsOpen ? selectedGuideId : null);
     } else {
       drawFallback(nodes.canvas, state);
     }
@@ -2171,6 +2375,13 @@ export async function mountGameScene(root, opts) {
   if (nodes.detailsToggle && nodes.detailsToggle.addEventListener) {
     nodes.detailsToggle.addEventListener('click', () => {
       detailsOpen = !detailsOpen;
+      render();
+    });
+  }
+  // task 6008: 検査モード。オンの間は 3D 形状のクリックが針刺しではなく解説オープンになる。
+  if (nodes.inspectToggle && nodes.inspectToggle.addEventListener) {
+    nodes.inspectToggle.addEventListener('click', () => {
+      inspectMode = !inspectMode;
       render();
     });
   }
