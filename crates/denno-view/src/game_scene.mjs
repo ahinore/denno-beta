@@ -119,6 +119,157 @@ export function brainSurfaceDisplacement(point, seed) {
   return total / 1.85;
 }
 
+// task 6006: 皮質のひだ (gyrus / sulcus) を深さ 0..1 で返す純関数。
+// 1 が深い溝 (sulcus)、0 が隆起の頂 (gyrus)。ドメインワープしたリッジド波
+// (|sin| の谷) を 3 オクターブ重ね、指数で溝だけを細く深くする。
+// 乱数も外部テクスチャも使わないので、同じ入力には常に同じ値を返す。
+export function corticalFoldDepth(point, seed) {
+  const p = point3(point, [0, 0, 0]);
+  const s = num(seed, 0);
+  const len = Math.hypot(p[0], p[1], p[2]);
+  const d = len > 1e-9 ? [p[0] / len, p[1] / len, p[2] / len] : [0, 0, 1];
+  // ドメインワープ: 低周波の歪みでひだを曲げる。
+  const wx = d[0] + 0.28 * Math.sin(2.7 * d[1] + 1.3 * s) + 0.16 * Math.cos(3.1 * d[2] - 0.7);
+  const wy = d[1] + 0.28 * Math.sin(2.9 * d[2] + 0.4) + 0.16 * Math.cos(2.3 * d[0] + 1.1 * s);
+  const wz = d[2] + 0.28 * Math.sin(2.5 * d[0] - 1.7) + 0.16 * Math.cos(3.3 * d[1] + 0.9 * s);
+  const sulcus = (v) => Math.abs(Math.sin(v));
+  const o1 = sulcus(3.1 * wx + 2.7 * wy + 2.2 * wz + s);
+  const o2 = sulcus(5.9 * wx - 5.1 * wy + 4.7 * wz + 1.7);
+  const o3 = sulcus(9.3 * wx + 8.1 * wy - 8.7 * wz + 0.3);
+  const raw = clamp01(0.62 * o1 + 0.28 * o2 + 0.16 * o3);
+  // 指数で溝を細く、深くする (crown 側は 0 のまま広く残る)。
+  return clamp01(Math.pow(raw, 4));
+}
+
+/**
+ * 皮質のひだ深さ (0=gyrus の頂, 1=sulcus の底) を解剖学的な色へ写す。
+ * 頂は湿ったピンクベージュ、溝は暗いマルーン。返り値は #rrggbb。
+ */
+export function cortexVertexColor(depth) {
+  const stops = [
+    [0.0, [223, 182, 174]], // #dfb6ae 湿った皮質の頂
+    [0.34, [207, 163, 155]], // #cfa39b 暖かい灰ピンク
+    [0.7, [92, 40, 50]], // #5c2832 暗いクリムゾン
+    [1.0, [68, 30, 38]], // #441e26 溝の底 (ダークアンバー)
+  ];
+  const t = clamp01(depth);
+  let lo = stops[0];
+  let hi = stops[stops.length - 1];
+  for (let i = 1; i < stops.length; i++) {
+    if (t <= stops[i][0]) {
+      lo = stops[i - 1];
+      hi = stops[i];
+      break;
+    }
+  }
+  const span = hi[0] - lo[0];
+  const k = span > 1e-9 ? (t - lo[0]) / span : 0;
+  const rgb = [0, 1, 2].map((i) => Math.round(lo[1][i] + (hi[1][i] - lo[1][i]) * k));
+  return '#' + toHexByte(rgb[0]) + toHexByte(rgb[1]) + toHexByte(rgb[2]);
+}
+
+// 左右の半球の正中線からのオフセット (longitudinal fissure の幅)。
+const HEMI_OFFSET = 0.1;
+
+/**
+ * 片側の大脳半球の表面点 (task 6006)。side=+1 が右 (+x)、side=-1 が左。
+ * phi は外側極 (0) から内側極 (PI) までの極角、theta は周方向。
+ *
+ * 形状:
+ *   - 前後 (Z) が左右 (X) より長い人間の脳の比率
+ *   - 前頭極 (z>0) を丸め、後頭極 (z<0) を細く絞る
+ *   - 側頭葉 (腹外側) を張り出させ、Sylvian 溝と中心溝を浅く刻む
+ *   - 内側面は扁平にして正中の深い縦裂を作る
+ *   - 最後に corticalFoldDepth で gyri/sulci の凹凸を放射方向へ足す
+ * 決定的。同じ入力には常に同じ点を返す。
+ */
+export function hemisphereSurfacePoint(side, phi, theta, seed) {
+  const s = side < 0 ? -1 : 1;
+  const ph = clamp(num(phi, Math.PI / 2), 0, Math.PI);
+  const th = num(theta, 0);
+  const sd = num(seed, 0);
+  const sp = Math.sin(ph);
+  const cp = Math.cos(ph);
+  // 内側 (cp<0) は扁平にして正中面を作る。
+  const lateral = cp >= 0 ? cp : cp * 0.16;
+  let x = lateral * 0.72;
+  let y = sp * Math.cos(th) * 0.7;
+  let z = sp * Math.sin(th) * 1.02;
+
+  const smooth = (a, b, v) => {
+    const t = clamp01((v - a) / (b - a));
+    return t * t * (3 - 2 * t);
+  };
+
+  // 側頭葉の腹外側への張り出し。
+  const temporal =
+    Math.exp(-Math.pow((z - 0.22) / 0.32, 2)) *
+    smooth(-0.05, -0.45, y) *
+    smooth(0.15, 0.85, lateral);
+  x *= 1 + 0.16 * temporal;
+  y -= 0.06 * temporal;
+
+  // Sylvian (外側) 溝: 側頭葉と前頭/頭頂を分ける浅い溝。
+  const sylvian =
+    Math.exp(-Math.pow((y - (0.02 + 0.22 * z)) / 0.06, 2)) *
+    smooth(0.35, 0.95, lateral) *
+    smooth(-0.2, 0.3, z) *
+    smooth(0.55, 0.15, z);
+  const sylvianCut = 1 - 0.09 * sylvian;
+  x *= sylvianCut;
+  y *= sylvianCut;
+
+  // 中心溝 (central sulcus): 頭頂の前後境界を浅く刻む。
+  const central =
+    Math.exp(-Math.pow((z - 0.06) / 0.06, 2)) *
+    smooth(0.2, 0.75, y) *
+    smooth(0.2, 0.9, lateral);
+  y *= 1 - 0.06 * central;
+
+  // 前頭極を丸め、後頭極を細く絞る。
+  const frontal = smooth(0.62, 1.0, z);
+  x *= 1 - 0.2 * frontal;
+  y *= 1 - 0.22 * frontal;
+  const occipital = smooth(-0.55, -1.0, z);
+  x *= 1 - 0.34 * occipital;
+  y *= 1 - 0.34 * occipital;
+
+  // 皮質のひだ: 半径方向へ gyri を盛り、sulci を沈める。
+  const nlen = Math.hypot(x, y, z) || 1;
+  const depth = corticalFoldDepth([x / nlen, y / nlen, z / nlen], sd);
+  const fold = 1 + (0.5 - depth) * 0.08;
+  x *= fold;
+  y *= fold;
+  z *= fold;
+
+  // 外側を +x とする半球キャップ。side で左右へ鏡映する。
+  x = s * x + s * HEMI_OFFSET;
+  return [x, y, z];
+}
+
+/**
+ * スライダー入力を針の patch / aim 更新へ変換する純関数 (task 6006)。
+ * field: 'depth' | 'twist' | 'pitch' | 'yaw'。
+ * 未知の field や数値でない value は null。範囲は UI の input と同じへ丸める。
+ */
+export function needleSliderPatch(field, value) {
+  if (value == null || value === '') return null;
+  const v = num(value, null);
+  if (v == null) return null;
+  switch (String(field)) {
+    case 'depth':
+      return { patch: { depth: clamp(v, 0, 1) }, aim: null };
+    case 'twist':
+      return { patch: { twistDeg: clamp(v, -180, 180) }, aim: null };
+    case 'pitch':
+      return { patch: null, aim: { pitch: clamp(v, -80, 80) } };
+    case 'yaw':
+      return { patch: null, aim: { yaw: clamp(v, -180, 180) } };
+    default:
+      return null;
+  }
+}
+
 /**
  * 内向き法線 normal を基準に、pitch / yaw (度) で傾けた単位方向ベクトル。
  * pitch は法線から離れる角度、yaw は法線まわりの回転角。pitch=yaw=0 で normal。
@@ -296,37 +447,224 @@ function hasWebGL() {
   }
 }
 
-function buildCortexGeometry(THREE) {
-  const geo = new THREE.SphereGeometry(1, 96, 64);
-  const pos = geo.attributes.position;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const y = pos.getY(i);
-    const z = pos.getZ(i);
-    const disp = brainSurfaceDisplacement([x, y, z], 0);
-    // 正中線 (longitudinal fissure) を上側だけ深くえぐる。
-    const fissure = Math.exp(-(x * x) / 0.010) * 0.16 * Math.max(0, y);
-    const nx = x * 1.12 + disp * 0.055 * x;
-    const ny = y * 0.92 + disp * 0.055 * y - fissure;
-    const nz = z * 0.86 + disp * 0.055 * z;
-    pos.setXYZ(i, nx, ny, nz);
+function buildHemisphereGeometry(THREE, side, seed) {
+  const phiSteps = 96;
+  const thetaSteps = 128;
+  const positions = [];
+  const colors = [];
+  for (let ip = 0; ip <= phiSteps; ip++) {
+    const phi = (ip / phiSteps) * Math.PI;
+    for (let it = 0; it <= thetaSteps; it++) {
+      const theta = (it / thetaSteps) * Math.PI * 2;
+      const p = hemisphereSurfacePoint(side, phi, theta, seed);
+      positions.push(p[0], p[1], p[2]);
+      // ひだの深さから頂点色 (AO 付き) を決める。左右で同じ色になるよう
+      // 局所座標 (外側 +x) へ戻してから評価する。
+      const lx = p[0] * side - HEMI_OFFSET;
+      const len = Math.hypot(lx, p[1], p[2]) || 1;
+      const depth = corticalFoldDepth([lx / len, p[1] / len, p[2] / len], seed);
+      const hex = cortexVertexColor(depth);
+      colors.push(
+        parseInt(hex.slice(1, 3), 16) / 255,
+        parseInt(hex.slice(3, 5), 16) / 255,
+        parseInt(hex.slice(5, 7), 16) / 255,
+      );
+    }
   }
+  const indices = [];
+  for (let ip = 0; ip < phiSteps; ip++) {
+    for (let it = 0; it < thetaSteps; it++) {
+      const a = ip * (thetaSteps + 1) + it;
+      const b = a + 1;
+      const c = a + thetaSteps + 1;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  // 巻き方向が内向きなら反転する (法線の平均が外向きになるまで)。
+  const pos = geo.attributes.position;
+  const nor = geo.attributes.normal;
+  let outward = 0;
+  const cx = side * HEMI_OFFSET;
+  for (let i = 0; i < pos.count; i += 7) {
+    outward +=
+      nor.getX(i) * (pos.getX(i) - cx) +
+      nor.getY(i) * pos.getY(i) +
+      nor.getZ(i) * pos.getZ(i);
+  }
+  if (outward < 0) {
+    for (let i = 0; i < indices.length; i += 3) {
+      const t = indices[i + 1];
+      indices[i + 1] = indices[i + 2];
+      indices[i + 2] = t;
+    }
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+  }
+  return geo;
+}
+
+function buildCerebellumGeometry(THREE, side, seed) {
+  const rings = 64;
+  const segs = 96;
+  const positions = [];
+  const colors = [];
+  const s = side < 0 ? -1 : 1;
+  for (let ir = 0; ir <= rings; ir++) {
+    const phi = (ir / rings) * Math.PI;
+    for (let it = 0; it <= segs; it++) {
+      const theta = (it / segs) * Math.PI * 2;
+      const sp = Math.sin(phi);
+      const cp = Math.cos(phi);
+      let x = sp * Math.cos(theta) * 0.3;
+      let y = cp * 0.24;
+      let z = sp * Math.sin(theta) * 0.36;
+      // 水平の folia (小脳葉) を細かいリッジで刻む。
+      const folia = Math.abs(Math.sin(y * 46 + z * 8 + s * 1.3 + seed));
+      const groove = Math.pow(folia, 3);
+      const r = 1 + (0.5 - groove) * 0.09;
+      x *= r;
+      y *= r;
+      z *= r;
+      positions.push(x + s * 0.2, y - 0.6, z - 0.5);
+      const hex = cortexVertexColor(clamp01(0.35 + 0.5 * groove));
+      colors.push(
+        parseInt(hex.slice(1, 3), 16) / 255,
+        parseInt(hex.slice(3, 5), 16) / 255,
+        parseInt(hex.slice(5, 7), 16) / 255,
+      );
+    }
+  }
+  const indices = [];
+  for (let ir = 0; ir < rings; ir++) {
+    for (let it = 0; it < segs; it++) {
+      const a = ir * (segs + 1) + it;
+      const b = a + 1;
+      const c = a + segs + 1;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
   geo.computeVertexNormals();
   return geo;
 }
 
-function buildCerebellumGeometry(THREE) {
-  const geo = new THREE.SphereGeometry(1, 48, 32);
-  const pos = geo.attributes.position;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const y = pos.getY(i);
-    const z = pos.getZ(i);
-    const folia = 0.06 * Math.sin(y * 34 + x * 6) * Math.cos(z * 18);
-    pos.setXYZ(i, x * 0.66 + folia * x, y * 0.34 + folia * y, z * 0.44 + folia * z);
-  }
+/** 閉じた有機的な脳幹 (bulging pons + tapered medulla) の LatheGeometry。 */
+function buildBrainstemGeometry(THREE) {
+  const profile = [
+    [0.0, -1.18],
+    [0.05, -1.18],
+    [0.08, -1.08],
+    [0.1, -0.95],
+    [0.12, -0.8],
+    [0.155, -0.66], // pons の膨らみ
+    [0.165, -0.56],
+    [0.14, -0.46],
+    [0.115, -0.36],
+    [0.11, -0.26],
+    [0.06, -0.18],
+    [0.0, -0.14],
+  ];
+  const pts = profile.map(([r, y]) => new THREE.Vector2(r, y));
+  const geo = new THREE.LatheGeometry(pts, 40);
   geo.computeVertexNormals();
   return geo;
+}
+
+/** DOM がある環境だけで手続き型キャンバステクスチャを作る (Node では null)。 */
+function makeCanvasTexture(THREE, size, draw, opts) {
+  if (typeof document === 'undefined') return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    draw(ctx, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(2, 2);
+    tex.anisotropy = 4;
+    if (opts && opts.srgb && 'SRGBColorSpace' in THREE) tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  } catch (err) {
+    return null;
+  }
+}
+
+/** 決定的な擬似乱数 (mulberry32)。テクスチャの血管パターン用。 */
+function seededRandom(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** 軟膜の血管 (細い分岐する暗赤色の線) を白地へ描く。 */
+function drawPialVessels(ctx, size) {
+  ctx.fillStyle = '#f7f3f1';
+  ctx.fillRect(0, 0, size, size);
+  const rand = seededRandom(0x6006);
+  ctx.strokeStyle = 'rgba(112, 26, 38, 0.42)';
+  ctx.lineCap = 'round';
+  const branch = (x, y, angle, len, width, depth) => {
+    if (depth <= 0 || len < 2) return;
+    const nx = x + Math.cos(angle) * len;
+    const ny = y + Math.sin(angle) * len;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(nx, ny);
+    ctx.stroke();
+    branch(nx, ny, angle + (rand() - 0.5) * 0.9, len * 0.68, width * 0.72, depth - 1);
+    branch(nx, ny, angle + (rand() - 0.5) * 0.9, len * 0.62, width * 0.66, depth - 1);
+  };
+  for (let i = 0; i < 22; i++) {
+    branch(rand() * size, rand() * size, rand() * Math.PI * 2, 10 + rand() * 16, 1.4, 4);
+  }
+}
+
+/** 微細な凹凸の bumpMap。 */
+function drawTissueBump(ctx, size) {
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, size, size);
+  const rand = seededRandom(0x6b06);
+  for (let i = 0; i < 5200; i++) {
+    const v = 96 + Math.floor(rand() * 96);
+    ctx.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',0.5)';
+    const r = 0.6 + rand() * 2.2;
+    ctx.beginPath();
+    ctx.arc(rand() * size, rand() * size, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+/** 湿った組織の roughnessMap (溝は粗く、頂は濡れて滑らか)。 */
+function drawTissueRoughness(ctx, size) {
+  ctx.fillStyle = '#6e6e6e';
+  ctx.fillRect(0, 0, size, size);
+  const rand = seededRandom(0x6c06);
+  for (let i = 0; i < 900; i++) {
+    const v = 70 + Math.floor(rand() * 120);
+    ctx.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',0.35)';
+    ctx.beginPath();
+    ctx.arc(rand() * size, rand() * size, 2 + rand() * 9, 0, Math.PI * 2);
+    ctx.fill();
+  }
 }
 
 function createBrainScene(three, canvas, callbacks) {
@@ -341,7 +679,9 @@ function createBrainScene(three, canvas, callbacks) {
   scene.fog = new THREE.FogExp2(0x04060b, 0.05);
 
   const camera = new THREE.PerspectiveCamera(38, 1, 0.05, 80);
-  camera.position.set(0.0, 0.42, 3.55);
+  // 3/4 の解剖学的ヒーローアングル。前頭葉・側頭葉・Sylvian 溝・縦裂・
+  // 小脳・脳幹が読み取れる斜め上からの視点。
+  camera.position.set(1.95, 0.85, 2.75);
 
   const controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
@@ -350,82 +690,132 @@ function createBrainScene(three, canvas, callbacks) {
   controls.zoomSpeed = 0.85;
   controls.panSpeed = 0.7;
   controls.minDistance = 1.7;
-  controls.maxDistance = 6.4;
-  controls.target.set(0, -0.06, 0);
+  controls.maxDistance = 7.2;
+  controls.target.set(0, -0.05, 0);
 
-  // 臨床スポットライト + 弱い環境光。
-  scene.add(new THREE.AmbientLight(0x1d3346, 1.1));
-  const key = new THREE.SpotLight(0x9fe8ff, 22, 12, Math.PI / 5, 0.55, 1.4);
-  key.position.set(2.4, 3.4, 3.6);
+  // 手術室の 3 点照明: 頭上の冷白キー / 紅のリム / 弱い冷色フィル。
+  scene.add(new THREE.AmbientLight(0x223040, 0.55));
+  const key = new THREE.SpotLight(0xeaf6ff, 30, 16, Math.PI / 5.5, 0.4, 1.5);
+  key.position.set(2.6, 4.4, 3.4);
+  key.target.position.set(0, 0, 0);
   scene.add(key);
-  const rim = new THREE.SpotLight(0x2f6fff, 14, 12, Math.PI / 4, 0.6, 1.2);
-  rim.position.set(-3.2, -1.2, -2.6);
+  scene.add(key.target);
+  const rim = new THREE.SpotLight(0xff5a3c, 20, 16, Math.PI / 4, 0.7, 1.3);
+  rim.position.set(-3.4, 0.7, -3.2);
+  rim.target.position.set(0, 0, 0);
   scene.add(rim);
-  const fill = new THREE.PointLight(0x00d9a0, 2.2, 8, 2);
-  fill.position.set(0, -2.0, 1.6);
+  scene.add(rim.target);
+  const fill = new THREE.PointLight(0x4a86ff, 2.4, 12, 2);
+  fill.position.set(-1.4, -1.7, 2.6);
   scene.add(fill);
 
   const brain = new THREE.Group();
   scene.add(brain);
 
+  // 手続き型テクスチャ (外部アセット 0)。DOM の無いテストでは null。
+  const veinTex = makeCanvasTexture(THREE, 512, drawPialVessels, { srgb: true });
+  const bumpTex = makeCanvasTexture(THREE, 256, drawTissueBump, {});
+  const roughTex = makeCanvasTexture(THREE, 256, drawTissueRoughness, {});
+
   const cortexMaterial = new THREE.MeshPhysicalMaterial({
-    color: 0x0a202c,
-    emissive: 0x08222f,
-    emissiveIntensity: 0.85,
-    metalness: 0.18,
-    roughness: 0.32,
-    clearcoat: 0.7,
-    clearcoatRoughness: 0.45,
-    transparent: true,
-    opacity: 0.62,
-    depthWrite: false,
+    color: 0xffffff,
+    vertexColors: true,
+    map: veinTex || null,
+    bumpMap: bumpTex || null,
+    bumpScale: 0.015,
+    roughnessMap: roughTex || null,
+    roughness: 0.42,
+    metalness: 0.0,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.2,
+    emissive: 0x1a0709,
+    emissiveIntensity: 0.06,
+    transparent: false,
+    opacity: 1,
+    depthWrite: true,
   });
-  const cortex = new THREE.Mesh(buildCortexGeometry(THREE), cortexMaterial);
-  cortex.renderOrder = 2;
-  brain.add(cortex);
+
+  // 左右の大脳半球 (別メッシュ)。正中の深い縦裂はこの 2 つの間の谷。
+  const hemisphereMeshes = [];
+  for (const side of [1, -1]) {
+    const hemi = new THREE.Mesh(buildHemisphereGeometry(THREE, side, 0), cortexMaterial);
+    hemi.renderOrder = 2;
+    hemi.userData.side = side;
+    brain.add(hemi);
+    hemisphereMeshes.push(hemi);
+  }
+
+  // 深部の脳梁 (corpus callosum)。Details/Mapping で半透明になったときだけ見える。
+  const corpusMaterial = new THREE.MeshBasicMaterial({
+    color: 0xd8a6a0,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const corpus = new THREE.Mesh(
+    new THREE.TorusGeometry(0.42, 0.055, 12, 48, Math.PI * 1.15),
+    corpusMaterial,
+  );
+  corpus.position.set(0, 0.06, -0.02);
+  corpus.rotation.set(Math.PI / 2, 0, Math.PI * 0.42);
+  corpus.scale.set(1.0, 0.62, 0.55);
+  corpus.renderOrder = 1;
+  brain.add(corpus);
 
   const innerCore = new THREE.Mesh(
-    new THREE.IcosahedronGeometry(0.52, 2),
+    new THREE.IcosahedronGeometry(0.5, 2),
     new THREE.MeshBasicMaterial({
       color: 0x0a6f86,
       wireframe: true,
       transparent: true,
-      opacity: 0.22,
+      opacity: 0.0,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     }),
   );
+  innerCore.renderOrder = 1;
   brain.add(innerCore);
 
-  const cerebellum = new THREE.Mesh(
-    buildCerebellumGeometry(THREE),
-    new THREE.MeshPhysicalMaterial({
-      color: 0x10242c,
-      emissive: 0x07202a,
-      emissiveIntensity: 0.7,
-      metalness: 0.1,
-      roughness: 0.5,
-      transparent: true,
-      opacity: 0.7,
-    }),
-  );
-  cerebellum.position.set(0, -0.66, -0.46);
-  brain.add(cerebellum);
+  // 左右 2 葉の小脳 (細かい folia 付き) を後頭/側頭葉の下へ。
+  const cerebellumMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    roughness: 0.55,
+    metalness: 0.0,
+    clearcoat: 0.5,
+    clearcoatRoughness: 0.4,
+    emissive: 0x140608,
+    emissiveIntensity: 0.05,
+    transparent: false,
+    opacity: 1,
+    depthWrite: true,
+  });
+  const cerebellumMeshes = [];
+  for (const side of [1, -1]) {
+    const lobe = new THREE.Mesh(buildCerebellumGeometry(THREE, side, 0), cerebellumMaterial);
+    lobe.renderOrder = 2;
+    brain.add(lobe);
+    cerebellumMeshes.push(lobe);
+  }
 
-  const stem = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.085, 0.15, 0.72, 24, 1, true),
-    new THREE.MeshPhysicalMaterial({
-      color: 0x14202a,
-      emissive: 0x0a1c26,
-      emissiveIntensity: 0.6,
-      metalness: 0.1,
-      roughness: 0.55,
-      transparent: true,
-      opacity: 0.72,
-    }),
-  );
-  stem.position.set(0, -0.96, -0.28);
-  stem.rotation.x = 0.12;
+  // 閉じた有機的な脳幹 (pons + medulla)。
+  const stemMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0xc79a92,
+    roughness: 0.5,
+    metalness: 0.0,
+    clearcoat: 0.6,
+    clearcoatRoughness: 0.3,
+    emissive: 0x160607,
+    emissiveIntensity: 0.06,
+    transparent: false,
+    opacity: 1,
+    depthWrite: true,
+  });
+  const stem = new THREE.Mesh(buildBrainstemGeometry(THREE), stemMaterial);
+  stem.position.set(0, -0.02, -0.34);
+  stem.rotation.x = 0.1;
+  stem.renderOrder = 1;
   brain.add(stem);
 
   // 深部の海馬シルエット (Details で可視化)。
@@ -445,9 +835,10 @@ function createBrainScene(three, canvas, callbacks) {
   }
   brain.add(hippocampusGroup);
 
-  // 6 領域の半透明ハイライト。
+  // 6 領域の半透明ハイライト (detailsOpen のときだけ表示)。
   const regionDefs = resolveRegions(DEFAULT_SHAPE);
   const regionMeshes = new Map();
+  const pulseGlows = new Map();
   for (const region of regionDefs) {
     const mesh = new THREE.Mesh(
       new THREE.SphereGeometry(region.radius, 28, 20),
@@ -461,8 +852,26 @@ function createBrainScene(three, canvas, callbacks) {
     );
     mesh.position.set(region.center[0], region.center[1], region.center[2]);
     mesh.renderOrder = 3;
+    mesh.visible = false;
     brain.add(mesh);
     regionMeshes.set(region.id, mesh);
+
+    // 既定 (Brain-Only) でも見える、局所的な神経パルスの小さな光。
+    const glow = new THREE.Mesh(
+      new THREE.SphereGeometry(Math.max(0.09, region.radius * 0.42), 16, 12),
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(regionGlowColor(region.id, null, 0.6)),
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    glow.position.copy(mesh.position);
+    glow.renderOrder = 3;
+    glow.visible = false;
+    brain.add(glow);
+    pulseGlows.set(region.id, glow);
   }
 
   // 針の入れ物。state と同期して作り直す。
@@ -471,14 +880,13 @@ function createBrainScene(three, canvas, callbacks) {
 
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.75, 0.55, 0.55);
+  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.42, 0.5, 0.82);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
 
   const raycaster = new THREE.Raycaster();
   const ndc = new THREE.Vector2();
   const needleGroups = new Map();
-  const needleMeta = new Map();
   const clock = new THREE.Clock();
   let detailsOpen = false;
   let selectedId = null;
@@ -486,6 +894,8 @@ function createBrainScene(three, canvas, callbacks) {
   let pulseHits = {};
   let animationId = 0;
   let disposed = false;
+  let cortexTargetOpacity = 1;
+  let lastSyncedSig = '';
 
   function resize() {
     const parent = canvas.parentElement;
@@ -518,21 +928,52 @@ function createBrainScene(three, canvas, callbacks) {
     group.userData.needleId = needle.id;
 
     const color = new THREE.Color(regionGlowColor('prefrontal', needle.mode, 0.85));
-    const metal = new THREE.MeshStandardMaterial({ color: 0xbcd8e6, metalness: 0.95, roughness: 0.25 });
+    // 研磨ステンレスの定位脳ピン。
+    const steel = new THREE.MeshStandardMaterial({ color: 0xd9e6ee, metalness: 0.96, roughness: 0.18 });
+    const steelDark = new THREE.MeshStandardMaterial({ color: 0x9fb4c2, metalness: 0.92, roughness: 0.3 });
 
     const shaftLength = Math.max(0.0001, segment.length);
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, shaftLength, 8), metal);
+
+    // 皮質へ刺さる内側シャフト (先細り) + 鋭い先端。
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.011, shaftLength, 12), steel);
     shaft.rotation.x = Math.PI / 2;
     shaft.position.z = -shaftLength / 2;
+    shaft.userData.selectable = true;
     group.add(shaft);
 
-    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.09, 12), metal);
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.008, 0.06, 12), steel);
     tip.rotation.x = -Math.PI / 2;
-    tip.position.z = -shaftLength;
+    tip.position.z = -shaftLength - 0.03;
+    tip.userData.selectable = true;
     group.add(tip);
 
+    // 皮質の外へ突き出る外部シャフト (どの角度からも見える)。
+    const externalLength = 0.34;
+    const external = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.013, externalLength, 12), steel);
+    external.rotation.x = Math.PI / 2;
+    external.position.z = externalLength / 2;
+    external.userData.selectable = true;
+    group.add(external);
+
+    // ローレット加工の金属ハンドル / キャップ。
+    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.032, 0.1, 14), steelDark);
+    handle.rotation.x = Math.PI / 2;
+    handle.position.z = externalLength + 0.05;
+    handle.userData.selectable = true;
+    group.add(handle);
+    for (let i = 0; i < 3; i++) {
+      const knurl = new THREE.Mesh(new THREE.TorusGeometry(0.035, 0.004, 8, 20), steel);
+      knurl.position.z = externalLength + 0.02 + i * 0.03;
+      group.add(knurl);
+    }
+    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.03, 14, 10), steel);
+    cap.position.z = externalLength + 0.105;
+    cap.userData.selectable = true;
+    group.add(cap);
+
+    // LED カラーカラー (Inhibit=シアン / Abliteration=紅)。
     const hub = new THREE.Mesh(
-      new THREE.TorusGeometry(0.055, 0.013, 10, 28),
+      new THREE.TorusGeometry(0.04, 0.011, 12, 30),
       new THREE.MeshBasicMaterial({
         color,
         transparent: true,
@@ -541,18 +982,21 @@ function createBrainScene(three, canvas, callbacks) {
         depthWrite: false,
       }),
     );
-    hub.position.z = 0.02;
+    hub.position.z = externalLength - 0.015;
+    hub.userData.selectable = true;
     group.add(hub);
 
+    // 回転する twist フィン。
     const fin = new THREE.Mesh(
-      new THREE.BoxGeometry(0.012, 0.09, 0.02),
+      new THREE.BoxGeometry(0.014, 0.1, 0.022),
       new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 }),
     );
-    fin.position.set(0.0, 0.055, 0.03);
+    fin.position.set(0.0, 0.055, externalLength - 0.02);
     group.add(fin);
 
+    // 刺入点の表面リング (装飾。レイキャスト対象外)。
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.05, 0.075, 40),
+      new THREE.RingGeometry(0.045, 0.07, 40),
       new THREE.MeshBasicMaterial({
         color,
         transparent: true,
@@ -562,14 +1006,14 @@ function createBrainScene(three, canvas, callbacks) {
         depthWrite: false,
       }),
     );
-    ring.position.z = -shaftLength;
+    ring.position.z = 0.004;
     group.add(ring);
 
     const points = [new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -shaftLength)];
     const lineGeo = new THREE.BufferGeometry().setFromPoints(points);
     const line = new THREE.Line(
       lineGeo,
-      new THREE.LineDashedMaterial({ color, dashSize: 0.06, gapSize: 0.04, transparent: true, opacity: 0.6 }),
+      new THREE.LineDashedMaterial({ color, dashSize: 0.06, gapSize: 0.04, transparent: true, opacity: 0.45 }),
     );
     line.computeLineDistances();
     group.add(line);
@@ -609,7 +1053,7 @@ function createBrainScene(three, canvas, callbacks) {
       if (group.userData.ring) {
         const pulse = 0.5 + 0.5 * Math.sin(time * 3.2 + needle.id.length);
         const twistAmt = Math.abs(needle.twistDeg) / 180;
-        group.userData.ring.material.opacity = 0.12 + 0.5 * twistAmt * pulse;
+        group.userData.ring.material.opacity = 0.14 + 0.5 * twistAmt * pulse;
         group.userData.ring.scale.setScalar(1 + 0.9 * twistAmt * pulse);
       }
       const color = new THREE.Color(regionGlowColor('prefrontal', needle.mode, selected ? 1 : 0.7));
@@ -622,17 +1066,29 @@ function createBrainScene(three, canvas, callbacks) {
   function updateRegions(state) {
     for (const region of regionDefs) {
       const mesh = regionMeshes.get(region.id);
+      const glow = pulseGlows.get(region.id);
       if (!mesh) continue;
       const hit = Math.max(
         clamp01(state.vitals.regionHits[region.id]),
         clamp01(pulseHits[region.id]),
       );
-      const visible = detailsOpen || hit > 0.05;
-      mesh.material.opacity = visible ? 0.08 + 0.34 * hit + (detailsOpen ? 0.06 : 0) : 0;
+      // 既定は Brain-Only: 大きな領域球は detailsOpen のときだけ。
+      mesh.visible = detailsOpen;
+      mesh.material.opacity = detailsOpen ? 0.12 + 0.34 * hit : 0;
       mesh.material.color.set(regionGlowColor(region.id, null, 0.35 + 0.65 * hit));
       mesh.scale.setScalar(1 + 0.06 * hit);
+      // 既定でも局所的なパルスだけは控えめに光らせる。
+      if (glow) {
+        const showGlow = !detailsOpen && hit > 0.05;
+        glow.visible = showGlow;
+        glow.material.opacity = showGlow ? 0.06 + 0.14 * hit : 0;
+        glow.material.color.set(regionGlowColor(region.id, null, 0.4 + 0.6 * hit));
+        glow.scale.setScalar(0.9 + 0.2 * hit);
+      }
     }
-    hippoMaterial.opacity = detailsOpen ? 0.5 : 0.12;
+    hippoMaterial.opacity = detailsOpen ? 0.55 : 0;
+    corpusMaterial.opacity = detailsOpen ? 0.5 : 0;
+    innerCore.material.opacity = detailsOpen ? 0.16 : 0;
   }
 
   function setPulse(hits) {
@@ -643,12 +1099,30 @@ function createBrainScene(three, canvas, callbacks) {
   function sync(state, selection) {
     selectedId = selection == null ? null : String(selection);
     currentState = state;
-    rebuildNeedles(state);
+    // 針の並び・形状が変わったときだけ作り直す (スライダー連続操作のちらつき防止)。
+    const sig = JSON.stringify(state.needles);
+    if (sig !== lastSyncedSig) {
+      lastSyncedSig = sig;
+      rebuildNeedles(state);
+    }
     updateRegions(state);
   }
 
   function setDetails(open) {
-    detailsOpen = !!open;
+    const next = !!open;
+    if (next === detailsOpen) return;
+    detailsOpen = next;
+    // 既定は不透明な湿った組織。Details で半透明になり内部構造が見える。
+    if (detailsOpen) {
+      cortexTargetOpacity = 0.56;
+      cortexMaterial.transparent = true;
+      cortexMaterial.depthWrite = false;
+      cortexMaterial.needsUpdate = true;
+    } else {
+      // 閉じるときは opacity が 1 へ戻るまで transparent を維持する (frame 側で確定)。
+      cortexTargetOpacity = 1;
+    }
+    if (currentState) updateRegions(currentState);
   }
 
   function pick(clientX, clientY) {
@@ -658,13 +1132,23 @@ function createBrainScene(three, canvas, callbacks) {
     ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(ndc, camera);
 
-    const needleHits = raycaster.intersectObjects(Array.from(needleGroups.values()), true);
+    // 針は選択可能な金属パーツ (shaft / handle / hub / cap) だけを拾う。
+    // 装飾のパルスリングやフィンは対象外。
+    const selectable = [];
+    for (const group of needleGroups.values()) {
+      group.traverse((node) => {
+        if (node.userData && node.userData.selectable) selectable.push(node);
+      });
+    }
+    const needleHits = raycaster.intersectObjects(selectable, false);
     if (needleHits.length > 0) {
       let node = needleHits[0].object;
       while (node && node.userData.needleId == null) node = node.parent;
       if (node && node.userData.needleId != null) return { kind: 'needle', id: node.userData.needleId };
     }
-    const hits = raycaster.intersectObject(cortex, false);
+    // 脳は左右両方の半球 (+ 小脳 / 脳幹) を対象にする。
+    const brainTargets = hemisphereMeshes.concat(cerebellumMeshes, [stem]);
+    const hits = raycaster.intersectObjects(brainTargets, false);
     if (hits.length === 0) return null;
     const hit = hits[0];
     const normal = hit.face
@@ -734,6 +1218,18 @@ function createBrainScene(three, canvas, callbacks) {
     controls.update();
     innerCore.rotation.y = time * 0.12;
     innerCore.rotation.x = Math.sin(time * 0.25) * 0.12;
+    corpus.rotation.z = Math.PI * 0.42 + Math.sin(time * 0.18) * 0.05;
+    // Details の opacity を滑らかに遷移させる。
+    if (Math.abs(cortexMaterial.opacity - cortexTargetOpacity) > 0.002) {
+      cortexMaterial.opacity += (cortexTargetOpacity - cortexMaterial.opacity) * 0.12;
+    } else {
+      cortexMaterial.opacity = cortexTargetOpacity;
+      if (!detailsOpen && cortexMaterial.transparent) {
+        cortexMaterial.transparent = false;
+        cortexMaterial.depthWrite = true;
+        cortexMaterial.needsUpdate = true;
+      }
+    }
     if (currentState) applyTwistAndSelection(currentState, time);
     composer.render();
   }
@@ -758,6 +1254,9 @@ function createBrainScene(three, canvas, callbacks) {
       controls.dispose();
       disposeGroup(brain);
       disposeGroup(needleRoot);
+      for (const tex of [veinTex, bumpTex, roughTex]) {
+        if (tex && tex.dispose) tex.dispose();
+      }
       composer.dispose();
       renderer.dispose();
     },
@@ -1361,11 +1860,18 @@ export async function mountGameScene(root, opts) {
         ? 'selected ' + needle.id + ' · ' + needle.mode
         : 'no needle selected (click the brain)';
     }
-    if (nodes.depth) nodes.depth.value = needle ? String(needle.depth) : '0';
-    if (nodes.twist) nodes.twist.value = needle ? String(needle.twistDeg) : '0';
+    // ドラッグ中のスライダーは同期で上書きしない (値の巻き戻り防止)。
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const setSlider = (node, value) => {
+      if (!node || node === active) return;
+      const next = String(value);
+      if (node.value !== next) node.value = next;
+    };
+    setSlider(nodes.depth, needle ? needle.depth : 0);
+    setSlider(nodes.twist, needle ? needle.twistDeg : 0);
     const angles = selectedId != null ? aim.get(selectedId) || { pitch: 0, yaw: 0 } : { pitch: 0, yaw: 0 };
-    if (nodes.pitch) nodes.pitch.value = String(angles.pitch);
-    if (nodes.yaw) nodes.yaw.value = String(angles.yaw);
+    setSlider(nodes.pitch, angles.pitch);
+    setSlider(nodes.yaw, angles.yaw);
     if (nodes.mode) nodes.mode.value = needle ? needle.mode : 'auto';
   }
 
@@ -1533,35 +2039,32 @@ export async function mountGameScene(root, opts) {
       render();
     });
   }
-  if (nodes.depth && nodes.depth.addEventListener) {
-    nodes.depth.addEventListener('input', () => updateSelected({ depth: nodes.depth.value }));
-  }
-  if (nodes.twist && nodes.twist.addEventListener) {
-    nodes.twist.addEventListener('input', () => {
-      audio.play('twist');
-      updateSelected({ twistDeg: nodes.twist.value });
-    });
-  }
+  // スライダーは input と change の両方で同じ経路を通す。どちらも
+  // needleSliderPatch で丸めてから state へ適用するので、UI 同期に巻き戻されない。
+  const bindSlider = (field, node, onApplied) => {
+    if (!node || !node.addEventListener) return;
+    const handler = () => {
+      if (selectedId == null) return;
+      const upd = needleSliderPatch(field, node.value);
+      if (!upd) return;
+      if (onApplied) onApplied();
+      if (upd.aim) {
+        const angles = aim.get(selectedId) || { pitch: 0, yaw: 0 };
+        aim.set(selectedId, { ...angles, ...upd.aim });
+        applyAim();
+      }
+      if (upd.patch) state = updateNeedle(state, selectedId, upd.patch);
+      render();
+    };
+    node.addEventListener('input', handler);
+    node.addEventListener('change', handler);
+  };
+  bindSlider('depth', nodes.depth);
+  bindSlider('twist', nodes.twist, () => audio.play('twist'));
+  bindSlider('pitch', nodes.pitch);
+  bindSlider('yaw', nodes.yaw);
   if (nodes.mode && nodes.mode.addEventListener) {
     nodes.mode.addEventListener('change', () => updateSelected({ mode: nodes.mode.value }));
-  }
-  if (nodes.pitch && nodes.pitch.addEventListener) {
-    nodes.pitch.addEventListener('input', () => {
-      if (selectedId == null) return;
-      const angles = aim.get(selectedId) || { pitch: 0, yaw: 0 };
-      aim.set(selectedId, { pitch: num(nodes.pitch.value, 0), yaw: angles.yaw });
-      applyAim();
-      render();
-    });
-  }
-  if (nodes.yaw && nodes.yaw.addEventListener) {
-    nodes.yaw.addEventListener('input', () => {
-      if (selectedId == null) return;
-      const angles = aim.get(selectedId) || { pitch: 0, yaw: 0 };
-      aim.set(selectedId, { pitch: angles.pitch, yaw: num(nodes.yaw.value, 0) });
-      applyAim();
-      render();
-    });
   }
 
   // ---- task 6004: ステージ / カスタム / 音 / モーダルの配線 -----------------
