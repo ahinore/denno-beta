@@ -114,7 +114,7 @@ const SNAPSHOT = {
     consts: {"GAME_SCHEMA": 1},
   },
   game_scene: {
-    fns: ["brainSurfaceDisplacement", "formatMappingDiagramData", "mountGameScene", "needleFromInputs", "needleShaftSegment", "projectRegion", "regionGlowColor", "tiltDirectionVector"],
+    fns: ["brainSurfaceDisplacement", "cortexVertexColor", "corticalFoldDepth", "formatMappingDiagramData", "hemisphereSurfacePoint", "mountGameScene", "needleFromInputs", "needleShaftSegment", "needleSliderPatch", "projectRegion", "regionGlowColor", "tiltDirectionVector"],
     classes: [],
     objects: [],
     consts: {"SCENE_SCHEMA": 1},
@@ -205,5 +205,6 @@ test('総 export 数がスナップショットで固定される', () => {
   // + task 6002 の game_scene 幾何ヘルパ 5 export
   // + task 6003 の game_live の 21 export
   // + task 6004 の game_progression の 30 export と game_audio の 6 export
-  assert.equal(total, 454);
+  // + task 6006 の game_scene 皮質ヘルパ 4 export
+  assert.equal(total, 458);
 });
