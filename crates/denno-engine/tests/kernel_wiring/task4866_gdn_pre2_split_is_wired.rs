@@ -78,7 +78,7 @@ fn task4866_math_order_matches_pre2() {
 fn task4866_host_wiring() {
     for s in [
         "pub const PF_GDN_PRE2_SPLIT_ENV: &str = \"DENNO_PF_GDN_PRE2_SPLIT\";",
-        "pub const DEFAULT_GDN_PRE2_SPLIT: bool = false;",
+        "pub const DEFAULT_GDN_PRE2_SPLIT: bool = true;",
         "pub(crate) fn gdn_pre2_split_from_value(",
         "pub(crate) fn gdn_pre2_split_on() -> bool {",
         "fn gdn_pre2_split_fn() -> Option<CUfunction> {",
@@ -121,14 +121,27 @@ fn task4866_registered_in_ledgers_and_docs() {
         ENV_GATES.contains("\"DENNO_PF_GDN_PRE2_SPLIT_PTX\","),
         "env_gates に PTX 上書きが無い"
     );
-    // 既定 off の台帳と opt-in PTX 台帳の両方に載る。
+    // 既定 on の台帳 (DEFAULT_ON_GATES) に載る。`=0` で切り戻せる。
     assert!(
         GATE_AUDIT.contains("env: \"DENNO_PF_GDN_PRE2_SPLIT\","),
         "gate_audit に無い"
     );
     assert!(
-        GATE_AUDIT.contains("crate::cuda::gdn::gdn_pre2_split_from_value"),
-        "既定 off の台帳に parse 関数が無い"
+        GATE_AUDIT.contains("entries: &[\"dno_gdn_pre2_split\"]"),
+        "既定 on の台帳に entry が無い"
+    );
+    assert!(
+        GATE_AUDIT.contains("ptx: \"kernels_gdn_pre2_split.ptx\","),
+        "既定 on の台帳に PTX 名が無い"
+    );
+    // 焼いた PTX がリポジトリに居る (既定 on の前提)。
+    let ptx = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels/kernels_gdn_pre2_split.ptx"),
+    )
+    .expect("kernels_gdn_pre2_split.ptx が無い");
+    assert!(
+        ptx.contains(".visible .entry dno_gdn_pre2_split("),
+        "PTX に entry が無い"
     );
     assert!(
         DOC.contains("`DENNO_PF_GDN_PRE2_SPLIT`"),

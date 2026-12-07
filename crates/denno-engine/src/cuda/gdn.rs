@@ -4937,9 +4937,15 @@ fn gdn_pre2_fn() -> Option<CUfunction> {
 // PTX: `bash build_ptx.sh gdn_pre2_split` (lab は `PTX=gdn_pre2_split` で再生成する)。
 pub const PF_GDN_PRE2_SPLIT_ENV: &str = "DENNO_PF_GDN_PRE2_SPLIT";
 
-/// [`PF_GDN_PRE2_SPLIT_ENV`] の既定 (**task 4866 では off で入れる**)。
-/// 採否は lab の A/B で決め、採用するときに true へ変える。
-pub const DEFAULT_GDN_PRE2_SPLIT: bool = false;
+/// [`PF_GDN_PRE2_SPLIT_ENV`] の既定 (**task 4866 から on**)。
+///
+/// lab t4866a (depth8kaux、load 5-7、SHA ed1ac797) の 14k `[gdn-pf-kprof]`
+/// c64_pre は base 47.6 / 47.7 ms に対し分割版 31.4 ms (-34%)。同じ run の
+/// r2 は 40.4 ms だったが、その回の expert 上げ待ち (`up_wait`) が 1,344 ms で
+/// 他 COND の 535-717 ms より 2 倍あり、GPU の取り合いで膨らんだ値。
+/// 14k の出力 md5 は全 COND で f71632f9 のまま (値はビット一致)、errors 0、
+/// VRAM 追加 0 (smem は 66.8 KB -> 33.8 KB に減る)。切り戻しは `=0`。
+pub const DEFAULT_GDN_PRE2_SPLIT: bool = true;
 
 /// [`PF_GDN_PRE2_SPLIT_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
 pub(crate) fn gdn_pre2_split_from_value(v: Option<&str>) -> bool {
