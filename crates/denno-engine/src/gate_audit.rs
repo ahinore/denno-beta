@@ -1042,6 +1042,17 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_i8w3_opt2_on,
     },
+    // task 4836: full 層の前処理 (Q/K の RMSNorm+RoPE と KV の bf16 書き) を
+    // 融合版で回す (`dno_pf2_qknorm_rope_par` / `dno_pf2_gather16`)。
+    // 2 乗和がブロック並列の木になり (丸めの木だけが変わる)、bf16 への書きは
+    // 変換カーネルと同じ RNE。既定 off (lab t4836b の A/B で判定)。
+    GatePtx {
+        env: "DENNO_PF_FULL_PREP_FUSE",
+        ptx: "kernels_pf2.ptx",
+        entries: &["dno_pf2_qknorm_rope_par", "dno_pf2_gather16"],
+        path_env: "DENNO_PF2_PTX",
+        on: crate::cuda::pf_full_prep_fuse_on,
+    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -1294,6 +1305,14 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_EXP_GLUE_OPT",
         parse: crate::model::exp_pf::exp_glue_opt_from_value,
+    },
+    // task 4836: full 層の前処理 (Q/K の RMSNorm+RoPE と KV の bf16 書き) を
+    // 融合版で回す (`dno_pf2_qknorm_rope_par` / `dno_pf2_gather16`)。2 乗和が
+    // ブロック並列の木になり (丸めの木だけが変わる)、bf16 は変換カーネルと
+    // 同じ RNE で書く。**既定 off** (lab の A/B 待ち)。
+    OffGate {
+        env: "DENNO_PF_FULL_PREP_FUSE",
+        parse: crate::cuda::pf_full_prep_fuse_from_value,
     },
 ];
 

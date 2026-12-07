@@ -4275,13 +4275,90 @@ pub(crate) struct PfAttnV4Kv {
     /// 次に変換する行 (0 から層の中で積み上がる。`pos0 == 0` でリセット)。
     next_row: usize,
     kv_dim: usize,
+    /// task 4836: `pf_attn_v4_kv_reserve` の後、呼び出し側が行 `[pos0, pos0+nt)`
+    /// を自分で bf16 へ書いたという印。`pf_attn_v4_kv_prepare` が 1 回だけ
+    /// 消費する (一致したときだけ変換カーネルを飛ばす)。
+    wrote: Option<(usize, usize)>,
 }
 
 
 thread_local! {
     pub(crate) static PF_ATTN_V4_KV: std::cell::RefCell<PfAttnV4Kv> = const {
-        std::cell::RefCell::new(PfAttnV4Kv { k: None, v: None, next_row: 0, kv_dim: 0 })
+        std::cell::RefCell::new(PfAttnV4Kv {
+            k: None,
+            v: None,
+            next_row: 0,
+            kv_dim: 0,
+            wrote: None,
+        })
     };
+}
+
+
+/// task 4836: bf16 の K/V 作業域を確保してポインタを返す (**変換はしない**)。
+///
+/// `pf_full_qkv_fused` が k / v の bf16 を norm/rope と同じパスで書くために、
+/// 変換より先に置き場だけ要る。確保の規則は [`pf_attn_v4_kv_prepare`] と同じ。
+/// `None` は「この形/環境では使えない」(呼び出し側は従来経路へ)。
+pub(crate) fn pf_attn_v4_kv_reserve(
+    kv_dim: usize,
+    t_total: usize,
+) -> Option<(CUdeviceptr, CUdeviceptr)> {
+    PF_ATTN_V4_KV.with(|cell| {
+        let mut g = cell.borrow_mut();
+        v4kv_ensure(&mut g, kv_dim, t_total)?;
+        Some((g.k.as_ref()?.ptr(), g.v.as_ref()?.ptr()))
+    })
+}
+
+
+/// task 4836: `pos0` から続けて書けるか (`next_row == pos0` か層の先頭)。
+pub(crate) fn pf_attn_v4_kv_continues(pos0: usize) -> bool {
+    PF_ATTN_V4_KV.with(|cell| {
+        let g = cell.borrow();
+        pos0 == 0 || g.next_row == pos0
+    })
+}
+
+
+/// task 4836: 行 `[pos0, pos0 + nt)` を自分で bf16 へ書いたと記録する。
+///
+/// 次の [`pf_attn_v4_kv_prepare`] が同じ `(pos0, nt)` で呼ばれたときだけ
+/// 変換カーネルを飛ばす (食い違ったら従来どおり変換する)。
+pub(crate) fn pf_attn_v4_kv_wrote(pos0: usize, nt: usize) {
+    PF_ATTN_V4_KV.with(|cell| {
+        let mut g = cell.borrow_mut();
+        g.wrote = Some((pos0, nt));
+        g.next_row = pos0 + nt;
+    });
+}
+
+
+/// 置き場を `[0, t_total)` が入るまで育てる (規則は prepare と同一)。
+fn v4kv_ensure(g: &mut PfAttnV4Kv, kv_dim: usize, t_total: usize) -> Option<()> {
+    if g.kv_dim != kv_dim {
+        g.k = None;
+        g.v = None;
+        g.kv_dim = kv_dim;
+        g.next_row = 0;
+        g.wrote = None;
+    }
+    let need = t_total
+        .checked_add(t_total / 4 + 8192)?
+        .checked_mul(kv_dim)?
+        .checked_mul(2)?;
+    if need == 0 {
+        return None;
+    }
+    if g.k.as_ref().map(|b| b.bytes()).unwrap_or(0) < need {
+        let k = DevBuffer::alloc_tagged(need, crate::mem_audit::TAG_GEMV).ok()?;
+        let v = DevBuffer::alloc_tagged(need, crate::mem_audit::TAG_GEMV).ok()?;
+        g.k = Some(k);
+        g.v = Some(v);
+        g.next_row = 0;
+        g.wrote = None;
+    }
+    Some(())
 }
 
 
@@ -4302,28 +4379,15 @@ pub(crate) fn pf_attn_v4_kv_prepare(
     let fns = pf_attn_pf4_kernels()?;
     PF_ATTN_V4_KV.with(|cell| {
         let mut g = cell.borrow_mut();
-        if g.kv_dim != kv_dim {
-            g.k = None;
-            g.v = None;
-            g.kv_dim = kv_dim;
-            g.next_row = 0;
-        }
-        let need = t_total
-            .checked_add(t_total / 4 + 8192)?
-            .checked_mul(kv_dim)?
-            .checked_mul(2)?;
-        if need == 0 {
-            return None;
-        }
-        if g.k.as_ref().map(|b| b.bytes()).unwrap_or(0) < need {
-            let k = DevBuffer::alloc_tagged(need, crate::mem_audit::TAG_GEMV).ok()?;
-            let v = DevBuffer::alloc_tagged(need, crate::mem_audit::TAG_GEMV).ok()?;
-            g.k = Some(k);
-            g.v = Some(v);
-            g.next_row = 0;
-        }
+        v4kv_ensure(&mut g, kv_dim, t_total)?;
+        // task 4836: 呼び出し側がこの (pos0, nt) の行を自分で書いていたら、
+        // 変換カーネルを飛ばす。印は 1 回だけ消費する。
+        let wrote = g.wrote.take();
         if nt == 0 {
             return None;
+        }
+        if matches!(wrote, Some((p0, n)) if p0 == pos0 && n == nt) {
+            return Some((g.k.as_ref()?.ptr(), g.v.as_ref()?.ptr()));
         }
         // 行 [from, pos0 + nt) を落とす。層の先頭 (pos0 == 0) と、前回の続き
         // (next_row == pos0) は差分だけ。想定外の順 (逐次 prefill・確保し直し) は

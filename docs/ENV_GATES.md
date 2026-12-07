@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 827 names.
+Total: 828 names.
 
-## PF (291)
+## PF (292)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -120,6 +120,7 @@ Total: 827 names.
 | `DENNO_PF_FULL_DEVRES` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
 | `DENNO_PF_FULL_FUSED` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
 | `DENNO_PF_FULL_I8MMA` | `crates/denno-engine/src/cuda/gemm.rs` | on |
+| `DENNO_PF_FULL_PREP_FUSE` | `crates/denno-engine/src/cuda/pf_chain.rs` | - |
 | `DENNO_PF_GDN_C32` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_C64` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GDN_C64_PAD` | `crates/denno-engine/src/cuda/gdn.rs` | - |

@@ -4694,8 +4694,268 @@ fn pf2_kernels() -> Option<&'static Pf2Kernels> {
 
 
 // ---------------------------------------------------------------------------
-// 作業域 (thread_local, grow-only)
+// task 4836: full 層の前処理の融合 (`DENNO_PF_FULL_PREP_FUSE`)
 // ---------------------------------------------------------------------------
+//
+// 14k prefill の full 段 (gpu busy 359 ms) のうち、attention と射影 GEMM の
+// 外側に残る非 attention の仕事は 3 本の別パスだった:
+//   (1) q の per-head RMSNorm + partial rope (`dno_pf2_qknorm_rope`、
+//       2 乗和を **thread 0 が逐次**で取るので 1 起動 ~280 us)
+//   (2) k の同じカーネル + f32 ミラーへの D2D + bf16 への変換
+//   (3) v の gather + ミラーへの D2D + bf16 への変換
+// ここでは (1) の 2 乗和をブロック並列の木にし、(2)(3) の bf16 への書きを
+// 同じパスへ畳む (`dno_pf2_qknorm_rope_par` / `dno_pf2_gather16`)。
+//
+// 数値: 2 乗和の**丸めの木だけ**が変わる (逐次和との差は相対 ~1e-7、
+// テスト `pf_full_prep_fuse_sum_tree_matches_sequential` が 1e-6 で固定する)。
+// bf16 への丸めは `dno_kv_f32_to_bf16` の `__floats2bfloat162_rn` と同じ RNE
+// なので、bf16 の K/V はビット一致。
+//
+// ゲート: `DENNO_PF_FULL_PREP_FUSE`。**既定 off** (lab t4836b の A/B で判定)。
+
+/// `DENNO_PF_FULL_PREP_FUSE` の env 名。
+pub const PF_FULL_PREP_FUSE_ENV: &str = "DENNO_PF_FULL_PREP_FUSE";
+
+/// 融合版が撃った回数 (q / k / v で 1 ずつ。発火の証拠)。
+static PF_FULL_PREP_FUSE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 融合版が撃った回数。
+pub fn pf_full_prep_fuse_hits() -> u64 {
+    PF_FULL_PREP_FUSE_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+static PF_FULL_PREP_FUSE_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// テストからゲートを固定する (0 = env、1 = off、2 = on)。
+#[cfg(test)]
+pub(crate) fn pf_full_prep_fuse_force(v: u8) {
+    PF_FULL_PREP_FUSE_FORCE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 解釈 (純関数。未設定・空は既定 off)。
+pub(crate) fn pf_full_prep_fuse_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, false)
+}
+
+/// full 層の前処理を融合版で回すか (**既定 off**)。
+pub(crate) fn pf_full_prep_fuse_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_FULL_PREP_FUSE_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(
+            std::env::var("DENNO_PF_FULL_PREP_FUSE").ok().as_deref(),
+            false,
+        )
+    })
+}
+
+
+/// 融合版のカーネル (`kernels_pf2.ptx` の 2 本)。
+///
+/// `pf2_kernels` とは別の `OnceLock` にしてある。古い PTX (エントリが無い) でも
+/// **従来経路を壊さない** (この 2 本が引けなければ融合版だけ諦める)。
+pub(crate) struct Pf2bKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    qknorm_rope_par: CUfunction,
+    gather16: CUfunction,
+}
+
+
+unsafe impl Send for Pf2bKernels {}
+
+unsafe impl Sync for Pf2bKernels {}
+
+
+fn pf2b_kernels() -> Option<&'static Pf2bKernels> {
+    static K: OnceLock<Option<Pf2bKernels>> = OnceLock::new();
+    if K.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    K.get_or_init(|| {
+        let path = pf2_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => return None,
+        };
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                pf2_warn("pf2b cuModuleLoadData 失敗");
+                return None;
+            }
+            let mut fns: [CUfunction; 2] = [std::ptr::null_mut(); 2];
+            for (i, name) in [
+                b"dno_pf2_qknorm_rope_par\0".as_ptr(),
+                b"dno_pf2_gather16\0".as_ptr(),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if (lib.module_get_function)(&mut fns[i], module, *name as *const c_char)
+                    != CUDA_SUCCESS
+                {
+                    pf2_warn("pf2 PTX に融合版のエントリが無い (PTX 再生成要)");
+                    return None;
+                }
+            }
+            Some(Pf2bKernels {
+                module,
+                qknorm_rope_par: fns[0],
+                gather16: fns[1],
+            })
+        }
+    })
+    .as_ref()
+}
+
+
+/// task 4836: q / k の per-head RMSNorm + partial rope を撃つ。
+///
+/// 融合版が使えるときは 2 乗和がブロック並列の木になる。`dst16` が非 0 なら
+/// 同じパスで bf16 の KV 作業域にも書く (k 用。丸めは変換カーネルと同じ RNE)。
+#[allow(clippy::too_many_arguments)]
+fn pf2_qknorm_rope_launch(
+    ctx: &CudaCtx,
+    kr: &Pf2Kernels,
+    src: CUdeviceptr,
+    x_stride: i32,
+    hstride: i32,
+    w: CUdeviceptr,
+    cs: CUdeviceptr,
+    dst: CUdeviceptr,
+    out_stride: i32,
+    cols: i32,
+    n_rot: i32,
+    eps: f32,
+    nt: usize,
+    heads: usize,
+    dst16: CUdeviceptr,
+) -> Result<()> {
+    let par = if pf_full_prep_fuse_on() { pf2b_kernels() } else { None };
+    if let Some(k2) = par {
+        let shmem = (cols as u32) * 4;
+        let (mut a, mut xs, mut hs, mut wp, mut tp, mut dp) =
+            (src, x_stride, hstride, w, cs, dst);
+        let (mut os, mut cl, mut nr) = (out_stride, cols, n_rot);
+        let mut ep = eps;
+        let mut d16 = dst16;
+        let mut args = [
+            &mut a as *mut _ as *mut c_void,
+            &mut xs as *mut _ as *mut c_void,
+            &mut hs as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut os as *mut _ as *mut c_void,
+            &mut cl as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut d16 as *mut _ as *mut c_void,
+        ];
+        // block は cols を 32 の倍数へ丸める (木の縮約が全 warp で閉じるように)。
+        let block = ((cols as u32) + 31) / 32 * 32;
+        unsafe {
+            ctx.launch_async(
+                k2.qknorm_rope_par,
+                (nt as u32, heads as u32, 1),
+                (block, 1, 1),
+                shmem,
+                &mut args,
+            )?;
+        }
+        PF_FULL_PREP_FUSE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    let shmem = (cols as u32) * 4;
+    let (mut a, mut xs, mut hs, mut wp, mut tp, mut dp) = (src, x_stride, hstride, w, cs, dst);
+    let (mut os, mut cl, mut nr) = (out_stride, cols, n_rot);
+    let mut ep = eps;
+    let mut args = [
+        &mut a as *mut _ as *mut c_void,
+        &mut xs as *mut _ as *mut c_void,
+        &mut hs as *mut _ as *mut c_void,
+        &mut wp as *mut _ as *mut c_void,
+        &mut tp as *mut _ as *mut c_void,
+        &mut dp as *mut _ as *mut c_void,
+        &mut os as *mut _ as *mut c_void,
+        &mut cl as *mut _ as *mut c_void,
+        &mut nr as *mut _ as *mut c_void,
+        &mut ep as *mut _ as *mut c_void,
+    ];
+    unsafe {
+        ctx.launch_async(
+            kr.qknorm_rope,
+            (nt as u32, heads as u32, 1),
+            (cols as u32, 1, 1),
+            shmem,
+            &mut args,
+        )?;
+    }
+    Ok(())
+}
+
+
+/// task 4836: v の gather (融合バッファ → 詰めた vd)。`dst16` が非 0 なら
+/// 同じパスで bf16 の KV 作業域にも書く。
+#[allow(clippy::too_many_arguments)]
+fn pf2_gather_v_launch(
+    ctx: &CudaCtx,
+    kr3: &Pf3Kernels,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    rows: usize,
+    ld: i32,
+    off: i32,
+    n: usize,
+    dst16: CUdeviceptr,
+) -> Result<()> {
+    if let Some(k2) = if pf_full_prep_fuse_on() { pf2b_kernels() } else { None } {
+        let (mut a, mut b, mut c) = (src, dst, dst16);
+        let (mut r, mut l, mut o, mut nn) = (rows as c_int, ld, off, n as c_int);
+        let mut args = [
+            &mut a as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut l as *mut _ as *mut c_void,
+            &mut o as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(k2.gather16, (rows as u32, 1, 1), (n as u32, 1, 1), 0, &mut args)?;
+        }
+        PF_FULL_PREP_FUSE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    let (mut a, mut b) = (src, dst);
+    let (mut r, mut l, mut o, mut nn) = (rows as c_int, ld, off, n as c_int);
+    let mut args = [
+        &mut a as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut r as *mut _ as *mut c_void,
+        &mut l as *mut _ as *mut c_void,
+        &mut o as *mut _ as *mut c_void,
+        &mut nn as *mut _ as *mut c_void,
+    ];
+    unsafe {
+        ctx.launch_async(kr3.gather, (rows as u32, 1, 1), (n as u32, 1, 1), 0, &mut args)?;
+    }
+    Ok(())
+}
+
 
 pub(crate) struct Pf2Dev {
     x: Option<DevBuffer>,   // [nt][e]
@@ -4956,67 +5216,42 @@ pub fn pf_full_qkv(
         pf2_gemm_full(ctx, pk, pk_k, xptr, kdb.ptr(), nt, e, kv, k.uid)?;
         pf2_gemm_full(ctx, pv, pv_k, xptr, vdb.ptr(), nt, e, kv, v.uid)?;
         // 2. q: [q|gate] 融合の生出力 → (norm+rope 済み q) へ詰め替え
-        {
-            let shmem = (dh * 4) as u32;
-            let (mut src, mut dst, mut w, mut tab) =
-                (qgb.ptr(), qb.ptr(), qnb.ptr(), csb.ptr());
-            let (mut x_stride, mut hstride, mut out_stride) =
-                ((2 * qd) as c_int, (2 * dh) as c_int, qd as c_int);
-            let (mut cols, mut nrot) = (dh as c_int, n_rot as c_int);
-            let mut eps_c = eps;
-            let mut args = [
-                &mut src as *mut _ as *mut c_void,
-                &mut x_stride as *mut _ as *mut c_void,
-                &mut hstride as *mut _ as *mut c_void,
-                &mut w as *mut _ as *mut c_void,
-                &mut tab as *mut _ as *mut c_void,
-                &mut dst as *mut _ as *mut c_void,
-                &mut out_stride as *mut _ as *mut c_void,
-                &mut cols as *mut _ as *mut c_void,
-                &mut nrot as *mut _ as *mut c_void,
-                &mut eps_c as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                ctx.launch_async(
-                    kr.qknorm_rope,
-                    (nt as u32, heads as u32, 1),
-                    (dh as u32, 1, 1),
-                    shmem,
-                    &mut args,
-                )?;
-            }
-        }
+        // task 4836: `DENNO_PF_FULL_PREP_FUSE` のときは 2 乗和を並列の木で取る。
+        pf2_qknorm_rope_launch(
+            ctx,
+            kr,
+            qgb.ptr(),
+            (2 * qd) as i32,
+            (2 * dh) as i32,
+            qnb.ptr(),
+            csb.ptr(),
+            qb.ptr(),
+            qd as i32,
+            dh as i32,
+            n_rot as i32,
+            eps,
+            nt,
+            heads,
+            0,
+        )?;
         // 3. k: 同じカーネルを in-place で (kv_heads 本)
-        {
-            let shmem = (dh * 4) as u32;
-            let (mut src, mut dst, mut w, mut tab) =
-                (kdb.ptr(), kdb.ptr(), knb.ptr(), csb.ptr());
-            let (mut x_stride, mut hstride, mut out_stride) =
-                (kv as c_int, dh as c_int, kv as c_int);
-            let (mut cols, mut nrot) = (dh as c_int, n_rot as c_int);
-            let mut eps_c = eps;
-            let mut args = [
-                &mut src as *mut _ as *mut c_void,
-                &mut x_stride as *mut _ as *mut c_void,
-                &mut hstride as *mut _ as *mut c_void,
-                &mut w as *mut _ as *mut c_void,
-                &mut tab as *mut _ as *mut c_void,
-                &mut dst as *mut _ as *mut c_void,
-                &mut out_stride as *mut _ as *mut c_void,
-                &mut cols as *mut _ as *mut c_void,
-                &mut nrot as *mut _ as *mut c_void,
-                &mut eps_c as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                ctx.launch_async(
-                    kr.qknorm_rope,
-                    (nt as u32, kv_heads as u32, 1),
-                    (dh as u32, 1, 1),
-                    shmem,
-                    &mut args,
-                )?;
-            }
-        }
+        pf2_qknorm_rope_launch(
+            ctx,
+            kr,
+            kdb.ptr(),
+            kv as i32,
+            dh as i32,
+            knb.ptr(),
+            csb.ptr(),
+            kdb.ptr(),
+            kv as i32,
+            dh as i32,
+            n_rot as i32,
+            eps,
+            nt,
+            kv_heads,
+            0,
+        )?;
         // 4. task 181: ミラーへは**チャンクの行だけ**を直接書く (D2D)。
         //    ミラーが行 [0, pos0) を持っていない (最初のチャンク・世代が変わった)
         //    ときは `Err` が返るので、`pf_full_out` が従来の H2D 経路へ戻る。
@@ -5266,6 +5501,21 @@ pub fn pf_full_qkv_fused(
         pf2_note(1);
         return false;
     };
+    // task 4836: k / v の bf16 を norm/rope と gather の同じパスで書く。
+    // 置き場は attention が使うものと同じ (`pf_attn_v4_kv_*`)。形が合わない
+    // (dh != 256 など) ときと、行 [0, pos0) が繋がらないときは従来どおり
+    // 変換カーネルに任せる。
+    let kv16 = if pf_full_prep_fuse_on()
+        && dh == crate::cuda::ATTN_PF4_DH
+        && qd == heads * dh
+        && nt >= crate::cuda::ATTN_PF4_BQ
+        && pf2b_kernels().is_some()
+        && crate::cuda::pf_attn_v4_kv_continues(pos0)
+    {
+        crate::cuda::pf_attn_v4_kv_reserve(kv, t_total)
+    } else {
+        None
+    };
     let r = PF2_DEV.with(|cell| -> Result<()> {
         let mut d = cell.borrow_mut();
         // task 230: 直前の mix を D2H していなければ、デバイスの `mixed` を
@@ -5300,84 +5550,65 @@ pub fn pf_full_qkv_fused(
         // task 4316: Q8_0 なら行スケール int8 GEMM を先に試す。
         pf2_gemm_full(ctx, pw, pw_k, xptr, qkvb.ptr(), nt, e, n_all, w.uid)?;
         // 2. q: 融合バッファの q_off 行から [q|gate] を読み、norm+rope して q へ
-        {
-            let shmem = (dh * 4) as u32;
-            let (mut src, mut dst, mut wgt, mut tab) =
-                (qkvb.ptr() + (q_off * 4) as CUdeviceptr, qb.ptr(), qnb.ptr(), csb.ptr());
-            let (mut x_stride, mut hstride, mut out_stride) =
-                (n_all as c_int, (2 * dh) as c_int, qd as c_int);
-            let (mut cols, mut nrot) = (dh as c_int, n_rot as c_int);
-            let mut eps_c = eps;
-            let mut args = [
-                &mut src as *mut _ as *mut c_void,
-                &mut x_stride as *mut _ as *mut c_void,
-                &mut hstride as *mut _ as *mut c_void,
-                &mut wgt as *mut _ as *mut c_void,
-                &mut tab as *mut _ as *mut c_void,
-                &mut dst as *mut _ as *mut c_void,
-                &mut out_stride as *mut _ as *mut c_void,
-                &mut cols as *mut _ as *mut c_void,
-                &mut nrot as *mut _ as *mut c_void,
-                &mut eps_c as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                ctx.launch_async(
-                    kr.qknorm_rope,
-                    (nt as u32, heads as u32, 1),
-                    (dh as u32, 1, 1),
-                    shmem,
-                    &mut args,
-                )?;
-            }
-        }
-        // 3. k: 同じカーネルで融合バッファ → 詰めた kd (out_stride = kv)
-        {
-            let shmem = (dh * 4) as u32;
-            let (mut src, mut dst, mut wgt, mut tab) =
-                (qkvb.ptr() + (k_off * 4) as CUdeviceptr, kdb.ptr(), knb.ptr(), csb.ptr());
-            let (mut x_stride, mut hstride, mut out_stride) =
-                (n_all as c_int, dh as c_int, kv as c_int);
-            let (mut cols, mut nrot) = (dh as c_int, n_rot as c_int);
-            let mut eps_c = eps;
-            let mut args = [
-                &mut src as *mut _ as *mut c_void,
-                &mut x_stride as *mut _ as *mut c_void,
-                &mut hstride as *mut _ as *mut c_void,
-                &mut wgt as *mut _ as *mut c_void,
-                &mut tab as *mut _ as *mut c_void,
-                &mut dst as *mut _ as *mut c_void,
-                &mut out_stride as *mut _ as *mut c_void,
-                &mut cols as *mut _ as *mut c_void,
-                &mut nrot as *mut _ as *mut c_void,
-                &mut eps_c as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                ctx.launch_async(
-                    kr.qknorm_rope,
-                    (nt as u32, kv_heads as u32, 1),
-                    (dh as u32, 1, 1),
-                    shmem,
-                    &mut args,
-                )?;
-            }
-        }
-        // 4. v: 融合バッファの v_off 列を詰めて vd へ (D2D の gather)
-        {
-            let (mut src, mut dst) =
-                (qkvb.ptr() + (v_off * 4) as CUdeviceptr, vdb.ptr());
-            let (mut rows_c, mut ld_c, mut off_c, mut n_c) =
-                (nt as c_int, n_all as c_int, 0 as c_int, kv as c_int);
-            let mut args = [
-                &mut src as *mut _ as *mut c_void,
-                &mut dst as *mut _ as *mut c_void,
-                &mut rows_c as *mut _ as *mut c_void,
-                &mut ld_c as *mut _ as *mut c_void,
-                &mut off_c as *mut _ as *mut c_void,
-                &mut n_c as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                ctx.launch_async(kr3.gather, (nt as u32, 1, 1), (kv as u32, 1, 1), 0, &mut args)?;
-            }
+        pf2_qknorm_rope_launch(
+            ctx,
+            kr,
+            qkvb.ptr() + (q_off * 4) as CUdeviceptr,
+            n_all as i32,
+            (2 * dh) as i32,
+            qnb.ptr(),
+            csb.ptr(),
+            qb.ptr(),
+            qd as i32,
+            dh as i32,
+            n_rot as i32,
+            eps,
+            nt,
+            heads,
+            0,
+        )?;
+        // 3. k: 同じカーネルで融合バッファ → 詰めた kd (out_stride = kv)。
+        // task 4836: bf16 の KV 作業域へも同じパスで書く。
+        let k16 = kv16
+            .map(|(k, _)| k + (pos0 * kv * 2) as CUdeviceptr)
+            .unwrap_or(0);
+        pf2_qknorm_rope_launch(
+            ctx,
+            kr,
+            qkvb.ptr() + (k_off * 4) as CUdeviceptr,
+            n_all as i32,
+            dh as i32,
+            knb.ptr(),
+            csb.ptr(),
+            kdb.ptr(),
+            kv as i32,
+            dh as i32,
+            n_rot as i32,
+            eps,
+            nt,
+            kv_heads,
+            k16,
+        )?;
+        // 4. v: 融合バッファの v_off 列を詰めて vd へ (D2D の gather)。
+        // task 4836: bf16 の KV 作業域へも同じパスで書く。
+        let v16 = kv16
+            .map(|(_, v)| v + (pos0 * kv * 2) as CUdeviceptr)
+            .unwrap_or(0);
+        pf2_gather_v_launch(
+            ctx,
+            kr3,
+            qkvb.ptr() + (v_off * 4) as CUdeviceptr,
+            vdb.ptr(),
+            nt,
+            n_all as i32,
+            0,
+            kv,
+            v16,
+        )?;
+        if kv16.is_some() {
+            // 行 [pos0, pos0 + nt) は自分で bf16 へ書いた (`pf_full_out` の
+            // 変換カーネルを飛ばす)。
+            crate::cuda::pf_attn_v4_kv_wrote(pos0, nt);
         }
         // 5. ミラーへはチャンクの行だけを直接書く (D2D。`DENNO_PF_MIRROR_DELTA`)
         let mut staged = None;
@@ -7585,5 +7816,124 @@ mod pf_accum_hc_tests {
             prefill.contains("pf_accum_hc_launch") && prefill.contains("pf_hc_fuse_accum"),
             "prefill.rs に融合 accum の起動が無い"
         );
+    }
+}
+
+#[cfg(test)]
+mod pf_full_prep_fuse_tests {
+    use super::*;
+
+    /// task 4836: ゲートの解釈 (未設定・空は既定 off、明示の真値だけ on)。
+    #[test]
+    fn pf_full_prep_fuse_gate_values() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!pf_full_prep_fuse_from_value(v), "{v:?} が on になった");
+        }
+        for v in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {
+            assert!(pf_full_prep_fuse_from_value(v), "{v:?} が off になった");
+        }
+        assert_eq!(PF_FULL_PREP_FUSE_ENV, "DENNO_PF_FULL_PREP_FUSE");
+    }
+
+    /// task 4836: 2 乗和を「1 スレッド 1 要素 -> warp の木 -> warp 間の木」で
+    /// 取ったときの rms が、CPU の逐次和と相対 1e-6 以内で一致すること。
+    ///
+    /// カーネルと同じ順 (warp 内 16,8,4,2,1 -> warp 和の木) をそのまま写す。
+    fn tree_sum(x: &[f32]) -> f32 {
+        let cols = x.len();
+        let nwarp = cols.div_ceil(32);
+        let mut wsum = vec![0.0f32; nwarp];
+        for w in 0..nwarp {
+            let mut lane = [0.0f32; 32];
+            for l in 0..32 {
+                let i = w * 32 + l;
+                lane[l] = if i < cols { x[i] * x[i] } else { 0.0 };
+            }
+            for off in [16usize, 8, 4, 2, 1] {
+                for l in 0..off {
+                    lane[l] = lane[l] + lane[l + off];
+                }
+            }
+            wsum[w] = lane[0];
+        }
+        let mut top = [0.0f32; 32];
+        for l in 0..32 {
+            top[l] = if l < nwarp { wsum[l] } else { 0.0 };
+        }
+        for off in [16usize, 8, 4, 2, 1] {
+            for l in 0..off {
+                top[l] = top[l] + top[l + off];
+            }
+        }
+        top[0]
+    }
+
+    #[test]
+    fn pf_full_prep_fuse_sum_tree_matches_sequential() {
+        // 実形の head_dim と、決定的な擬似乱数。
+        for cols in [256usize, 128, 512] {
+            let mut st = 0x1234_5678_9abc_def0u64;
+            let mut x = vec![0.0f32; cols];
+            for v in x.iter_mut() {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((st >> 33) as f32) / (u32::MAX >> 1) as f32;
+                *v = (u - 0.5) * 4.0;
+            }
+            // CPU 参照: thread 0 の逐次和 (従来カーネルと同じ)。
+            let mut serial = 0.0f32;
+            for v in x.iter() {
+                serial = serial + v * v;
+            }
+            let tree = tree_sum(&x);
+            let truth: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            let rel = |a: f32, b: f64| ((a as f64) - b).abs() / b.abs();
+            assert!(rel(tree, truth) < 1e-6, "tree {tree} vs truth {truth}");
+            assert!(rel(serial, truth) < 1e-6, "serial {serial} vs truth {truth}");
+            let d = ((tree as f64) - (serial as f64)).abs() / (serial as f64).abs();
+            assert!(
+                d < 1e-6,
+                "cols={cols}: tree {tree} / serial {serial} の相対差 {d}"
+            );
+            // rms にしても差は 1e-6 以内 (平方根と逆数で 1/2 に縮む)。
+            let inv = |s: f32| 1.0f32 / ((s / cols as f32) + 1e-6).sqrt();
+            let di = ((inv(tree) as f64) - (inv(serial) as f64)).abs() / (inv(serial) as f64).abs();
+            assert!(di < 1e-6, "cols={cols}: inv の相対差 {di}");
+        }
+    }
+
+    /// task 4836: 手書きの bf16 (RNE) が `__floats2bfloat162_rn` と同じ丸めに
+    /// なること (独立な「捨てる 16 bit を見る」実装と突き合わせる)。
+    #[test]
+    fn pf_full_prep_fuse_bf16_rne_matches() {
+        fn manual(v: f32) -> u16 {
+            let u = v.to_bits();
+            let lsb = (u >> 16) & 1;
+            ((u + 0x7fff + lsb) >> 16) as u16
+        }
+        fn reference(v: f32) -> u16 {
+            let u = v.to_bits();
+            let hi = u >> 16;
+            let lo = u & 0xffff;
+            let rounded = if lo > 0x8000 || (lo == 0x8000 && (hi & 1) == 1) {
+                hi + 1
+            } else {
+                hi
+            };
+            rounded as u16
+        }
+        let mut st = 0xdead_beef_cafe_1234u64;
+        let mut vals = vec![0.0f32, 1.0, -1.0, 1e-8, 1e8, -3.5, 65504.0];
+        for _ in 0..2000 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((st >> 33) as f32) / (u32::MAX >> 1) as f32;
+            vals.push((u - 0.5) * 2.0e3);
+        }
+        for v in vals.iter() {
+            assert_eq!(manual(*v), reference(*v), "v={v}");
+        }
     }
 }

@@ -144,6 +144,7 @@ mod task4706_pf_d2d_fuse_is_wired;
 mod task4806_pf_mix_nongemm_fuse_is_wired;
 mod task481_up_split_dma_wiring;
 mod task4831_pf_expmoe_prep_opt_is_wired;
+mod task4836_pf_full_prep_fuse_is_wired;
 mod task496_mix_dn8_lane_packed_gemv_is_wired;
 mod task520_flashdec_two_key_kernel_and_wiring;
 mod task657_gdn_pf_c64_kernel_is_wired;
