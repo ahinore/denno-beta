@@ -177,7 +177,13 @@ fn observe(le: &[f64], buckets: &[AtomicU64], sum_ns: &AtomicU64, count: &Atomic
     // +Inf は最終バケットの外 (le の末尾より大きい値) として数える。
     let slot = if i < le.len() { i } else { le.len() };
     buckets[slot].fetch_add(1, Ordering::Relaxed);
-    let ns = (secs.max(0.0) * 1e9) as u64;
+    // task 4754: NaN / ±Inf (と、1e9 を掛けて Inf に振り切れる巨大値) は
+    // バケットでは +Inf に数えるが、和には 0 として積む。非有限をそのまま
+    // `as u64` に通すと u64::MAX に飽和し、`fetch_add` が wrap して `_sum` が
+    // 「小さい値」へ戻る (単調でなくなる)。描画側の [`fmt_f`] も非有限は 0 に
+    // するので、和だけ別扱いにはしない。
+    let ns_f = secs.max(0.0) * 1e9;
+    let ns = if ns_f.is_finite() { ns_f as u64 } else { 0 };
     sum_ns.fetch_add(ns, Ordering::Relaxed);
     count.fetch_add(1, Ordering::Relaxed);
 }
@@ -320,10 +326,20 @@ impl Drop for RunningGuard {
 // 描画 (ここだけ確保する)
 // ---------------------------------------------------------------------------
 
-fn esc(s: &str) -> String {
+/// Prometheus のラベル値 / ヘルプ文に埋め込む文字列を 1 行に閉じ込める。
+///
+/// バックスラッシュ・ダブルクォート・LF・CR を Prometheus の text format の
+/// エスケープにする。CR を落とさないと、モデル名 (CLI / env / 設定ファイル
+/// 由来) に混じった `\r` が行の終端を偽装し、後続の系列を 1 本の壊れた行に
+/// してしまう (task 4754)。非 ASCII はそのまま残す (UTF-8 は有効)。
+///
+/// 純関数なので、監査試験 (`tests/flash_serve_helpers_audit_4754.rs`) から
+/// `#[path]` 取り込みで直接固定する。
+pub fn esc(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// ヒストグラム 1 本を描く。`_bucket` は累積で、最後の `le="+Inf"` は `_count` と一致する。
@@ -354,7 +370,11 @@ fn hist(
 }
 
 /// f64 を Prometheus が読める形にする (指数表記を避ける)。
-fn fmt_f(v: f64) -> String {
+///
+/// 非有限 (NaN / ±Inf) は `0` にする。`+Inf` をそのまま出すと、ヒストグラムの
+/// `_sum` とゲージで「値が無限」になり、reader によっては系列ごと落とす。
+/// 純関数なので監査試験から直接叩ける (task 4754)。
+pub fn fmt_f(v: f64) -> String {
     if !v.is_finite() {
         return "0".into();
     }
