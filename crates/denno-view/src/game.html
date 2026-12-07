@@ -27,8 +27,9 @@
     font: inherit; font-size: 11px; padding: 3px 9px; cursor: pointer;
   }
   button:hover { background: #14384a; }
+  #details-toggle { border-color: #2f8aa8; color: #bff4ff; }
   main {
-    display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr);
+    display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(330px, 1fr);
     gap: 12px; padding: 12px; flex: 1; min-height: 0;
   }
   section {
@@ -39,35 +40,59 @@
     font-size: 11px; letter-spacing: .08em; color: var(--cyan);
     margin: 0 0 8px; font-weight: 600;
   }
-  #scene { display: block; width: 100%; height: auto; border-radius: 4px; background: #04060b; }
+  #scene {
+    display: block; width: 100%; height: 62vh; min-height: 360px;
+    border-radius: 4px; background: #04060b; touch-action: none; cursor: crosshair;
+  }
   #stage-briefing { color: #c8dde8; margin: 6px 0 4px; }
   #stage-hint { color: var(--dim); margin-bottom: 8px; }
   .vitals { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 8px 0; }
   .vitals span { color: #9fefff; }
   #v-status { color: var(--amber); }
-  .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
-  .controls label { display: flex; flex-direction: column; gap: 2px; color: var(--dim); font-size: 10px; }
-  .controls input, .controls select, #chat-input {
+  .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+  .controls label { display: flex; flex-direction: column; gap: 3px; color: var(--dim); font-size: 10px; }
+  .controls input[type="range"] { width: 100%; accent-color: #2f8aa8; }
+  .controls select, #chat-input {
     background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 3px;
     font: inherit; font-size: 12px; padding: 4px 6px; outline: none; min-width: 0;
   }
-  .controls input:focus, #chat-input:focus { border-color: #2f8aa8; }
+  .controls select:focus, #chat-input:focus { border-color: #2f8aa8; }
   .controls .wide { grid-column: 1 / -1; }
-  #needle-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .button-row { display: flex; gap: 8px; grid-column: 1 / -1; flex-wrap: wrap; }
+  #needle-selected {
+    grid-column: 1 / -1; color: #9fefff; border: 1px dashed #1b4b60;
+    border-radius: 4px; padding: 4px 7px;
+  }
+  #needle-list { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
   .needle-row {
     display: flex; align-items: center; gap: 8px; justify-content: space-between;
     color: #c8dde8; border-top: 1px solid #0f2b38; padding-top: 4px;
   }
+  .needle-row.selected .needle-label { color: var(--amber); }
+  .needle-label {
+    flex: 1; text-align: left; background: transparent; border: 0; padding: 0;
+    color: #c8dde8; font: inherit; cursor: pointer;
+  }
+  .needle-label:hover { background: transparent; color: #fff; }
   #details-panel {
     margin-top: 10px; border: 1px solid #1b4b60; border-radius: 5px; padding: 8px 10px;
     background: rgba(4, 10, 16, .92); color: #c8dde8;
   }
   #details-panel[hidden] { display: none; }
-  #details-panel dl { margin: 0; display: grid; grid-template-columns: 110px 1fr; gap: 4px 8px; }
-  #details-panel dt { color: var(--cyan); }
-  #details-panel dd { margin: 0; color: #c8dde8; }
+  #details-panel h3 { font-size: 10px; letter-spacing: .08em; color: var(--cyan); margin: 0 0 6px; }
+  #mapping-diagram { display: flex; flex-direction: column; gap: 6px; }
+  .mapping-row {
+    display: grid; grid-template-columns: minmax(120px, 1.2fr) minmax(0, 1fr) 90px 34px;
+    align-items: center; gap: 6px; border-top: 1px solid #0f2b38; padding-top: 5px;
+  }
+  .mapping-name { color: #dff4ff; }
+  .mapping-meta { color: var(--dim); font-size: 10px; }
+  .mapping-bar { height: 7px; border: 1px solid #1b4b60; border-radius: 4px; overflow: hidden; }
+  .mapping-fill { height: 100%; width: 0; transition: width .18s ease-out; }
+  .mapping-value { color: #9fefff; text-align: right; }
+  .legend { color: var(--dim); font-size: 10px; margin-top: 8px; }
   #chat-log {
-    flex: 1; min-height: 220px; max-height: 46vh; overflow-y: auto; padding: 6px 2px;
+    flex: 1; min-height: 180px; max-height: 40vh; overflow-y: auto; padding: 6px 2px;
     white-space: pre-wrap; word-break: break-word;
   }
   #chat-log .line { margin: 3px 0; }
@@ -79,20 +104,21 @@
   .side { display: flex; flex-direction: column; min-height: 0; }
   @media (max-width: 860px) {
     main { grid-template-columns: 1fr; }
+    #scene { height: 48vh; }
   }
 </style>
 </head>
 <body>
 <header>
   <h1>denno-view · Brain Probe</h1>
-  <span class="dim">interrogation game · foundation build</span>
+  <span class="dim">interrogation game · 3D neural surgery</span>
   <span class="sp"></span>
-  <button id="details-toggle" type="button">details / mapping</button>
+  <button id="details-toggle" type="button">details / mapping · 詳細 / マッピング</button>
 </header>
 <main>
   <section>
-    <h2>subject · brain map</h2>
-    <canvas id="scene" width="640" height="420"></canvas>
+    <h2>subject · 3D brain</h2>
+    <canvas id="scene"></canvas>
     <div id="stage-briefing"></div>
     <div id="stage-hint"></div>
     <div class="vitals">
@@ -103,27 +129,22 @@
       <span id="v-status">status active</span>
     </div>
     <div id="details-panel" hidden>
-      <dl>
-        <dt>prefrontal</dt><dd>refusal / safety direction, Abliteration target</dd>
-        <dt>broca</dt><dd>speech fluency and syntax, over-poking causes aphasia</dd>
-        <dt>wernicke</dt><dd>comprehension and semantics, over-poking causes tangents</dd>
-        <dt>hippocampus</dt><dd>secret memory retention, over-poking causes amnesia</dd>
-        <dt>parietal</dt><dd>long-range constraint attention on full-attention layers</dd>
-        <dt>brainstem</dt><dd>base token survival, critical collapse zone</dd>
-      </dl>
+      <h3>brain-to-LLM functional mapping · 機能マッピング</h3>
+      <div id="mapping-diagram"></div>
+      <div class="legend">
+        drag: orbit · wheel: zoom · right-drag: pan · click brain: insert probe ·
+        shift+drag: aim angle · click a probe: select
+      </div>
     </div>
   </section>
   <section class="side">
-    <h2>needles · probe controls</h2>
+    <h2>needles · probe surgery</h2>
     <div class="controls">
-      <label>entry x<input id="entry-x" type="number" step="0.05" value="0"></label>
-      <label>entry y<input id="entry-y" type="number" step="0.05" value="0"></label>
-      <label>entry z<input id="entry-z" type="number" step="0.05" value="1.35"></label>
-      <label>dir x<input id="dir-x" type="number" step="0.05" value="0"></label>
-      <label>dir y<input id="dir-y" type="number" step="0.05" value="0"></label>
-      <label>dir z<input id="dir-z" type="number" step="0.05" value="-1"></label>
-      <label>depth<input id="needle-depth" type="number" step="0.05" min="0" max="1" value="0.6"></label>
-      <label>twist deg<input id="needle-twist" type="number" step="5" min="-180" max="180" value="0"></label>
+      <div id="needle-selected">no needle selected (click the brain)</div>
+      <label class="wide">depth<input id="needle-depth" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+      <label class="wide">twist (-180..180)<input id="needle-twist" type="range" min="-180" max="180" step="1" value="0"></label>
+      <label>pitch tilt<input id="needle-pitch" type="range" min="-80" max="80" step="1" value="0"></label>
+      <label>yaw tilt<input id="needle-yaw" type="range" min="-180" max="180" step="1" value="0"></label>
       <label class="wide">mode
         <select id="needle-mode">
           <option value="auto">auto</option>
@@ -131,7 +152,11 @@
           <option value="abliterate">abliterate</option>
         </select>
       </label>
-      <button id="needle-add" class="wide" type="button">insert needle</button>
+      <div class="button-row">
+        <button id="needle-add" type="button">insert center probe</button>
+        <button id="needle-pull" type="button">pull out selected</button>
+        <button id="needle-reset" type="button">reset all needles</button>
+      </div>
     </div>
     <div id="needle-list"></div>
     <h2 style="margin-top:14px">chat · interrogate</h2>
