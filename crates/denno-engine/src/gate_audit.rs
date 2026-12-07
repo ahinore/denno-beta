@@ -43,6 +43,13 @@
 //! 2 発減らす。値はビット一致)。これも PTX を読まない (ホストの API 呼び出しだけ)
 //! ので [`DEFAULT_ON_GATES`] には載せず、`cuda::dec_mix_host_opt_on` と
 //! `tests/kernel_wiring/task4500_*.rs` が既定 on を固定する。
+//!
+//! task 4906 で `DENNO_PF_HOST_PREP_OPT` が既定 on になった (層優先 prefill の
+//! 1 チャンク目の router top-k を層で 1 回だけ解き、page cache 速度なら前倒しを
+//! 降りる。値はビット一致)。これも PTX を読まない (ホストの制御フローだけ) ので
+//! [`DEFAULT_ON_GATES`] には載せず、`model::exp_pf::host_prep_opt` と
+//! `tests/kernel_wiring/task4906_*.rs` が既定 on を固定する。lab t4906b の実測は
+//! `model::exp_pf::HOST_PREP_OPT_ENV` の doc にある (`pf_er` -29%、壁は不変)。
 
 // task 3584: 環境変数名の全登録簿。`gate_audit` の一部として再公開する。
 pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_DEFAULTS, KNOWN_ENV_GATES};

@@ -5853,6 +5853,73 @@ pub fn er_page_hit_on() -> bool {
     })
 }
 
+/// task 4906: `DENNO_PF_HOST_PREP_OPT` — 層優先 prefill の 1 チャンク目の
+/// router top-k を**層ごとに 1 回だけ**解き、`pf_early_route_prefetch` と
+/// `pf_preup_layer` (task 4306) で同じ結果を使い回す。**既定 on** (lab t4906b)。
+///
+/// # lab t4906b の実測 (depth8kaux、14k cold、DROP_CACHE、4 COND b/r/r2/b2)
+///
+/// `sub other pf_er` は base 160.9 / 159.2 ms に対し rev 115.4 / 111.8 ms で
+/// **-29% (-47 ms)**。発火は `[pf-lm-dbg] router_reuse=48` (base は 0)。
+/// 14k の壁は 5,331.2 (base2) 対 5,239.6 / 5,336.8 ms (-1.7% / +0.1%)、
+/// `gpu_busy` 2,086.6 対 2,110.2 / 2,134.5 (+1.1 / +2.3%、同じコードの COND 間の
+/// ばらつき 2.3% の内側)、decode 11.6 対 11.5 / 11.0 ms/tok、`up_MB` 20,017 対
+/// 19,763 / 20,105、errors 0、md5 は安定な文脈で SAME、VRAM 差 0。
+/// base の 14k 1 本は既知の cuMemAlloc 失敗 (3 層 CPU) で壊れたので捨てた。
+/// 壁は動かない (gpu_busy が 40%) が、削ったのは同じ入力の router をもう 1 回
+/// 解く仕事だけで、値は 1 バイトも変わらない。切り戻しは `=0`。
+///
+/// # 何を直すか (P4841 の台帳、既定モデル 14k cold)
+///
+/// `sub other pf_er=102.2 ms` は層 1 回 x 48 層。この区間には 2 つの関数が
+/// 入っていて、**どちらも同じ入力 (`pf_lm_mixed_ptr(0)`) で
+/// `pf_router_dev_topk` を解き直す** (router GEMV + 同期 D2H を 2 回)。
+/// 入力も重みも同じなので結果は決定論的に同じで、2 回目は捨てられる。
+///
+/// さらに、ストリームの実測が page cache 速度のとき (`er_stream_page_hit`、
+/// task 609 と同じ判定) は `pf_preup_layer` の前倒しごと降りる。page cache から
+/// 来る重みを arena へ写しても 1 バイトも得をせず、router の GPU 仕事と同期
+/// (層あたり 2 ms 級 x 48 層) だけを払うため。
+///
+/// 値は 1 バイトも変えない (MoE 本体は従来どおり全トークンで routing を
+/// 解き直す。使い回すのは先読みの expert 選択だけ)。
+pub const HOST_PREP_OPT_ENV: &str = "DENNO_PF_HOST_PREP_OPT";
+
+/// テスト用の上書き (0 = env を見る / 1 = 強制 off / 2 = 強制 on)。
+#[cfg(test)]
+static HOST_PREP_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テストから [`host_prep_opt`] を固定する (`None` で env の解釈に戻る)。
+#[cfg(test)]
+pub fn set_host_prep_opt_for_test(v: Option<bool>) {
+    HOST_PREP_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// [`HOST_PREP_OPT_ENV`] が有効か (プロセスで 1 回だけ env を読む)。
+///
+/// リテラル既定は読み取りサイトに 1 行で置く (既定台帳の走査のため)。
+pub fn host_prep_opt() -> bool {
+    #[cfg(test)]
+    {
+        match HOST_PREP_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_HOST_PREP_OPT").ok().as_deref(), true)
+    })
+}
+
 /// ストリームの実測が「ディスクではない」と言っているか (純関数)。
 ///
 /// [`er_small_disk_bound`] の裏返しだが、**実測が薄いあいだは false**
@@ -9281,6 +9348,33 @@ mod tc8q3_tests {
         for v in ["1", "on", "true", "yes", " TRUE "] {
             assert!(pf_exp_bm256_from_value(Some(v)), "{v} が on でない");
         }
+    }
+
+    /// task 4906: `DENNO_PF_HOST_PREP_OPT` は既定 on (lab t4906b)。
+    /// テストの上書き (`set_host_prep_opt_for_test`) も効く。
+    #[test]
+    fn task4906_host_prep_opt_gate_truth_table() {
+        use super::{
+            host_prep_opt, set_host_prep_opt_for_test, HOST_PREP_OPT_ENV,
+        };
+        assert_eq!(HOST_PREP_OPT_ENV, "DENNO_PF_HOST_PREP_OPT");
+        assert!(
+            denno_telemetry::env_parse::bool_or(None, true),
+            "既定 on の読みが崩れている"
+        );
+        assert_eq!(
+            crate::env_gates::KNOWN_ENV_DEFAULTS
+                .iter()
+                .find(|(k, _)| *k == HOST_PREP_OPT_ENV)
+                .map(|(_, v)| *v),
+            Some("on"),
+            "既定台帳が on でない"
+        );
+        set_host_prep_opt_for_test(Some(true));
+        assert!(host_prep_opt());
+        set_host_prep_opt_for_test(Some(false));
+        assert!(!host_prep_opt());
+        set_host_prep_opt_for_test(None);
     }
 
     /// task 4661: `DENNO_PF_EXP_GU_OPT` の真理値表 (既定 off)。
