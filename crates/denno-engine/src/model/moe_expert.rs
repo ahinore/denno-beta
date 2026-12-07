@@ -4546,18 +4546,20 @@ fn expert_gemv_bf16_inner(
             return Ok(());
         }
     }
-    // 退避路: classic (dequant + 逐次内積)。融合経路とビット一致する
-    // (BF16 -> f32 変換は正確で、積和の順序も同じ)。
+    // 退避路: classic (dequant + 逐次内積)。FMA 融合経路とは累積順が違うため
+    // ビット一致しない (許容: 絶対 1e-4 + 相対 1e-5)。
     gemv_scalar_body(GgmlType::Bf16, rb, blocks, n_in, n_out, x, out);
     Ok(())
 }
 
 /// BF16 の 1 トークン融合 GEMV (task 92、hc mix の down/up 実型)。
 ///
-/// 値は classic ([`expert_gemv_scalar`] = 1 行 dequant + [`dot_seq`]) と
-/// **ビット一致する** (BF16 -> f32 変換は正確で、カーネルは積を i 昇順で
-/// 逐次加算する。FMA もレーン並列の部分和も使わない)。
-/// `DENNO_BF16_FAST=0` で classic に戻る (戻っても値は変わらない)。
+/// 既定は FMA 融合経路 ([`gemv_bf16_avx2`])。累積順が classic
+/// ([`expert_gemv_scalar`] = 1 行 dequant + [`dot_seq`]) と違うため**ビット一致
+/// しない**。契約は「絶対 1e-4 + 相対 1e-5」で、f64 真値誤差が classic 以下+余裕
+/// (task 119 で FMA 経路へ切り替えた)。`DENNO_BF16_EXACT=1` では逐次加算カーネル
+/// ([`gemv_bf16_avx2_exact`]) に戻り classic とビット一致する。`DENNO_BF16_FAST=0`
+/// で classic (dequant + 逐次内積) に落ちる。
 pub fn expert_gemv_bf16(
     blocks: &[u8],
     n_in: usize,
