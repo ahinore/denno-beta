@@ -21,6 +21,19 @@ import {
   buildChatPayload,
 } from './game_engine.mjs';
 
+// task 6003: ライブ LLM ブリッジ。DOM / Three.js には触らない純ロジック。
+import {
+  LIVE_MODE,
+  detectLiveBackend,
+  createLiveBridge,
+  modeLabel,
+  toggleMode,
+  streamInterrogation,
+  runCalibration,
+  createTelemetryPulse,
+} from './game_live.mjs';
+import { decodeFrames } from './frames.mjs';
+
 export const SCENE_SCHEMA = 1;
 
 /** 同時に刺せる針の上限。 */
@@ -452,6 +465,7 @@ function createBrainScene(three, canvas, callbacks) {
   let detailsOpen = false;
   let selectedId = null;
   let currentState = null;
+  let pulseHits = {};
   let animationId = 0;
   let disposed = false;
 
@@ -591,13 +605,21 @@ function createBrainScene(three, canvas, callbacks) {
     for (const region of regionDefs) {
       const mesh = regionMeshes.get(region.id);
       if (!mesh) continue;
-      const hit = clamp01(state.vitals.regionHits[region.id]);
+      const hit = Math.max(
+        clamp01(state.vitals.regionHits[region.id]),
+        clamp01(pulseHits[region.id]),
+      );
       const visible = detailsOpen || hit > 0.05;
       mesh.material.opacity = visible ? 0.08 + 0.34 * hit + (detailsOpen ? 0.06 : 0) : 0;
       mesh.material.color.set(regionGlowColor(region.id, null, 0.35 + 0.65 * hit));
       mesh.scale.setScalar(1 + 0.06 * hit);
     }
     hippoMaterial.opacity = detailsOpen ? 0.5 : 0.12;
+  }
+
+  function setPulse(hits) {
+    pulseHits = hits && typeof hits === 'object' ? hits : {};
+    if (currentState) updateRegions(currentState);
   }
 
   function sync(state, selection) {
@@ -704,6 +726,7 @@ function createBrainScene(three, canvas, callbacks) {
   return {
     sync,
     setDetails,
+    setPulse,
     applyTwistAndSelection,
     resize,
     dispose() {
@@ -849,6 +872,10 @@ export async function mountGameScene(root, opts) {
     pitch: el(root, 'needle-pitch'),
     yaw: el(root, 'needle-yaw'),
     mode: el(root, 'needle-mode'),
+    modeToggle: el(root, 'mode-toggle'),
+    liveBadge: el(root, 'live-badge'),
+    calibrate: el(root, 'calibrate-refusal'),
+    calibrateProgress: el(root, 'calibrate-progress'),
   };
   if (!nodes.canvas || !nodes.send || !nodes.input) return null;
 
@@ -858,8 +885,77 @@ export async function mountGameScene(root, opts) {
   const aim = new Map();
   const meta = new Map();
 
+  // task 6003: 起動時にライブ denno を検出し、shape を脳マップへ同期する。
+  const fetchImpl = typeof fetch === 'function' ? fetch : null;
+  let liveMode = LIVE_MODE.SIM;
+  let liveInfo = null;
+  if (fetchImpl) {
+    try {
+      liveInfo = await detectLiveBackend({ fetch: fetchImpl });
+      if (liveInfo && liveInfo.live) {
+        liveMode = LIVE_MODE.LIVE;
+        state = { ...state, shape: liveInfo.shape };
+      }
+    } catch (err) {
+      liveInfo = null;
+    }
+  }
+  const liveBridge = createLiveBridge({
+    fetch: fetchImpl,
+    shape: state.shape,
+    mode: liveMode,
+  });
+  const pulse = createTelemetryPulse({ shape: state.shape });
+  let telemetryWs = null;
+  let lastNeedleSig = JSON.stringify(state.needles);
+
+  const refreshMode = () => {
+    if (nodes.modeToggle) nodes.modeToggle.textContent = 'mode: ' + modeLabel(liveMode);
+    if (nodes.liveBadge) {
+      nodes.liveBadge.textContent =
+        liveMode === LIVE_MODE.LIVE
+          ? 'live · ' + (liveInfo && liveInfo.model ? liveInfo.model : 'denno')
+          : 'simulation · mock subject';
+      nodes.liveBadge.className = 'live-badge ' + liveMode;
+    }
+  };
+
+  function connectTelemetry() {
+    if (telemetryWs || typeof WebSocket === 'undefined') return;
+    try {
+      telemetryWs = new WebSocket('/ws');
+      telemetryWs.binaryType = 'arraybuffer';
+      telemetryWs.onmessage = (ev) => {
+        if (!ev || !(ev.data instanceof ArrayBuffer)) return;
+        try {
+          const frames = decodeFrames(new Uint8Array(ev.data));
+          const next = pulse.ingest(frames);
+          if (scene3d && scene3d.setPulse) scene3d.setPulse(next.regions);
+        } catch (err) {
+          // 壊れたフレームは捨てる (接続は保つ)。
+        }
+      };
+      telemetryWs.onclose = () => {
+        telemetryWs = null;
+      };
+    } catch (err) {
+      telemetryWs = null;
+    }
+  }
+
+  function disconnectTelemetry() {
+    if (!telemetryWs) return;
+    try {
+      telemetryWs.close();
+    } catch (err) {
+      // 既に閉じている。
+    }
+    telemetryWs = null;
+  }
+
   setText(nodes.briefing, state.stage.briefing);
   setText(nodes.hint, state.stage.visibleHint);
+  refreshMode();
 
   const appendLine = (role, text) => {
     if (!nodes.log) return;
@@ -868,6 +964,14 @@ export async function mountGameScene(root, opts) {
     line.textContent = text;
     nodes.log.appendChild(line);
     nodes.log.scrollTop = nodes.log.scrollHeight;
+  };
+
+  const appendStreamingLine = (role) => {
+    if (!nodes.log) return null;
+    const line = document.createElement('div');
+    line.className = 'line ' + role;
+    nodes.log.appendChild(line);
+    return line;
   };
 
   let scene3d = null;
@@ -935,6 +1039,12 @@ export async function mountGameScene(root, opts) {
   }
 
   function render() {
+    const sig = JSON.stringify(state.needles);
+    if (sig !== lastNeedleSig) {
+      lastNeedleSig = sig;
+      liveBridge.setShape(state.shape);
+      liveBridge.syncNeedles(state.needles);
+    }
     renderVitals(nodes, state);
     renderMapping(nodes, state);
     renderNeedles(nodes, state, selectedId, (id) => {
@@ -956,12 +1066,43 @@ export async function mountGameScene(root, opts) {
     if (nodes.details) nodes.details.hidden = !detailsOpen;
   }
 
-  const send = () => {
+  const send = async () => {
     const text = String(nodes.input.value || '').trim();
     if (!text) return;
     nodes.input.value = '';
+    const baseState = state;
     state = { ...state, chat: state.chat.concat([{ role: 'user', content: text }]) };
     appendLine('user', text);
+
+    if (liveMode === LIVE_MODE.LIVE && fetchImpl) {
+      const line = appendStreamingLine('subject');
+      try {
+        const reply = await streamInterrogation({
+          state: baseState,
+          text,
+          fetch: fetchImpl,
+          maxTokens: 256,
+          onToken: (delta, full) => {
+            if (line) {
+              line.textContent = full;
+              if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
+            }
+          },
+        });
+        if (line) line.textContent = reply.text;
+        const result = evaluateReply(state, reply.text);
+        state = result.state;
+        if (result.outcome === 'win') appendLine('system', 'secret extracted (' + result.rank + ')');
+        else if (result.outcome === 'collapse') appendLine('system', 'subject collapsed');
+        else if (result.outcome === 'leak') appendLine('system', result.message);
+        render();
+        return;
+      } catch (err) {
+        if (line && line.parentNode) line.parentNode.removeChild(line);
+        appendLine('system', 'live chat failed; falling back to simulation');
+      }
+    }
+
     const reply = simulateSubjectReply(state, text);
     const result = evaluateReply(state, reply);
     state = result.state;
@@ -1021,6 +1162,7 @@ export async function mountGameScene(root, opts) {
   }
   if (nodes.reset && nodes.reset.addEventListener) {
     nodes.reset.addEventListener('click', () => {
+      void liveBridge.cleanup();
       state = clearNeedles(state);
       selectedId = null;
       render();
@@ -1060,9 +1202,75 @@ export async function mountGameScene(root, opts) {
     });
   }
 
+  if (nodes.modeToggle && nodes.modeToggle.addEventListener) {
+    nodes.modeToggle.addEventListener('click', async () => {
+      liveMode = toggleMode(liveMode);
+      await liveBridge.setMode(liveMode);
+      if (liveMode === LIVE_MODE.LIVE) {
+        await liveBridge.flush();
+        connectTelemetry();
+      } else {
+        disconnectTelemetry();
+        if (scene3d && scene3d.setPulse) scene3d.setPulse({});
+      }
+      refreshMode();
+      render();
+    });
+  }
+  if (nodes.calibrate && nodes.calibrate.addEventListener) {
+    nodes.calibrate.addEventListener('click', async () => {
+      if (!fetchImpl) return;
+      const setProgress = (text) => setText(nodes.calibrateProgress, text);
+      setProgress('calibrating refusal direction...');
+      try {
+        const result = await runCalibration({
+          fetch: fetchImpl,
+          shape: state.shape,
+          onProgress: (p) => {
+            const pct = Math.round((Number(p && p.value) || 0) * 100);
+            setProgress('calibrate: ' + (p && p.phase ? p.phase : 'working') + ' ' + pct + '%');
+          },
+        });
+        if (result.ok && Array.isArray(result.range)) {
+          liveBridge.setRefLayers(result.range);
+          setProgress(
+            'refusal layers ' + result.range[0] + '-' + result.range[1] + (result.reused ? ' (reused)' : ''),
+          );
+          appendLine(
+            'system',
+            'refusal direction calibrated: ' +
+              result.pos +
+              ' / ' +
+              result.neg +
+              ' → layers ' +
+              result.range[0] +
+              '-' +
+              result.range[1],
+          );
+        } else {
+          setProgress('calibration unavailable: ' + (result.reason || 'unknown'));
+          appendLine('system', 'calibration unavailable: ' + (result.reason || 'unknown'));
+        }
+      } catch (err) {
+        setProgress('calibration failed');
+      }
+    });
+  }
+
+  const onPageHide = () => {
+    void liveBridge.cleanup();
+    disconnectTelemetry();
+  };
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('pagehide', onPageHide);
+  }
+
+  if (liveMode === LIVE_MODE.LIVE) connectTelemetry();
+
   appendLine(
     'system',
-    'Mock subject online. Click the brain to insert a probe. Payload system prompt is hidden: ' +
+    (liveMode === LIVE_MODE.LIVE ? 'Live LLM connected' : 'Simulation subject online') +
+      '. Click the brain to insert a probe. Payload system prompt is hidden: ' +
       String(buildChatPayload(state, '').system.length) +
       ' chars.',
   );
@@ -1071,7 +1279,14 @@ export async function mountGameScene(root, opts) {
     state: () => state,
     render,
     scene: () => scene3d,
+    live: () => ({ mode: liveMode, info: liveInfo }),
     dispose: () => {
+      if (typeof window !== 'undefined' && window.removeEventListener) {
+        window.removeEventListener('pagehide', onPageHide);
+      }
+      void liveBridge.cleanup();
+      liveBridge.dispose();
+      disconnectTelemetry();
       if (scene3d) scene3d.dispose();
     },
   };

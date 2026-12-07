@@ -21,6 +21,8 @@ import * as reconnect from '../src/reconnect.mjs';
 import * as brain_map from '../src/brain_map.mjs';
 import * as game_engine from '../src/game_engine.mjs';
 import * as game_scene from '../src/game_scene.mjs';
+// task 6003: ライブ LLM ブリッジ。
+import * as game_live from '../src/game_live.mjs';
 
 const MODULES = {
   frames,
@@ -35,6 +37,7 @@ const MODULES = {
   brain_map,
   game_engine,
   game_scene,
+  game_live,
 };
 
 // スナップショット: 期待する export 面。キーは Object.keys(ns).sort() と一致させる。
@@ -111,6 +114,12 @@ const SNAPSHOT = {
     objects: [],
     consts: {"SCENE_SCHEMA": 1},
   },
+  game_live: {
+    fns: ["buildInterrogationBody", "buildInterveneOp", "buildSteerOp", "buildSyncOps", "calibrationRange", "compileLiveState", "createLiveBridge", "createTelemetryPulse", "detectLiveBackend", "extractShape", "mapTelemetryToRegions", "modeLabel", "normaliseLiveShape", "pickRefusalSnapshots", "readSteerSnapshotNames", "runCalibration", "streamInterrogation", "toggleMode"],
+    classes: [],
+    objects: ["LIVE_ENDPOINTS", "LIVE_MODE"],
+    consts: {"LIVE_SCHEMA": 1},
+  },
 };
 
 const MODULE_NAMES = Object.keys(SNAPSHOT);
@@ -119,8 +128,8 @@ function namesOf(ns) {
   return Object.keys(ns).sort();
 }
 
-test('スナップショット対象は全 12 モジュールを網羅する', () => {
-  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_engine', 'game_scene', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
+test('スナップショット対象は全 13 モジュールを網羅する', () => {
+  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_engine', 'game_live', 'game_scene', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
 });
 
 for (const name of MODULE_NAMES) {
@@ -177,5 +186,6 @@ test('総 export 数がスナップショットで固定される', () => {
   // 352 + reconnect.mjs の 13 export (task 1106 の 10 + task 1521 の 3)
   // + task 6001 の brain_map / game_engine / game_scene の 27 export
   // + task 6002 の game_scene 幾何ヘルパ 5 export
-  assert.equal(total, 397);
+  // + task 6003 の game_live の 21 export
+  assert.equal(total, 418);
 });

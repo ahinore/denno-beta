@@ -28,6 +28,13 @@
   }
   button:hover { background: #14384a; }
   #details-toggle { border-color: #2f8aa8; color: #bff4ff; }
+  .live-badge {
+    font-size: 10px; letter-spacing: .06em; padding: 2px 8px; border-radius: 10px;
+    border: 1px solid #1b4b60; color: var(--dim);
+  }
+  .live-badge.live { color: #041014; background: var(--green); border-color: var(--green); }
+  .live-badge.sim { color: var(--amber); border-color: #6a4a12; }
+  .calibrate-progress { color: var(--dim); font-size: 10.5px; min-height: 14px; margin-top: 8px; }
   main {
     display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(330px, 1fr);
     gap: 12px; padding: 12px; flex: 1; min-height: 0;
@@ -112,7 +119,10 @@
 <header>
   <h1>denno-view · Brain Probe</h1>
   <span class="dim">interrogation game · 3D neural surgery</span>
+  <span id="live-badge" class="live-badge sim">simulation · mock subject</span>
   <span class="sp"></span>
+  <button id="mode-toggle" type="button">mode: Simulation</button>
+  <button id="calibrate-refusal" type="button">calibrate refusal</button>
   <button id="details-toggle" type="button">details / mapping · 詳細 / マッピング</button>
 </header>
 <main>
@@ -159,6 +169,7 @@
       </div>
     </div>
     <div id="needle-list"></div>
+    <div id="calibrate-progress" class="calibrate-progress"></div>
     <h2 style="margin-top:14px">chat · interrogate</h2>
     <div id="chat-log"></div>
     <div class="chat-row">

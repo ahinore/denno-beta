@@ -183,6 +183,7 @@ const JS_MODULES: &[&str] = &[
     "/brain_map.mjs",
     "/game_engine.mjs",
     "/game_scene.mjs",
+    "/game_live.mjs",
 ];
 
 /// /vendor/* 配下 (three.js 本体と addons)。
