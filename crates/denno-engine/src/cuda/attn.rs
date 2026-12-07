@@ -2030,7 +2030,7 @@ pub(crate) mod dec_full_dev {
                 };
                 // task 1602: bf16 のミラーなら K/V は bf16 版で読む。f32 版で
                 // 読むと値が壊れるので、選べないときは起動しない (明示エラー)。
-                let dec6_k = if bf16 { dec6_kernels() } else { None };
+                let dec6_k = if bf16 { bf16_dec_kernels(dh) } else { None };
                 if bf16 && dec6_k.is_none() {
                     bail!("bf16 の KV ミラーだが bf16 版のカーネルが選べない");
                 }
@@ -5662,6 +5662,53 @@ pub(crate) fn attn_flashdec_enabled() -> bool {
     *ON.get_or_init(|| parse_attn_flashdec(std::env::var("DENNO_ATTN_FLASHDEC").ok().as_deref()))
 }
 
+
+// ---- task 4705: decode full attention の 0-VRAM 最適化 ------------------------
+//
+// 既定モデル (head_dim 256) の bf16 flashdec (`kernels_attn_dec6.cu`) は
+// `DNO_FDT_MAXB = 4` で作ってあり、hot loop の `b = 2, 3` は `i < dh` が必ず
+// 偽になる (述語で潰れるだけの FMA と `ld.shared` が半分残る)。
+// `-DDNO_FDT_MAXB=2` で作り直した PTX (`kernels_attn_dec7.ptx`) に差し替える。
+// 演算列・縮約順・part の行 (`dh + 2`)・分割の式は同一なので値はビット一致する。
+// `dh > 256` のモデルでは b = 2 以降が要るので使わない (`DEC7_MAX_DH`)。
+
+/// `DENNO_DEC_FULL_ATTN_OPT` の env 名。
+pub const DEC_FULL_ATTN_OPT_ENV: &str = "DENNO_DEC_FULL_ATTN_OPT";
+
+/// [`DEC_FULL_ATTN_OPT_ENV`] の解釈 (純関数)。**既定 off**。
+/// 明示的な真値 (`1` / `on` / `true` / `yes`) だけ on にする。
+pub(crate) fn dec_full_attn_opt_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes")
+    )
+}
+
+/// [`DEC_FULL_ATTN_OPT_ENV`] をプロセスで 1 回だけ読む。
+pub(crate) fn dec_full_attn_opt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        dec_full_attn_opt_from_value(std::env::var(DEC_FULL_ATTN_OPT_ENV).ok().as_deref())
+    })
+}
+
+/// この `dh` で MAXB=2 版 (`kernels_attn_dec7.ptx`) を使ってよいか (純関数)。
+pub(crate) fn dec7_shape_ok(dh: usize) -> bool {
+    dh <= DEC7_MAX_DH
+}
+
+/// この回に使う bf16 版の 2 本を選ぶ (純関数ではないが GPU を触らない)。
+///
+/// ゲート on かつ `dh <= DEC7_MAX_DH` の回は MAXB=2 版を先に試し、読めなければ
+/// dec6 へ落ちる (値はどちらも同じ)。
+fn bf16_dec_kernels(dh: usize) -> Option<&'static Dec6Kernels> {
+    if dec_full_attn_opt_on() && dec7_shape_ok(dh) {
+        if let Some(k) = dec7_kernels() {
+            return Some(k);
+        }
+    }
+    dec6_kernels()
+}
 
 /// この KV 本数未満では flash decoding を使わない (`DENNO_ATTN_FLASHDEC_MIN_CTX`)。
 pub(crate) fn attn_flashdec_min_ctx() -> usize {

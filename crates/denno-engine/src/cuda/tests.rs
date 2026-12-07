@@ -10843,3 +10843,48 @@ mod pf4211_tests {
         assert_eq!(BA2_TOKS, 32);
     }
 }
+
+
+/// task 4705: decode full attention の MAXB=2 版 (`DENNO_DEC_FULL_ATTN_OPT`) の
+/// 真理値表と、形の門 (dh <= 256) が `DNO_FDT_MAXB = 2` と一致すること。
+#[cfg(test)]
+mod fa4705_tests {
+    use super::*;
+
+    /// 既定 off、明示的な真値だけ on (typo は off)。
+    #[test]
+    fn dec_full_attn_opt_truth_table() {
+        assert!(!dec_full_attn_opt_from_value(None));
+        for v in ["1", "on", "true", "yes", " ON ", "Yes"] {
+            assert!(dec_full_attn_opt_from_value(Some(v)), "v={v:?} は on のはず");
+        }
+        for v in ["0", "off", "false", "no", "", "opt", "2"] {
+            assert!(!dec_full_attn_opt_from_value(Some(v)), "v={v:?} は off のはず");
+        }
+        // 既定値は off (ゲートを立てない限り経路が 1 ビットも変わらない)。
+        if std::env::var(DEC_FULL_ATTN_OPT_ENV).is_err() {
+            assert!(!dec_full_attn_opt_on());
+        }
+    }
+
+    /// 形の門: `DNO_FDT_MAXB = 2` は `2 * 128 = 256` 要素までしか覆わない。
+    /// 既定モデルの `dh = 256` はちょうど覆い、257 以上は dec6 (MAXB=4) へ落ちる。
+    #[test]
+    fn dec7_shape_gate_matches_maxb2() {
+        assert_eq!(DEC7_MAX_DH, 2 * 128);
+        assert!(dec7_shape_ok(256));
+        assert!(dec7_shape_ok(128));
+        assert!(!dec7_shape_ok(257));
+        assert!(!dec7_shape_ok(512));
+    }
+
+    /// 既定モデル (flash-next) の full 層は dh = 256 なので門の内側に居る
+    /// (このテストが赤になったら既定モデルの形が変わった = カーネルを作り直す)。
+    #[test]
+    fn dec7_covers_default_model_head_dim() {
+        assert!(
+            dec7_shape_ok(256),
+            "既定モデルの head_dim 256 が MAXB=2 版の門の外になった"
+        );
+    }
+}

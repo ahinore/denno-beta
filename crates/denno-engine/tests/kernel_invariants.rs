@@ -10416,7 +10416,7 @@ fn build_ptx_targets_all_matches_spec_and_legacy_is_excluded() {
     for (t, s) in &specs {
         let mode = s.split('|').nth(1).unwrap_or("");
         assert!(
-            matches!(mode, "nofmad" | "fmad" | "nofmad_legacy"),
+            matches!(mode, "nofmad" | "fmad" | "nofmad_legacy" | "nofmad_maxb2"),
             "[{t}] 未知の mode: {mode:?}"
         );
         assert!(
@@ -13678,5 +13678,77 @@ fn task4656_i8w3_opt2_kernel_and_wiring() {
     assert!(
         env_gates.contains("(\"DENNO_PF_I8W3_OPT2\", \"off\")"),
         "KNOWN_ENV_DEFAULTS で DENNO_PF_I8W3_OPT2 が既定 off でない"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// task 4705: decode full attention (bf16 flashdec) の MAXB=2 版
+// ---------------------------------------------------------------------------
+
+const ATTN_DEC6_SRC: &str = include_str!("../kernels/kernels_attn_dec6.cu");
+
+/// task 4705: `attn_dec7` は `kernels_attn_dec6.cu` を `-DDNO_FDT_MAXB=2` で
+/// 作り直した PTX で、`DENNO_DEC_FULL_ATTN_OPT` の回だけ `dh <= 256` で選ばれる。
+/// `.cu` 側の既定 (4) とホストの門 (`DEC7_MAX_DH = 2 * 128`) が食い違うと
+/// b = 2 以降の要素が黙って落ちるので、ここで突き合わせる。
+#[test]
+fn t4705_attn_dec7_maxb2_is_wired() {
+    // ---- build_ptx.sh: target と -D ----
+    let targets = build_ptx_targets_all_text();
+    assert!(
+        targets.split_whitespace().any(|t| t == "attn_dec7"),
+        "build_ptx.sh の targets_all に attn_dec7 が無い: {targets}"
+    );
+    assert!(
+        BUILD_PTX_SH.contains("attn_dec7)    echo \"kernels_attn_dec6.cu|nofmad_maxb2|compute_90\""),
+        "attn_dec7 の spec (kernels_attn_dec6.cu|nofmad_maxb2|compute_90) が変わった"
+    );
+    assert!(
+        BUILD_PTX_SH.contains("-DDNO_FDT_MAXB=2"),
+        "nofmad_maxb2 が -DDNO_FDT_MAXB=2 を渡していない"
+    );
+    // dec6 の PTX は今までどおり MAXB=4 で作る (既定経路を変えない)。
+    assert!(
+        BUILD_PTX_SH.contains("attn_dec6)    echo \"kernels_attn_dec6.cu|nofmad|compute_90\""),
+        "attn_dec6 の spec が変わった (既定経路の PTX が別物になる)"
+    );
+
+    // ---- .cu: 既定は 4、MAXB=2 で dh = 256 を覆える ----
+    let d = defines(ATTN_DEC6_SRC);
+    let maxb = eval_define("DNO_FDT_MAXB", &d);
+    assert_eq!(maxb, 4, "kernels_attn_dec6.cu の既定 DNO_FDT_MAXB が 4 でない");
+    // 1 lane が 4 要素ずつ担当し、1 巡で MAXB * 128 要素。
+    assert!(2 * 128 >= 256, "MAXB=2 が dh=256 を覆えていない");
+    // 要素の番号は b * 128 + lane * 4 (ホストの門もこの式から決める)。
+    assert!(
+        ATTN_DEC6_SRC.contains("const int i = b * 128 + lane * 4;"),
+        "要素の番号付け (b * 128 + lane * 4) が変わった (DEC7_MAX_DH を直すこと)"
+    );
+
+    // ---- ホスト: ゲート・門・読み込み先 ----
+    let cuda = cuda_rs();
+    assert!(
+        cuda.contains("const DEC7_MAX_DH: usize = 256;"),
+        "DEC7_MAX_DH が 2 * 128 = 256 でない"
+    );
+    assert!(
+        cuda.contains("kernels_attn_dec7.ptx"),
+        "dec7 の PTX パスが kernels_attn_dec7.ptx でない"
+    );
+    assert!(
+        cuda.contains("DENNO_DEC_FULL_ATTN_OPT"),
+        "ゲート名 DENNO_DEC_FULL_ATTN_OPT が無い"
+    );
+    // 選ぶ場所: ゲート on かつ dh <= 256 の回だけ dec7、それ以外は dec6。
+    assert!(
+        cuda.contains("fn bf16_dec_kernels(dh: usize) -> Option<&'static Dec6Kernels> {")
+            && cuda.contains("if dec_full_attn_opt_on() && dec7_shape_ok(dh) {")
+            && cuda.contains("dec7_kernels()"),
+        "bf16_dec_kernels の選択 (ゲート + dh の門 -> dec7) が無い"
+    );
+    assert!(
+        cuda.contains("let dec6_k = if bf16 { bf16_dec_kernels(dh) } else { None };"),
+        "attn_launch が bf16_dec_kernels を通っていない"
     );
 }

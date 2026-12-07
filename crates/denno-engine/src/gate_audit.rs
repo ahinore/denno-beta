@@ -1065,6 +1065,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_DEC_EXP_SUM4",
         parse: crate::model::exp_iq::exp_sum4_from_value,
     },
+    // task 4705: decode full attention の bf16 flashdec を `DNO_FDT_MAXB = 2` で
+    // 作り直した PTX (`kernels_attn_dec7.ptx`) に差し替える (dh <= 256 の回だけ。
+    // 演算列・縮約順・part の行は同一なので値はビット一致。既定 off)。
+    OffGate {
+        env: "DENNO_DEC_FULL_ATTN_OPT",
+        parse: crate::cuda::dec_full_attn_opt_from_value,
+    },
     // task 4425: ssm の out / full の wo 投影を、重み 1 行を 4 バイトで協調ロード
     // してから 4 レーンで読む版 (dn7c) で撃つ (VRAM 0 追加、値は dn7 とビット一致)。
     OffGate {

@@ -27,6 +27,7 @@ cd "$(dirname "$0")"
 ARCH="${DENNO_PTX_ARCH:-compute_75}"
 targets_all=(
     gdn_chain3
+    attn_dec7
     dec_argmax
     mix_mcol
     moe_fuse
@@ -497,6 +498,11 @@ spec() {
         # K/V だけ bf16 で読む版 (`dno_attn_flashdec_t2b`) と、f32 -> bf16 の
         # 変換 (`dno_kv_f32_to_bf16_d`)。演算列は第 3 版と同一なので -fmad=false。
         attn_dec6)    echo "kernels_attn_dec6.cu|nofmad|compute_90" ;;
+        # task 4705: decode full attention (bf16 flashdec) の hot loop から
+        # `i < dh` が必ず偽になる b = 2, 3 を落とした版。既定モデルは dh = 256
+        # なので DNO_FDT_MAXB = 2 で全要素を覆える。.cu は dec6 と同一で、
+        # プリプロセッサ定義だけを変える (演算列・縮約順・part の行 dh + 2 は不変)。
+        attn_dec7)    echo "kernels_attn_dec6.cu|nofmad_maxb2|compute_90" ;;
         # task 4425: dn7 の協調ロード版 (重み 1 行を 4 バイトで coalesced に
         # shared へ置いてから 4 レーンで読む)。積和と縮約は dn7 と同一なので
         # 値はビット一致 (-fmad=false で 1 積和 1 丸めを保つ)。
@@ -521,6 +527,8 @@ compile() {
         nofmad) set -- -ptx -arch="$arch" -fmad=false -O3 "$src" -o "kernels_$name.ptx" ;;
         # task 640: f16 -> f32 の旧実装 (手書きのビット展開) で作る A/B 用。
         nofmad_legacy) set -- -ptx -arch="$arch" -fmad=false -O3 -DDNO_F16_LEGACY=1 "$src" -o "kernels_$name.ptx" ;;
+        # task 4705: DNO_FDT_MAXB を 2 に固定する (dh <= 256 のモデル専用)。
+        nofmad_maxb2) set -- -ptx -arch="$arch" -fmad=false -O3 -DDNO_FDT_MAXB=2 "$src" -o "kernels_$name.ptx" ;;
         fmad)   set -- -ptx -arch="$arch" -O3 "$src" -o "kernels_$name.ptx" ;;
     esac
     echo "+ nvcc $*"

@@ -8782,21 +8782,30 @@ fn dec6_ptx_path() -> std::path::PathBuf {
 }
 
 
-/// bf16 版の 2 本 (attention 本体 + 変換)。ゲート off / PTX 無し / ABI 違いは
-/// `None` (呼び出し側は f32 の第 3 版へ落ちる)。
-pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
-    static K: OnceLock<Option<Dec6Kernels>> = OnceLock::new();
-    K.get_or_init(|| {
-        // task 3502: `DENNO_DEC_KV_BF16_ONLY` も bf16 のミラーを使う。
-        if !super::attn::kv_bf16_effective() {
-            return None;
-        }
-        let path = dec6_ptx_path();
-        let mut image = match std::fs::read(&path) {
+/// task 4705: MAXB=2 版の PTX (`kernels_attn_dec7.ptx`)。`DENNO_DEC_FA_DEC7_PTX` で差し替え可。
+fn dec7_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_DEC_FA_DEC7_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_attn_dec7.ptx"),
+    }
+}
+
+/// task 4705: MAXB=2 版を使ってよい `dh` の上限 (`DNO_FDT_MAXB * 128`)。
+pub(crate) const DEC7_MAX_DH: usize = 256;
+
+
+/// bf16 版の 2 本 (attention 本体 + 変換) を `path` から読む。
+///
+/// PTX が無い / entry が無い / ABI が違う回は `None` (呼び出し側は f32 の
+/// 第 3 版へ落ちる)。`tag` はログの接頭辞 (`[attn-dec6]` / `[attn-dec7]`)。
+fn load_bf16_kernels(path: &std::path::Path, tag: &str) -> Option<Dec6Kernels> {
+        let mut image = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!(
-                    "[attn-dec6] PTX が読めない ({}) : {e} → f32 の第 3 版へ",
+                    "{tag} PTX が読めない ({}) : {e} → f32 の第 3 版へ",
                     path.display()
                 );
                 return None;
@@ -8805,14 +8814,14 @@ pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
         let text = String::from_utf8_lossy(&image).into_owned();
         if ptx_entry_params(&text, "dno_attn_flashdec_t2b") != Some(DEC6_NARGS) {
             eprintln!(
-                "[attn-dec6] PTX の dno_attn_flashdec_t2b が {DEC6_NARGS} 引数でない \
+                "{tag} PTX の dno_attn_flashdec_t2b が {DEC6_NARGS} 引数でない \
                  (再生成が必要) → f32 の第 3 版へ"
             );
             return None;
         }
         if ptx_entry_params(&text, DEC6_CONV_NAME) != Some(DEC6_CONV_NARGS) {
             eprintln!(
-                "[attn-dec6] PTX の {DEC6_CONV_NAME} が {DEC6_CONV_NARGS} 引数でない \
+                "{tag} PTX の {DEC6_CONV_NAME} が {DEC6_CONV_NARGS} 引数でない \
                  (再生成が必要) → f32 の第 3 版へ"
             );
             return None;
@@ -8822,7 +8831,7 @@ pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
             if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
-                eprintln!("[attn-dec6] cuModuleLoadData 失敗 → f32 の第 3 版へ");
+                eprintln!("{tag} cuModuleLoadData 失敗 → f32 の第 3 版へ");
                 return None;
             }
         }
@@ -8835,7 +8844,7 @@ pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
                 b"dno_attn_flashdec_t2b\0".as_ptr() as *const c_char,
             ) != CUDA_SUCCESS
             {
-                eprintln!("[attn-dec6] PTX に dno_attn_flashdec_t2b が無い → f32 の第 3 版へ");
+                eprintln!("{tag} PTX に dno_attn_flashdec_t2b が無い → f32 の第 3 版へ");
                 return None;
             }
             if (lib.module_get_function)(
@@ -8844,12 +8853,12 @@ pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
                 b"dno_kv_f32_to_bf16_d\0".as_ptr() as *const c_char,
             ) != CUDA_SUCCESS
             {
-                eprintln!("[attn-dec6] PTX に dno_kv_f32_to_bf16_d が無い → f32 の第 3 版へ");
+                eprintln!("{tag} PTX に dno_kv_f32_to_bf16_d が無い → f32 の第 3 版へ");
                 return None;
             }
         }
         eprintln!(
-            "[attn-dec6] PTX ok: dno_attn_flashdec_t2b nargs={DEC6_NARGS} \
+            "{tag} PTX ok: dno_attn_flashdec_t2b nargs={DEC6_NARGS} \
              + {DEC6_CONV_NAME} nargs={DEC6_CONV_NARGS}"
         );
         Some(Dec6Kernels {
@@ -8857,6 +8866,40 @@ pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
             f_t2b,
             f_conv,
         })
+}
+
+
+/// bf16 版の 2 本 (attention 本体 + 変換)。ゲート off / PTX 無し / ABI 違いは
+/// `None` (呼び出し側は f32 の第 3 版へ落ちる)。
+pub(crate) fn dec6_kernels() -> Option<&'static Dec6Kernels> {
+    static K: OnceLock<Option<Dec6Kernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        // task 3502: `DENNO_DEC_KV_BF16_ONLY` も bf16 のミラーを使う。
+        if !super::attn::kv_bf16_effective() {
+            return None;
+        }
+        load_bf16_kernels(&dec6_ptx_path(), "[attn-dec6]")
+    })
+    .as_ref()
+}
+
+
+/// task 4705: `-DDNO_FDT_MAXB=2` で作り直した bf16 版 (`kernels_attn_dec7.ptx`)。
+///
+/// `kernels_attn_dec6.cu` の `DNO_FDT_MAXB` は既定 4 で、`dh = 256` の既定モデル
+/// では `b = 2, 3` の `i < dh` が必ず偽になる。述語で潰れるだけの FMA と
+/// `ld.shared` が hot loop に半分残るので、`MAXB = 2` で作り直した PTX を
+/// 別名で持つ (演算列・縮約順・part の行 `dh + 2` は同一 = 値はビット一致)。
+///
+/// `dh > 256` のモデルでは `b = 2` 以降が要るので**使ってはいけない**
+/// (呼び出し側が [`DEC7_MAX_DH`] で門を作る)。
+pub(crate) fn dec7_kernels() -> Option<&'static Dec6Kernels> {
+    static K: OnceLock<Option<Dec6Kernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        if !super::attn::kv_bf16_effective() {
+            return None;
+        }
+        load_bf16_kernels(&dec7_ptx_path(), "[attn-dec7]")
     })
     .as_ref()
 }
