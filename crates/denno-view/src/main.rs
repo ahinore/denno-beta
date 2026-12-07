@@ -166,6 +166,43 @@ static REPLAY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 /// 同梱しない (未設定・無い場合は 404 を返すだけ)。
 static CAPTURE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
+/// task 4864: `/replay` / `/capture.bin` が配信する記録ファイルの上限 (256 MiB)。
+///
+/// どちらもリクエスト毎にファイル全体をメモリへ載せる。`VIEW_REPLAY` /
+/// `VIEW_CAPTURE` は運用者が設定するものだが、記録先の取り違え・記録の伸び
+/// すぎ・FIFO/デバイスの指定で無界に確保しないよう、読む前に必ず検査する。
+/// レコード列 (`[u32 len][bytes]`) の長さヘッダはサーバーでは解釈しない
+/// (ブラウザへバイト透過) ので、`u32::MAX` のヘッダでサーバーが確保することは
+/// 無い — 上限はファイルサイズに対してだけ掛ける。
+const RECORD_MAX_FILE: u64 = 256 << 20;
+
+/// task 4864: 記録ファイルを上限つきで読む。返り値は `Err((status, 理由))`。
+///
+/// - 通常ファイル以外 (FIFO / キャラクタデバイス / ディレクトリ) は 404。
+///   `/dev/zero` や FIFO を `fs::read` すると EOF まで伸びてハング / OOM する。
+/// - メタデータ上のサイズが上限超なら読まずに 413。読んだ後に伸びていた場合も
+///   同じ上限で断る (TOCTOU)。
+fn read_record_file(path: &str) -> Result<Vec<u8>, (u16, String)> {
+    let too_large = || {
+        (
+            413u16,
+            format!("exceeds {} MiB limit", RECORD_MAX_FILE >> 20),
+        )
+    };
+    let meta = std::fs::metadata(path).map_err(|e| (404u16, format!("read failed: {e}")))?;
+    if !meta.is_file() {
+        return Err((404, "is not a regular file".to_string()));
+    }
+    if meta.len() > RECORD_MAX_FILE {
+        return Err(too_large());
+    }
+    let bytes = std::fs::read(path).map_err(|e| (404u16, format!("read failed: {e}")))?;
+    if bytes.len() as u64 > RECORD_MAX_FILE {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 async fn replay_bin() -> axum::response::Response {
     // 404 も text/plain + no-store で返す (ブラウザ側は本文をそのまま案内に使う)。
     let not_conf = || {
@@ -180,17 +217,17 @@ async fn replay_bin() -> axum::response::Response {
     };
     let path = REPLAY.get().and_then(|o| o.as_ref());
     let Some(path) = path else { return not_conf() };
-    match std::fs::read(path) {
+    match read_record_file(path) {
         Ok(bytes) => axum::response::Response::builder()
             .status(200)
             .header("content-type", "application/octet-stream")
             .body(axum::body::Body::from(bytes))
             .unwrap(),
-        Err(e) => axum::response::Response::builder()
-            .status(404)
+        Err((status, msg)) => axum::response::Response::builder()
+            .status(status)
             .header("content-type", "text/plain; charset=utf-8")
             .header("cache-control", "no-store")
-            .body(axum::body::Body::from(format!("replay record read failed: {e}")))
+            .body(axum::body::Body::from(format!("replay record {msg}")))
             .unwrap(),
     }
 }
@@ -206,12 +243,13 @@ fn capture_body(path: Option<&str>) -> (u16, &'static str, Vec<u8>) {
             b"capture not configured (set VIEW_CAPTURE)".to_vec(),
         );
     };
-    match std::fs::read(path) {
+    // task 4864: 通常ファイル以外 / 上限超は読まずに断る (OOM / ハング防止)。
+    match read_record_file(path) {
         Ok(bytes) => (200, "application/octet-stream", bytes),
-        Err(e) => (
-            404,
+        Err((status, msg)) => (
+            status,
             "text/plain; charset=utf-8",
-            format!("capture read failed: {e}").into_bytes(),
+            format!("capture {msg}").into_bytes(),
         ),
     }
 }
