@@ -4711,7 +4711,10 @@ fn pf2_kernels() -> Option<&'static Pf2Kernels> {
 // bf16 への丸めは `dno_kv_f32_to_bf16` の `__floats2bfloat162_rn` と同じ RNE
 // なので、bf16 の K/V はビット一致。
 //
-// ゲート: `DENNO_PF_FULL_PREP_FUSE`。**既定 off** (lab t4836b の A/B で判定)。
+// ゲート: `DENNO_PF_FULL_PREP_FUSE`。**既定 on** (lab t4836b の A/B で採択:
+// 14k `full` busy 351.1/351.5 -> 330.8/330.9 ms = -5.8%、14k total gpu_busy
+// 2,061.9 -> 2,049.1 ms、3,826 `full` busy 45.1 -> 39.7 ms (-12%)、decode 不変、
+// VRAM 増加 0)。切り戻しは `DENNO_PF_FULL_PREP_FUSE=0`。
 
 /// `DENNO_PF_FULL_PREP_FUSE` の env 名。
 pub const PF_FULL_PREP_FUSE_ENV: &str = "DENNO_PF_FULL_PREP_FUSE";
@@ -4725,37 +4728,17 @@ pub fn pf_full_prep_fuse_hits() -> u64 {
     PF_FULL_PREP_FUSE_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 解釈 (純関数。未設定・空は既定 on。切り戻しは `=0`)。
 #[cfg(test)]
-static PF_FULL_PREP_FUSE_FORCE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-/// テストからゲートを固定する (0 = env、1 = off、2 = on)。
-#[cfg(test)]
-pub(crate) fn pf_full_prep_fuse_force(v: u8) {
-    PF_FULL_PREP_FUSE_FORCE.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// 解釈 (純関数。未設定・空は既定 off)。
 pub(crate) fn pf_full_prep_fuse_from_value(v: Option<&str>) -> bool {
-    denno_telemetry::env_parse::bool_or(v, false)
+    denno_telemetry::env_parse::bool_or(v, true)
 }
 
-/// full 層の前処理を融合版で回すか (**既定 off**)。
+/// full 層の前処理を融合版で回すか (**既定 on**。lab t4836b で採択)。
 pub(crate) fn pf_full_prep_fuse_on() -> bool {
-    #[cfg(test)]
-    {
-        match PF_FULL_PREP_FUSE_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
-            1 => return false,
-            2 => return true,
-            _ => {}
-        }
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        denno_telemetry::env_parse::bool_or(
-            std::env::var("DENNO_PF_FULL_PREP_FUSE").ok().as_deref(),
-            false,
-        )
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_FULL_PREP_FUSE").ok().as_deref(), true)
     })
 }
 
@@ -4877,6 +4860,10 @@ fn pf2_qknorm_rope_launch(
             )?;
         }
         PF_FULL_PREP_FUSE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!("[pf4836] full 層の前処理を融合版で回す (DENNO_PF_FULL_PREP_FUSE)");
+        });
         return Ok(());
     }
     let shmem = (cols as u32) * 4;
@@ -7823,10 +7810,13 @@ mod pf_accum_hc_tests {
 mod pf_full_prep_fuse_tests {
     use super::*;
 
-    /// task 4836: ゲートの解釈 (未設定・空は既定 off、明示の真値だけ on)。
+    /// task 4836: ゲートの解釈 (未設定・空は既定 on、明示の偽値だけ off)。
     #[test]
     fn pf_full_prep_fuse_gate_values() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+        for v in [None, Some("")] {
+            assert!(pf_full_prep_fuse_from_value(v), "{v:?} が off になった (既定 on)");
+        }
+        for v in [Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!pf_full_prep_fuse_from_value(v), "{v:?} が on になった");
         }
         for v in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" ON ")] {

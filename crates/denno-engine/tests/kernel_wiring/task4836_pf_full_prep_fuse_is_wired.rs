@@ -21,9 +21,9 @@ const GATE_AUDIT: &str = include_str!("../../src/gate_audit.rs");
 const CU: &str = include_str!("../../kernels/kernels_pf2.cu");
 const DOC: &str = include_str!("../../../../docs/ENV_GATES.md");
 
-/// 1. ゲートは読み取りサイトで `bool_or(env, false)` を直接読む (既定 off)。
+/// 1. ゲートは読み取りサイトで `bool_or(env, true)` を直接読む (既定 on)。
 #[test]
-fn task4836_gate_is_read_directly_default_off() {
+fn task4836_gate_is_read_directly_default_on() {
     let at = PF_CHAIN
         .find("pub(crate) fn pf_full_prep_fuse_on() -> bool {")
         .expect("pf_full_prep_fuse_on が無い");
@@ -37,10 +37,11 @@ fn task4836_gate_is_read_directly_default_off() {
         body.contains("denno_telemetry::env_parse::bool_or("),
         "bool_or を通していない"
     );
+    // 既定は 1 行の `bool_or(..., true)` (env_gate_defaults_3654 のリテラル検出に
+    // 合う形。複数行に割ると既定を文書と突き合わせられない)。
     assert!(
-        body.contains(".ok().as_deref(),\n            false,")
-            || body.contains(".ok().as_deref(), false"),
-        "既定が false でない (既定 off のはず)"
+        body.contains(".ok().as_deref(), true)"),
+        "既定が true でない (lab t4836b で既定 on)"
     );
 }
 
@@ -164,6 +165,17 @@ fn task4836_gate_is_registered() {
         GATE_AUDIT.contains("env: \"DENNO_PF_FULL_PREP_FUSE\","),
         "gate_audit に無い"
     );
+    // 既定 on の台帳に載っている (opt-in 側ではない)。
+    let on_at = GATE_AUDIT
+        .find("pub const DEFAULT_ON_GATES")
+        .expect("DEFAULT_ON_GATES が無い");
+    let opt_at = GATE_AUDIT
+        .find("pub const OPT_IN_PTX_GATES")
+        .expect("OPT_IN_PTX_GATES が無い");
+    let me = GATE_AUDIT
+        .find("env: \"DENNO_PF_FULL_PREP_FUSE\",")
+        .expect("台帳に無い");
+    assert!(on_at < me && me < opt_at, "DEFAULT_ON_GATES に無い");
     assert!(
         GATE_AUDIT.contains("\"dno_pf2_qknorm_rope_par\", \"dno_pf2_gather16\""),
         "gate_audit のエントリが違う"
