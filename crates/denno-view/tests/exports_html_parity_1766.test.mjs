@@ -37,6 +37,8 @@ import * as game_live from '../src/game_live.mjs';
 import * as game_progression from '../src/game_progression.mjs';
 import * as game_audio from '../src/game_audio.mjs';
 import * as glb_loader from '../src/glb_loader.mjs';
+// task 6008: 3D 形状と LLM 機能の対訳ガイド。
+import * as brain_anatomy_guide from '../src/brain_anatomy_guide.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '../src');
@@ -58,6 +60,7 @@ const MODULES = {
   game_progression,
   game_audio,
   glb_loader,
+  brain_anatomy_guide,
 };
 const HTML_FILES = ['index.html', 'index2d.html', 'index3d.html', 'chat.html', 'game.html'];
 

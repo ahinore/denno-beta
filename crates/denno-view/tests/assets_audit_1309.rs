@@ -181,6 +181,7 @@ const JS_MODULES: &[&str] = &[
     "/chat.mjs",
     "/reconnect.mjs",
     "/brain_map.mjs",
+    "/brain_anatomy_guide.mjs",
     "/game_engine.mjs",
     "/game_scene.mjs",
     "/game_live.mjs",

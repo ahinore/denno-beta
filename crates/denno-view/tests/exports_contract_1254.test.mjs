@@ -27,6 +27,8 @@ import * as game_live from '../src/game_live.mjs';
 import * as game_progression from '../src/game_progression.mjs';
 import * as game_audio from '../src/game_audio.mjs';
 import * as glb_loader from '../src/glb_loader.mjs';
+// task 6008: 3D 形状と LLM 機能の対訳ガイド。
+import * as brain_anatomy_guide from '../src/brain_anatomy_guide.mjs';
 
 const MODULES = {
   frames,
@@ -45,6 +47,7 @@ const MODULES = {
   game_progression,
   game_audio,
   glb_loader,
+  brain_anatomy_guide,
 };
 
 // スナップショット: 期待する export 面。キーは Object.keys(ns).sort() と一致させる。
@@ -145,6 +148,12 @@ const SNAPSHOT = {
     objects: ["SOUND_CUES"],
     consts: {"AUDIO_SCHEMA": 1},
   },
+  brain_anatomy_guide: {
+    fns: ["getAnatomyGuide", "listAllGuides", "listAnatomyGuides", "listZoneGuides", "resolveGuideForHit"],
+    classes: [],
+    objects: ["ANATOMY_IDS", "REGION_IDS"],
+    consts: {"ANATOMY_GUIDE_SCHEMA": 1},
+  },
 };
 
 const MODULE_NAMES = Object.keys(SNAPSHOT);
@@ -153,8 +162,8 @@ function namesOf(ns) {
   return Object.keys(ns).sort();
 }
 
-test('スナップショット対象は全 16 モジュールを網羅する', () => {
-  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_audio', 'game_engine', 'game_live', 'game_progression', 'game_scene', 'glb_loader', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
+test('スナップショット対象は全 17 モジュールを網羅する', () => {
+  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_anatomy_guide', 'brain_map', 'chat', 'dash', 'frames', 'game_audio', 'game_engine', 'game_live', 'game_progression', 'game_scene', 'glb_loader', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
 });
 
 for (const name of MODULE_NAMES) {
@@ -214,5 +223,6 @@ test('総 export 数がスナップショットで固定される', () => {
   // + task 6003 の game_live の 21 export
   // + task 6004 の game_progression の 30 export と game_audio の 6 export
   // + task 6006 の game_scene 皮質ヘルパ 4 export
-  assert.equal(total, 460);
+  // + task 6008 の brain_anatomy_guide の 8 export
+  assert.equal(total, 468);
 });

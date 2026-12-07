@@ -814,6 +814,8 @@ fn build_router(app: AppState) -> Router {
         // task 6001: Brain-Probe 尋問ゲーム (/game) とその純ロジック / 画面足場。
         .route("/game", get(game_page))
         .route("/brain_map.mjs", get(brain_map_mjs))
+        // task 6008: 11 個の Sculta 3D パーツと 6 機能領域の対訳ガイド (DOM 非依存)。
+        .route("/brain_anatomy_guide.mjs", get(brain_anatomy_guide_mjs))
         .route("/game_engine.mjs", get(game_engine_mjs))
         .route("/game_scene.mjs", get(game_scene_mjs))
         // task 6003: ライブ LLM ブリッジ (shape 検出 / intervene / steer / SSE / WS パルス)。
@@ -1456,6 +1458,12 @@ async fn game_page() -> axum::response::Response {
 /// GET /brain_map.mjs — 3D 脳マップ・針の交差・介入ペイロード生成 (DOM 非依存)。
 async fn brain_map_mjs() -> axum::response::Response {
     js_response(include_str!("brain_map.mjs"))
+}
+
+/// GET /brain_anatomy_guide.mjs — 3D 脳の各形状と LLM 機能の対訳ガイド (task 6008)。
+/// DOM / Three.js 非依存の純データ + 純関数。`/game` のホバー解説と構造ガイドが読む。
+async fn brain_anatomy_guide_mjs() -> axum::response::Response {
+    js_response(include_str!("brain_anatomy_guide.mjs"))
 }
 
 /// GET /game_engine.mjs — ステージ定義と状態遷移 / Mock Subject (DOM 非依存)。

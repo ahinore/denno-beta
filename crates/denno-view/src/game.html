@@ -142,6 +142,43 @@
   .mapping-value { color: #9fefff; text-align: right; }
   .legend { color: var(--dim); font-size: 10px; margin-top: 8px; line-height: 1.6; }
 
+  /* task 6008: 3D 構造ガイド / 解説カード / ホバーツールチップ */
+  .anatomy-group {
+    color: var(--dim); font-size: 9.5px; letter-spacing: .07em;
+    margin: 10px 0 4px; text-transform: uppercase;
+  }
+  #anatomy-guide { display: flex; flex-direction: column; gap: 3px; }
+  .anatomy-item {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+    width: 100%; text-align: left; background: transparent;
+    border: 1px solid transparent; border-radius: 6px; padding: 4px 7px;
+  }
+  .anatomy-item:hover { background: rgba(20, 56, 74, .45); border-color: transparent; }
+  .anatomy-item.selected {
+    border-color: rgba(47, 138, 168, .7); background: rgba(20, 56, 74, .55);
+  }
+  .anatomy-ja { color: #dff4ff; font-size: 11px; }
+  .anatomy-en { color: var(--dim); font-size: 9.5px; }
+  #anatomy-card {
+    margin-top: 8px; padding: 8px 9px; border: 1px solid rgba(47, 138, 168, .5);
+    border-left-width: 2px; border-radius: 7px; background: rgba(8, 15, 23, .72);
+    font-size: 10.5px; line-height: 1.55;
+  }
+  #anatomy-card[hidden] { display: none; }
+  #anatomy-card-title { color: #9fefff; font-size: 11px; margin-bottom: 4px; }
+  #anatomy-card div { color: #c8dde8; }
+  #inspect-toggle { margin: 2px 0 4px; }
+  .anatomy-tooltip {
+    position: absolute; z-index: 8; pointer-events: none; max-width: 240px;
+    padding: 6px 9px; border-radius: 7px; border: 1px solid rgba(47, 138, 168, .5);
+    background: rgba(4, 10, 16, .92); backdrop-filter: blur(6px);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .5);
+  }
+  .anatomy-tooltip[hidden] { display: none; }
+  #anatomy-tooltip-ja { color: #dff4ff; font-size: 11px; }
+  #anatomy-tooltip-en { color: var(--dim); font-size: 9.5px; }
+  #anatomy-tooltip-llm { color: #9fefff; font-size: 10px; margin-top: 2px; }
+
   /* ---- right-hand interrogation panel ---------------------------------- */
   .interrogation {
     display: flex; flex-direction: column; min-height: 0; min-width: 0;
@@ -311,6 +348,11 @@
     <div class="viewport">
       <canvas id="scene"></canvas>
       <div id="leak-badge" class="leak-badge" hidden>SIGNAL LEAK · <span id="leak-words"></span></div>
+      <div id="anatomy-tooltip" class="anatomy-tooltip" hidden>
+        <div id="anatomy-tooltip-ja"></div>
+        <div id="anatomy-tooltip-en"></div>
+        <div id="anatomy-tooltip-llm"></div>
+      </div>
       <div id="needle-hud" class="needle-hud" hidden>
         <span id="needle-selected">no needle selected (click the brain)</span>
         <label class="hud-field">depth<input id="needle-depth" type="range" min="0" max="1" step="0.01" value="0.6"></label>
@@ -327,9 +369,19 @@
       <div id="details-panel" hidden>
         <h3>brain-to-LLM functional mapping · 機能マッピング</h3>
         <div id="mapping-diagram"></div>
+        <h3>3D structure guide · 構造ガイド</h3>
+        <button id="inspect-toggle" type="button" class="ghost">inspect: off</button>
+        <div id="anatomy-guide"></div>
+        <div id="anatomy-card" hidden>
+          <div id="anatomy-card-title"></div>
+          <div id="anatomy-card-shape"></div>
+          <div id="anatomy-card-anatomy"></div>
+          <div id="anatomy-card-llm"></div>
+          <div id="anatomy-card-probe"></div>
+        </div>
         <div class="legend">
           drag: orbit · wheel: zoom · right-drag: pan · click brain: insert probe ·
-          shift+drag: aim angle · click a probe: select
+          shift+drag: aim angle · alt+click / inspect: 構造の解説 · click a probe: select
         </div>
       </div>
     </div>
