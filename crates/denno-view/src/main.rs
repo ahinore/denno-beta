@@ -814,6 +814,8 @@ fn build_router(app: AppState) -> Router {
         // task 6001: Brain-Probe 尋問ゲーム (/game) とその純ロジック / 画面足場。
         .route("/game", get(game_page))
         .route("/brain_map.mjs", get(brain_map_mjs))
+        // task 6009: 生体軟組織の粘弾性ゆれ (viscoelastic "burun") 物理。
+        .route("/brain_physics.mjs", get(brain_physics_mjs))
         // task 6008: 11 個の Sculta 3D パーツと 6 機能領域の対訳ガイド (DOM 非依存)。
         .route("/brain_anatomy_guide.mjs", get(brain_anatomy_guide_mjs))
         .route("/game_engine.mjs", get(game_engine_mjs))
@@ -1458,6 +1460,12 @@ async fn game_page() -> axum::response::Response {
 /// GET /brain_map.mjs — 3D 脳マップ・針の交差・介入ペイロード生成 (DOM 非依存)。
 async fn brain_map_mjs() -> axum::response::Response {
     js_response(include_str!("brain_map.mjs"))
+}
+
+/// GET /brain_physics.mjs — 脳全体の粘弾性ゆれと表面進行波 (task 6009)。
+/// DOM / Three.js 非依存の純物理モジュール。`/game` の render loop が読む。
+async fn brain_physics_mjs() -> axum::response::Response {
+    js_response(include_str!("brain_physics.mjs"))
 }
 
 /// GET /brain_anatomy_guide.mjs — 3D 脳の各形状と LLM 機能の対訳ガイド (task 6008)。
