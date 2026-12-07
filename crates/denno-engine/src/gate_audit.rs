@@ -878,6 +878,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_full_i8mma_on,
     },
+    // task 4697 / 4745: MoE prefill の accum + hc combine の融合。depth8k の
+    // 静かな 2 組で 14k の `other` busy が -34.9 / -35.7 ms、total gpu_busy が
+    // -130.1 ms (14k はビット一致 md5 37078bf1)。既定 on (`=0` で戻る)。
+    GatePtx {
+        env: "DENNO_PF_EXP_HC_FUSE",
+        ptx: "kernels_pf.ptx",
+        entries: &["dno_pf_accum_hc"],
+        path_env: "DENNO_PF_PTX",
+        on: crate::cuda::pf_exp_hc_fuse_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------

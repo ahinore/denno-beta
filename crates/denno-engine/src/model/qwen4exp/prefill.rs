@@ -7362,44 +7362,71 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             // 分割しないときは 1 回 (従来と同じ経路)。
             // task 279: プールが借りられたときは選んだタイル (パス数が最小) を使う。
             let mut ffn_dev = true;
-            // task 318: 台帳の `experts` 区間に載せる。フォールバック
-            // (`moe_ffn_quant_batch_tapped`) は内部で同じ区間を開くので、ここだけ
-            // 無いとデバイス経路の MoE が `other` に混ざって読めなくなる。
-            if tile >= nt_all {
-                let _l = q4ledger::enter(q4ledger::EXPERTS);
-                ffn_dev = moe_ffn_quant_batch_lm_dev(
-                    &self.p,
-                    lw,
-                    nt_all,
-                    roles.as_deref_mut(),
-                    true,
-                    iv,
-                )?;
-            } else {
-                let mut t0 = 0usize;
-                while t0 < nt_all {
-                    let nt = tile.min(nt_all - t0);
-                    let last = t0 + nt == nt_all;
-                    let ok = {
-                        let _l = q4ledger::enter(q4ledger::EXPERTS);
-                        moe_ffn_quant_batch_lm_dev_at(
-                            &self.p,
-                            lw,
-                            t0,
-                            nt_all,
-                            nt,
-                            roles.as_deref_mut(),
-                            last,
-                            iv,
-                        )?
-                    };
-                    if !ok {
-                        ffn_dev = false;
-                        break;
+            // task 4697: MoE の accum と hc combine の融合 (`DENNO_PF_EXP_HC_FUSE`)。
+            // steer を使う層は後処理が res を読むので従来経路のまま。roles / 層の
+            // 出口フックは融合経路でも MoE の後で 1 回だけ出す (res は最後の
+            // チャンクぶんが残っている)。
+            let hc_fuse = crate::cuda::pf_exp_hc_fuse_on()
+                && !steer_rec
+                && !steer_dev_apply
+                && hc > 0
+                && hc <= 8
+                && crate::cuda::pf_accum_hc_available();
+            let mut fused_any = false;
+            crate::cuda::pf_lm_set_defer_accum(hc_fuse);
+            let ffn_dev0: bool = 'moe: {
+                if tile >= nt_all {
+                    let _l = q4ledger::enter(q4ledger::EXPERTS);
+                    let ok = moe_ffn_quant_batch_lm_dev(
+                        &self.p,
+                        lw,
+                        nt_all,
+                        roles.as_deref_mut(),
+                        true,
+                        iv,
+                    )?;
+                    if ok && hc_fuse {
+                        fused_any |= Self::pf_hc_fuse_accum(&ranges, 0, nt_all, hc, e)?;
                     }
-                    t0 += nt;
+                    ok
+                } else {
+                    let mut t0 = 0usize;
+                    loop {
+                        if t0 >= nt_all {
+                            break 'moe true;
+                        }
+                        let nt = tile.min(nt_all - t0);
+                        let last = t0 + nt == nt_all;
+                        let ok = {
+                            let _l = q4ledger::enter(q4ledger::EXPERTS);
+                            moe_ffn_quant_batch_lm_dev_at(
+                                &self.p,
+                                lw,
+                                t0,
+                                nt_all,
+                                nt,
+                                roles.as_deref_mut(),
+                                last,
+                                iv,
+                            )?
+                        };
+                        if ok && hc_fuse {
+                            fused_any |= Self::pf_hc_fuse_accum(&ranges, t0, nt, hc, e)?;
+                        }
+                        if !ok {
+                            if fused_any {
+                                // 一部のタイルで res を更新済み。ここで CPU 経路へ
+                                // 落ちると二重加算になるので、この層は失敗させる。
+                                return Err(one("hc_fuse: 途中のタイルで dev MoE が落ちた"));
+                            }
+                            break 'moe false;
+                        }
+                        t0 += nt;
+                    }
                 }
-            }
+            };
+            crate::cuda::pf_lm_set_defer_accum(false);
+            ffn_dev = ffn_dev0;
             if !ffn_dev {
                 // task 3612: CPU 経路へ落ちた層を数える (`[pf-host]` の fallbacks)。
                 crate::model::pf_host::note_fallback();
@@ -7450,6 +7477,30 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             }
             q4prof::add(&q4prof::MOE, t_moe);
             // ---- 3. 全チャンクの combine ----
+            if hc_fuse && ffn_dev {
+                // task 4697: res は融合 accum が更新済み (park も保存済み)。
+                // 層の出口の役割記録とフックだけをここで 1 回行う。
+                if let Some(r) = roles.as_deref() {
+                    emit_role_act(il, r);
+                }
+                if let Some(h) = on_layer.as_deref_mut() {
+                    let (lstart, lend) = *ranges.last().expect("ranges は空でない");
+                    let lnt = lend - lstart;
+                    let t = lnt - 1;
+                    let mut row = vec![0.0f32; hc_dim];
+                    if !crate::cuda::pf_download_res_row(t, hc_dim, &mut row) {
+                        Self::pf_bail("層の出口フック用の res D2H に失敗")?;
+                    }
+                    h(&LayerOut {
+                        il,
+                        t,
+                        nt: lnt,
+                        n_embd: e,
+                        res: &row,
+                        roles: roles.as_deref(),
+                    })?;
+                }
+            } else {
             for (ci, &(start, end)) in ranges.iter().enumerate() {
                 let nt = end - start;
                 // task 4616: 差し替え中は park[ci] をそのまま combine する。
@@ -7515,6 +7566,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                 if !res_bound && !crate::cuda::pf_res_park_save(ci, nt, hc, e) {
                     Self::pf_bail("res の退避に失敗")?;
                 }
+            }
             }
             prekprof::mark(t_lay, prekprof::LAYER);
         }
@@ -7613,6 +7665,54 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         self.head_logits_into(&cur, &mut logits)?;
         prekprof::mark(t_head, prekprof::HEAD);
         Ok(Some(vec![logits]))
+    }
+
+    /// task 4697: 直前に dev MoE が記録した accum 入力 (h/prow/w) を使い、
+    /// タイル `[t0, t0+nt)` と重なる各チャンクへ hc 重み付きで res を更新する。
+    /// `DENNO_PF_EXP_HC_FUSE` のときだけ呼ばれる (`pf_lm_set_defer_accum(true)` の
+    /// 直後に MoE を回した後)。
+    #[cfg(feature = "cuda")]
+    fn pf_hc_fuse_accum(
+        ranges: &[(usize, usize)],
+        t0: usize,
+        nt: usize,
+        hc: usize,
+        e: usize,
+    ) -> Result<bool> {
+        let Some(inp) = crate::cuda::pf_lm_take_accum() else {
+            return Err(one("hc_fuse: MoE の accum 入力が無い"));
+        };
+        if inp.ntok < nt || inp.e != e {
+            return Err(one("hc_fuse: accum 入力の形がタイルと違う"));
+        }
+        let t1 = t0 + nt;
+        let mut any = false;
+        for (ci, &(cs, ce)) in ranges.iter().enumerate() {
+            let s0 = cs.max(t0);
+            let s1 = ce.min(t1);
+            if s0 >= s1 {
+                continue;
+            }
+            let chunk_nt = ce - cs;
+            let local = s0 - t0;
+            let row_off = s0 - cs;
+            if !crate::cuda::pf_res_park_load(ci, chunk_nt, hc, e) {
+                return Err(one("hc_fuse: res の復帰に失敗"));
+            }
+            if !crate::cuda::pf_lm_inj_load(ci, chunk_nt, hc) {
+                return Err(one("hc_fuse: inject の復帰に失敗"));
+            }
+            let prow = inp.prow + (local * inp.kk * 4) as u64;
+            let w = inp.w + (local * inp.kk * 4) as u64;
+            if !crate::cuda::pf_accum_hc_launch(inp.h, prow, w, inp.kk, e, hc, s1 - s0, row_off) {
+                return Err(one("hc_fuse: 融合カーネルの起動に失敗"));
+            }
+            if !crate::cuda::pf_res_park_save(ci, chunk_nt, hc, e) {
+                return Err(one("hc_fuse: res の退避に失敗"));
+            }
+            any = true;
+        }
+        Ok(any)
     }
 
     /// cuda feature 無しでは常に従来経路 (`Ok(None)`)。
