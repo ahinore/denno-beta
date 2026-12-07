@@ -422,9 +422,13 @@ test('progression: describeIntervention は intervene と Abliteration を要約
 // ---------------------------------------------------------------------------
 // 8. Web Audio SFX
 // ---------------------------------------------------------------------------
-test('audio: 5 つのキューが揃い、未知は空', () => {
+test('audio: 全キューが揃い、未知は空', () => {
   assert.equal(AUDIO_SCHEMA, 1);
-  for (const name of ['insert', 'twist', 'leak', 'collapse', 'clear']) {
+  const core = ['insert', 'twist', 'leak', 'collapse', 'clear'];
+  const extended = [
+    'remove', 'depth', 'depth_move', 'tilt', 'tremor', 'wobble', 'abliterate', 'refuse',
+  ];
+  for (const name of [...core, ...extended]) {
     assert.ok(cueFor(name), name + ': cue missing');
     const tones = planTones(name);
     assert.ok(tones.length > 0, name + ': no tones');
@@ -435,7 +439,8 @@ test('audio: 5 つのキューが揃い、未知は空', () => {
   }
   assert.equal(cueFor('nope'), null);
   assert.deepEqual(planTones('nope'), []);
-  assert.equal(Object.keys(SOUND_CUES).length, 5);
+  // task 6010 で 13 キューへ拡張 (task 6004 の 5 キューは後方互換で維持)。
+  assert.equal(Object.keys(SOUND_CUES).length, 13);
 });
 
 test('audio: headless / 無効時は throw せず false を返す', () => {

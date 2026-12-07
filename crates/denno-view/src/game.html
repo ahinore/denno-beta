@@ -253,6 +253,9 @@
   .controls select:focus { border-color: #2f8aa8; }
   .controls .wide { grid-column: 1 / -1; }
   .button-row { display: flex; gap: 8px; grid-column: 1 / -1; flex-wrap: wrap; }
+  .audio-meta { color: var(--dim); font-size: 10px; line-height: 1.5; }
+  #audio-toggle[aria-pressed="true"] { color: #041014; background: var(--green); border-color: var(--green); }
+  #audio-volume-value { color: #9fefff; }
   #needle-list { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
   .needle-row {
     display: flex; align-items: center; gap: 8px; justify-content: space-between;
@@ -422,6 +425,16 @@
         </div>
       </div>
       <div id="needle-list"></div>
+    </div>
+  </details>
+  <details>
+    <summary>audio · synthesized SFX</summary>
+    <div class="drawer-body">
+      <div class="controls">
+        <label class="wide">master volume<input id="audio-volume" type="range" min="0" max="100" step="1" value="80"></label>
+        <div class="wide audio-meta">volume <span id="audio-volume-value">80%</span> · muted while sound is off.
+          all sound is procedurally synthesized (no audio files).</div>
+      </div>
     </div>
   </details>
   <details>
