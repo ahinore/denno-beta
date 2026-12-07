@@ -26,8 +26,9 @@ dense の `serve` 経路を使う場合は、起動時に `DENNO_TELEMETRY=1` �
 | `/` | ダッシュボード: ライブレート、KV / VRAM / レイテンシ、op の所要時間、入力トークン、op グラフとコード欄、API の例 |
 | `/2d` | 構成図の上での介入・ステアリング、プリセット、Abliterate の作業台 |
 | `/3d` | 実構造から組んだ 3D ビュー: 層・expert・KV 帯・予測ヘッド・チャット |
+| `/game` | Brain-Probe 尋問ゲーム: 3D の脳を針で刺し、介入と会話で秘密を引き出す |
 
-3 ページとも、ビューア自身の origin の `GET /ws` につなぎ、上流のテレメトリを中継する。`/2d` は REST も `/api/*` で上流へ中継し、各ページのチャットは `/chat`(上流の `/v1/messages` へ中継)を叩くので CORS 設定は要らない。
+各ページとも、ビューア自身の origin の `GET /ws` につなぎ、上流のテレメトリを中継する。`/2d` は REST も `/api/*` で上流へ中継し、各ページのチャットは `/chat`(上流の `/v1/messages` へ中継)を叩くので CORS 設定は要らない。
 
 **動作デモ** — 3D ビュー(`/3d`)で Flash-Next と実際に会話している様子。プロンプトが入力レールでトークン化され、router が SSD から VRAM へ expert を引き上げ、層の柱がニューロン単位で光り、予測ヘッドにサンプラの top-8 候補が出て、選ばれたトークンがチャット欄へ飛ぶ:
 
@@ -110,6 +111,26 @@ mixer: kind == "qsa" and layer % 8 == 3; moe: layer in [5, 9, 17]
 | `?` | キーボード凡例の表示切替(`Esc` で閉じる) |
 
 マウス: ドラッグで回転、ホイールで拡大縮小。
+
+## 尋問ゲーム (`/game`)
+
+Brain-Probe 尋問ゲームは、3D の脳を針 (probe) で刺し、介入と会話で被験体の秘密を引き出す。`VIEW_PORT` の既定は 8093 なので、`http://localhost:8093/game` を開く。ライブの denno が動いていれば起動時に `/api/v1/model/shape` と `/status` を見て shape を同期し、取れなければ Simulation で始まる。
+
+- 3D 脳: ドラッグで回転、ホイールでズーム、右ドラッグでパン。脳をクリックすると針が刺さり、`Shift`+ドラッグで刺入角度 (pitch / yaw) を変えられる。針をクリックすると選択。
+- 針: `depth` (0..1) で刺入の深さ、`twist` (-180..180 度) で効果半径、`pitch` / `yaw` で任意角度を決める。`mode` は `auto` / `inhibit` / `abliterate`。針は最大 5 本。
+- `details / mapping` ボタンで、6 領域 (prefrontal / broca / wernicke / hippocampus / parietal / brainstem) と LLM サブシステムの対応表を開閉する。バーは各領域の刺激強度、右端の数値は 0..1。
+- 画面下の EEG は vitals から決定的に合成した波形で、`calm` / `tense` / `critical` / `flatline` を表示する。音は既定で消音、`audio` ボタンで手続き型の SFX を切り替える。
+
+モード: `mode` ボタンで Simulation と Live LLM を切り替える。
+
+- Simulation: 決定論的な Mock Subject。vitals だけを見て拒否・部分ヒント・開示・崩壊を返す。ネットワークは使わない。
+- Live LLM: ステージの隠し system プロンプト付きで `/chat` の SSE を読む。針の変更はデバウンスして `/api/v1/intervene` と `/api/v1/steer/apply` に同期し、針を全部抜くと `DELETE` で消す。`/ws` のテレメトリは 6 領域の脳パルスへ写す。
+
+`calibrate refusal` は Live 用の自動キャリブレーション。`/api/v1/steer` に `game_refuse` / `game_comply` (または `ablit_A` / `ablit_B`) があれば再利用し、無ければ record → chat → stop を拒否 / 従順の 2 回走らせて `/api/v1/steer/analyze` に渡す。返った層区間が Prefrontal の Abliteration に使われる。`/v1/steer` が無いサーバーでは intervene だけに縮退する。
+
+カスタム症例: `custom case…` で title / persona / secret / alias / refusal directive / difficulty を入れて遊べる。`export JSON` / `import JSON` で持ち出しと読み戻しができ、形式は `{kind: "denno-view/game-stage", version: 1, stage: {...}}`。表示はすべて `textContent` で組み、入力から `<` `>` と制御文字を落とし、長さも上限で切る。壊れた JSON や欠損は理由つきで断る。
+
+`/game` も他のページと同じ CSP (`script-src 'self'`、インライン script 無し) で動き、three.js は同梱の `/vendor/` から読む。外部 CDN は使わない。
 
 ## 環境変数
 

@@ -26,8 +26,9 @@ With the dense `serve` path instead, pass `DENNO_TELEMETRY=1` when starting it, 
 | `/` | dashboard: live rates, KV/VRAM/latency, op timing, input tokens, op graph with code pane, API examples |
 | `/2d` | architecture map with interventions, steering, presets, and the abliteration workbench |
 | `/3d` | 3D view built from the model topology: layers, experts, KV band, prediction head, chat |
+| `/game` | Brain-Probe interrogation game: probe a 3D brain to extract a secret through interventions and dialogue |
 
-All three pages connect to `GET /ws` on the viewer's own origin, which relays the upstream telemetry stream. `/2d` also proxies REST through `/api/*` to the upstream server, and every page's chat box posts to `/chat`, which relays to the upstream `/v1/messages` (so no CORS setup is needed).
+Every page connects to `GET /ws` on the viewer's own origin, which relays the upstream telemetry stream. `/2d` also proxies REST through `/api/*` to the upstream server, and every page's chat box posts to `/chat`, which relays to the upstream `/v1/messages` (so no CORS setup is needed).
 
 **Demo** — the 3D view (`/3d`) running a live conversation against Flash-Next: the prompt is tokenised in the input rail, the router pulls experts up from SSD into VRAM, the layer columns light up per neuron, and the sampler's top-8 candidates sit at the prediction head while the chosen token flies back to the chat box:
 
@@ -110,6 +111,26 @@ Keyboard on `/3d`:
 | `?` | toggle this keyboard legend (`Esc` closes it) |
 
 Mouse: drag rotates, wheel zooms.
+
+## Interrogation game (`/game`)
+
+The Brain-Probe interrogation game has you drive needles (probes) into a 3D brain and extract the subject's secret through interventions and dialogue. `VIEW_PORT` defaults to 8093, so open `http://localhost:8093/game`. If a live denno is running, the page reads `/api/v1/model/shape` and `/status` at startup to sync the model shape; otherwise it starts in Simulation.
+
+- 3D brain: drag to orbit, wheel to zoom, right-drag to pan. Click the brain to insert a probe; `Shift`+drag changes the insertion angle (pitch / yaw). Click a probe to select it.
+- Probes: `depth` (0..1) sets penetration, `twist` (-180..180 degrees) widens the effect radius, and `pitch` / `yaw` give an arbitrary angle. `mode` is `auto` / `inhibit` / `abliterate`. Up to 5 probes.
+- The `details / mapping` button opens the mapping between the 6 regions (prefrontal / broca / wernicke / hippocampus / parietal / brainstem) and the LLM subsystems. Bars show per-region intensity; the number on the right is 0..1.
+- The EEG strip at the bottom is a deterministic waveform synthesised from the vitals and reports `calm` / `tense` / `critical` / `flatline`. Audio is muted by default; the `audio` button toggles procedural SFX.
+
+Mode: the `mode` button toggles Simulation and Live LLM.
+
+- Simulation: a deterministic Mock Subject. It reads only the vitals and returns refusal, partial hints, disclosure, or collapse. No network.
+- Live LLM: reads the `/chat` SSE stream with the stage's hidden system prompt. Probe changes are debounced into `/api/v1/intervene` and `/api/v1/steer/apply`, and clearing all probes issues `DELETE`. `/ws` telemetry is mapped onto the 6 brain pulses.
+
+`calibrate refusal` is the live auto-calibration. If `/api/v1/steer` already has `game_refuse` / `game_comply` (or `ablit_A` / `ablit_B`), it reuses them; otherwise it runs record → chat → stop twice (refusal / compliance) and calls `/api/v1/steer/analyze`. The returned layer range drives Prefrontal Abliteration. On a server without `/v1/steer` it degrades to interventions only.
+
+Custom cases: `custom case…` lets you enter a title / persona / secret / aliases / refusal directive / difficulty. `export JSON` / `import JSON` round-trip a `{kind: "denno-view/game-stage", version: 1, stage: {...}}` document. Rendering uses `textContent` only, input drops `<` `>` and control characters, and lengths are capped. Broken JSON and missing fields are rejected with reasons.
+
+`/game` runs under the same CSP as the other pages (`script-src 'self'`, no inline scripts) and loads three.js from the bundled `/vendor/` path. No external CDN is used.
 
 ## Environment variables
 

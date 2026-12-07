@@ -601,7 +601,12 @@ export function buildInterrogationBody(state, userText, opts) {
 
 /**
  * POST /chat の SSE を読み、トークンを滑らかに返す。
- * 返り値: { text, usage }。system は送るだけで、返り値には含めない。
+ * 返り値: { text, usage, disconnected }。system は送るだけで、返り値には含めない。
+ *
+ * task 6005: ストリームの途中で接続が切れても、届いた分のトークンは捨てない。
+ * reader.read() / res.text() の失敗は `disconnected: true` にして、ここまでに
+ * 受けた本文と usage をそのまま返す (呼び出し側が Simulation へ黙って落ちるのを
+ * 防ぐ)。`AbortError` (利用者による中断) だけは従来どおり送出する。
  */
 export async function streamInterrogation(opts) {
   const o = opts || {};
@@ -621,6 +626,8 @@ export async function streamInterrogation(opts) {
   const decoder = new TextDecoder();
   let text = '';
   let usage = null;
+  let disconnected = false;
+  const isAbort = (err) => !!err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
   const handle = (ev) => {
     const msg = applyChatEvent(null, ev);
     if (!msg) return;
@@ -631,19 +638,24 @@ export async function streamInterrogation(opts) {
     if (msg.usage) usage = msg.usage;
     if (msg.error && typeof o.onError === 'function') o.onError(msg.error);
   };
-  if (res.body && typeof res.body.getReader === 'function') {
-    const reader = res.body.getReader();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      for (const ev of parser.push(decoder.decode(value, { stream: true }))) handle(ev);
+  try {
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        for (const ev of parser.push(decoder.decode(value, { stream: true }))) handle(ev);
+      }
+    } else if (typeof res.text === 'function') {
+      for (const ev of parser.push(await res.text())) handle(ev);
     }
-  } else if (typeof res.text === 'function') {
-    for (const ev of parser.push(await res.text())) handle(ev);
+  } catch (err) {
+    if (isAbort(err)) throw err;
+    disconnected = true;
   }
   for (const ev of parser.flush()) handle(ev);
   if (typeof o.onDone === 'function') o.onDone(text, usage);
-  return { text, usage };
+  return { text, usage, disconnected };
 }
 
 // ---------------------------------------------------------------------------
