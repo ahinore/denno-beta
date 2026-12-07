@@ -23,12 +23,12 @@ const GATE_AUDIT: &str = include_str!("../../src/gate_audit.rs");
 const CU: &str = include_str!("../../kernels/kernels_exp_iq_tc8q3.cu");
 const DOC: &str = include_str!("../../../../docs/ENV_GATES.md");
 
-/// 1. 既定 off で、台帳と文書に載っている。
+/// 1. 既定 on (lab t4661a で採択) で、台帳と文書に載っている。
 #[test]
-fn task4661_gate_defaults_off_and_is_registered() {
+fn task4661_gate_defaults_on_and_is_registered() {
     assert!(
-        EXP_PF.contains("pub const DEFAULT_PF_EXP_GU_OPT: bool = false;"),
-        "既定 off でない"
+        EXP_PF.contains("pub const DEFAULT_PF_EXP_GU_OPT: bool = true;"),
+        "既定 on でない (lab t4661a で採択した)"
     );
     assert!(
         EXP_PF.contains("denno_telemetry::env_parse::bool_or(v, DEFAULT_PF_EXP_GU_OPT)"),
@@ -42,13 +42,23 @@ fn task4661_gate_defaults_off_and_is_registered() {
         DOC.contains("DENNO_PF_EXP_GU_OPT"),
         "docs/ENV_GATES.md に無い"
     );
+    // 既定 on のゲートは PTX の台帳 (DEFAULT_ON_GATES) に載る。
     assert!(
         GATE_AUDIT.contains("env: \"DENNO_PF_EXP_GU_OPT\""),
-        "DEFAULT_OFF_GATES に無い"
+        "DEFAULT_ON_GATES に無い"
     );
     assert!(
-        GATE_AUDIT.contains("crate::model::exp_pf::pf_exp_gu_opt_from_value"),
-        "既定 off の probe が GU_OPT を読んでいない"
+        GATE_AUDIT.contains("on: crate::model::exp_pf::pf_exp_gu_opt_on,"),
+        "既定 on の台帳が GU_OPT を読んでいない"
+    );
+    // 既定 off の台帳には載せない (二重登録は既定の解釈が矛盾する)。
+    let off_at = GATE_AUDIT
+        .find("pub const DEFAULT_OFF_GATES")
+        .expect("DEFAULT_OFF_GATES が無い");
+    let off = &GATE_AUDIT[off_at..];
+    assert!(
+        !off.contains("env: \"DENNO_PF_EXP_GU_OPT\""),
+        "既定 off の台帳にも載っている"
     );
 }
 
@@ -142,18 +152,14 @@ fn task4661_missing_opt_kernels_fall_back() {
     );
 }
 
-/// 5. 真理値表 (明示的な真値だけ on)。
+/// 5. 真理値表 (既定 on、明示的な偽値だけ off)。
 #[test]
 fn task4661_gate_truth_table() {
     use denno_engine::model::exp_pf::pf_exp_gu_opt_from_value as on;
-    for v in [
-        None,
-        Some(""),
-        Some("0"),
-        Some("off"),
-        Some("false"),
-        Some("no"),
-    ] {
+    for v in [None, Some(""), Some(" ON ")] {
+        assert!(on(v), "{v:?} で既定 (on) にならない");
+    }
+    for v in [Some("0"), Some("off"), Some("false"), Some("no")] {
         assert!(!on(v), "{v:?} で off にならない");
     }
     for v in [Some("1"), Some("on"), Some("true"), Some("yes")] {

@@ -2191,14 +2191,15 @@ pub fn pf_exp_bm256_on() -> bool {
 // 8 回の f32->s32 変換を撃つので、固定小数点の整数乗算 + シフトへ置き換える
 // (丸めだけが変わる。値の集合と f32 スケールは同じ)。
 //
-// 既定 off (lab の A/B 待ち)。
+// 既定 on (lab t4661a で採択)。`DENNO_PF_EXP_GU_OPT=0` で切り戻せる。
 
 /// `DENNO_PF_EXP_GU_OPT`: prefill expert の gu (IQ2_S / IQ3_XXS) の
-/// dequant を整数の固定小数点へ置き換えるゲート (task 4661、既定 off)。
+/// dequant を整数の固定小数点へ置き換えるゲート (task 4661、既定 on)。
 pub const PF_EXP_GU_OPT_ENV: &str = "DENNO_PF_EXP_GU_OPT";
 
-/// [`PF_EXP_GU_OPT_ENV`] の既定値 (off)。lab で採るまで production の経路は不変。
-pub const DEFAULT_PF_EXP_GU_OPT: bool = false;
+/// [`PF_EXP_GU_OPT_ENV`] の既定値 (on)。lab t4661a で採択
+/// (3,826 の gpu_busy -5〜-6%、experts 段 -9〜-13%。14k は -2.4% / -4.3%)。
+pub const DEFAULT_PF_EXP_GU_OPT: bool = true;
 
 /// ゲートの解釈 (純関数)。未知 / 空は [`DEFAULT_PF_EXP_GU_OPT`]。
 pub fn pf_exp_gu_opt_from_value(v: Option<&str>) -> bool {
@@ -9150,9 +9151,9 @@ mod tc8q3_tests {
     fn task4661_gu_opt_gate_truth_table() {
         use super::{pf_exp_gu_opt_from_value, DEFAULT_PF_EXP_GU_OPT, PF_EXP_GU_OPT_ENV};
         assert_eq!(PF_EXP_GU_OPT_ENV, "DENNO_PF_EXP_GU_OPT");
-        assert!(!DEFAULT_PF_EXP_GU_OPT, "既定は off");
-        assert!(!pf_exp_gu_opt_from_value(None), "未設定は off");
-        assert!(!pf_exp_gu_opt_from_value(Some("")), "空も off");
+        assert!(DEFAULT_PF_EXP_GU_OPT, "lab t4661a で採った既定 on が戻っている");
+        assert!(pf_exp_gu_opt_from_value(None), "未設定は既定 (on)");
+        assert!(pf_exp_gu_opt_from_value(Some("")), "空も既定 (on)");
         for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!pf_exp_gu_opt_from_value(Some(v)), "{v} が off でない");
         }

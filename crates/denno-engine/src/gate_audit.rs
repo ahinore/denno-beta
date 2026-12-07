@@ -91,6 +91,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_TC8Q3_PTX",
         on: crate::model::exp_pf::tc8q_v3_on,
     },
+    // task 4661: prefill expert の gu (IQ2_S) のデコードを整数の固定小数点へ
+    // 置き換える版 (`dno_exp_tc8q3_gu_*_opt`)。丸めだけが変わる。lab t4661a で
+    // 採択 (3,826 の gpu_busy -5〜-6%)。`DENNO_PF_EXP_GU_OPT=0` で切り戻し。
+    // PTX に `_opt` が無い回は v3 の gu で回る (値は v3 と同じ丸め)。
+    GatePtx {
+        env: "DENNO_PF_EXP_GU_OPT",
+        ptx: "kernels_exp_iq_tc8q3.ptx",
+        entries: &["dno_exp_tc8q3_gu_iq2s_opt", "dno_exp_tc8q3_gu_iq3xxs_opt"],
+        path_env: "DENNO_EXP_TC8Q3_PTX",
+        on: crate::model::exp_pf::pf_exp_gu_opt_on,
+    },
     // task 4265: ルータ (`ffn_gate_inp`) の F32 重みを読み込み時に Q8_0 へ量子化する
     // (VRAM 常駐 240 -> 64 MiB・decode は mix の鎖に dn6 を載せ、prefill は既存の
     // 量子 GEMM)。lab t4265c で採否 yes。`DENNO_DEC_ROUTER_Q8=0` で切り戻し。
@@ -1196,13 +1207,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_EXP_GLUE_OPT",
         parse: crate::model::exp_pf::exp_glue_opt_from_value,
-    },
-    // task 4661: prefill expert の gu (IQ2_S / IQ3_XXS) の dequant を整数の
-    // 固定小数点へ置き換える版 (`kernels_exp_iq_tc8q3.cu` の
-    // `dno_exp_tc8q3_gu_*_opt`)。丸めだけが変わる。**既定 off** (lab の A/B 待ち)。
-    OffGate {
-        env: "DENNO_PF_EXP_GU_OPT",
-        parse: crate::model::exp_pf::pf_exp_gu_opt_from_value,
     },
 ];
 
