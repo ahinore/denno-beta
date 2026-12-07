@@ -1368,6 +1368,30 @@ dno_exp_tc8q3_gu_iq3xxs_opt(
                                     n_out, row_bytes, ro_base);
 }
 
+// ---------------------------------------------------------------------------
+// task 4831: `DENNO_PF_EXPMOE_PREP_OPT` の gu。task 4451 の BYTOK 版 (`_tok`) に
+// task 4661 の整数 dequant (IOPT) を足しただけ = BYTOK + 整数 dequant。
+//
+// 融合 (トークン単位の 1 回だけの量子化) を on にすると、gu は BYTOK 版へ
+// 切り替わる。4451 の BYTOK 版は v3 のデコード (FP64 パイプの変換命令) を
+// そのまま使うので、4661 の整数 dequant を失って IQ2_S が 1 割強遅くなる
+// (lab t4831a: iq2s 394.6 -> 504.7 us/呼び出し、iq3xxs 352.1 -> 378.1)。
+// ここでは両方を同時に使う。IQ3_XXS は元から表引きなので IOPT の差は無く、
+// このエントリは IQ2_S のためだけに在る (ホストは slot 0 だけこれを使う)。
+// 起動形 (BM=128 / 256 スレッド / 13 引数) は `_tok` と同一。
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 2)
+dno_exp_tc8q3_gu_iq2s_tok_opt(
+    const unsigned long long* __restrict__ wgtab, const unsigned long long* __restrict__ wutab,
+    const signed char* __restrict__ xq, const float* __restrict__ xs,
+    signed char* __restrict__ act8, float* __restrict__ act_s,
+    const unsigned int* __restrict__ seg, const unsigned int* __restrict__ rows, int nseg,
+    int n_in, int n_out, int row_bytes, int ro_base)
+{
+    t8q2_body_gu_v3<0, true, true>(wgtab, wutab, xq, xs, act8, act_s, seg, rows, nseg, n_in,
+                                   n_out, row_bytes, ro_base);
+}
+
 extern "C" __global__ void __launch_bounds__(T8Q2_THREADS, 3)
 dno_exp_tc8q3_dn_iq4nl(
     const unsigned long long* __restrict__ wdtab, const signed char* __restrict__ xq,

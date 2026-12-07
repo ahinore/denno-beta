@@ -4036,6 +4036,7 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             let has_tok;
             let has_tok256;
             let has_opt;
+            let has_tok_opt;
             {
                 let text = String::from_utf8_lossy(&image[..image.len() - 1]).into_owned();
                 if ptx_entry_params(&text, "dno_exp_tc8q3_quant") != Some(TC8Q3_QUANT_NARGS) {
@@ -4078,6 +4079,10 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                     == Some(TC8Q3_GU_NARGS)
                     && ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq3xxs_opt")
                         == Some(TC8Q3_GU_NARGS);
+                // task 4831: BYTOK + 整数 dequant 版 (IQ2_S だけ)。無ければ
+                // 融合を on にしても `_tok` で回す (fail closed)。
+                has_tok_opt = ptx_entry_params(&text, "dno_exp_tc8q3_gu_iq2s_tok_opt")
+                    == Some(TC8Q3_GU_NARGS);
             }
             let lib = lib().ok()?;
             let mut module: CUmodule = std::ptr::null_mut();
@@ -4131,6 +4136,13 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
             } else {
                 None
             };
+            // task 4831: BYTOK + 整数 dequant 版 (IQ2_S だけ)。無ければ None
+            // (融合を on にしても `_tok` で回る)。
+            let gu_tok_opt: Option<CUfunction> = if has_tok_opt {
+                get(&[TC8Q3_GU_TOK_OPT_NAME]).and_then(|v| v.into_iter().next())
+            } else {
+                None
+            };
             // task 4416: `DENNO_KERNEL_ATTR=1` のとき JIT 後の regs / local_bytes を
             // 出す (BM=256 版が 1 ブロック/SM に収まるか、スピルが出ていないか)。
             for (i, name) in TC8Q3_GU_NAMES.iter().enumerate() {
@@ -4155,6 +4167,7 @@ pub(crate) fn exp_tc8q3_kernels() -> Option<&'static ExpTc8q3Kernels> {
                 gu_tok,
                 gu256_tok,
                 gu_opt,
+                gu_tok_opt,
             })
         })
         .as_ref()
@@ -5009,14 +5022,30 @@ fn moe_experts_iq_pf_layer_stream_io(
             // `[exp-pf-stream] rows=6,728,640` 対 `ntok x 48 層 = 673,344` 行 =
             // 約 10 倍)。BYTOK 版の gu が `rows` でトークン番号を引くので、
             // 置き場は `ntok` 行ぶんで足りる。
+            //
+            // task 4831: 同じ融合を `DENNO_PF_EXPMOE_PREP_OPT` でも選べる
+            // (task 4831 が監査して採否を決める側。4451 のゲートは単独 A/B 用に
+            // 残す)。どちらかが on なら同じ経路 = 1 バイトも変わらない。
+            let prep_opt = exp_pf::expmoe_prep_opt_on();
             let tok_q = q_on
-                && exp_pf::exp_glue_opt_on()
+                && (prep_opt || exp_pf::exp_glue_opt_on())
                 && tc_kernels
                     .and_then(|t| t.gu_tok(slot_g))
                     .is_some()
                 && tc_kernels
                     .and_then(|t| t.gu_bm256_tok(slot_g))
                     .is_some();
+            if tok_q && prep_opt {
+                // 発火の証拠 (既定 off では 1 行も出ない)。
+                static PREP_ONCE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !PREP_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "[pf-expmoe-prep] gather と Q8 量子化をトークン単位の 1 パスへ \
+                         (ntok={ntok} rows={total_rows} n_in={n_in})"
+                    );
+                }
+            }
             let (act, xq, xs, actq, acts) = if q_on {
                 let nbs = (n_in / 32).max(1);
                 let rows_g = exp_pf::max_group_rows(seg, &bounds).unwrap_or(total_rows);
@@ -5085,6 +5114,10 @@ fn moe_experts_iq_pf_layer_stream_io(
                         )?;
                     }
                     exp_pf::note_glue_quant_pre();
+                    // task 4831: このゲートで撃った回数も別に数える。
+                    if prep_opt {
+                        exp_pf::note_expmoe_prep();
+                    }
                 }
             }
             // 2. グループごとに上げて計算する。`pg/pu/pd` の表は全体を 1 本で持ち、
@@ -5350,8 +5383,12 @@ fn moe_experts_iq_pf_layer_stream_io(
                             // 非 BYTOK の v3 と同じ起動形の `_opt` を使う
                             // (カーネルと起動形は必ず対。BM=256 版とは排他)。
                             let gu_launch = if tok_q {
+                                // task 4831: BM=128 のときは BYTOK + 整数 dequant を
+                                // 先に選ぶ (無い PTX / ゲート off では `_tok`)。
                                 let tok = if gu_tile.0 == EXTC8_BM2 {
                                     tc.gu_bm256_tok(slot_g)
+                                } else if crate::model::exp_pf::pf_exp_gu_opt_on() {
+                                    tc.gu_tok_opt(slot_g).or_else(|| tc.gu_tok(slot_g))
                                 } else {
                                     tc.gu_tok(slot_g)
                                 };
