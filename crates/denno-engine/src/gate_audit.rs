@@ -1233,6 +1233,14 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_GDN_OPT3",
         parse: crate::cuda::gdn_pf_c64_opt3_from_value,
     },
+    // task 4866: GDN prefill のパス 1 で q ヘッドと k ヘッドを別ブロックへ割り、
+    // 1 ブロックの動的 smem を 66.8 KB -> 33.8 KB にする。P4857 の ncu で
+    // `dno_gdn_pre2` は 1 block/SM・占有率 8.32% だった。値は pre2 とビット一致。
+    // 既定 off (採否は lab の A/B で決める)。
+    OffGate {
+        env: "DENNO_PF_GDN_PRE2_SPLIT",
+        parse: crate::cuda::gdn::gdn_pre2_split_from_value,
+    },
     // task 3941 の `DENNO_PF_UP_RING` は **既定 on** にした (lab t3941a /
     // t3941b)。PTX を読まないゲートなので `DEFAULT_ON_GATES` には載せない
     // (task 3637 / 3711 と同じ扱い)。既定 on は `model::exp_pf::DEFAULT_UP_RING`
