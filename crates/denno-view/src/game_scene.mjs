@@ -38,6 +38,7 @@ import {
 } from './game_progression.mjs';
 // task 6004: 手続き型 Web Audio SFX (外部アセット無し・既定は消音)。
 import { createGameAudio } from './game_audio.mjs';
+import { parseGlb, computeCorticalShading } from './glb_loader.mjs';
 
 // task 6003: ライブ LLM ブリッジ。DOM / Three.js には触らない純ロジック。
 import {
@@ -812,7 +813,7 @@ function createBrainScene(three, canvas, callbacks) {
     opacity: 1,
     depthWrite: true,
   });
-  const stem = new THREE.Mesh(buildBrainstemGeometry(THREE), stemMaterial);
+  let stem = new THREE.Mesh(buildBrainstemGeometry(THREE), stemMaterial);
   stem.position.set(0, -0.02, -0.34);
   stem.rotation.x = 0.1;
   stem.renderOrder = 1;
@@ -834,6 +835,129 @@ function createBrainScene(three, canvas, callbacks) {
     hippocampusGroup.add(lobe);
   }
   brain.add(hippocampusGroup);
+
+  // Sculta モデリング済みの高精細解剖学 3D 脳 (assets/brain_sculta.glb) を読み込み、
+  // 11 パーツ (左右大脳半球・22 葉小脳・虫部・脳幹・脳梁・視床・海馬・扁桃体・下垂体) へ差し替える。
+  // 各メッシュに userData.anatomyId / restPositions / restNormals を保持し、解説UI・物理振動と連動可能にする。
+  const anatomyMeshes = new Map();
+  const deepInternalMeshes = [];
+  const extraSurfaceMeshes = [];
+  brain.userData.anatomyMeshes = anatomyMeshes;
+  brain.userData.hemisphereMeshes = hemisphereMeshes;
+  brain.userData.cerebellumMeshes = cerebellumMeshes;
+  brain.userData.deepInternalMeshes = deepInternalMeshes;
+  brain.userData.extraSurfaceMeshes = extraSurfaceMeshes;
+  brain.userData.brainstemMesh = stem;
+  brain.userData.scultaLoaded = false;
+
+  const DEEP_PARTS = new Set(['corpus_callosum', 'thalamus', 'hippocampus', 'amygdala']);
+  const DEEP_PALETTE = {
+    corpus_callosum: { color: 0xede2d4, emissive: 0x261d14 },
+    thalamus: { color: 0xb998c2, emissive: 0x211428 },
+    hippocampus: { color: 0xe3b464, emissive: 0x2e1f0a },
+    amygdala: { color: 0xd94b5f, emissive: 0x380d14 },
+  };
+
+  function makePartGeometry(part, shadeKind) {
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(part.positions);
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    if (part.normals) {
+      geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(part.normals), 3));
+    }
+    if (part.indices) {
+      geo.setIndex(new THREE.BufferAttribute(part.indices, 1));
+    }
+    if (shadeKind) {
+      const { colors, uvs } = computeCorticalShading(part.positions, part.normals, part.indices, shadeKind);
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    }
+    if (!part.normals) geo.computeVertexNormals();
+    geo.computeBoundingSphere();
+    return geo;
+  }
+
+  async function loadScultaBrainModel() {
+    if (typeof fetch !== 'function') return;
+    try {
+      const resp = await fetch('/assets/brain_sculta.glb', { cache: 'no-cache' });
+      if (!resp.ok || disposed) return;
+      const buf = await resp.arrayBuffer();
+      if (disposed) return;
+      const { parts } = parseGlb(buf);
+      if (!parts || parts.length === 0 || disposed) return;
+
+      // 仮のフォールバックメッシュを差し替える。
+      for (const m of hemisphereMeshes.splice(0)) { brain.remove(m); m.geometry.dispose(); }
+      for (const m of cerebellumMeshes.splice(0)) { brain.remove(m); m.geometry.dispose(); }
+      brain.remove(stem);
+      stem.geometry.dispose();
+      corpus.visible = false;
+      hippocampusGroup.visible = false;
+      stemMaterial.vertexColors = true;
+      stemMaterial.color.setHex(0xffffff);
+      stemMaterial.needsUpdate = true;
+
+      for (const part of parts) {
+        const name = part.name;
+        let mesh;
+        if (name === 'cerebrum_left' || name === 'cerebrum_right') {
+          const geo = makePartGeometry(part, 'cortex');
+          mesh = new THREE.Mesh(geo, cortexMaterial);
+          mesh.renderOrder = 2;
+          mesh.userData.side = name === 'cerebrum_left' ? 1 : -1;
+          hemisphereMeshes.push(mesh);
+        } else if (name.startsWith('cerebellum')) {
+          const geo = makePartGeometry(part, 'cerebellum');
+          mesh = new THREE.Mesh(geo, cerebellumMaterial);
+          mesh.renderOrder = 2;
+          cerebellumMeshes.push(mesh);
+        } else if (name === 'brainstem' || name === 'pituitary') {
+          const geo = makePartGeometry(part, 'brainstem');
+          mesh = new THREE.Mesh(geo, stemMaterial);
+          mesh.renderOrder = 1;
+          if (name === 'brainstem') {
+            stem = mesh;
+            brain.userData.brainstemMesh = stem;
+          } else {
+            extraSurfaceMeshes.push(mesh);
+          }
+        } else if (DEEP_PARTS.has(name)) {
+          const geo = makePartGeometry(part, null);
+          const pal = DEEP_PALETTE[name] || { color: 0xd8c4b8, emissive: 0x1a1010 };
+          const mat = new THREE.MeshPhysicalMaterial({
+            color: pal.color,
+            roughness: 0.36,
+            metalness: 0.0,
+            clearcoat: 0.55,
+            clearcoatRoughness: 0.3,
+            emissive: pal.emissive,
+            emissiveIntensity: 0.35,
+            transparent: true,
+            opacity: detailsOpen ? 0.92 : 0.0,
+            depthWrite: detailsOpen,
+          });
+          mesh = new THREE.Mesh(geo, mat);
+          mesh.renderOrder = 1;
+          mesh.visible = detailsOpen;
+          deepInternalMeshes.push(mesh);
+        } else {
+          continue;
+        }
+        mesh.name = name;
+        mesh.userData.anatomyId = name;
+        mesh.userData.restPositions = new Float32Array(part.positions);
+        mesh.userData.restNormals = part.normals ? new Float32Array(part.normals) : null;
+        anatomyMeshes.set(name, mesh);
+        brain.add(mesh);
+      }
+      brain.userData.scultaLoaded = true;
+    } catch (_err) {
+      // オフラインやモック環境では手続き型フォールバックをそのまま維持する。
+    }
+  }
+  loadScultaBrainModel();
 
   // 6 領域の半透明ハイライト (detailsOpen のときだけ表示)。
   const regionDefs = resolveRegions(DEFAULT_SHAPE);
@@ -1087,8 +1211,13 @@ function createBrainScene(three, canvas, callbacks) {
       }
     }
     hippoMaterial.opacity = detailsOpen ? 0.55 : 0;
-    corpusMaterial.opacity = detailsOpen ? 0.5 : 0;
-    innerCore.material.opacity = detailsOpen ? 0.16 : 0;
+    corpusMaterial.opacity = (!brain.userData.scultaLoaded && detailsOpen) ? 0.5 : 0;
+    innerCore.material.opacity = (!brain.userData.scultaLoaded && detailsOpen) ? 0.16 : 0;
+    for (const dm of deepInternalMeshes) {
+      dm.visible = detailsOpen;
+      dm.material.opacity = detailsOpen ? 0.92 : 0.0;
+      dm.material.depthWrite = detailsOpen;
+    }
   }
 
   function setPulse(hits) {
@@ -1147,7 +1276,7 @@ function createBrainScene(three, canvas, callbacks) {
       if (node && node.userData.needleId != null) return { kind: 'needle', id: node.userData.needleId };
     }
     // 脳は左右両方の半球 (+ 小脳 / 脳幹) を対象にする。
-    const brainTargets = hemisphereMeshes.concat(cerebellumMeshes, [stem]);
+    const brainTargets = hemisphereMeshes.concat(cerebellumMeshes, [stem], extraSurfaceMeshes);
     const hits = raycaster.intersectObjects(brainTargets, false);
     if (hits.length === 0) return null;
     const hit = hits[0];

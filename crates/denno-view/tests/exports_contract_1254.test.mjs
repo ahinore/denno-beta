@@ -26,6 +26,7 @@ import * as game_live from '../src/game_live.mjs';
 // task 6004: EEG / カスタムステージ / 剖検 / ランクと手続き型 SFX。
 import * as game_progression from '../src/game_progression.mjs';
 import * as game_audio from '../src/game_audio.mjs';
+import * as glb_loader from '../src/glb_loader.mjs';
 
 const MODULES = {
   frames,
@@ -43,6 +44,7 @@ const MODULES = {
   game_live,
   game_progression,
   game_audio,
+  glb_loader,
 };
 
 // スナップショット: 期待する export 面。キーは Object.keys(ns).sort() と一致させる。
@@ -131,6 +133,12 @@ const SNAPSHOT = {
     objects: ["RANK_ORDER"],
     consts: {"MAX_ALIASES": 12, "MAX_PARTIAL_LEAKS": 8, "MAX_SECRET_LEN": 160, "MAX_TEXT_LEN": 400, "MAX_TITLE_LEN": 80, "PROGRESSION_SCHEMA": 1, "STAGE_EXPORT_KIND": "denno-view/game-stage", "STAGE_EXPORT_VERSION": 1},
   },
+  glb_loader: {
+    fns: ["computeCorticalShading", "parseGlb"],
+    classes: [],
+    objects: [],
+    consts: {},
+  },
   game_audio: {
     fns: ["createGameAudio", "cueFor", "isAudioSupported", "planTones"],
     classes: [],
@@ -145,8 +153,8 @@ function namesOf(ns) {
   return Object.keys(ns).sort();
 }
 
-test('スナップショット対象は全 15 モジュールを網羅する', () => {
-  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_audio', 'game_engine', 'game_live', 'game_progression', 'game_scene', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
+test('スナップショット対象は全 16 モジュールを網羅する', () => {
+  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_audio', 'game_engine', 'game_live', 'game_progression', 'game_scene', 'glb_loader', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
 });
 
 for (const name of MODULE_NAMES) {
@@ -206,5 +214,5 @@ test('総 export 数がスナップショットで固定される', () => {
   // + task 6003 の game_live の 21 export
   // + task 6004 の game_progression の 30 export と game_audio の 6 export
   // + task 6006 の game_scene 皮質ヘルパ 4 export
-  assert.equal(total, 458);
+  assert.equal(total, 460);
 });

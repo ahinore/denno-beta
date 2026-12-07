@@ -821,6 +821,9 @@ fn build_router(app: AppState) -> Router {
         // task 6004: EEG / カスタムステージ / 剖検 / ランクと手続き型 SFX。
         .route("/game_progression.mjs", get(game_progression_mjs))
         .route("/game_audio.mjs", get(game_audio_mjs))
+        // Sculta 3D 脳モデル (.glb) とゼロ依存バイナリ glTF ローダー。
+        .route("/glb_loader.mjs", get(glb_loader_mjs))
+        .route("/assets/brain_sculta.glb", get(brain_sculta_glb))
         .route("/frames.mjs", get(frames_mjs))
         .route("/view2d.mjs", get(view2d_mjs))
         .route("/arch2d.mjs", get(arch2d_mjs))
@@ -1478,6 +1481,23 @@ async fn game_progression_mjs() -> axum::response::Response {
 /// GET /game_audio.mjs — 手続き型 Web Audio SFX (task 6004)。
 async fn game_audio_mjs() -> axum::response::Response {
     js_response(include_str!("game_audio.mjs"))
+}
+
+/// GET /glb_loader.mjs — ゼロ依存 glTF 2.0 (.glb) ローダー (Sculta 脳モデル用)。
+async fn glb_loader_mjs() -> axum::response::Response {
+    js_response(include_str!("glb_loader.mjs"))
+}
+
+/// GET /assets/brain_sculta.glb — Sculta でモデリングした解剖学的 3D 脳モデル。
+async fn brain_sculta_glb() -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "model/gltf-binary")
+        .header("cache-control", "no-cache")
+        .body(axum::body::Body::from(
+            include_bytes!("assets/brain_sculta.glb").as_slice(),
+        ))
+        .unwrap()
 }
 
 /// GET /chat — 最小のチャット画面 (task 889)。プロンプトを投げると

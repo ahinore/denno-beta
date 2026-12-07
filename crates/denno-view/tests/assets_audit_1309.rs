@@ -186,6 +186,7 @@ const JS_MODULES: &[&str] = &[
     "/game_live.mjs",
     "/game_progression.mjs",
     "/game_audio.mjs",
+    "/glb_loader.mjs",
 ];
 
 /// /vendor/* 配下 (three.js 本体と addons)。
