@@ -8,7 +8,7 @@ An Anthropic Messages API–compatible LLM server written in Rust, built as a **
 
 - **3-tier expert caching (VRAM → RAM → SSD):** runs large sparse MoE models such as **Qwen3.8-Flash-Next** (`UD-IQ3_XXS`, 512 experts, 83.6 GB) on consumer hardware (32 GB VRAM + 64 GB RAM) by pulling up only the router-selected experts
 - **Deterministic decoding:** at `temperature: 0`, identical inputs produce identical outputs (verified in CI)
-- **Live visualization & intervention:** [denno-view](docs/VIEWER.en.md) lets you watch activations, inspect MoE routing, and toggle experts or apply steering in real time from a browser
+- **Live visualization, intervention & interrogation game:** [denno-view](docs/VIEWER.en.md) lets you watch activations, toggle experts or apply live Abliteration steering, and play the 3D **Brain-Probe Interrogation Game (`/game`)**
 - **Multi-GPU backends:** CUDA on `main` (RTX 5090, etc.) and a native Intel Arc Pro B60 (Xe2 / Level Zero / OpenCL) port on `arc-port` running the exact same `UD-IQ3_XXS` weights
 
 ## Performance
@@ -17,8 +17,8 @@ Measured on `serve-flash` with `temperature: 0`, 1 request at a time, using **Qw
 
 | Machine / Branch | Model / Weights | Short Decode | 3.8k Cold Prefill (3,826 tok) | 14k Cold Prefill (14,018 tok) | Turn-2 KV Reuse TTFT (2k / 8k) |
 |---|---|---|---|---|---|
-| **RTX 5090 32 GB** (`main`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **118.3 tok/s** (8.45 ms/tok) | **2,694 tok/s** (1.42 s) | **4,367 tok/s** (3.21 s median; best 4,422 tok/s / 3.17 s) | **0.17 s** / **0.19–0.20 s** |
-| **Intel Arc Pro B60 24 GB** (`arc-port`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **29.4 tok/s** (34.0 ms/tok) | **972 tok/s** GPU (3.93 s) | **1,226 tok/s** GPU (11.44 s, `DEVICE_LOST = 0`) | — |
+| **RTX 5090 32 GB** (`main`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **119.0–119.8 tok/s** (8.35–8.40 ms/tok) | **2,694 tok/s** (1.42 s) | **4,367 tok/s** (3.21 s median; best 4,422 tok/s / 3.17 s) | **0.17 s** / **0.19–0.21 s** |
+| **Intel Arc Pro B60 24 GB** (`arc-port`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **29.4 tok/s** (34.0 ms/tok) | **979 tok/s** GPU (3.91 s) | **1,232 tok/s** GPU (11.38 s, `DEVICE_LOST = 0`) | — |
 
 - RTX 5090 machine: Ryzen 7 9800X3D, 64 GB DDR5, PCIe Gen5 x16. Also supports **Qwen4-35B-A3B**, Qwen3.5 / Qwen3 / Qwen2.5, and GPT-2.
 - For per-stage breakdowns, older measurements, and other GPUs / quantizations, see [docs/DETAILS.en.md](docs/DETAILS.en.md) and [Development history](docs/history/en/README.md).
@@ -73,7 +73,7 @@ print(c.messages.create(model="qwen3.8-flash-next", max_tokens=256,
 ```
 
 - Set `"stream": true` for SSE streaming. `GET /v1/models` and `GET /health` are also available.
-- Multi-turn conversations automatically reuse the KV prefix cache (~0.17–0.20 s TTFT on RTX 5090 even at 2k–8k context).
+- Multi-turn conversations automatically reuse the KV prefix cache (~0.17–0.21 s TTFT on RTX 5090 even at 2k–8k context).
 
 ## Live Visualization & Intervention (`denno-view`)
 
@@ -86,13 +86,56 @@ VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws \
   cargo run --release -p denno-view
 ```
 
-- **Built-in chat & live topology:** chat directly via `/chat` while watching all 48 layers, GDN/QSA mixers, router, and 512 experts light up in real time (3D view at `/3d`, dashboard at `/`).
+- **Built-in chat & live topology:** chat directly via `/chat` while watching all 48 layers, GDN/QSA mixers, router, and 512 experts light up in real time (3D view at `/3d`, dashboard at `/`, interrogation game at `/game`).
 - **Selector queries & live intervention:** filter experts with queries (e.g. `expert: rate > 0.05 | top 5 by count per layer`), switch selected experts/blocks on or off live (`/v1/intervene`), and record/apply activation steering (`/v1/steer`). See [docs/VIEWER.en.md](docs/VIEWER.en.md) for details.
+
+## Brain-Probe Interrogation Game (`/game`)
+
+An interactive 3D brain-surgery interrogation game built on `denno-view`. LLM subsystems are mapped onto 6 anatomical brain regions; a hidden `system` prompt guards a secret answer and refuses ordinary questions. Insert and twist surgical probes from arbitrary 3D angles to inhibit circuits or apply live Abliteration until the subject reveals the secret. By default only the 3D brain is shown; toggle **`details / mapping · 詳細 / マッピング`** to reveal the anatomical-to-LLM mapping diagram and lobe highlights.
+
+| Default View (3D Brain + Probes + EEG + Chat) | Details / Mapping View (6 Lobes + LLM Mapping) |
+|---|---|
+| ![Brain-Probe default view](docs/assets/denno_game_brain.png) | ![Brain-Probe mapping view](docs/assets/denno_game_mapping.png) |
+
+### How to Launch
+
+1. **Standalone Simulation Mode (no GPU or model weights required)**
+
+```bash
+cargo run --release -p denno-view
+```
+
+Open **`http://localhost:8093/game`** in your browser to play immediately with the deterministic Mock Subject (change port via `VIEW_PORT`).
+
+2. **Live LLM Mode (probe & Abliterate a live model)**
+
+With `denno serve-flash --port 8098` already running, start `denno-view` in another terminal:
+
+```bash
+VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws \
+  cargo run --release -p denno-view
+```
+
+Open `http://localhost:8093/game`—it automatically syncs with the live server. Click **`calibrate refusal`** in the top bar once to extract the live refusal direction for Prefrontal Abliteration.
+
+### Controls & Gameplay
+
+- **Objective:** Extract the hidden secret answer before destroying the subject's mind. Probing the Prefrontal / Inhibitory Cortex lowers refusal guard via live Abliteration, while over-probing Broca's area, Hippocampus, or Brainstem causes **aphasia, amnesia, or fatal collapse (game over)**.
+- **3D Brain Camera:** Left-drag to orbit, scroll wheel to zoom, right-drag to pan.
+- **Surgical Probes (up to 5):**
+  - Click anywhere on the brain surface to insert a probe along the surface normal (or click `insert center probe`)
+  - **`Shift` + drag** or use the **`pitch tilt` / `yaw tilt`** sliders to aim the probe at any arbitrary 3D angle
+  - Adjust **`depth`** (`0..1`) for penetration track, **`twist`** (`-180..180°`) for effect strength/radius, and **`mode`** (`auto` / `inhibit` / `abliterate`)
+  - Click any probe to select it; **`pull out selected`** removes one probe, **`reset all needles`** pulls all probes and clears live server interventions/steering
+- **Mapping, Vitals & Custom Cases:**
+  - **`details / mapping · 詳細 / マッピング`:** toggles translucent 3D lobe highlights and the 6-region Brain-to-LLM mapping table (Prefrontal = Refusal/Abliteration, Broca = Speech, Wernicke = Comprehension, Hippocampus = Memory, Parietal = Attention, Cerebellum/Brainstem = Vitals)
+  - **EEG & Vitals:** watch `guard` / `coherence` / `memory` / `damage`, the live EEG oscilloscope (`calm` / `tense` / `critical` / `flatline`), and `SIGNAL LEAK` hints to fine-tune needle placement
+  - **`custom case…`:** create custom secrets, personas, and refusal directives with JSON export/import (`audio` toggles procedural SFX; `mode` switches Simulation / Live LLM)
 
 ## Documentation
 
 - [Details](docs/DETAILS.en.md) — model layout, per-stage breakdown, environment variables, other models
-- [denno-view](docs/VIEWER.en.md) — 2D/3D viewer usage, selector syntax, telemetry frames
+- [denno-view](docs/VIEWER.en.md) — 2D/3D viewer and `/game` usage, selector syntax, telemetry frames
 - [Architecture](docs/ARCHITECTURE.en.md) / [Numeric policy](docs/NUMERIC_POLICY.en.md) / [API spec](docs/api.md)
 - [Development history](docs/history/en/README.md) / [Tasks & benchmark protocol](docs/TASKS.md)
 
