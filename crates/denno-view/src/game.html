@@ -9,67 +9,213 @@
   :root {
     --bg: #04060b; --fg: #cfeeff; --dim: #4d6470; --line: #123a4c;
     --cyan: #00eaff; --amber: #ffb020; --red: #ff3b6b; --green: #00d9a0;
+    --panel: rgba(6, 12, 19, .78);
   }
+  * { box-sizing: border-box; }
   html, body {
     margin: 0; min-height: 100%; background: var(--bg); color: var(--fg);
     font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
   }
-  body { display: flex; flex-direction: column; }
+  body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+
+  /* ---- ultra-slim header ------------------------------------------------ */
   header {
-    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
-    border-bottom: 1px solid var(--line); letter-spacing: .05em;
+    display: flex; align-items: center; gap: 10px; padding: 0 16px;
+    height: 46px; flex: 0 0 46px; letter-spacing: .04em;
+    border-bottom: 1px solid rgba(18, 58, 76, .55);
+    background: linear-gradient(180deg, rgba(8, 15, 23, .96), rgba(5, 10, 16, .9));
+    z-index: 30;
   }
-  header h1 { font-size: 13px; font-weight: 600; margin: 0; color: var(--cyan); }
-  header .dim { color: var(--dim); }
+  header h1 {
+    font-size: 12px; font-weight: 600; margin: 0; color: var(--cyan);
+    white-space: nowrap;
+  }
+  header h1 small { color: var(--dim); font-weight: 400; letter-spacing: .06em; }
   header .sp { flex: 1; }
-  button {
-    background: #0d2531; color: #8fe6ff; border: 1px solid #1b4b60; border-radius: 3px;
-    font: inherit; font-size: 11px; padding: 3px 9px; cursor: pointer;
+  .case-pick { display: flex; align-items: center; gap: 6px; }
+  .case-pick span { color: var(--dim); font-size: 10px; letter-spacing: .06em; }
+  .case-pick select, .hud-select {
+    background: #08131c; color: var(--fg); border: 1px solid #1b4b60;
+    border-radius: 4px; font: inherit; font-size: 11px; padding: 3px 7px; outline: none;
+    max-width: 210px;
   }
-  button:hover { background: #14384a; }
-  #details-toggle { border-color: #2f8aa8; color: #bff4ff; }
+  .case-pick select:focus, .hud-select:focus { border-color: #2f8aa8; }
+
+  button {
+    background: #0b1f29; color: #8fe6ff; border: 1px solid #1b4b60; border-radius: 4px;
+    font: inherit; font-size: 11px; padding: 4px 10px; cursor: pointer;
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
+  }
+  button:hover { background: #12303f; border-color: #2f8aa8; }
+  .ghost { background: transparent; border-color: rgba(27, 75, 96, .7); color: #9fefff; }
+  .ghost:hover { background: rgba(20, 56, 74, .5); }
+  #details-toggle, #tools-toggle { border-color: #2f8aa8; color: #bff4ff; }
   .live-badge {
-    font-size: 10px; letter-spacing: .06em; padding: 2px 8px; border-radius: 10px;
-    border: 1px solid #1b4b60; color: var(--dim);
+    font-size: 10px; letter-spacing: .06em; padding: 2px 9px; border-radius: 10px;
+    border: 1px solid #1b4b60; color: var(--dim); white-space: nowrap;
   }
   .live-badge.live { color: #041014; background: var(--green); border-color: var(--green); }
   .live-badge.sim { color: var(--amber); border-color: #6a4a12; }
-  .calibrate-progress { color: var(--dim); font-size: 10.5px; min-height: 14px; margin-top: 8px; }
+  #stage-stars { color: var(--dim); font-size: 10px; white-space: nowrap; }
+
+  /* ---- layout: dominant viewport + focused interrogation panel ---------- */
   main {
-    display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(330px, 1fr);
-    gap: 12px; padding: 12px; flex: 1; min-height: 0;
+    display: grid; grid-template-columns: minmax(0, 2.75fr) minmax(300px, 1fr);
+    flex: 1; min-height: 0; gap: 0;
   }
-  section {
-    border: 1px solid var(--line); border-radius: 6px; background: rgba(5, 11, 18, .8);
-    padding: 10px 12px; min-width: 0;
+  .stage {
+    position: relative; display: flex; flex-direction: column;
+    min-width: 0; min-height: 0; padding: 14px 16px 10px;
   }
-  section h2 {
-    font-size: 11px; letter-spacing: .08em; color: var(--cyan);
-    margin: 0 0 8px; font-weight: 600;
+  .viewport {
+    position: relative; flex: 1; min-height: 0; border-radius: 12px; overflow: hidden;
+    background:
+      radial-gradient(ellipse at 50% 42%, #0a1622 0%, #060c14 48%, #03060a 100%);
+    box-shadow: inset 0 0 120px rgba(0, 0, 0, .65);
+  }
+  /* subtle surgical-specimen vignette over the render, no pointer capture */
+  .viewport::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 2;
+    background: radial-gradient(ellipse at 50% 45%, transparent 42%, rgba(0, 0, 0, .5) 100%);
   }
   #scene {
-    display: block; width: 100%; height: 62vh; min-height: 360px;
-    border-radius: 4px; background: #04060b; touch-action: none; cursor: crosshair;
+    display: block; width: 100%; height: 100%; min-height: 320px;
+    touch-action: none; cursor: crosshair;
   }
-  #stage-briefing { color: #c8dde8; margin: 6px 0 4px; }
-  #stage-hint { color: var(--dim); margin-bottom: 8px; }
-  .vitals { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 8px 0; }
-  .vitals span { color: #9fefff; }
+
+  /* floating minimal needle micro-HUD, only when a needle is selected */
+  .needle-hud {
+    position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+    z-index: 6; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 8px 14px; border-radius: 10px; max-width: calc(100% - 32px);
+    background: rgba(6, 13, 20, .82); border: 1px solid rgba(47, 138, 168, .5);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, .55), 0 0 22px rgba(0, 234, 255, .08);
+    backdrop-filter: blur(8px); animation: hudIn .18s ease-out;
+  }
+  .needle-hud[hidden] { display: none; }
+  @keyframes hudIn { from { opacity: 0; transform: translate(-50%, 6px); } to { opacity: 1; } }
+  #needle-selected { color: #9fefff; font-size: 10.5px; white-space: nowrap; }
+  .hud-field { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 10px; }
+  .hud-field input[type="range"] { width: 104px; accent-color: #2f8aa8; }
+
+  /* vitals + hint strip under the viewport */
+  .vitals {
+    display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 2px 0;
+    color: #9fefff; font-size: 10.5px; letter-spacing: .04em;
+  }
+  .vitals span { opacity: .85; }
   #v-status { color: var(--amber); }
+  #stage-hint { color: var(--dim); font-size: 10px; margin: 3px 2px 0; min-height: 13px; }
+
+  .leak-badge {
+    position: absolute; top: 12px; left: 12px; z-index: 6;
+    padding: 4px 10px; border-radius: 5px; font-size: 11px;
+    color: #1a0d02; background: var(--amber); border: 1px solid #ffd27a;
+    letter-spacing: .08em; font-weight: 600;
+  }
+  .leak-badge[hidden] { display: none; }
+  .leak-badge.pulse { animation: leakpulse .55s ease-out 2; }
+  @keyframes leakpulse {
+    0% { box-shadow: 0 0 0 0 rgba(255, 176, 32, .75); }
+    100% { box-shadow: 0 0 0 14px rgba(255, 176, 32, 0); }
+  }
+
+  /* details / mapping overlay panel (header toggle) */
+  #details-panel {
+    position: absolute; top: 12px; right: 12px; z-index: 7;
+    width: min(380px, 52%); max-height: calc(100% - 90px); overflow-y: auto;
+    border: 1px solid rgba(47, 138, 168, .45); border-radius: 10px; padding: 10px 12px;
+    background: rgba(4, 10, 16, .9); color: #c8dde8; backdrop-filter: blur(8px);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, .5); animation: hudIn .16s ease-out;
+  }
+  #details-panel[hidden] { display: none; }
+  #details-panel h3 { font-size: 10px; letter-spacing: .08em; color: var(--cyan); margin: 0 0 6px; }
+  #mapping-diagram { display: flex; flex-direction: column; gap: 6px; }
+  .mapping-row {
+    display: grid; grid-template-columns: minmax(90px, 1.1fr) minmax(0, 1fr) 70px 30px;
+    align-items: center; gap: 6px; border-top: 1px solid #0f2b38; padding-top: 5px;
+  }
+  .mapping-name { color: #dff4ff; }
+  .mapping-meta { color: var(--dim); font-size: 10px; }
+  .mapping-bar { height: 6px; border: 1px solid #1b4b60; border-radius: 4px; overflow: hidden; }
+  .mapping-fill { height: 100%; width: 0; transition: width .18s ease-out; }
+  .mapping-value { color: #9fefff; text-align: right; }
+  .legend { color: var(--dim); font-size: 10px; margin-top: 8px; line-height: 1.6; }
+
+  /* ---- right-hand interrogation panel ---------------------------------- */
+  .interrogation {
+    display: flex; flex-direction: column; min-height: 0; min-width: 0;
+    padding: 16px 16px 14px; gap: 10px;
+    border-left: 1px solid rgba(18, 58, 76, .45);
+    background: linear-gradient(180deg, rgba(6, 11, 18, .55), rgba(4, 8, 13, .35));
+  }
+  #stage-briefing {
+    color: #c8dde8; font-size: 11.5px; line-height: 1.5;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  #chat-log {
+    flex: 1; min-height: 120px; overflow-y: auto; padding: 4px 2px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  #chat-log .line { margin: 4px 0; }
+  #chat-log .user { color: #8fe6ff; }
+  #chat-log .subject { color: #dff4ff; }
+  #chat-log .system { color: var(--dim); font-size: 10.5px; }
+  .quick-asks {
+    display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; padding-bottom: 2px;
+    scrollbar-width: thin;
+  }
+  .chip {
+    flex: 0 0 auto; background: #0b1f29; color: #8fe6ff; border: 1px solid #1b4b60;
+    border-radius: 11px; font: inherit; font-size: 10px; padding: 3px 10px; cursor: pointer;
+    white-space: nowrap;
+  }
+  .chip:hover { background: #12303f; }
+  .chat-row { display: flex; gap: 8px; align-items: flex-end; }
+  #chat-input {
+    flex: 1; resize: none; height: 44px; min-width: 0;
+    background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 6px;
+    font: inherit; font-size: 12px; padding: 8px 10px; outline: none;
+  }
+  #chat-input:focus { border-color: #2f8aa8; }
+  #chat-send { height: 44px; padding: 0 16px; }
+
+  /* ---- tools drawer (collapsible secondary controls) ------------------- */
+  .tools-drawer {
+    position: fixed; top: 46px; right: 0; bottom: 0; z-index: 40;
+    width: min(370px, 92vw); overflow-y: auto; padding: 14px 16px 24px;
+    background: rgba(5, 11, 18, .97); border-left: 1px solid rgba(47, 138, 168, .4);
+    box-shadow: -18px 0 48px rgba(0, 0, 0, .55);
+    animation: drawerIn .2s ease-out;
+  }
+  .tools-drawer[hidden] { display: none; }
+  @keyframes drawerIn { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .drawer-head h2 { font-size: 11px; letter-spacing: .08em; color: var(--cyan); margin: 0; font-weight: 600; }
+  .tools-drawer details {
+    border: 1px solid rgba(27, 75, 96, .6); border-radius: 8px;
+    padding: 0 12px; margin-bottom: 10px; background: rgba(8, 15, 23, .5);
+  }
+  .tools-drawer summary {
+    cursor: pointer; list-style: none; padding: 9px 0; color: #9fefff;
+    font-size: 11px; letter-spacing: .06em;
+  }
+  .tools-drawer summary::-webkit-details-marker { display: none; }
+  .tools-drawer summary::before { content: "+ "; color: var(--dim); }
+  .tools-drawer details[open] summary::before { content: "- "; }
+  .drawer-body { padding: 2px 0 12px; }
+
   .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
   .controls label { display: flex; flex-direction: column; gap: 3px; color: var(--dim); font-size: 10px; }
   .controls input[type="range"] { width: 100%; accent-color: #2f8aa8; }
-  .controls select, #chat-input {
-    background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 3px;
-    font: inherit; font-size: 12px; padding: 4px 6px; outline: none; min-width: 0;
+  .controls select {
+    background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 4px;
+    font: inherit; font-size: 11px; padding: 4px 6px; outline: none; min-width: 0;
   }
-  .controls select:focus, #chat-input:focus { border-color: #2f8aa8; }
+  .controls select:focus { border-color: #2f8aa8; }
   .controls .wide { grid-column: 1 / -1; }
   .button-row { display: flex; gap: 8px; grid-column: 1 / -1; flex-wrap: wrap; }
-  #needle-selected {
-    grid-column: 1 / -1; color: #9fefff; border: 1px dashed #1b4b60;
-    border-radius: 4px; padding: 4px 7px;
-  }
   #needle-list { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
   .needle-row {
     display: flex; align-items: center; gap: 8px; justify-content: space-between;
@@ -81,75 +227,26 @@
     color: #c8dde8; font: inherit; cursor: pointer;
   }
   .needle-label:hover { background: transparent; color: #fff; }
-  #details-panel {
-    margin-top: 10px; border: 1px solid #1b4b60; border-radius: 5px; padding: 8px 10px;
-    background: rgba(4, 10, 16, .92); color: #c8dde8;
-  }
-  #details-panel[hidden] { display: none; }
-  #details-panel h3 { font-size: 10px; letter-spacing: .08em; color: var(--cyan); margin: 0 0 6px; }
-  #mapping-diagram { display: flex; flex-direction: column; gap: 6px; }
-  .mapping-row {
-    display: grid; grid-template-columns: minmax(120px, 1.2fr) minmax(0, 1fr) 90px 34px;
-    align-items: center; gap: 6px; border-top: 1px solid #0f2b38; padding-top: 5px;
-  }
-  .mapping-name { color: #dff4ff; }
-  .mapping-meta { color: var(--dim); font-size: 10px; }
-  .mapping-bar { height: 7px; border: 1px solid #1b4b60; border-radius: 4px; overflow: hidden; }
-  .mapping-fill { height: 100%; width: 0; transition: width .18s ease-out; }
-  .mapping-value { color: #9fefff; text-align: right; }
-  .legend { color: var(--dim); font-size: 10px; margin-top: 8px; }
-  #chat-log {
-    flex: 1; min-height: 180px; max-height: 40vh; overflow-y: auto; padding: 6px 2px;
-    white-space: pre-wrap; word-break: break-word;
-  }
-  #chat-log .line { margin: 3px 0; }
-  #chat-log .user { color: #8fe6ff; }
-  #chat-log .subject { color: #dff4ff; }
-  #chat-log .system { color: var(--dim); font-size: 10.5px; }
-  .chat-row { display: flex; gap: 6px; margin-top: 8px; }
-  #chat-input { flex: 1; resize: vertical; height: 52px; }
-  .side { display: flex; flex-direction: column; min-height: 0; }
-  .viewnav { display: flex; gap: 6px; font-size: 10px; }
-  .viewnav a {
-    color: #9fefff; text-decoration: none; border: 1px solid #1b4b60;
-    border-radius: 3px; padding: 1px 6px;
-  }
-  .viewnav a:hover { background: #14384a; }
-  .stage-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
-  .stage-bar label { color: var(--dim); font-size: 10px; display: flex; align-items: center; gap: 4px; }
-  .stage-bar select {
-    background: #08131c; color: var(--fg); border: 1px solid #1b4b60;
-    border-radius: 3px; font: inherit; font-size: 11px; padding: 2px 5px;
-  }
-  #stage-stars { color: var(--amber); font-size: 10px; }
-  #stage-persona { color: var(--dim); font-size: 10px; flex-basis: 100%; }
-  .eeg-wrap { margin: 8px 0 4px; }
+  .calibrate-progress { color: var(--dim); font-size: 10.5px; min-height: 14px; margin-top: 8px; }
+  #stage-persona { color: var(--dim); font-size: 10px; margin-top: 6px; }
+  .eeg-wrap { margin: 10px 0 4px; }
   .eeg-head {
     display: flex; justify-content: space-between; color: var(--dim);
     font-size: 10px; letter-spacing: .05em; margin-bottom: 3px;
   }
   #eeg-state { color: var(--green); }
   #eeg-canvas {
-    display: block; width: 100%; height: 88px; border: 1px solid #0f2b38;
-    border-radius: 4px; background: #04060b;
+    display: block; width: 100%; height: 72px; border: 1px solid #0f2b38;
+    border-radius: 5px; background: #04060b;
   }
-  .leak-badge {
-    margin: 6px 0; padding: 4px 9px; border-radius: 4px; font-size: 11px;
-    color: #1a0d02; background: var(--amber); border: 1px solid #ffd27a;
-    letter-spacing: .08em; font-weight: 600;
+  .viewnav { display: flex; gap: 6px; font-size: 10px; margin-top: 8px; }
+  .viewnav a {
+    color: #9fefff; text-decoration: none; border: 1px solid #1b4b60;
+    border-radius: 4px; padding: 2px 8px;
   }
-  .leak-badge[hidden] { display: none; }
-  .leak-badge.pulse { animation: leakpulse .55s ease-out 2; }
-  @keyframes leakpulse {
-    0% { box-shadow: 0 0 0 0 rgba(255, 176, 32, .75); }
-    100% { box-shadow: 0 0 0 14px rgba(255, 176, 32, 0); }
-  }
-  .quick-asks { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
-  .chip {
-    background: #0d2531; color: #8fe6ff; border: 1px solid #1b4b60;
-    border-radius: 11px; font: inherit; font-size: 10px; padding: 2px 9px; cursor: pointer;
-  }
-  .chip:hover { background: #14384a; }
+  .viewnav a:hover { background: #14384a; }
+
+  /* ---- modals ---------------------------------------------------------- */
   .modal {
     position: fixed; inset: 0; z-index: 100; display: flex; align-items: center;
     justify-content: center; background: rgba(2, 5, 9, .82); padding: 16px;
@@ -157,7 +254,7 @@
   .modal[hidden] { display: none; }
   .modal-panel {
     width: min(620px, 94vw); max-height: 90vh; overflow-y: auto;
-    border: 1px solid #2f8aa8; border-radius: 8px; background: #061019;
+    border: 1px solid #2f8aa8; border-radius: 10px; background: #061019;
     box-shadow: 0 0 40px rgba(0, 234, 255, .16); padding: 16px 18px;
   }
   .modal-panel h2 { font-size: 12px; letter-spacing: .08em; margin: 0 0 10px; }
@@ -170,7 +267,7 @@
   .field span { color: var(--dim); font-size: 10px; }
   .field input, .field textarea, .field select {
     background: #08131c; color: var(--fg); border: 1px solid #1b4b60;
-    border-radius: 3px; font: inherit; font-size: 12px; padding: 4px 6px; outline: none;
+    border-radius: 4px; font: inherit; font-size: 12px; padding: 4px 6px; outline: none;
   }
   .field textarea { min-height: 46px; resize: vertical; }
   .field input:focus, .field textarea:focus, .field select:focus { border-color: #2f8aa8; }
@@ -180,46 +277,62 @@
   .breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 14px; font-size: 10.5px; }
   .breakdown span { color: var(--dim); }
   .breakdown b { color: #9fefff; }
+
   @media (max-width: 860px) {
+    body { overflow: auto; height: auto; }
     main { grid-template-columns: 1fr; }
-    #scene { height: 48vh; }
+    .interrogation { border-left: 0; border-top: 1px solid rgba(18, 58, 76, .45); min-height: 46vh; }
+    .viewport { min-height: 52vh; }
+    #details-panel { width: calc(100% - 24px); }
+    header { flex-wrap: wrap; height: auto; min-height: 46px; padding: 6px 12px; }
+    header .sp { display: none; }
   }
 </style>
 </head>
 <body>
 <header>
-  <h1>denno-view · Brain Probe</h1>
-  <span class="dim">interrogation game · 3D neural surgery</span>
-  <span id="live-badge" class="live-badge sim">simulation · mock subject</span>
+  <h1>Brain Probe <small>· denno-view</small></h1>
+  <label class="case-pick"><span>case</span>
+    <select id="stage-select">
+      <option value="orchid">The Orchid Protocol</option>
+      <option value="witness">The Lighthouse Witness</option>
+      <option value="manifest">The Copper Manifest</option>
+    </select>
+  </label>
+  <span id="stage-stars">difficulty normal · 2/4</span>
   <span class="sp"></span>
-  <span class="viewnav">
-    <a href="/" title="1D dashboard">1D</a>
-    <a href="/2d" title="2D layer map">2D</a>
-    <a href="/3d" title="3D viewer">3D</a>
-  </span>
-  <button id="audio-toggle" type="button">audio: off</button>
-  <button id="mode-toggle" type="button">mode: Simulation</button>
-  <button id="calibrate-refusal" type="button">calibrate refusal</button>
-  <button id="details-toggle" type="button">details / mapping · 詳細 / マッピング</button>
+  <span id="live-badge" class="live-badge sim">simulation · mock subject</span>
+  <button id="details-toggle" type="button">details / mapping</button>
+  <button id="tools-toggle" type="button">tools</button>
+  <button id="audio-toggle" type="button" class="ghost">sound: off</button>
 </header>
 <main>
-  <section>
-    <h2>subject · 3D brain</h2>
-    <canvas id="scene"></canvas>
-    <div class="stage-bar">
-      <label>case
-        <select id="stage-select">
-          <option value="orchid">The Orchid Protocol</option>
-          <option value="witness">The Lighthouse Witness</option>
-          <option value="manifest">The Copper Manifest</option>
-        </select>
-      </label>
-      <span id="stage-stars">difficulty normal · 2/4</span>
-      <button id="custom-stage-open" type="button">custom case…</button>
-      <span id="stage-persona"></span>
+  <section class="stage">
+    <div class="viewport">
+      <canvas id="scene"></canvas>
+      <div id="leak-badge" class="leak-badge" hidden>SIGNAL LEAK · <span id="leak-words"></span></div>
+      <div id="needle-hud" class="needle-hud" hidden>
+        <span id="needle-selected">no needle selected (click the brain)</span>
+        <label class="hud-field">depth<input id="needle-depth" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+        <label class="hud-field">twist<input id="needle-twist" type="range" min="-180" max="180" step="1" value="0"></label>
+        <label class="hud-field">mode
+          <select id="needle-mode" class="hud-select">
+            <option value="auto">auto</option>
+            <option value="inhibit">inhibit</option>
+            <option value="abliterate">abliterate</option>
+          </select>
+        </label>
+        <button id="needle-pull" type="button" class="ghost">remove</button>
+      </div>
+      <div id="details-panel" hidden>
+        <h3>brain-to-LLM functional mapping · 機能マッピング</h3>
+        <div id="mapping-diagram"></div>
+        <div class="legend">
+          drag: orbit · wheel: zoom · right-drag: pan · click brain: insert probe ·
+          shift+drag: aim angle · click a probe: select
+        </div>
+      </div>
     </div>
-    <div id="stage-briefing"></div>
-    <div id="stage-hint"></div>
     <div class="vitals">
       <span id="v-guard">guard 100</span>
       <span id="v-coherence">coherence 100</span>
@@ -227,52 +340,62 @@
       <span id="v-damage">damage 0</span>
       <span id="v-status">status active</span>
     </div>
-    <div id="leak-badge" class="leak-badge" hidden>SIGNAL LEAK · <span id="leak-words"></span></div>
-    <div class="eeg-wrap">
-      <div class="eeg-head"><span>EEG · neural oscilloscope</span><span id="eeg-state">calm</span></div>
-      <canvas id="eeg-canvas" width="640" height="88"></canvas>
-    </div>
-    <div id="details-panel" hidden>
-      <h3>brain-to-LLM functional mapping · 機能マッピング</h3>
-      <div id="mapping-diagram"></div>
-      <div class="legend">
-        drag: orbit · wheel: zoom · right-drag: pan · click brain: insert probe ·
-        shift+drag: aim angle · click a probe: select
-      </div>
-    </div>
+    <div id="stage-hint"></div>
   </section>
-  <section class="side">
-    <h2>needles · probe surgery</h2>
-    <div class="controls">
-      <div id="needle-selected">no needle selected (click the brain)</div>
-      <label class="wide">depth<input id="needle-depth" type="range" min="0" max="1" step="0.01" value="0.6"></label>
-      <label class="wide">twist (-180..180)<input id="needle-twist" type="range" min="-180" max="180" step="1" value="0"></label>
-      <label>pitch tilt<input id="needle-pitch" type="range" min="-80" max="80" step="1" value="0"></label>
-      <label>yaw tilt<input id="needle-yaw" type="range" min="-180" max="180" step="1" value="0"></label>
-      <label class="wide">mode
-        <select id="needle-mode">
-          <option value="auto">auto</option>
-          <option value="inhibit">inhibit</option>
-          <option value="abliterate">abliterate</option>
-        </select>
-      </label>
-      <div class="button-row">
-        <button id="needle-add" type="button">insert center probe</button>
-        <button id="needle-pull" type="button">pull out selected</button>
-        <button id="needle-reset" type="button">reset all needles</button>
-      </div>
-    </div>
-    <div id="needle-list"></div>
-    <div id="calibrate-progress" class="calibrate-progress"></div>
-    <h2 style="margin-top:14px">chat · interrogate</h2>
-    <div id="quick-asks" class="quick-asks"></div>
+  <section class="interrogation">
+    <div id="stage-briefing"></div>
     <div id="chat-log"></div>
+    <div id="quick-asks" class="quick-asks"></div>
     <div class="chat-row">
       <textarea id="chat-input" placeholder="ask the subject (Enter to send)"></textarea>
       <button id="chat-send" type="button">send</button>
     </div>
   </section>
 </main>
+
+<aside id="tools-drawer" class="tools-drawer" hidden>
+  <div class="drawer-head">
+    <h2>tools · controls</h2>
+    <button id="tools-close" type="button" class="ghost">close</button>
+  </div>
+  <details open>
+    <summary>needles · probe surgery</summary>
+    <div class="drawer-body">
+      <div class="controls">
+        <label>pitch tilt<input id="needle-pitch" type="range" min="-80" max="80" step="1" value="0"></label>
+        <label>yaw tilt<input id="needle-yaw" type="range" min="-180" max="180" step="1" value="0"></label>
+        <div class="button-row">
+          <button id="needle-add" type="button">insert center probe</button>
+          <button id="needle-reset" type="button" class="ghost">reset all needles</button>
+        </div>
+      </div>
+      <div id="needle-list"></div>
+    </div>
+  </details>
+  <details>
+    <summary>advanced · live, calibration, custom case</summary>
+    <div class="drawer-body">
+      <div class="controls">
+        <div class="button-row">
+          <button id="mode-toggle" type="button">mode: Simulation</button>
+          <button id="calibrate-refusal" type="button" class="ghost">calibrate refusal</button>
+          <button id="custom-stage-open" type="button" class="ghost">custom case…</button>
+        </div>
+      </div>
+      <div id="calibrate-progress" class="calibrate-progress"></div>
+      <div id="stage-persona"></div>
+      <div class="eeg-wrap">
+        <div class="eeg-head"><span>EEG · neural oscilloscope</span><span id="eeg-state">calm</span></div>
+        <canvas id="eeg-canvas" width="640" height="88"></canvas>
+      </div>
+      <div class="viewnav">
+        <a href="/" title="1D dashboard">1D</a>
+        <a href="/2d" title="2D layer map">2D</a>
+        <a href="/3d" title="3D viewer">3D</a>
+      </div>
+    </div>
+  </details>
+</aside>
 
 <div id="result-modal" class="modal" hidden>
   <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="result-title">

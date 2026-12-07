@@ -1598,6 +1598,10 @@ export async function mountGameScene(root, opts) {
     hint: el(root, 'stage-hint'),
     details: el(root, 'details-panel'),
     detailsToggle: el(root, 'details-toggle'),
+    toolsToggle: el(root, 'tools-toggle'),
+    toolsDrawer: el(root, 'tools-drawer'),
+    toolsClose: el(root, 'tools-close'),
+    hud: el(root, 'needle-hud'),
     mapping: el(root, 'mapping-diagram'),
     selected: el(root, 'needle-selected'),
     depth: el(root, 'needle-depth'),
@@ -1668,7 +1672,7 @@ export async function mountGameScene(root, opts) {
   let customStage = null;
 
   const refreshAudio = () => {
-    setText(nodes.audioToggle, 'audio: ' + (audio.enabled() ? 'on' : 'off'));
+    setText(nodes.audioToggle, 'sound: ' + (audio.enabled() ? 'on' : 'off'));
   };
 
   // task 6003: 起動時にライブ denno を検出し、shape を脳マップへ同期する。
@@ -2041,6 +2045,8 @@ export async function mountGameScene(root, opts) {
       drawFallback(nodes.canvas, state);
     }
     if (nodes.details) nodes.details.hidden = !detailsOpen;
+    // 針が選択されている間だけ、3D ビューポート下部のマイクロ HUD を出す。
+    if (nodes.hud) nodes.hud.hidden = selectedId == null;
   }
 
   function afterReply(result) {
@@ -2167,6 +2173,15 @@ export async function mountGameScene(root, opts) {
       detailsOpen = !detailsOpen;
       render();
     });
+  }
+  // Tools ドロワー (二次コントロール) は開閉のみ。中身はネイティブ <details>。
+  if (nodes.toolsToggle && nodes.toolsToggle.addEventListener) {
+    nodes.toolsToggle.addEventListener('click', () => {
+      if (nodes.toolsDrawer) nodes.toolsDrawer.hidden = !nodes.toolsDrawer.hidden;
+    });
+  }
+  if (nodes.toolsClose && nodes.toolsClose.addEventListener) {
+    nodes.toolsClose.addEventListener('click', () => setHidden(nodes.toolsDrawer, true));
   }
   // スライダーは input と change の両方で同じ経路を通す。どちらも
   // needleSliderPatch で丸めてから state へ適用するので、UI 同期に巻き戻されない。
