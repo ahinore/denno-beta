@@ -202,6 +202,20 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_BA2_PTX",
         on: crate::cuda::pf_ba2_on,
     },
+    // task 4836: full 層の前処理 (Q/K の RMSNorm+RoPE と KV の bf16 書き) を
+    // 融合版で回す (`dno_pf2_qknorm_rope_par` / `dno_pf2_gather16`)。2 乗和が
+    // ブロック並列の木になり (丸めの木だけが変わる)、bf16 への書きは変換
+    // カーネルと同じ RNE なので K/V の bf16 はビット一致。lab t4836b の
+    // ABBA で 14k `full` busy 351.1/351.5 -> 330.8/330.9 ms (-5.8%)、14k total
+    // gpu_busy -0.6% (4 COND すべて同方向)、3,826 `full` busy -12%、decode 不変、
+    // VRAM 増加 0。`=0` で切り戻す。PTX が無ければ従来経路 (値は逐次和)。
+    GatePtx {
+        env: "DENNO_PF_FULL_PREP_FUSE",
+        ptx: "kernels_pf2.ptx",
+        entries: &["dno_pf2_qknorm_rope_par", "dno_pf2_gather16"],
+        path_env: "DENNO_PF2_PTX",
+        on: crate::cuda::pf_full_prep_fuse_on,
+    },
     GatePtx {
         env: "DENNO_FULL_DEC_DEV",
         ptx: "kernels_dec_dev.ptx",
