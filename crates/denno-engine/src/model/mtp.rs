@@ -179,6 +179,28 @@ impl MtpConfig {
         if self.n_embd == 0 || self.hc == 0 || self.low_rank == 0 {
             return bad("n_embd / hc / low_rank は 1 以上".into());
         }
+        // `expected_tensor_shapes` は `hc * n_embd` を掛ける。桁あふれすると
+        // debug build では panic、release では小さい shape に化けて検証を
+        // すり抜けるので、ここで checked に弾く (task 4879。trunk の
+        // `n_embd * n_hc` 検査と同じ)。
+        if self.n_embd.checked_mul(self.hc).is_none() {
+            return bad(format!(
+                "n_embd({}) * hc({}) が usize を超える",
+                self.n_embd, self.hc
+            ));
+        }
+        // RoPE の底は正の有限値でなければならない。0 / 負 / NaN / inf は
+        // 角度計算を壊し、`rope_neox_partial` が恒等に倒れて位置情報が
+        // 静かに失われる (trunk の `rope.freq_base` 検査と同じ)。
+        if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
+            return bad(format!("rope_theta={} が正の有限値でない", self.rope_theta));
+        }
+        // RMSNorm の eps も正の有限値。負 / NaN / inf は
+        // `1/sqrt(var + eps)` を壊し、静かに NaN を生む
+        // (trunk の `layer_norm_rms_epsilon` 検査と同じ)。
+        if !(self.rms_eps.is_finite() && self.rms_eps > 0.0) {
+            return bad(format!("rms_eps={} が正の有限値でない", self.rms_eps));
+        }
         if self.n_layer != 1 {
             return bad(format!(
                 "n_layer={} は未対応 (MTP は 1 ブロックだけ。qwen4exp の graph_mtp も同じ前提)",
