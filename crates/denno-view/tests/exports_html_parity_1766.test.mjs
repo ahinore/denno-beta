@@ -39,6 +39,8 @@ import * as game_audio from '../src/game_audio.mjs';
 import * as glb_loader from '../src/glb_loader.mjs';
 // task 6008: 3D 形状と LLM 機能の対訳ガイド。
 import * as brain_anatomy_guide from '../src/brain_anatomy_guide.mjs';
+// task 6009: 生体軟組織の粘弾性ゆれ ("burun") 物理。
+import * as brain_physics from '../src/brain_physics.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '../src');
@@ -61,6 +63,7 @@ const MODULES = {
   game_audio,
   glb_loader,
   brain_anatomy_guide,
+  brain_physics,
 };
 const HTML_FILES = ['index.html', 'index2d.html', 'index3d.html', 'chat.html', 'game.html'];
 

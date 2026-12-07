@@ -54,6 +54,17 @@ import {
   createTelemetryPulse,
 } from './game_live.mjs';
 import { decodeFrames } from './frames.mjs';
+import {
+  createPhysicsState,
+  stepPhysics,
+  impulseInsert,
+  impulseDepthDelta,
+  impulseTwistDelta,
+  impulseTilt,
+  impulseRemove,
+  deformPartVertices,
+  physicsEnergy,
+} from './brain_physics.mjs';
 
 export const SCENE_SCHEMA = 1;
 
@@ -1014,6 +1025,21 @@ function createBrainScene(three, canvas, callbacks) {
   const ndc = new THREE.Vector2();
   const needleGroups = new Map();
   const clock = new THREE.Clock();
+  // task 6009: 脳全体の粘弾性ゆれ ("burun") 物理。脳は Sculta の restPositions を
+  // 持つ 6 パーツだけを頂点変形し、whole-organ の pos/rot は brain / needleRoot の
+  // 剛体トランスフォームとして同じだけ動かす (針が表面から浮かない)。
+  const physics = createPhysicsState();
+  const DEFORM_NAMES = new Set([
+    'cerebrum_left',
+    'cerebrum_right',
+    'cerebellum_left',
+    'cerebellum_right',
+    'cerebellum_vermis',
+    'brainstem',
+  ]);
+  const PHYSICS_ZERO3 = new Float64Array(3);
+  let lastFrameTime = 0;
+  let lastNormalUpdate = 0;
   let detailsOpen = false;
   let selectedId = null;
   let currentState = null;
@@ -1417,10 +1443,65 @@ function createBrainScene(three, canvas, callbacks) {
   }
   if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('resize', resize);
 
+  // task 6009: 物理ステップの結果を brain / needleRoot と各パーツ頂点へ反映する。
+  // 剛体 sway は group に、shear bending / 進行波 / dimple は頂点に分けて二重計上を防ぐ。
+  function applyBrainPhysics(time) {
+    brain.position.set(physics.pos[0], physics.pos[1], physics.pos[2]);
+    brain.rotation.set(physics.rot[0], physics.rot[1], physics.rot[2]);
+    needleRoot.position.copy(brain.position);
+    needleRoot.rotation.copy(brain.rotation);
+
+    const local = { ...physics, pos: PHYSICS_ZERO3, rot: PHYSICS_ZERO3 };
+    const needles = currentState && Array.isArray(currentState.needles) ? currentState.needles : [];
+    let maxAmp = 0;
+    for (const [name, mesh] of anatomyMeshes) {
+      if (!DEFORM_NAMES.has(name)) continue;
+      const rest = mesh.userData.restPositions;
+      if (!rest || !mesh.geometry || typeof mesh.geometry.getAttribute !== 'function') continue;
+      const attr = mesh.geometry.getAttribute('position');
+      if (!attr || !attr.array || attr.array.length < rest.length) continue;
+      const amp = deformPartVertices(local, rest, mesh.userData.restNormals, attr.array, needles, time);
+      attr.needsUpdate = true;
+      if (amp > maxAmp) maxAmp = amp;
+    }
+    // 法線の再計算は変形が大きいときだけ ~12 Hz に間引く (60 FPS を守る)。
+    if (maxAmp > 0.0015 && time - lastNormalUpdate > 0.08) {
+      lastNormalUpdate = time;
+      for (const [name, mesh] of anatomyMeshes) {
+        if (!DEFORM_NAMES.has(name)) continue;
+        if (mesh.geometry && typeof mesh.geometry.computeVertexNormals === 'function') {
+          mesh.geometry.computeVertexNormals();
+          const nAttr = mesh.geometry.getAttribute('normal');
+          if (nAttr) nAttr.needsUpdate = true;
+        }
+      }
+    }
+    return maxAmp;
+  }
+
+  function resetPhysics() {
+    for (const key of ['pos', 'vel', 'rot', 'angVel', 'shear', 'shearVel']) {
+      physics[key].fill(0);
+    }
+    physics.waves = [];
+    physics.time = 0;
+    physics.lastAmplitude = 0;
+    brain.position.set(0, 0, 0);
+    brain.rotation.set(0, 0, 0);
+    needleRoot.position.set(0, 0, 0);
+    needleRoot.rotation.set(0, 0, 0);
+  }
+
   function frame() {
     if (disposed) return;
     animationId = requestAnimationFrame(frame);
     const time = clock.getElapsedTime();
+    let dt = time - lastFrameTime;
+    lastFrameTime = time;
+    if (!(dt > 0)) dt = 0;
+    if (dt > 0.033) dt = 0.033;
+    stepPhysics(physics, dt);
+    applyBrainPhysics(time);
     controls.update();
     innerCore.rotation.y = time * 0.12;
     innerCore.rotation.x = Math.sin(time * 0.25) * 0.12;
@@ -1453,6 +1534,29 @@ function createBrainScene(three, canvas, callbacks) {
     setPulse,
     applyTwistAndSelection,
     resize,
+    // task 6009: 針操作 → 粘弾性ゆれ impulse。game_audio 用の energy も公開。
+    physicsInsert(point, dir, depth) {
+      impulseInsert(physics, point, dir, depth);
+    },
+    physicsDepthDelta(point, dir, deltaDepth) {
+      impulseDepthDelta(physics, point, dir, deltaDepth);
+    },
+    physicsTwistDelta(point, dir, deltaTwistDeg) {
+      impulseTwistDelta(physics, point, dir, deltaTwistDeg);
+    },
+    physicsTilt(point, deltaDir) {
+      impulseTilt(physics, point, deltaDir);
+    },
+    physicsRemove(point, dir) {
+      impulseRemove(physics, point, dir);
+    },
+    physicsEnergy() {
+      return physicsEnergy(physics);
+    },
+    physicsState() {
+      return physics;
+    },
+    resetPhysics,
     // task 6008: 構造ガイドのハイライトと検査モード。
     setHighlight,
     setInspectMode(open) {
@@ -2018,6 +2122,7 @@ export async function mountGameScene(root, opts) {
     meta.clear();
     lastNeedleSig = '__reset__';
     eegPhase = 0;
+    if (scene3d && scene3d.resetPhysics) scene3d.resetPhysics();
     hideLeak();
     hideModals();
     renderStageMeta();
@@ -2031,6 +2136,7 @@ export async function mountGameScene(root, opts) {
     aim.clear();
     meta.clear();
     lastNeedleSig = '__reset__';
+    if (scene3d && scene3d.resetPhysics) scene3d.resetPhysics();
     hideModals();
     hideLeak();
     render();
@@ -2122,6 +2228,8 @@ export async function mountGameScene(root, opts) {
         }
         state = next;
         audio.play('insert');
+        // task 6009: 刺入 impulse → 脳全体 recoil + 両半球へ広がる表面波。
+        if (scene3d) scene3d.physicsInsert(point, normal, 0.6);
         render();
       },
       onSelect: (id) => {
@@ -2182,6 +2290,11 @@ export async function mountGameScene(root, opts) {
     const normal = meta.get(needle.id) ? meta.get(needle.id).normal : needle.dir;
     const angles = aim.get(needle.id) || { pitch: 0, yaw: 0 };
     const dir = tiltDirectionVector(normal, angles.pitch, angles.yaw);
+    // task 6009: 針の tilt/drag で周囲の gyri と脳全体を揺らす。
+    if (scene3d) {
+      const prev = needle.dir || normal;
+      scene3d.physicsTilt(needle.entry, [dir[0] - prev[0], dir[1] - prev[1], dir[2] - prev[2]]);
+    }
     state = updateNeedle(state, needle.id, { dir });
   }
 
@@ -2234,6 +2347,8 @@ export async function mountGameScene(root, opts) {
       selectedId = id;
       render();
     }, (id) => {
+      const doomed = state.needles.find((needle) => needle.id === id);
+      if (scene3d && doomed) scene3d.physicsRemove(doomed.entry, doomed.dir);
       state = removeNeedle(state, id);
       if (selectedId === id) selectedId = null;
       render();
@@ -2337,6 +2452,7 @@ export async function mountGameScene(root, opts) {
     }
     state = next;
     audio.play('insert');
+    if (scene3d && added) scene3d.physicsInsert(added.entry, added.dir, added.depth);
     render();
   };
 
@@ -2359,6 +2475,8 @@ export async function mountGameScene(root, opts) {
   if (nodes.pull && nodes.pull.addEventListener) {
     nodes.pull.addEventListener('click', () => {
       if (selectedId == null) return;
+      const doomed = selectedNeedle();
+      if (scene3d && doomed) scene3d.physicsRemove(doomed.entry, doomed.dir);
       state = removeNeedle(state, selectedId);
       selectedId = null;
       render();
@@ -2367,6 +2485,9 @@ export async function mountGameScene(root, opts) {
   if (nodes.reset && nodes.reset.addEventListener) {
     nodes.reset.addEventListener('click', () => {
       void liveBridge.cleanup();
+      if (scene3d) {
+        for (const needle of state.needles) scene3d.physicsRemove(needle.entry, needle.dir);
+      }
       state = clearNeedles(state);
       selectedId = null;
       render();
@@ -2402,6 +2523,7 @@ export async function mountGameScene(root, opts) {
       if (selectedId == null) return;
       const upd = needleSliderPatch(field, node.value);
       if (!upd) return;
+      const before = selectedNeedle();
       if (onApplied) onApplied();
       if (upd.aim) {
         const angles = aim.get(selectedId) || { pitch: 0, yaw: 0 };
@@ -2409,6 +2531,14 @@ export async function mountGameScene(root, opts) {
         applyAim();
       }
       if (upd.patch) state = updateNeedle(state, selectedId, upd.patch);
+      // task 6009: depth の押し引き / twist の回転を物理 impulse として注入する。
+      if (scene3d && before) {
+        if (field === 'depth' && upd.patch && typeof upd.patch.depth === 'number') {
+          scene3d.physicsDepthDelta(before.entry, before.dir, upd.patch.depth - before.depth);
+        } else if (field === 'twist' && upd.patch && typeof upd.patch.twistDeg === 'number') {
+          scene3d.physicsTwistDelta(before.entry, before.dir, upd.patch.twistDeg - before.twistDeg);
+        }
+      }
       render();
     };
     node.addEventListener('input', handler);

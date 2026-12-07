@@ -29,6 +29,8 @@ import * as game_audio from '../src/game_audio.mjs';
 import * as glb_loader from '../src/glb_loader.mjs';
 // task 6008: 3D 形状と LLM 機能の対訳ガイド。
 import * as brain_anatomy_guide from '../src/brain_anatomy_guide.mjs';
+// task 6009: 生体軟組織の粘弾性ゆれ ("burun") 物理。
+import * as brain_physics from '../src/brain_physics.mjs';
 
 const MODULES = {
   frames,
@@ -48,6 +50,7 @@ const MODULES = {
   game_audio,
   glb_loader,
   brain_anatomy_guide,
+  brain_physics,
 };
 
 // スナップショット: 期待する export 面。キーは Object.keys(ns).sort() と一致させる。
@@ -154,6 +157,22 @@ const SNAPSHOT = {
     objects: ["ANATOMY_IDS", "REGION_IDS"],
     consts: {"ANATOMY_GUIDE_SCHEMA": 1},
   },
+  brain_physics: {
+    fns: [
+      "createPhysicsState",
+      "deformPartVertices",
+      "impulseDepthDelta",
+      "impulseInsert",
+      "impulseRemove",
+      "impulseTilt",
+      "impulseTwistDelta",
+      "physicsEnergy",
+      "stepPhysics",
+    ],
+    classes: [],
+    objects: ["PHYSICS_DEFAULTS"],
+    consts: {"PHYSICS_SCHEMA": 1},
+  },
 };
 
 const MODULE_NAMES = Object.keys(SNAPSHOT);
@@ -162,8 +181,8 @@ function namesOf(ns) {
   return Object.keys(ns).sort();
 }
 
-test('スナップショット対象は全 17 モジュールを網羅する', () => {
-  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_anatomy_guide', 'brain_map', 'chat', 'dash', 'frames', 'game_audio', 'game_engine', 'game_live', 'game_progression', 'game_scene', 'glb_loader', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
+test('スナップショット対象は全 18 モジュールを網羅する', () => {
+  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_anatomy_guide', 'brain_map', 'brain_physics', 'chat', 'dash', 'frames', 'game_audio', 'game_engine', 'game_live', 'game_progression', 'game_scene', 'glb_loader', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
 });
 
 for (const name of MODULE_NAMES) {
@@ -224,5 +243,6 @@ test('総 export 数がスナップショットで固定される', () => {
   // + task 6004 の game_progression の 30 export と game_audio の 6 export
   // + task 6006 の game_scene 皮質ヘルパ 4 export
   // + task 6008 の brain_anatomy_guide の 8 export
-  assert.equal(total, 468);
+  // + task 6009 の brain_physics の 11 export
+  assert.equal(total, 479);
 });
