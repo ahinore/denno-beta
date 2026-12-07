@@ -3476,10 +3476,7 @@ pub(crate) fn pf_mix_nongemm_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         // リテラル既定は `bool_or(.., true)` の形で書く (既定台帳の走査が読む)。
-        denno_telemetry::env_parse::bool_or(
-            std::env::var("DENNO_PF_MIX_NON_GEMM_FUSE").ok().as_deref(),
-            true,
-        )
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_MIX_NON_GEMM_FUSE").ok().as_deref(), true)
     })
 }
 
