@@ -189,6 +189,46 @@ pub const MAGIC: [u8; 8] = *b"DNNOEXPS";
 /// 1 セルの上限 (飽和)。1 セッションで 1 本が来る回数より十分大きい。
 pub const COUNT_CAP: u32 = 1 << 20;
 
+/// 読み込む記録ファイルの上限 (バイト)。
+///
+/// 実際の記録は `n_layer * n_expert * 4` + 数十バイトで、48 層 x 512 本でも
+/// 約 100 KiB。壊れた入力の長さヘッダは [`decode`] が確保前に弾くが、
+/// `DENNO_EXPERT_IQ_STATS_FILE` が巨大な無関係ファイル (モデル等) を指した
+/// ときに `fs::read` がそのサイズぶん確保してしまうのを防ぐ。64 MiB は
+/// 実運用の記録より 3 桁大きく、取り違えを fail closed に落とせる。
+pub const MAX_STATS_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `path` を通常ファイルとして上限 [`MAX_STATS_FILE_BYTES`] まで読む。
+///
+/// ディレクトリ / FIFO / ソケット等の非通常ファイルは `fs::read` の前に弾く
+/// (FIFO を開くとブロックし、ディレクトリは環境によっては巨大に読める)。
+/// シンボリックリンクは `metadata` が辿るので、通常ファイルを指す限り通す。
+/// 失敗はすべて 1 行の理由 (呼び出し側は事前ロードをしない)。
+pub(crate) fn read_regular_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("{} が読めない: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} は通常ファイルでない", path.display()));
+    }
+    if meta.len() > max {
+        return Err(format!(
+            "{} が大きすぎる ({} バイト > 上限 {max})",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{} が読めない: {e}", path.display()))?;
+    // metadata と read の間に差し替えられても上限を超えない (TOCTOU の保険)。
+    if bytes.len() as u64 > max {
+        return Err(format!(
+            "{} が大きすぎる ({} バイト > 上限 {max})",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
 /// 保存のたびに過去ぶんを右シフトする量 (1 = 1/2)。
 pub const DECAY_SHIFT: u32 = 1;
 
@@ -701,7 +741,7 @@ pub fn load_file(
     expert_bytes: u64,
     fingerprint: u64,
 ) -> Result<Counts, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{} が読めない: {e}", path.display()))?;
+    let bytes = read_regular_bounded(path, MAX_STATS_FILE_BYTES)?;
     let c = decode(&bytes)?;
     if !identity_matches(&c, dir, expert_bytes) {
         return Err(format!(

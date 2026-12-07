@@ -108,6 +108,13 @@ pub const MAGIC: &[u8; 8] = b"DNNOPOP1";
 pub const VERSION: u32 = 1;
 /// 1 層あたりに保存する本数の上限 (これより下位は保存しない)。
 pub const MAX_KEEP_PER_LAYER: usize = 320;
+
+/// 読み込む人気順サイドカーの上限 (バイト)。
+///
+/// 同梱の表は 48 層 x 320 本 x 2 バイトで約 30 KiB。`decode` は長さを
+/// 1 行ずつ検証するが、`fs::read` は実ファイル長ぶん先に確保するので、
+/// 取り違えた巨大ファイル (モデル等) を読まないよう先に上限で弾く。
+pub const MAX_PROFILE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// 同梱の表 (48 層 x 512 expert、層ごとに上位 320 本)。
 pub const BUILTIN: &[u8] = include_bytes!("../../assets/pop_flash_next_48x512_v1.bin");
 
@@ -388,7 +395,7 @@ pub fn decode(b: &[u8]) -> Result<Profile, String> {
 
 /// ファイルを読む。
 pub fn load(path: &Path) -> Result<Profile, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{} が読めない: {e}", path.display()))?;
+    let b = crate::model::exp_stats::read_regular_bounded(path, MAX_PROFILE_FILE_BYTES)?;
     decode(&b)
 }
 
