@@ -146,6 +146,17 @@ pub fn parse_str(text: &str, origin: &str) -> Result<FileConfig, String> {
     // 読み飛ばさないと 1 行目のキーが `\u{feff}dir` になり、原因の分かりにくい
     // 「キーに使える文字は…」エラーになる。行番号は変わらない。
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // task 4844: NUL バイト (U+0000) は設定ファイルに置けない。
+    // 以前は引用符内の NUL がそのまま値になり、`--print-config` の本文や
+    // エラーメッセージに生の NUL が出ていた (端末 / ログの消費者を壊す)。
+    // パス (`dir` / `mtp_path` / `steer_recipe`) に入るとファイル操作も
+    // InvalidInput で失敗するため、行番号付きで先に弾く (fail-closed)。
+    if let Some(off) = text.find('\0') {
+        let n = text[..off].bytes().filter(|b| *b == b'\n').count() + 1;
+        return Err(format!(
+            "{origin}:{n}: NUL バイト (U+0000) は設定ファイルに使えない"
+        ));
+    }
     let mut entries: BTreeMap<String, Value> = BTreeMap::new();
     let mut seen_lines: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -1249,6 +1260,18 @@ mod tests {
         assert!(parse_str("[serve]\nport = 1\n", "t.toml")
             .unwrap_err()
             .contains("セクション"));
+    }
+
+    /// task 4844: NUL バイトは引用符内でも拒否し、行番号を出す。
+    #[test]
+    fn rejects_nul_bytes_with_line_number() {
+        let e = parse_str("dir = \"a\0b\"\n", "t.toml").unwrap_err();
+        assert!(e.contains("NUL"), "{e}");
+        assert!(e.contains("t.toml:1:"), "{e}");
+        assert!(!e.contains('\0'), "エラー文に生の NUL: {e:?}");
+
+        let e = parse_str("port = 5\nname = \"x\0y\"\n", "t.toml").unwrap_err();
+        assert!(e.contains("t.toml:2:"), "{e}");
     }
 
     #[test]
