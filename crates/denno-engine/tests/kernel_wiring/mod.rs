@@ -138,6 +138,7 @@ mod task457_pf_elem_kernel_and_wiring;
 mod task460_flashdec_combine_gate_kernel_and_wiring;
 mod task461_pf_ple_kernel_and_wiring;
 mod task464_mix_nowait_wiring;
+mod task4661_gu_opt_is_wired;
 mod task468_full_mix_nowait_wiring;
 mod task481_up_split_dma_wiring;
 mod task496_mix_dn8_lane_packed_gemv_is_wired;

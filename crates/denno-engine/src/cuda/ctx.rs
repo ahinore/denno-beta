@@ -3011,6 +3011,15 @@ impl TcSet {
             _ => None,
         }
     }
+
+    /// task 4661: `DENNO_PF_EXP_GU_OPT` の gu (BM=128 / 非 BYTOK)。
+    /// 旧い PTX には入っていないので `None` を許す。
+    pub(crate) fn gu_opt(&self, slot_gu: usize) -> Option<CUfunction> {
+        match self {
+            TcSet::Iq8q3(t) => t.gu_opt.map(|f| f[slot_gu]),
+            _ => None,
+        }
+    }
 }
 
 
