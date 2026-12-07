@@ -13721,6 +13721,12 @@ fn task4902_shared_i8_kernel_and_wiring() {
     assert!(body.contains("const int nstep = (n_in >> 5) / NBLK;"), "nstep が NBLK で割っていない");
     assert!(body.contains("const int k0 = st * (NBLK * 32);"), "k0 が NBLK*32 でない");
     assert!(body.contains("float facc[8][NTOK][4];"), "facc の形が違う");
+    // 重みの流し込みは 1 行 4 スレッド (64 行を覆う)。1 行 8 スレッドだと
+    // 32 行しか運ばず、残り半分の重みが 0 のままになる (lab t4902a で踏んだ)。
+    assert!(body.contains("const int wr = tid >> 2;  // 行 (0..63)"), "wr が 1 行 4 スレッドでない");
+    assert!(body.contains("const int wc = tid & 3;   // 16 B チャンクの担当 (0..3)"), "wc が 0..3 でない");
+    assert!(body.contains("dno_gi_cp16(dst + (wc + 4) * 16, src + (wc + 4) * 16);"), "8 チャンク目を運んでいない");
+    assert!(body.contains("dno_gi_cp8(dst + 128, src + 128);"), "端数の 8 B を運んでいない");
 
     // ホスト: 任意ロード、ゲート on のときだけ w3s を選ぶ分岐、grid は 64 行 / 128 トークン。
     let gemm = include_str!("../src/cuda/gemm.rs");

@@ -1391,7 +1391,10 @@ __device__ __forceinline__ void dno_gi_fill_s(unsigned char* sW,
 {
     const unsigned char* src = w + (size_t)(n0 + wr) * row_bytes + (size_t)st * GI_S_LD;
     unsigned char* dst = sW + stage * (GI_S_BN * GI_S_LD) + wr * GI_S_LD;
+    // 1 行 4 スレッド (wc = 0..3)。136 B = 8 x 16 B + 8 B なので、
+    // 各スレッドが 16 B チャンク wc と wc+4 を運び、wc=0 が端数の 8 B を運ぶ。
     dno_gi_cp16(dst + wc * 16, src + wc * 16);
+    dno_gi_cp16(dst + (wc + 4) * 16, src + (wc + 4) * 16);
     if (wc == 0) dno_gi_cp8(dst + 128, src + 128);
 }
 
@@ -1422,8 +1425,8 @@ __device__ __forceinline__ void dno_gi_body3(
     const int nstep = (n_in >> 5) / NBLK;
     const int nblk = n_in >> 5;
 
-    const int wr = tid >> 3;  // 行 (0..63)
-    const int wc = tid & 7;   // 16 B チャンクの担当 (0..7)
+    const int wr = tid >> 2;  // 行 (0..63)
+    const int wc = tid & 3;   // 16 B チャンクの担当 (0..3)
 
     int tok[NTOK][2];
     float dx[NTOK][2];
@@ -1456,10 +1459,14 @@ __device__ __forceinline__ void dno_gi_body3(
         {
             const unsigned char* sr = sW + cur * (NB * LD) + wr * LD;
             unsigned short* sd = sWd + cur * (NBLK * NB) + wr;
-            if ((wc & 1) == 0) {
-                const int b = wc >> 1;
-                if (b < NBLK)
-                    sd[b * NB] = *reinterpret_cast<const unsigned short*>(sr + b * 34);
+            // ブロック b の d はチャンク 2*b の中 (wc = (2*b) & 3)。NBLK=4 なので
+            // wc=0 が b=0,2、wc=2 が b=1,3 を運んでいる。
+            if (wc == 0) {
+                sd[0 * NB] = *reinterpret_cast<const unsigned short*>(sr + 0 * 34);
+                sd[2 * NB] = *reinterpret_cast<const unsigned short*>(sr + 2 * 34);
+            } else if (wc == 2) {
+                sd[1 * NB] = *reinterpret_cast<const unsigned short*>(sr + 1 * 34);
+                sd[3 * NB] = *reinterpret_cast<const unsigned short*>(sr + 3 * 34);
             }
         }
         __syncthreads();
