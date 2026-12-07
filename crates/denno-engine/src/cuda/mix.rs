@@ -3446,6 +3446,136 @@ pub(crate) fn pf_mix_fuse(
     true
 }
 
+// ---------------------------------------------------------------------------
+// task 4722 / 4806: prefill hc mix の末尾 3 段 (mixed / inject / inject の 1/hc) を
+// 1 起動に畳む (`DENNO_PF_MIX_NON_GEMM_FUSE`、既定 on)
+// ---------------------------------------------------------------------------
+//
+// REPORT_P4597 の 14k prefill の ncu 内訳で `dno_pf_mixed_fs` 56.6 ms と
+// `dno_mix_inj2_bf16` 46.5 ms が残っていた。どちらも **xn [nt][hc][e] を先頭から
+// 読む**だけで互いに依存しない (gate は mixed だけ、wi は inject だけ) ので、
+// 1 ブロック = 1 トークンで 1 回の走査にまとめると xn の読みが 1 本ぶん減る。
+// カーネルは `kernels/kernels_mix_nongemm.cu` の `dno_pf_mix_nongemm_fuse`。
+//
+// 値は従来の 3 起動 (`dno_pf_mixed_fs` / `dno_mix_inj2_bf16` / `dno_pf_inj`) と
+// **ビット一致**する (丸め順まで写してある)。形が合わない / PTX が無いときは
+// `None` を返して呼び出し側が従来の鎖へ落ちる。
+
+/// `DENNO_PF_MIX_NON_GEMM_FUSE` の解釈 (純関数)。明示的な偽値だけ off。
+///
+/// **task 4722 で既定 on** (lab t4722c: mixed_fs + inj2 + inj 133.8 -> 82.8 ms)。
+pub(crate) fn pf_mix_nongemm_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
+    }
+}
+
+/// 融合カーネルを使うか (`DENNO_PF_MIX_NON_GEMM_FUSE`、**既定 on**)。
+pub(crate) fn pf_mix_nongemm_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // リテラル既定は `bool_or(.., true)` の形で書く (既定台帳の走査が読む)。
+        denno_telemetry::env_parse::bool_or(
+            std::env::var("DENNO_PF_MIX_NON_GEMM_FUSE").ok().as_deref(),
+            true,
+        )
+    })
+}
+
+/// 融合カーネルのスレッド数 (kernels_mix_nongemm.cu の MXF_THREADS と一致)。
+pub(crate) const PF_MIX_NONGEMM_THREADS: usize = 256;
+
+/// inject の出力数 (= hc) の上限 (MXF_MAX_HC と一致)。
+pub(crate) const PF_MIX_NONGEMM_MAX_HC: usize = 8;
+
+/// その形を融合カーネルで回してよいか (純関数)。
+///
+/// 第 1 段は mixed と同じ grid (ceil(e/256), nt) で 1 スレッド = 1 列、inject は
+/// k = hc*e を c ブロックに割った部分和を第 2 段で足す。inject は BF16 の重みだけを
+/// 受ける (inj2 と同じ)。
+pub(crate) fn pf_mix_nongemm_ok(kx: usize, e: usize, hc: usize, nt: usize, bf16: bool) -> bool {
+    bf16 && nt >= 1 && hc >= 1 && hc <= PF_MIX_NONGEMM_MAX_HC && e > 0 && kx == hc * e
+}
+
+/// 融合カーネルを撃った回数 (発火の証拠)。
+pub(crate) static PF_MIX_NONGEMM_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// `kernels_mix_nongemm.cu` の関数 (融合 1 本 + 部分和の縮約 1 本)。
+pub(crate) struct MixNonGemmKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    fuse: CUfunction,
+    red: CUfunction,
+}
+
+unsafe impl Send for MixNonGemmKernels {}
+
+unsafe impl Sync for MixNonGemmKernels {}
+
+/// PTX の置き場所 (クレートの `kernels/kernels_mix_nongemm.ptx`)。
+fn mix_nongemm_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_MIX_NONGEMM_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_mix_nongemm.ptx"),
+    }
+}
+
+/// カーネルを取得する (初回だけ PTX を読む)。失敗は None を焼き付ける。
+/// **current context を張った後に呼ぶこと**。
+fn mix_nongemm_kernels() -> Option<&'static MixNonGemmKernels> {
+    static K: OnceLock<Option<MixNonGemmKernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        let path = mix_nongemm_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::info!(
+                    "[mix-nongemm] PTX が読めない ({}) : {e} → 従来の鎖へ",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS
+            {
+                tracing::info!("[mix-nongemm] cuModuleLoadData 失敗 → 従来の鎖へ");
+                return None;
+            }
+            let mut fuse: CUfunction = std::ptr::null_mut();
+            let mut red: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut fuse,
+                module,
+                b"dno_pf_mix_nongemm_fuse\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[mix-nongemm] PTX に dno_pf_mix_nongemm_fuse が無い → 従来の鎖へ");
+                return None;
+            }
+            if (lib.module_get_function)(
+                &mut red,
+                module,
+                b"dno_pf_mix_nongemm_red\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[mix-nongemm] PTX に dno_pf_mix_nongemm_red が無い → 従来の鎖へ");
+                return None;
+            }
+            log_kernel_attr(lib, fuse, "dno_pf_mix_nongemm_fuse");
+            log_kernel_attr(lib, red, "dno_pf_mix_nongemm_red");
+            Some(MixNonGemmKernels { module, fuse, red })
+        }
+    })
+    .as_ref()
+}
+
 /// task 154: hc mix の 1 段 (norm → down → lo → up → mixed → inject) をデバイスで回し、
 /// `mixed` (と inject 列) をデバイスに残す。
 ///
@@ -3956,71 +4086,159 @@ pub fn pf_mix(
         pf_mix_kprof::begin(pf_mix_kprof::UP);
         gemm(pu, pl, pg, lr, hc_dim, pu_k, "up")?;
         pf_mix_kprof::end(pf_mix_kprof::UP);
-        // 5. mixed (xn, gate → mixed)
-        pf_mix_kprof::begin(pf_mix_kprof::MIXED);
+        // task 4722: mixed と inject は同じ xn を読むだけで互いに依存しない
+        // (gate は mixed だけ、wi は inject だけ)。mixed の grid をそのまま使い、
+        // 同じ列の s = 0..hc-1 を inject の部分和にも使って xn の読みを 1 回に
+        // する (`DENNO_PF_MIX_NON_GEMM_FUSE`)。形が合わない / PTX が無いときは
+        // 従来の 2 段 (mixed_fs + inj2) へ落ちる。
+        let nblk = e.div_ceil(PF_MIX_NONGEMM_THREADS);
+        let part_bytes = nblk * nt * hc * 4;
+        let nongemm = if pf_mix_nongemm_on()
+            && pi_k == PfWKind::Bf16
+            && pf_mix_fastsig_on()
+            && pf_mix_fastsig_ok(e, hc, nt)
+            && mix_inj2_on()
+            && mix_inj2_ok(hc_dim, hc, nt, true)
+            && pf_mix_nongemm_ok(hc_dim, e, hc, nt, true)
+            && part_bytes <= lo.bytes()
         {
-            let (mut e_c, mut hc_c) = (e as i32, hc as i32);
-            let mut inv_c = inv_hc;
-            let grid = ((e.div_ceil(256)) as u32, nt as u32, 1);
-            let mut args = [
-                &mut px as *mut _ as *mut c_void,
-                &mut pg as *mut _ as *mut c_void,
-                &mut pm as *mut _ as *mut c_void,
-                &mut e_c as *mut _ as *mut c_void,
-                &mut hc_c as *mut _ as *mut c_void,
-                &mut inv_c as *mut _ as *mut c_void,
-            ];
-            // task 457: sigmoid を f32 の速い経路にした版 (`DENNO_PF_MIX_FASTSIG`、既定 on)。
-            // 値は 2 ULP 程度変わる (丸めの変更)。形が外れたら従来カーネルへ。
-            let fastsig = if pf_mix_fastsig_on() && pf_mix_fastsig_ok(e, hc, nt) {
-                pf_elem_kernels()
-            } else {
-                None
-            };
-            match fastsig {
-                Some(fns) => {
-                    let threads = PF_ELEM_MIXED_THREADS as u32;
-                    pf_elem_note(
-                        "mixed_fs",
-                        grid,
-                        threads,
-                        &format!("e={e} hc={hc} nt={nt} sigmoid=__expf"),
-                    );
-                    unsafe {
-                        ctx.launch_async(fns.mixed_fs, grid, (threads, 1, 1), 0, &mut args)
-                            .map_err(|e| format!("mixed_fs launch: {e:#}"))?;
-                    }
-                    pf_log_grid("mixed_fs", grid, threads);
+            mix_nongemm_kernels()
+        } else {
+            None
+        };
+        if let Some(fns) = nongemm {
+            // 第 1 段: mixed + inject の部分和 (mixed_fs と同じ grid)。
+            pf_mix_kprof::begin(pf_mix_kprof::MIXED);
+            {
+                // inject の部分和は `lo` の置き場を借りる (up GEMM の後は誰も読まない)。
+                let (mut pxn2, mut pgate2, mut pmix2) = (px, pg, pm);
+                let (mut pwi2, mut ppart2) = (pi, lo.ptr());
+                let (mut nt_c, mut kx_c, mut e_c, mut hc_c) =
+                    (nt as c_int, hc_dim as c_int, e as c_int, hc as c_int);
+                let mut inv_c = inv_hc;
+                let mut args = [
+                    &mut pxn2 as *mut _ as *mut c_void,
+                    &mut pgate2 as *mut _ as *mut c_void,
+                    &mut pmix2 as *mut _ as *mut c_void,
+                    &mut pwi2 as *mut _ as *mut c_void,
+                    &mut ppart2 as *mut _ as *mut c_void,
+                    &mut nt_c as *mut _ as *mut c_void,
+                    &mut kx_c as *mut _ as *mut c_void,
+                    &mut e_c as *mut _ as *mut c_void,
+                    &mut hc_c as *mut _ as *mut c_void,
+                    &mut inv_c as *mut _ as *mut c_void,
+                ];
+                let grid = (nblk as u32, nt as u32, 1);
+                let threads = PF_MIX_NONGEMM_THREADS as u32;
+                pf_log_grid("mixed_inj_fuse", grid, threads);
+                // 発火の証拠は `DENNO_PF_DBG=1` のときだけ 1 行出す
+                // (既定では stdout/stderr に何も書かない)。mixed_fs / inj2 の行が
+                // 出ないことと対で読む。
+                if pf_dbg_on() {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        eprintln!(
+                            "[pf-mix-nongemm] mixed + inject を 2 起動に畳む (kx={hc_dim} e={e} hc={hc} nt={nt} nblk={nblk})"
+                        );
+                    });
                 }
-                None => {
-                    unsafe {
-                        ctx.launch_async(k.mixed, grid, (256, 1, 1), 0, &mut args)
-                            .map_err(|e| format!("mixed launch: {e:#}"))?;
-                    }
-                    pf_log_grid("mixed", grid, 256);
+                unsafe {
+                    ctx.launch_async(fns.fuse, grid, (threads, 1, 1), 0, &mut args)
+                        .map_err(|e| format!("mix_nongemm fuse launch: {e:#}"))?;
                 }
             }
-        }
-        pf_mix_kprof::end(pf_mix_kprof::MIXED);
-        // 6. inject GEMM (xn → inj) + 1/hc
-        pf_mix_kprof::begin(pf_mix_kprof::INJ);
-        gemm(pi, px, pj, hc_dim, hc, pi_k, "inject")?;
-        {
-            let mut n_c = (nt * hc) as i32;
-            let mut inv_c = inv_hc;
-            let mut args = [
-                &mut pj as *mut _ as *mut c_void,
-                &mut n_c as *mut _ as *mut c_void,
-                &mut inv_c as *mut _ as *mut c_void,
-            ];
-            let grid = ((nt * hc).div_ceil(256)) as u32;
-            unsafe {
-                ctx.launch_async(k.inj, (grid, 1, 1), (256, 1, 1), 0, &mut args)
-                    .map_err(|e| format!("inj launch: {e:#}"))?;
+            pf_mix_kprof::end(pf_mix_kprof::MIXED);
+            // 第 2 段: 部分和を c 昇順に足して 1/hc (inj_scale も畳む)。
+            pf_mix_kprof::begin(pf_mix_kprof::INJ);
+            {
+                let (mut ppart3, mut pinj3) = (lo.ptr(), pj);
+                let (mut nc_c, mut total_c) = (nblk as c_int, (nt * hc) as c_int);
+                let mut inv_c = inv_hc;
+                let mut args = [
+                    &mut ppart3 as *mut _ as *mut c_void,
+                    &mut pinj3 as *mut _ as *mut c_void,
+                    &mut nc_c as *mut _ as *mut c_void,
+                    &mut total_c as *mut _ as *mut c_void,
+                    &mut inv_c as *mut _ as *mut c_void,
+                ];
+                let total = nt * hc;
+                let grid = (total.div_ceil(PF_MIX_NONGEMM_THREADS) as u32, 1, 1);
+                let threads = PF_MIX_NONGEMM_THREADS as u32;
+                pf_log_grid("mixed_inj_red", grid, threads);
+                unsafe {
+                    ctx.launch_async(fns.red, grid, (threads, 1, 1), 0, &mut args)
+                        .map_err(|e| format!("mix_nongemm red launch: {e:#}"))?;
+                }
+                PF_MIX_NONGEMM_CALLS.fetch_add(1, Ordering::Relaxed);
             }
-            pf_log_grid("inj_scale", (grid, 1, 1), 256);
+            pf_mix_kprof::end(pf_mix_kprof::INJ);
+        } else {
+            // 5. mixed (xn, gate → mixed)
+            pf_mix_kprof::begin(pf_mix_kprof::MIXED);
+            {
+                let (mut e_c, mut hc_c) = (e as i32, hc as i32);
+                let mut inv_c = inv_hc;
+                let grid = ((e.div_ceil(256)) as u32, nt as u32, 1);
+                let mut args = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut e_c as *mut _ as *mut c_void,
+                    &mut hc_c as *mut _ as *mut c_void,
+                    &mut inv_c as *mut _ as *mut c_void,
+                ];
+                // task 457: sigmoid を f32 の速い経路にした版 (`DENNO_PF_MIX_FASTSIG`、既定 on)。
+                // 値は 2 ULP 程度変わる (丸めの変更)。形が外れたら従来カーネルへ。
+                let fastsig = if pf_mix_fastsig_on() && pf_mix_fastsig_ok(e, hc, nt) {
+                    pf_elem_kernels()
+                } else {
+                    None
+                };
+                match fastsig {
+                    Some(fns) => {
+                        let threads = PF_ELEM_MIXED_THREADS as u32;
+                        pf_elem_note(
+                            "mixed_fs",
+                            grid,
+                            threads,
+                            &format!("e={e} hc={hc} nt={nt} sigmoid=__expf"),
+                        );
+                        unsafe {
+                            ctx.launch_async(fns.mixed_fs, grid, (threads, 1, 1), 0, &mut args)
+                                .map_err(|e| format!("mixed_fs launch: {e:#}"))?;
+                        }
+                        pf_log_grid("mixed_fs", grid, threads);
+                    }
+                    None => {
+                        unsafe {
+                            ctx.launch_async(k.mixed, grid, (256, 1, 1), 0, &mut args)
+                                .map_err(|e| format!("mixed launch: {e:#}"))?;
+                        }
+                        pf_log_grid("mixed", grid, 256);
+                    }
+                }
+            }
+            pf_mix_kprof::end(pf_mix_kprof::MIXED);
+            // 6. inject GEMM (xn → inj) + 1/hc
+            pf_mix_kprof::begin(pf_mix_kprof::INJ);
+            gemm(pi, px, pj, hc_dim, hc, pi_k, "inject")?;
+            {
+                let mut n_c = (nt * hc) as i32;
+                let mut inv_c = inv_hc;
+                let mut args = [
+                    &mut pj as *mut _ as *mut c_void,
+                    &mut n_c as *mut _ as *mut c_void,
+                    &mut inv_c as *mut _ as *mut c_void,
+                ];
+                let grid = ((nt * hc).div_ceil(256)) as u32;
+                unsafe {
+                    ctx.launch_async(k.inj, (grid, 1, 1), (256, 1, 1), 0, &mut args)
+                        .map_err(|e| format!("inj launch: {e:#}"))?;
+                }
+                pf_log_grid("inj_scale", (grid, 1, 1), 256);
+            }
+            pf_mix_kprof::end(pf_mix_kprof::INJ);
         }
-        pf_mix_kprof::end(pf_mix_kprof::INJ);
         // task 189: 同期は `DENNO_PF_MIX_STAGE` で自ストリームだけにできる。
         // task 334: `DENNO_PF_STAGE_NOSYNC` なら待たない (次の段は同じストリーム)。
         let t_other = pf_stage_sync_maybe(ctx).map_err(|e| format!("sync: {e:#}"))?;
@@ -10569,5 +10787,38 @@ mod dec_mix_host_opt_tests {
         assert_eq!(dec_mix_host_opt_hits(), 3);
         dec_mix_host_opt_reset();
         assert_eq!(dec_mix_host_opt_hits(), 0);
+    }
+}
+#[cfg(test)]
+mod mix_nongemm_fuse_tests {
+    use super::*;
+
+    /// task 4722: 既定 on (lab t4722c で採択)、明示的な偽値だけ off。
+    #[test]
+    fn mix_nongemm_gate_is_on_by_default() {
+        assert!(pf_mix_nongemm_from_value(None), "未設定が off になっている");
+        for v in ["0", "off", "false", "no", ""] {
+            assert!(!pf_mix_nongemm_from_value(Some(v)), "{v:?} が on になった");
+        }
+        for v in ["1", "on", "true", "yes", " ON ", "zzz"] {
+            assert!(pf_mix_nongemm_from_value(Some(v)), "{v:?} が off のまま");
+        }
+    }
+
+    /// task 4722: 形の門番。既定モデルの hc mix (hc=4 / e=2,560 / kx=10,240) だけ
+    /// 通し、inject が BF16 でない / hc が上限を超える / kx が hc*e でない形は落とす。
+    #[test]
+    fn mix_nongemm_shape_gate_covers_the_real_shape() {
+        assert!(pf_mix_nongemm_ok(10_240, 2_560, 4, 584, true));
+        assert!(pf_mix_nongemm_ok(10_240, 2_560, 4, 1, true));
+        // 端数の列 (e が 256 の倍数でない) は第 1 段が d >= e を落とすだけなので通す。
+        assert!(pf_mix_nongemm_ok(4 * 2_561, 2_561, 4, 584, true));
+        // hc が 1..=8 の外。
+        assert!(!pf_mix_nongemm_ok(10_240, 2_560, 0, 584, true));
+        assert!(!pf_mix_nongemm_ok(9 * 2_560, 2_560, 9, 584, true));
+        // inject が BF16 でない / トークン 0 / kx が hc*e でない。
+        assert!(!pf_mix_nongemm_ok(10_240, 2_560, 4, 584, false));
+        assert!(!pf_mix_nongemm_ok(10_240, 2_560, 4, 0, true));
+        assert!(!pf_mix_nongemm_ok(10_240 + 32, 2_560, 4, 584, true));
     }
 }

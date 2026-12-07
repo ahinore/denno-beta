@@ -141,6 +141,7 @@ mod task464_mix_nowait_wiring;
 mod task4661_gu_opt_is_wired;
 mod task468_full_mix_nowait_wiring;
 mod task4706_pf_d2d_fuse_is_wired;
+mod task4806_pf_mix_nongemm_fuse_is_wired;
 mod task481_up_split_dma_wiring;
 mod task496_mix_dn8_lane_packed_gemv_is_wired;
 mod task520_flashdec_two_key_kernel_and_wiring;
