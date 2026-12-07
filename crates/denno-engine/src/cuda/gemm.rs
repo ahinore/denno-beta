@@ -2733,9 +2733,15 @@ pub(crate) fn pf_i8w3_opt_from_value(v: Option<&str>) -> bool {
 }
 
 /// `DENNO_PF_I8W3_OPT` が on か (**既定 on**、`=0` で切り戻し)。
+///
+/// 既定は `bool_or(.., true)` の第 2 引数に置く。`env_gate_defaults_3654` は
+/// `env::var(NAME)` の直後の式から既定を読むので、ヘルパ越しにすると
+/// 「台帳 on だがコードにリテラル既定が無い」で赤になる (task 4745)。
 pub(crate) fn pf_i8w3_opt_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| pf_i8w3_opt_from_value(std::env::var("DENNO_PF_I8W3_OPT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_I8W3_OPT").ok().as_deref(), true)
+    })
 }
 
 /// `DENNO_PF_I8W3_OPT2` の値の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
@@ -2748,10 +2754,13 @@ pub(crate) fn pf_i8w3_opt2_from_value(v: Option<&str>) -> bool {
     denno_telemetry::env_parse::bool_or(v, false)
 }
 
-/// `DENNO_PF_I8W3_OPT2` が on か (**既定 off**)。
+/// `DENNO_PF_I8W3_OPT2` が on か (**既定 off**)。既定は `bool_or(.., false)` の
+/// 第 2 引数に置く (`env_gate_defaults_3654` の走査形。task 4745)。
 pub(crate) fn pf_i8w3_opt2_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| pf_i8w3_opt2_from_value(std::env::var("DENNO_PF_I8W3_OPT2").ok().as_deref()))
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_I8W3_OPT2").ok().as_deref(), false)
+    })
 }
 
 /// w3p (出力行 32 / ブロック) の 1 ブロックあたりの出力行数。純関数。

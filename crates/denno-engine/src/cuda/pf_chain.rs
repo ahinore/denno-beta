@@ -1992,6 +1992,197 @@ fn pf_combine2_kernels() -> Option<&'static PfCombine2> {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 4697: MoE accum + hc combine 融合 (`DENNO_PF_EXP_HC_FUSE`)
+// ---------------------------------------------------------------------------
+//
+// `dno_exp_pf_accum` (行の加重和) と `dno_pf_combine_v2` (hc combine) を
+// 1 発の `dno_pf_accum_hc` に融合し、ffn の置き場 (nt*e) を書いて読み直す
+// 往復を消す。値はビット一致 (同じ丸め・同じ dno_pf_expf)。
+
+/// `DENNO_PF_EXP_HC_FUSE` の解釈 (純関数)。既定 off。明示的な真値だけ on。
+pub(crate) fn pf_exp_hc_fuse_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => false,
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) static PF_EXP_HC_FUSE_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// accum+combine 融合を使うか (プロセスで 1 回だけ読む)。
+pub(crate) fn pf_exp_hc_fuse_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_EXP_HC_FUSE_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_exp_hc_fuse_from_value(std::env::var("DENNO_PF_EXP_HC_FUSE").ok().as_deref())
+    })
+}
+
+/// 融合カーネルを撃てる形か (hc の上限はカーネルの `wsh[8]`)。
+pub(crate) fn pf_accum_hc_shape_ok(kk: usize, e: usize, hc: usize, ntok: usize) -> bool {
+    kk > 0 && e > 0 && hc > 0 && hc <= 8 && ntok > 0 && ntok <= 65535
+}
+
+/// `kernels_pf.ptx` の `dno_pf_accum_hc` だけを持つモジュール。
+pub(crate) struct PfAccumHc {
+    #[allow(dead_code)]
+    module: CUmodule,
+    accum_hc: CUfunction,
+}
+
+unsafe impl Send for PfAccumHc {}
+
+unsafe impl Sync for PfAccumHc {}
+
+fn pf_accum_hc_kernels() -> Option<&'static PfAccumHc> {
+    static K: OnceLock<Option<PfAccumHc>> = OnceLock::new();
+    if K.get().is_none() && !ensure_current_for_ptx_load() {
+        return None;
+    }
+    K.get_or_init(|| {
+        let mut image = pf_ptx_image()?;
+        image.push(0);
+        let lib = lib().ok()?;
+        let mut module: CUmodule = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                return None;
+            }
+        }
+        let mut accum_hc: CUfunction = std::ptr::null_mut();
+        unsafe {
+            if (lib.module_get_function)(
+                &mut accum_hc,
+                module,
+                b"dno_pf_accum_hc\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                tracing::info!("[pf-accum-hc] PTX に dno_pf_accum_hc が無い → 融合しない");
+                return None;
+            }
+        }
+        log_kernel_attr(lib, accum_hc, "dno_pf_accum_hc");
+        Some(PfAccumHc { module, accum_hc })
+    })
+    .as_ref()
+}
+
+/// 融合カーネルが使えるか (PTX にエントリがある)。ゲート on でも PTX に
+/// 無ければ呼び出し側は従来経路へ (fail closed)。
+pub fn pf_accum_hc_available() -> bool {
+    pf_accum_hc_kernels().is_some()
+}
+
+/// task 4697: 融合カーネルを撃った回数 (発火の証拠)。
+pub static PF_ACCUM_HC_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 融合カーネルを撃った回数 (台帳用)。
+pub fn pf_accum_hc_calls() -> u64 {
+    PF_ACCUM_HC_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// task 4697: 発火ログを出した形 (ntok) の記録 (形ごとに 1 回)。
+thread_local! {
+    static PF_ACCUM_HC_SEEN: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// task 4697: h/prow/w から hc 重み付きで `res` へ直接足す。
+///
+/// `res`/`inj` は [`PfDev`] の作業域 ([`crate::cuda::pf_res_park_load`] で
+/// 直前の残差を戻し、[`crate::cuda::pf_lm_inj_load`] で inject を戻しておく)。
+/// `row_off` はこの窓が res バッファの何行目から始まるか (チャンクの一部だけを
+/// 受けるとき用)。`h`/`prow`/`w` は呼び出し側の作業域 (null ストリームで
+/// 積まれた expert GEMM の後ろに順序づく)。
+#[allow(clippy::too_many_arguments)]
+pub fn pf_accum_hc_launch(
+    h: CUdeviceptr,
+    prow: CUdeviceptr,
+    w: CUdeviceptr,
+    kk: usize,
+    e: usize,
+    hc: usize,
+    ntok: usize,
+    row_off: usize,
+) -> bool {
+    if !pf_exp_hc_fuse_on() || !pf_accum_hc_shape_ok(kk, e, hc, ntok) {
+        return false;
+    }
+    let Some(k) = pf_accum_hc_kernels() else {
+        return false;
+    };
+    let Some(ctx) = shared_ctx() else {
+        return false;
+    };
+    if ctx.make_current().is_err() {
+        return false;
+    }
+    PF_DEV.with(|cell| -> bool {
+        let d = cell.borrow();
+        let (Some(res), Some(inj)) = (d.res.as_ref(), d.inj.as_ref()) else {
+            return false;
+        };
+        let res_need = (row_off + ntok).saturating_mul(hc).saturating_mul(e).saturating_mul(4);
+        let inj_need = (row_off + ntok).saturating_mul(hc).saturating_mul(4);
+        if res.bytes() < res_need || inj.bytes() < inj_need {
+            return false;
+        }
+        let mut pr = res.ptr() + (row_off * hc * e * 4) as u64;
+        let mut pj = inj.ptr() + (row_off * hc * 4) as u64;
+        let mut ph = h;
+        let mut pp = prow;
+        let mut pw = w;
+        let (mut k_c, mut e_c, mut hc_c, mut n_c) =
+            (kk as c_int, e as c_int, hc as c_int, ntok as c_int);
+        let mut args = [
+            &mut ph as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut pw as *mut _ as *mut c_void,
+            &mut pr as *mut _ as *mut c_void,
+            &mut pj as *mut _ as *mut c_void,
+            &mut k_c as *mut _ as *mut c_void,
+            &mut e_c as *mut _ as *mut c_void,
+            &mut hc_c as *mut _ as *mut c_void,
+            &mut n_c as *mut _ as *mut c_void,
+        ];
+        let ok = unsafe {
+            ctx.launch_async(k.accum_hc, (ntok as u32, 1, 1), (256, 1, 1), 0, &mut args)
+                .is_ok()
+        };
+        if ok {
+            PF_ACCUM_HC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // 形 (ntok) ごとに 1 回だけ発火を出す (3.8k と 14k の両方で出る証拠)。
+            let fresh = PF_ACCUM_HC_SEEN.with(|c| {
+                let mut v = c.borrow_mut();
+                if v.contains(&ntok) {
+                    false
+                } else {
+                    v.push(ntok);
+                    true
+                }
+            });
+            if fresh {
+                eprintln!(
+                    "[pf-hc-fuse] accum+combine 融合 発火 (kk={kk} e={e} hc={hc} ntok={ntok})"
+                );
+            }
+        }
+        ok
+    })
+}
+
+
 // 生ハンドル (CudaCtx / MoeBatchKernels と同じ規約)。
 unsafe impl Send for PfKernels {}
 
@@ -7171,5 +7362,69 @@ mod pf_combine2_tests {
                 got[i]
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod pf_accum_hc_tests {
+    use super::*;
+
+    /// task 4697: `DENNO_PF_EXP_HC_FUSE` は既定 off。明示的な真値だけ on。
+    #[test]
+    fn pf_exp_hc_fuse_gate_truth_table() {
+        assert!(!pf_exp_hc_fuse_from_value(None), "未設定が on になった");
+        for v in [
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("no"),
+            Some(""),
+            Some(" 0 "),
+        ] {
+            assert!(!pf_exp_hc_fuse_from_value(v), "{v:?} が on になった");
+        }
+        for v in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert!(pf_exp_hc_fuse_from_value(v), "{v:?} が on でない");
+        }
+        // 強制フラグは env より優先する。
+        PF_EXP_HC_FUSE_FORCE.store(2, std::sync::atomic::Ordering::Relaxed);
+        assert!(pf_exp_hc_fuse_on(), "強制 on が効かない");
+        PF_EXP_HC_FUSE_FORCE.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(!pf_exp_hc_fuse_on(), "強制 off が効かない");
+        PF_EXP_HC_FUSE_FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 形の門番 (hc の上限はカーネルの wsh[8])。
+    #[test]
+    fn pf_accum_hc_shape_gate() {
+        assert!(pf_accum_hc_shape_ok(4, 2560, 4, 2048));
+        assert!(pf_accum_hc_shape_ok(5, 2560, 8, 1));
+        assert!(!pf_accum_hc_shape_ok(0, 2560, 4, 8), "kk=0");
+        assert!(!pf_accum_hc_shape_ok(4, 0, 4, 8), "e=0");
+        assert!(!pf_accum_hc_shape_ok(4, 2560, 0, 8), "hc=0");
+        assert!(!pf_accum_hc_shape_ok(4, 2560, 9, 8), "hc>8");
+        assert!(!pf_accum_hc_shape_ok(4, 2560, 4, 0), "ntok=0");
+        assert!(!pf_accum_hc_shape_ok(4, 2560, 4, 65536), "ntok>65535");
+    }
+
+    /// 配線: カーネル・記録・起動の 3 点がソースに居ること (発火の静的な証拠)。
+    #[test]
+    fn pf_accum_hc_is_wired() {
+        let cu = include_str!("../../kernels/kernels_pf.cu");
+        assert!(
+            cu.contains("__global__ void dno_pf_accum_hc("),
+            "kernels_pf.cu に dno_pf_accum_hc が無い"
+        );
+        let moe = include_str!("moe_pf.rs");
+        assert!(
+            moe.contains("PF_LM_DEFER_ACCUM") && moe.contains("pf_lm_take_accum"),
+            "moe_pf.rs に accum の記録が無い"
+        );
+        let prefill = include_str!("../model/qwen4exp/prefill.rs");
+        assert!(
+            prefill.contains("pf_accum_hc_launch") && prefill.contains("pf_hc_fuse_accum"),
+            "prefill.rs に融合 accum の起動が無い"
+        );
     }
 }

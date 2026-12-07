@@ -1227,6 +1227,14 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_EXP_GLUE_OPT",
         parse: crate::model::exp_pf::exp_glue_opt_from_value,
     },
+    // task 4697 (移植 4745): MoE prefill の行の加重和 (accum) と hc combine を
+    // 1 発に融合し、ffn の置き場 (nt*e) の書き+読みを消す
+    // (`kernels_pf.cu` の `dno_pf_accum_hc`)。14k の値はビット一致。
+    // 既定 off (depth8k の静かな ABBA 待ち)。
+    OffGate {
+        env: "DENNO_PF_EXP_HC_FUSE",
+        parse: crate::cuda::pf_exp_hc_fuse_from_value,
+    },
 ];
 
 /// 台帳の各ゲートに未設定 (`None`) を与えた結果。すべて false であること。

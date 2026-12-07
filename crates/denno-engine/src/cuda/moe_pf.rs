@@ -4367,6 +4367,45 @@ fn pf_stream_skip(why: &'static str) -> Option<u32> {
 }
 
 
+/// task 4697: 行の加重和 (accum) を「呼び出し側で撃つ」ための入力。
+///
+/// `DENNO_PF_EXP_HC_FUSE` のとき、ストリーミング層は accum を撃たずにこれを
+/// 記録する。層優先 prefill は直後に [`crate::cuda::pf_accum_hc_launch`] で
+/// hc 重み付きのまま res へ足す (ffn の置き場の書き+読みを消す)。
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub(crate) struct PfAccumInputs {
+    pub h: CUdeviceptr,
+    pub prow: CUdeviceptr,
+    pub w: CUdeviceptr,
+    pub kk: usize,
+    pub e: usize,
+    pub ntok: usize,
+}
+
+#[cfg(feature = "cuda")]
+thread_local! {
+    static PF_LM_DEFER_ACCUM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PF_LM_ACCUM: std::cell::RefCell<Option<PfAccumInputs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// task 4697: 次のストリーミング層で accum を撃たずに記録させるか。
+#[cfg(feature = "cuda")]
+pub fn pf_lm_set_defer_accum(v: bool) {
+    PF_LM_DEFER_ACCUM.with(|c| c.set(v));
+    if !v {
+        PF_LM_ACCUM.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// task 4697: 直前のストリーミング層が記録した accum の入力を取り出す。
+#[cfg(feature = "cuda")]
+pub fn pf_lm_take_accum() -> Option<PfAccumInputs> {
+    PF_LM_ACCUM.with(|c| c.borrow_mut().take())
+}
+
+
 /// task 162: 1 層ぶんの expert FFN を、ミスをステージングへ上げながら回す。
 ///
 /// - ミスは `DENNO_PF_STREAM_GROUP` 本ずつのグループに切り、2 枚のステージングを
@@ -5409,56 +5448,71 @@ fn moe_experts_iq_pf_layer_stream_io(
             {
                 let prowb = sc.prow.as_ref().expect("確保済み").ptr();
                 let wb = sc.wrow.as_ref().expect("確保済み").ptr();
-                // task 233: デバイス出力のときは oacc を使わず、置き場へ直接書く。
-                let oacc = sc.oacc.as_ref();
-                let threads = 256usize;
-                let mut ph = hb;
-                let mut pp = prowb;
-                let mut pw = wb;
-                let mut po = match (oacc, host_out.as_ref()) {
-                    (Some(b), Some(_)) => b.ptr(),
-                    _ => dev_out,
-                };
-                let (mut k_c, mut ee, mut nn) = (kk as c_int, e as c_int, ntok as c_int);
-                let mut args = [
-                    &mut ph as *mut _ as *mut c_void,
-                    &mut pp as *mut _ as *mut c_void,
-                    &mut pw as *mut _ as *mut c_void,
-                    &mut po as *mut _ as *mut c_void,
-                    &mut k_c as *mut _ as *mut c_void,
-                    &mut ee as *mut _ as *mut c_void,
-                    &mut nn as *mut _ as *mut c_void,
-                ];
-                let t_k = std::time::Instant::now();
-                unsafe {
-                    ctx.launch_async(
-                        accum,
-                        (ntok as u32, 1, 1),
-                        (threads as u32, 1, 1),
-                        0,
-                        &mut args,
-                    )?;
-                }
-                exp_pf::note_kernel_ns(t_k.elapsed().as_nanos() as u64);
-                // task 254: 累積カーネルの完了待ちと D2H を項目別に積む。
-                let t_sync = std::time::Instant::now();
-                // task 324: 出力が置き場 (デバイス) のままなら待たない。次の層の
-                // カーネルは同じストリームの後ろに積まれ、ホストが書く表は同期
-                // コピーが前のカーネルを待つので順序は保たれる。
-                let nosync = host_out.is_none() && exp_pf::stream_nosync_on();
-                if nosync {
-                    exp_pf::note_stream_nosync();
+                // task 4697: `DENNO_PF_EXP_HC_FUSE` のときはここで撃たず、h/prow/w を
+                // 記録だけして呼び出し側 (層優先 prefill) に res へ直接足させる。
+                if host_out.is_none() && PF_LM_DEFER_ACCUM.with(|c| c.get()) {
+                    PF_LM_ACCUM.with(|c| {
+                        *c.borrow_mut() = Some(PfAccumInputs {
+                            h: hb,
+                            prow: prowb,
+                            w: wb,
+                            kk,
+                            e,
+                            ntok,
+                        });
+                    });
                 } else {
-                    ctx.sync()?;
-                    exp_pf::note_kernel_ns(t_sync.elapsed().as_nanos() as u64);
-                    pf_host::add_ns(pf_host::SYNC, t_sync.elapsed().as_nanos() as u64);
-                }
-                if let (Some(b), Some(o)) = (oacc, host_out.as_mut()) {
-                    let t_d2h = std::time::Instant::now();
-                    b.to_slice(&mut o[..ntok * e])?;
-                    exp_pf::note_d2h_ns(t_d2h.elapsed().as_nanos() as u64);
-                    pf_host::add_ns(pf_host::D2H, t_d2h.elapsed().as_nanos() as u64);
-                    dbg_d2h(ntok * e * 4);
+                    // task 233: デバイス出力のときは oacc を使わず、置き場へ直接書く。
+                    let oacc = sc.oacc.as_ref();
+                    let threads = 256usize;
+                    let mut ph = hb;
+                    let mut pp = prowb;
+                    let mut pw = wb;
+                    let mut po = match (oacc, host_out.as_ref()) {
+                        (Some(b), Some(_)) => b.ptr(),
+                        _ => dev_out,
+                    };
+                    let (mut k_c, mut ee, mut nn) = (kk as c_int, e as c_int, ntok as c_int);
+                    let mut args = [
+                        &mut ph as *mut _ as *mut c_void,
+                        &mut pp as *mut _ as *mut c_void,
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut k_c as *mut _ as *mut c_void,
+                        &mut ee as *mut _ as *mut c_void,
+                        &mut nn as *mut _ as *mut c_void,
+                    ];
+                    let t_k = std::time::Instant::now();
+                    unsafe {
+                        ctx.launch_async(
+                            accum,
+                            (ntok as u32, 1, 1),
+                            (threads as u32, 1, 1),
+                            0,
+                            &mut args,
+                        )?;
+                    }
+                    exp_pf::note_kernel_ns(t_k.elapsed().as_nanos() as u64);
+                    // task 254: 累積カーネルの完了待ちと D2H を項目別に積む。
+                    let t_sync = std::time::Instant::now();
+                    // task 324: 出力が置き場 (デバイス) のままなら待たない。次の層の
+                    // カーネルは同じストリームの後ろに積まれ、ホストが書く表は同期
+                    // コピーが前のカーネルを待つので順序は保たれる。
+                    let nosync = host_out.is_none() && exp_pf::stream_nosync_on();
+                    if nosync {
+                        exp_pf::note_stream_nosync();
+                    } else {
+                        ctx.sync()?;
+                        exp_pf::note_kernel_ns(t_sync.elapsed().as_nanos() as u64);
+                        pf_host::add_ns(pf_host::SYNC, t_sync.elapsed().as_nanos() as u64);
+                    }
+                    if let (Some(b), Some(o)) = (oacc, host_out.as_mut()) {
+                        let t_d2h = std::time::Instant::now();
+                        b.to_slice(&mut o[..ntok * e])?;
+                        exp_pf::note_d2h_ns(t_d2h.elapsed().as_nanos() as u64);
+                        pf_host::add_ns(pf_host::D2H, t_d2h.elapsed().as_nanos() as u64);
+                        dbg_d2h(ntok * e * 4);
+                    }
                 }
             }
             pf_stream_t_add(4, t_acc.elapsed().as_nanos() as u64);

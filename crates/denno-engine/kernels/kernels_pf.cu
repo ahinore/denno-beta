@@ -238,3 +238,48 @@ extern "C" __global__ void dno_pf_combine_v2(
         *rp = r;
     }
 }
+
+/// task 4697: MoE prefill の行の加重和 (accum) と hc combine を 1 発に融合する。
+/// (`DENNO_PF_EXP_HC_FUSE`)。
+///
+/// 元は 2 段だった: (1) `dno_exp_pf_accum` が
+/// `bo[t][i] = sum_j w[t*k+j] * h[prow[t*k+j]][i]` を ffn の置き場へ書き、
+/// (2) `dno_pf_combine_v2` が `res[t][s][i] += bo[t][i] * (2*sigmoid(inj[t][s]))`
+/// を回す。ffn の置き場 (nt*e) を書き+読みする往復が消えるぶん HBM が減る。
+///
+/// 値は 1 要素ごとに 2 段の式と**同じ丸め**:
+///   acc は `dno_exp_pf_accum` と同じ `acc += w*h` (同じ式・同じ j 昇順)、
+///   res は `dno_pf_combine_v2` と同じ `__fadd_rn(res, __fmul_rn(acc, w_hc))`、
+///   w_hc は同じ `dno_pf_expf` から作る。よってビット一致する。
+/// 1 ブロック = 1 トークン (h を j 昇順に 1 回だけ読む)。hc <= 8 (wsh[8])。
+/// 起動: grid = (ntok, 1, 1) / block = (256, 1, 1)。
+extern "C" __global__ void dno_pf_accum_hc(
+    const float *__restrict__ h,        // [rows][e] (expert の行)
+    const unsigned int *__restrict__ prow,  // [ntok][k] (行番号)
+    const float *__restrict__ w,        // [ntok][k] (expert の重み。末尾に shared)
+    float *__restrict__ res,            // [ntok][hc][e] (この窓の res)
+    const float *__restrict__ inj,      // [ntok][hc]
+    int k, int e, int hc, int ntok)
+{
+    __shared__ float wsh[8];
+    const int t = (int)blockIdx.x;
+    if (t >= ntok) return;
+    if ((int)threadIdx.x < hc) {
+        const int s = (int)threadIdx.x;
+        wsh[s] = __fmul_rn(
+            2.0f,
+            __fdiv_rn(1.0f, __fadd_rn(1.0f, dno_pf_expf(-inj[(size_t)t * (size_t)hc + (size_t)s]))));
+    }
+    __syncthreads();
+    for (int i = (int)threadIdx.x; i < e; i += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const int idx = t * k + j;
+            acc += w[idx] * h[(size_t)prow[idx] * (size_t)e + (size_t)i];
+        }
+        for (int s = 0; s < hc; ++s) {
+            const size_t ri = ((size_t)t * (size_t)hc + (size_t)s) * (size_t)e + (size_t)i;
+            res[ri] = __fadd_rn(res[ri], __fmul_rn(acc, wsh[s]));
+        }
+    }
+}
