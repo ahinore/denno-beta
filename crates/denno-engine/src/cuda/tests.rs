@@ -10851,19 +10851,38 @@ mod pf4211_tests {
 mod fa4705_tests {
     use super::*;
 
-    /// 既定 off、明示的な真値だけ on (typo は off)。
+    /// 既定 on (task 4705 の lab t4705c で full 段が全条件で下がった)、
+    /// 明示的な偽値だけ off (typo は on のまま)。
     #[test]
     fn dec_full_attn_opt_truth_table() {
-        assert!(!dec_full_attn_opt_from_value(None));
-        for v in ["1", "on", "true", "yes", " ON ", "Yes"] {
+        assert!(dec_full_attn_opt_from_value(None), "既定 on");
+        for v in ["1", "on", "true", "yes", " ON ", "Yes", "", "opt", "2"] {
             assert!(dec_full_attn_opt_from_value(Some(v)), "v={v:?} は on のはず");
         }
-        for v in ["0", "off", "false", "no", "", "opt", "2"] {
+        for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!dec_full_attn_opt_from_value(Some(v)), "v={v:?} は off のはず");
         }
-        // 既定値は off (ゲートを立てない限り経路が 1 ビットも変わらない)。
-        if std::env::var(DEC_FULL_ATTN_OPT_ENV).is_err() {
-            assert!(!dec_full_attn_opt_on());
+        // 既定 on の台帳に載っている (PTX と 2 エントリを宣言している)。
+        #[cfg(feature = "cuda")]
+        {
+            let rows: Vec<_> = crate::gate_audit::DEFAULT_ON_GATES
+                .iter()
+                .filter(|g| g.env == DEC_FULL_ATTN_OPT_ENV)
+                .collect();
+            assert_eq!(rows.len(), 1, "DENNO_DEC_FULL_ATTN_OPT が台帳に無い/重複");
+            assert_eq!(rows[0].ptx, "kernels_attn_dec7.ptx");
+            assert_eq!(rows[0].path_env, "DENNO_DEC_FA_DEC7_PTX");
+            assert_eq!(
+                rows[0].entries,
+                &["dno_attn_flashdec_t2b", "dno_kv_f32_to_bf16_d"]
+            );
+            assert!((rows[0].on)(), "既定 on でない");
+            assert!(
+                !crate::gate_audit::DEFAULT_OFF_GATES
+                    .iter()
+                    .any(|o| o.env == DEC_FULL_ATTN_OPT_ENV),
+                "既定 on のゲートが既定 off の台帳にも載っている"
+            );
         }
     }
 

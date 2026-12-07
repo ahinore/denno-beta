@@ -5675,12 +5675,13 @@ pub(crate) fn attn_flashdec_enabled() -> bool {
 /// `DENNO_DEC_FULL_ATTN_OPT` の env 名。
 pub const DEC_FULL_ATTN_OPT_ENV: &str = "DENNO_DEC_FULL_ATTN_OPT";
 
-/// [`DEC_FULL_ATTN_OPT_ENV`] の解釈 (純関数)。**既定 off**。
-/// 明示的な真値 (`1` / `on` / `true` / `yes`) だけ on にする。
+/// [`DEC_FULL_ATTN_OPT_ENV`] の解釈 (純関数)。**既定 on** (task 4705 の lab
+/// t4705c で full 段が短い文脈 / 3.8k / 14k のすべてで下がり、他の段は 1% 以内
+/// だったので既定にした)。明示的な偽値 (`0` / `off` / `false` / `no`) だけ off。
 pub(crate) fn dec_full_attn_opt_from_value(v: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         v.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref(),
-        Some("1") | Some("on") | Some("true") | Some("yes")
+        Some("0") | Some("off") | Some("false") | Some("no")
     )
 }
 
