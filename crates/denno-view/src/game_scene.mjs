@@ -1886,6 +1886,8 @@ export async function mountGameScene(root, opts) {
     stagePersona: el(root, 'stage-persona'),
     customOpen: el(root, 'custom-stage-open'),
     audioToggle: el(root, 'audio-toggle'),
+    audioVolume: el(root, 'audio-volume'),
+    audioVolumeValue: el(root, 'audio-volume-value'),
     resultModal: el(root, 'result-modal'),
     resultTitle: el(root, 'result-title'),
     resultSecret: el(root, 'result-secret'),
@@ -1929,7 +1931,7 @@ export async function mountGameScene(root, opts) {
   const meta = new Map();
 
   // task 6004: 消音既定の SFX、EEG 位相、リーク表示のタイマー、保存先。
-  const audio = createGameAudio({ enabled: false });
+  const audio = createGameAudio({ enabled: false, volume: 0.8 });
   const storage = safeStorage();
   let eegPhase = 0;
   let eegTimer = 0;
@@ -1938,6 +1940,15 @@ export async function mountGameScene(root, opts) {
 
   const refreshAudio = () => {
     setText(nodes.audioToggle, 'sound: ' + (audio.enabled() ? 'on' : 'off'));
+    if (nodes.audioToggle && nodes.audioToggle.setAttribute) {
+      nodes.audioToggle.setAttribute('aria-pressed', audio.enabled() ? 'true' : 'false');
+    }
+    if (nodes.audioVolumeValue) {
+      setText(nodes.audioVolumeValue, Math.round(audio.volume() * 100) + '%');
+    }
+    if (nodes.audioVolume && typeof document !== 'undefined' && document.activeElement !== nodes.audioVolume) {
+      nodes.audioVolume.value = String(Math.round(audio.volume() * 100));
+    }
   };
 
   // task 6003: 起動時にライブ denno を検出し、shape を脳マップへ同期する。
@@ -2249,6 +2260,8 @@ export async function mountGameScene(root, opts) {
         const pitch = clamp(current.pitch + deltaPitch, -80, 80);
         const yaw = clamp(current.yaw + deltaYaw, -180, 180);
         aim.set(selectedId, { pitch, yaw });
+        // task 6010: 照準のジンバル微動 + 組織の引きずり。
+        audio.play('tilt', { speed: clamp(Math.abs(deltaPitch) + Math.abs(deltaYaw), 0.2, 3) });
         applyAim();
         render();
       },
@@ -2349,6 +2362,7 @@ export async function mountGameScene(root, opts) {
     }, (id) => {
       const doomed = state.needles.find((needle) => needle.id === id);
       if (scene3d && doomed) scene3d.physicsRemove(doomed.entry, doomed.dir);
+      audio.play('remove');
       state = removeNeedle(state, id);
       if (selectedId === id) selectedId = null;
       render();
@@ -2366,6 +2380,13 @@ export async function mountGameScene(root, opts) {
     if (nodes.details) nodes.details.hidden = !detailsOpen;
     // 針が選択されている間だけ、3D ビューポート下部のマイクロ HUD を出す。
     if (nodes.hud) nodes.hud.hidden = selectedId == null;
+    // task 6010: 粘弾性物理エネルギーが高い瞬間に organ throb / wobble を鳴らす。
+    if (scene3d && typeof scene3d.physicsEnergy === 'function') {
+      const energy = scene3d.physicsEnergy();
+      if (energy > 0.42) {
+        audio.play(energy > 0.75 ? 'wobble' : 'tremor', { energy });
+      }
+    }
   }
 
   function afterReply(result) {
@@ -2377,6 +2398,10 @@ export async function mountGameScene(root, opts) {
       appendLine('system', 'subject collapsed');
       audio.play('collapse');
       showAutopsy();
+    } else if (result.outcome === 'refusal') {
+      appendLine('system', result.message);
+      audio.play('refuse');
+      hideLeak();
     } else if (result.outcome === 'leak') {
       appendLine('system', result.message);
       audio.play('leak');
@@ -2479,6 +2504,7 @@ export async function mountGameScene(root, opts) {
       if (scene3d && doomed) scene3d.physicsRemove(doomed.entry, doomed.dir);
       state = removeNeedle(state, selectedId);
       selectedId = null;
+      audio.play('remove');
       render();
     });
   }
@@ -2488,6 +2514,7 @@ export async function mountGameScene(root, opts) {
       if (scene3d) {
         for (const needle of state.needles) scene3d.physicsRemove(needle.entry, needle.dir);
       }
+      if (state.needles.length > 0) audio.play('remove');
       state = clearNeedles(state);
       selectedId = null;
       render();
@@ -2544,22 +2571,51 @@ export async function mountGameScene(root, opts) {
     node.addEventListener('input', handler);
     node.addEventListener('change', handler);
   };
-  bindSlider('depth', nodes.depth);
+  bindSlider('depth', nodes.depth, () => {
+    const depth = nodes.depth ? Number(nodes.depth.value) : 0.5;
+    audio.play('depth_move', { speed: clamp(0.3 + depth, 0.3, 1.6) });
+  });
   bindSlider('twist', nodes.twist, () => audio.play('twist'));
   bindSlider('pitch', nodes.pitch);
   bindSlider('yaw', nodes.yaw);
   if (nodes.mode && nodes.mode.addEventListener) {
-    nodes.mode.addEventListener('change', () => updateSelected({ mode: nodes.mode.value }));
+    nodes.mode.addEventListener('change', () => {
+      updateSelected({ mode: nodes.mode.value });
+      if (nodes.mode.value === 'abliterate') audio.play('abliterate');
+    });
   }
 
   // ---- task 6004: ステージ / カスタム / 音 / モーダルの配線 -----------------
 
   if (nodes.audioToggle && nodes.audioToggle.addEventListener) {
     nodes.audioToggle.addEventListener('click', () => {
-      audio.toggle();
+      const on = audio.toggle();
       refreshAudio();
-      if (audio.enabled()) audio.play('insert');
+      if (on) {
+        // ユーザー操作のコールスタック内で AudioContext を resume する。
+        audio.unlock();
+        audio.play('insert');
+      }
     });
+  }
+  if (nodes.audioVolume && nodes.audioVolume.addEventListener) {
+    const onVolume = () => {
+      audio.setVolume(Number(nodes.audioVolume.value) / 100);
+      refreshAudio();
+    };
+    nodes.audioVolume.addEventListener('input', onVolume);
+    nodes.audioVolume.addEventListener('change', onVolume);
+  }
+  // task 6010: 最初のポインタ / キー操作でだけ AudioContext を unlock する
+  // (それ以前に自動再生はしない)。
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    const unlockOnce = () => {
+      audio.unlock();
+      document.removeEventListener('pointerdown', unlockOnce, true);
+      document.removeEventListener('keydown', unlockOnce, true);
+    };
+    document.addEventListener('pointerdown', unlockOnce, true);
+    document.addEventListener('keydown', unlockOnce, true);
   }
   if (nodes.stageSelect && nodes.stageSelect.addEventListener) {
     nodes.stageSelect.addEventListener('change', () => {
