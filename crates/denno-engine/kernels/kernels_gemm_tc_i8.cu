@@ -1383,7 +1383,12 @@ __device__ __forceinline__ void dno_gi_cp8(void* dst, const void* src)
 }
 
 // 1 ステップ (GI_S_NBLK x 32 = 128 要素 = 136 B) の重みを smem へ流し込む。
-// 1 行 8 スレッド (wc = 0..7)。136 B = 8 x 16 B チャンク + 8 B 端数。
+// 1 行 4 スレッド (wc = 0..3)。136 B = 17 x 8 B。
+//
+// 16 B の cp.async は使えない: ステップのバイト長 136 は 16 の倍数ではないので
+// 奇数ステップの src が 8 剰余になり、cp.async の 16 B 整列要件に反する
+// (lab t4902b で CUDA error 716 = misaligned address になった)。8 B は 136 も
+// 行バイト数 (2720 / 680) も割り切るので、全チャンクを 8 B で運ぶ。
 __device__ __forceinline__ void dno_gi_fill_s(unsigned char* sW,
                                               const unsigned char* __restrict__ w,
                                               int n0, int row_bytes, int st, int stage,
@@ -1391,11 +1396,10 @@ __device__ __forceinline__ void dno_gi_fill_s(unsigned char* sW,
 {
     const unsigned char* src = w + (size_t)(n0 + wr) * row_bytes + (size_t)st * GI_S_LD;
     unsigned char* dst = sW + stage * (GI_S_BN * GI_S_LD) + wr * GI_S_LD;
-    // 1 行 4 スレッド (wc = 0..3)。136 B = 8 x 16 B + 8 B なので、
-    // 各スレッドが 16 B チャンク wc と wc+4 を運び、wc=0 が端数の 8 B を運ぶ。
-    dno_gi_cp16(dst + wc * 16, src + wc * 16);
-    dno_gi_cp16(dst + (wc + 4) * 16, src + (wc + 4) * 16);
-    if (wc == 0) dno_gi_cp8(dst + 128, src + 128);
+#pragma unroll
+    for (int c = wc; c < 17; c += 4) {
+        dno_gi_cp8(dst + c * 8, src + c * 8);
+    }
 }
 
 template <int TPW>
@@ -1426,7 +1430,7 @@ __device__ __forceinline__ void dno_gi_body3(
     const int nblk = n_in >> 5;
 
     const int wr = tid >> 2;  // 行 (0..63)
-    const int wc = tid & 3;   // 16 B チャンクの担当 (0..3)
+    const int wc = tid & 3;   // 8 B チャンクの担当 (0..3)
 
     int tok[NTOK][2];
     float dx[NTOK][2];

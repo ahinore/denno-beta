@@ -13724,9 +13724,16 @@ fn task4902_shared_i8_kernel_and_wiring() {
     // 重みの流し込みは 1 行 4 スレッド (64 行を覆う)。1 行 8 スレッドだと
     // 32 行しか運ばず、残り半分の重みが 0 のままになる (lab t4902a で踏んだ)。
     assert!(body.contains("const int wr = tid >> 2;  // 行 (0..63)"), "wr が 1 行 4 スレッドでない");
-    assert!(body.contains("const int wc = tid & 3;   // 16 B チャンクの担当 (0..3)"), "wc が 0..3 でない");
-    assert!(body.contains("dno_gi_cp16(dst + (wc + 4) * 16, src + (wc + 4) * 16);"), "8 チャンク目を運んでいない");
-    assert!(body.contains("dno_gi_cp8(dst + 128, src + 128);"), "端数の 8 B を運んでいない");
+    assert!(body.contains("const int wc = tid & 3;   // 8 B チャンクの担当 (0..3)"), "wc が 0..3 でない");
+    // 136 は 16 の倍数でないので 16 B の cp.async は奇数ステップで整列違反になる
+    // (lab t4902b の CUDA error 716)。流し込みは 8 B の cp.async だけを使う。
+    let fill_start = Q8_I8MMA_SRC.find("void dno_gi_fill_s(").expect("fill_s が無い");
+    let fill_rest = &Q8_I8MMA_SRC[fill_start..];
+    let fill = &fill_rest[..fill_rest.find("template <int TPW>").unwrap_or(fill_rest.len())];
+    assert!(fill.contains("for (int c = wc; c < 17; c += 4)"), "8 B チャンク 17 本のループが無い");
+    assert!(fill.contains("dno_gi_cp8(dst + c * 8, src + c * 8);"), "8 B で運んでいない");
+    assert!(!fill.contains("dno_gi_cp16("), "16 B の cp.async を fill で使っている");
+    assert_ne!(136 % 16, 0, "136 が 16 の倍数になっている (前提が変わる)");
 
     // ホスト: 任意ロード、ゲート on のときだけ w3s を選ぶ分岐、grid は 64 行 / 128 トークン。
     let gemm = include_str!("../src/cuda/gemm.rs");
