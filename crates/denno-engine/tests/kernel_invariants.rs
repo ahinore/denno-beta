@@ -13764,8 +13764,8 @@ fn task4902_shared_i8_kernel_and_wiring() {
     );
     let env_gates = include_str!("../src/env_gates.rs");
     assert!(
-        env_gates.contains("(\"DENNO_PF_SHARED_I8_OPT\", \"off\")"),
-        "KNOWN_ENV_DEFAULTS で DENNO_PF_SHARED_I8_OPT が既定 off でない"
+        env_gates.contains("(\"DENNO_PF_SHARED_I8_OPT\", \"on\")"),
+        "KNOWN_ENV_DEFAULTS で DENNO_PF_SHARED_I8_OPT が既定 on でない"
     );
 }
 

@@ -2775,16 +2775,23 @@ pub(crate) const PF_SHARED_I8_BN: usize = 64;
 /// w3s の 1 ブロックあたりのトークン数 (1 warp = 16 トークン x 8 warp)。
 pub(crate) const PF_SHARED_I8_BM: usize = 128;
 
-/// `DENNO_PF_SHARED_I8_OPT` の値の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
+/// `DENNO_PF_SHARED_I8_OPT` の値の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// task 4902: lab t4902d (nsys、depth8kaux) で採択。shared expert の
+/// Q8_0 射影 (gate/up K=2560、down K=640) を w3s で回すと
+/// `dno_gemm_sn3_q8_0_w` 98.33 ms / 1,296 起動 -> `dno_gemm_tc_i8_w3s`
+/// 50.45 ms / 288 起動 + 追加の quant2 10.91 ms = 61.36 ms (-37.0 ms / -37.6%)。
+/// errors 0、テキスト sane、decode は非 nsys の A/B (t4902c) で -0.8%/+1.3%
+/// (ノイズ内)、VRAM 追加 0。`=0` で sn3 へ戻る。
 pub(crate) fn pf_shared_i8_opt_from_value(v: Option<&str>) -> bool {
-    denno_telemetry::env_parse::bool_or(v, false)
+    denno_telemetry::env_parse::bool_or(v, true)
 }
 
 #[cfg(test)]
 pub(crate) static PF_SHARED_I8_OPT_FORCE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-/// `DENNO_PF_SHARED_I8_OPT` が on か (**既定 off**。`=1` で on)。
+/// `DENNO_PF_SHARED_I8_OPT` が on か (**既定 on**。`=0` で sn3 へ戻す)。
 pub(crate) fn pf_shared_i8_opt_on() -> bool {
     #[cfg(test)]
     {
@@ -2798,7 +2805,7 @@ pub(crate) fn pf_shared_i8_opt_on() -> bool {
     *ON.get_or_init(|| {
         denno_telemetry::env_parse::bool_or(
             std::env::var("DENNO_PF_SHARED_I8_OPT").ok().as_deref(),
-            false,
+            true,
         )
     })
 }
@@ -5501,11 +5508,11 @@ mod pf_tc_tests {
     // task 4902: shared expert 用 small-tile int8 GEMM (`w3s`)
     // -----------------------------------------------------------------------
 
-    /// ゲートの真理値表 (**明示的な真値だけ on** = 既定 off)。
+    /// ゲートの真理値表 (**明示的な偽値だけ off** = 既定 on。lab t4902d で採択)。
     #[test]
     fn task4902_shared_i8_gate_truth_table() {
-        assert!(!pf_shared_i8_opt_from_value(None), "未設定は既定 off");
-        for v in ["0", "off", "false", "no", "", " OFF "] {
+        assert!(pf_shared_i8_opt_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no"] {
             assert!(!pf_shared_i8_opt_from_value(Some(v)), "{v}");
         }
         for v in ["1", "on", "true", "yes", " ON "] {

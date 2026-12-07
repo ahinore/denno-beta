@@ -86,6 +86,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
     // まで先読みする。数値は w3 とビット一致。lab t4656b で 14k の
     // ssm+full busy が -5.5% / -4.9% (2 対) だったので既定 on。
     // `DENNO_PF_I8W3_OPT=0` で w3 へ戻る。
+    // task 4902: shared expert (gate/up K=2560、down K=640) 用の small-tile
+    // int8 GEMM (`dno_gemm_tc_i8_w3s`)。k ステップ 128 要素 / 128 トークン x
+    // 64 行。活性は行スケール版 (quant2) を共有する。lab t4902d で採択
+    // (sn3 98.33 -> w3s 50.45 + quant2 +10.91 = 61.36 ms)。
+    GatePtx {
+        env: "DENNO_PF_SHARED_I8_OPT",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3s"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_shared_i8_opt_on,
+    },
     GatePtx {
         env: "DENNO_PF_I8W3_OPT",
         ptx: "kernels_gemm_tc_i8.ptx",
@@ -1075,16 +1086,6 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_i8w3_opt2_on,
     },
-    // task 4902: shared expert (gate/up K=2560、down K=640) 用の small-tile
-    // int8 GEMM (`dno_gemm_tc_i8_w3s`)。k ステップ 128 要素 / 128 トークン x
-    // 64 行。活性は行スケール版 (quant2) を共有する。既定 off。
-    GatePtx {
-        env: "DENNO_PF_SHARED_I8_OPT",
-        ptx: "kernels_gemm_tc_i8.ptx",
-        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3s"],
-        path_env: "DENNO_PF_Q8_I8MMA_PTX",
-        on: crate::cuda::pf_shared_i8_opt_on,
-    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -1309,13 +1310,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_I8W3_OPT2",
         parse: crate::cuda::pf_i8w3_opt2_from_value,
-    },
-    // task 4902: shared expert の Q8_0 射影を small-tile int8 GEMM (`w3s`) で
-    // 回す。K=640 (down) と K=2560 (gate/up) の両方が割り切れる k ステップ
-    // 128 要素。既定 off (lab の A/B 待ち)。
-    OffGate {
-        env: "DENNO_PF_SHARED_I8_OPT",
-        parse: crate::cuda::pf_shared_i8_opt_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。

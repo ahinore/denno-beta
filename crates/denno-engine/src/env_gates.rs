@@ -950,7 +950,7 @@ pub const KNOWN_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("DENNO_PF_QKV_PIN_DBG", "off"),
     ("DENNO_PF_REG_MB", "16384"),
     ("DENNO_PF_ROPE_TAB", "on"),
-    ("DENNO_PF_SHARED_I8_OPT", "off"),
+    ("DENNO_PF_SHARED_I8_OPT", "on"),
     ("DENNO_PF_STREAM_CHUNK_KB", "0"),
     ("DENNO_PF_STREAM_GROUP", "32"),
     ("DENNO_PF_STREAM_MB", "512"),
