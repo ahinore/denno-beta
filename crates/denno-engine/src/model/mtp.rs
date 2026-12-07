@@ -839,9 +839,17 @@ impl MtpModel {
         }
 
         // 2. 非 expert の重みを f32 に展開する。
+        // task 4729: 非有限 (NaN / Inf) の重みは fail-closed で弾く。壊れた
+        // safetensors をそのまま通すと、draft の logits が NaN に化けて argmax が
+        // 無言で 0 を返す (panic はしないが結果は無意味)。ここで Err にする。
         let t = |name: &str| -> Result<Vec<f32>> {
-            file.f32_tensor(name, gamma_add(name))
-                .with_context(|| format!("{name} の展開"))
+            let v = file
+                .f32_tensor(name, gamma_add(name))
+                .with_context(|| format!("{name} の展開"))?;
+            if let Some(i) = v.iter().position(|x| !x.is_finite()) {
+                bail!("{name} の重み[{i}]={} が有限でない", v[i]);
+            }
+            Ok(v)
         };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
