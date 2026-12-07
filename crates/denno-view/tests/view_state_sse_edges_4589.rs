@@ -992,7 +992,17 @@ async fn malformed_bodies_and_query_targets_are_bounded_and_forwarded_verbatim()
         ("empty", Vec::new()),
         ("junk-64k", vec![b'x'; 64 * 1024]),
     ];
-    let before = mock.state.count();
+    // 上流 WS の再接続ハンドシェイクも同じモックに記録される (本文は空)。
+    // 位置ではなく要求行で絞らないと、2 秒ごとの再接続が混ざって flaky になる。
+    let msg_count = |st: &HttpState| {
+        st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(l, _)| l == "POST /v1/messages")
+            .count()
+    };
+    let before = msg_count(&mock.state);
     for (label, body) in &bodies {
         let r = raw_request(
             vport,
@@ -1010,9 +1020,18 @@ async fn malformed_bodies_and_query_targets_are_bounded_and_forwarded_verbatim()
         assert_no_leak(&format!("POST /chat ({label})"), &r.text(), mock.port);
     }
     // view は本文を解釈せず、バイト通り上流へ渡している。
-    let seen_bodies = mock.state.bodies();
-    let chat_bodies: Vec<&Vec<u8>> = seen_bodies[before..].iter().take(bodies.len()).collect();
-    for ((label, want), got) in bodies.iter().zip(chat_bodies) {
+    let chat_bodies: Vec<Vec<u8>> = mock
+        .state
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(l, _)| l == "POST /v1/messages")
+        .map(|(_, b)| b.clone())
+        .skip(before)
+        .take(bodies.len())
+        .collect();
+    for ((label, want), got) in bodies.iter().zip(chat_bodies.iter()) {
         assert_eq!(got, want, "POST /chat ({label}): 上流が受けた本文が違う");
     }
 
@@ -1025,9 +1044,18 @@ async fn malformed_bodies_and_query_targets_are_bounded_and_forwarded_verbatim()
     req.extend_from_slice(b"\r\n0\r\n\r\n");
     let r = raw_exchange(vport, &req, Duration::from_secs(10));
     assert_eq!(r.status, 200, "chunked POST /chat が 200 でない");
+    let last_msg = mock
+        .state
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(l, _)| l == "POST /v1/messages")
+        .map(|(_, b)| b.clone())
+        .expect("POST /v1/messages が上流に届いていない");
     assert_eq!(
-        mock.state.bodies().last().unwrap(),
-        chunked_body,
+        last_msg, chunked_body,
         "chunked 本文が上流で復号されていない"
     );
 
@@ -1040,7 +1068,17 @@ async fn malformed_bodies_and_query_targets_are_bounded_and_forwarded_verbatim()
         b"{not json",
     );
     assert_eq!(r.status, 200, "壊れた JSON の /api が 500 になった");
-    assert_eq!(mock.state.bodies().last().unwrap(), b"{not json");
+    let last_api = mock
+        .state
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(l, _)| l == "POST /v1/intervene")
+        .map(|(_, b)| b.clone())
+        .expect("POST /v1/intervene が上流に届いていない");
+    assert_eq!(last_api, b"{not json".to_vec());
 
     // --- クエリの透過と拒否 ---
     let before = mock.state.count();

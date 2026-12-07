@@ -167,7 +167,7 @@ fn start_view() -> View {
     panic!("denno-view did not serve / on any candidate port");
 }
 
-const HTML_PAGES: &[&str] = &["/", "/2d", "/3d", "/chat"];
+const HTML_PAGES: &[&str] = &["/", "/2d", "/3d", "/chat", "/game"];
 
 /// ルートで明示配信される JS モジュール。
 const JS_MODULES: &[&str] = &[
@@ -180,6 +180,9 @@ const JS_MODULES: &[&str] = &[
     "/keys3d.mjs",
     "/chat.mjs",
     "/reconnect.mjs",
+    "/brain_map.mjs",
+    "/game_engine.mjs",
+    "/game_scene.mjs",
 ];
 
 /// /vendor/* 配下 (three.js 本体と addons)。
