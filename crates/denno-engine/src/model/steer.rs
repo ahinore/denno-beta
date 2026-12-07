@@ -1374,8 +1374,36 @@ fn save_snapshot(s: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
+/// task 4889: レシピファイルの上限。埋め込みスナップショットで大きくなるが、
+/// これを超えるファイルは読まない (壊れた / 敵対的な巨大入力をメモリに載せない)。
+pub const MAX_RECIPE_BYTES: u64 = 256 * 1024 * 1024;
+/// task 4889: DNSTEER1 スナップショットファイルの上限。
+pub const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// task 4889: 読む前に「通常ファイルで、上限以内」を確かめる (fail-closed)。
+///
+/// FIFO / ディレクトリ / ソケットのような非通常ファイルを開くと、`read_to_string`
+/// が無期限にブロックしたり意図しない I/O をしたりする。`metadata` は open しない
+/// ので、ここで弾けばハングしない。シンボリックリンクは `metadata` が辿るので、
+/// 指す先が通常ファイルで上限内なら通す。
+fn check_readable_file(path: &Path, max: u64, what: &str) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: {what}が通常ファイルでない", path.display()));
+    }
+    if meta.len() > max {
+        return Err(format!(
+            "{}: {what}が大きすぎる ({} > {max} バイト)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    Ok(())
+}
+
 /// 1 ファイル読む。壊れていれば `Err`。
 pub fn load_file(path: &Path) -> Result<Snapshot, String> {
+    check_readable_file(path, MAX_SNAPSHOT_BYTES, "スナップショット")?;
     let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_snapshot_impl(&path.display().to_string(), &raw)
 }
@@ -1483,6 +1511,14 @@ pub fn reload_snapshots() {
     for p in paths {
         match load_file(&p) {
             Ok(s) => {
+                // task 4889: ヘッダの名前は生成時に `validate_name` を通るはずだが、
+                // 手で作った / 改竄した .dns は通らないことがある。`snapshot()` から
+                // 見える名前がパス区切りや過長だと後段 (保存・削除・API) の前提が
+                // 崩れるので、読む前に fail-closed で捨てる。
+                if let Err(e) = validate_name(&s.name) {
+                    eprintln!("[steer] {} を無視: 名前が不正 ({e})", p.display());
+                    continue;
+                }
                 if s.layers != shape.n_layer || s.n_hc != shape.n_hc || s.n_embd != shape.n_embd {
                     eprintln!(
                         "[steer] {} を無視: 形が違う ({}x{}x{} / モデル {}x{}x{})",
@@ -1511,6 +1547,9 @@ pub fn reload_snapshots() {
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    // task 4889: 同じ名前を宣言する .dns が複数あっても、メモリ上の一覧は
+    // `push_snapshot` と同じく名前で一意にする (重複した状態を外へ出さない)。
+    out.dedup_by(|a, b| a.name == b.name);
     let mut g = snaps_cell().write().unwrap_or_else(|e| e.into_inner());
     *g = Arc::new(out);
 }
@@ -2288,6 +2327,7 @@ impl SteerRecipe {
 
     /// ファイルを読んで検証する。
     pub fn from_file(path: &Path) -> Result<SteerRecipe, String> {
+        check_readable_file(path, MAX_RECIPE_BYTES, "レシピ")?;
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let v: serde_json::Value =
