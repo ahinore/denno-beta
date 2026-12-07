@@ -13680,3 +13680,67 @@ fn task4656_i8w3_opt2_kernel_and_wiring() {
         "KNOWN_ENV_DEFAULTS で DENNO_PF_I8W3_OPT2 が既定 off でない"
     );
 }
+
+/// task 4745: `DENNO_PF_EXP_HC_FUSE` (MoE prefill の accum + hc combine 融合) が
+/// 既定 on で、必要な PTX エントリと台帳の行を持つこと。
+///
+/// lab t4745a / t4745c の depth8k 2 組で 14k `other` busy が -34.9 / -35.7 ms、
+/// t4745c の total gpu_busy が -130.1 ms (14k はビット一致 md5 37078bf1)。
+#[test]
+fn task4745_pf_exp_hc_fuse_is_default_on_and_wired() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pf = std::fs::read_to_string(manifest.join("kernels/kernels_pf.cu"))
+        .expect("kernels_pf.cu が読めない");
+    assert!(
+        pf.contains("__global__ void dno_pf_accum_hc("),
+        "kernels_pf.cu に dno_pf_accum_hc が無い"
+    );
+    let ptx = std::fs::read_to_string(manifest.join("kernels/kernels_pf.ptx"))
+        .expect("kernels_pf.ptx が読めない");
+    let entries = ptx_kernels(&ptx);
+    assert_eq!(
+        entries.get("dno_pf_accum_hc"),
+        Some(&9usize),
+        "kernels_pf.ptx の dno_pf_accum_hc の引数が 9 本でない (PTX 再生成が要る)"
+    );
+
+    // 既定 on の台帳 (DEFAULT_ON_GATES) に載っている。
+    let start = GATE_AUDIT_SRC
+        .find("pub const DEFAULT_ON_GATES")
+        .expect("DEFAULT_ON_GATES が無い");
+    let body = &GATE_AUDIT_SRC[start..];
+    let end = body.find("\n];").map(|e| e + 3).unwrap_or(body.len());
+    let on_table = &body[..end];
+    assert!(
+        on_table.contains("env: \"DENNO_PF_EXP_HC_FUSE\""),
+        "DEFAULT_ON_GATES に DENNO_PF_EXP_HC_FUSE が無い"
+    );
+    assert!(
+        on_table.contains("ptx: \"kernels_pf.ptx\""),
+        "DENNO_PF_EXP_HC_FUSE の PTX が kernels_pf.ptx でない"
+    );
+    // 既定 off の台帳には居ない。
+    let off_start = GATE_AUDIT_SRC
+        .find("pub const DEFAULT_OFF_GATES")
+        .expect("DEFAULT_OFF_GATES が無い");
+    let off_body = &GATE_AUDIT_SRC[off_start..];
+    let off_end = off_body
+        .find("\n];")
+        .map(|e| e + 3)
+        .unwrap_or(off_body.len());
+    assert!(
+        !off_body[..off_end].contains("env: \"DENNO_PF_EXP_HC_FUSE\""),
+        "DENNO_PF_EXP_HC_FUSE が DEFAULT_OFF_GATES に残っている"
+    );
+
+    let env_gates = include_str!("../src/env_gates.rs");
+    assert!(
+        env_gates.contains("(\"DENNO_PF_EXP_HC_FUSE\", \"on\")"),
+        "KNOWN_ENV_DEFAULTS で DENNO_PF_EXP_HC_FUSE が既定 on でない"
+    );
+    let pf_chain = include_str!("../src/cuda/pf_chain.rs");
+    assert!(
+        pf_chain.contains("bool_or(std::env::var(\"DENNO_PF_EXP_HC_FUSE\").ok().as_deref(), true)"),
+        "pf_chain の読み取りが既定 on をリテラルで持っていない (env_gate_defaults_3654)"
+    );
+}

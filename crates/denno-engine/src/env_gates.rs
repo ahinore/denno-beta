@@ -916,6 +916,9 @@ pub const KNOWN_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("DENNO_PF_ATT_INPLACE", "on"),
     ("DENNO_PF_ATT_ROPE_TAB", "on"),
     ("DENNO_PF_DBG", "off"),
+    // task 4697 / 4745: MoE prefill の accum と hc combine の融合。depth8k の
+    // 静かな 2 組で 14k `other` busy -34.9 / -35.7 ms、total gpu_busy -130 ms。
+    ("DENNO_PF_EXP_HC_FUSE", "on"),
     // task 4316: full 層の Q8_0 射影 (qkv / out) を行スケール int8 GEMM で回す。
     ("DENNO_PF_FULL_I8MMA", "on"),
     ("DENNO_PF_GDN_SUB", "1024"),

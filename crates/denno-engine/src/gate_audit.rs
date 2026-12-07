@@ -855,6 +855,16 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_full_i8mma_on,
     },
+    // task 4697 / 4745: MoE prefill の accum + hc combine の融合。depth8k の
+    // 静かな 2 組で 14k の `other` busy が -34.9 / -35.7 ms、total gpu_busy が
+    // -130.1 ms (14k はビット一致 md5 37078bf1)。既定 on (`=0` で戻る)。
+    GatePtx {
+        env: "DENNO_PF_EXP_HC_FUSE",
+        ptx: "kernels_pf.ptx",
+        entries: &["dno_pf_accum_hc"],
+        path_env: "DENNO_PF_PTX",
+        on: crate::cuda::pf_exp_hc_fuse_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1226,14 +1236,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_EXP_GLUE_OPT",
         parse: crate::model::exp_pf::exp_glue_opt_from_value,
-    },
-    // task 4697 (移植 4745): MoE prefill の行の加重和 (accum) と hc combine を
-    // 1 発に融合し、ffn の置き場 (nt*e) の書き+読みを消す
-    // (`kernels_pf.cu` の `dno_pf_accum_hc`)。14k の値はビット一致。
-    // 既定 off (depth8k の静かな ABBA 待ち)。
-    OffGate {
-        env: "DENNO_PF_EXP_HC_FUSE",
-        parse: crate::cuda::pf_exp_hc_fuse_from_value,
     },
 ];
 

@@ -2000,12 +2000,9 @@ fn pf_combine2_kernels() -> Option<&'static PfCombine2> {
 // 1 発の `dno_pf_accum_hc` に融合し、ffn の置き場 (nt*e) を書いて読み直す
 // 往復を消す。値はビット一致 (同じ丸め・同じ dno_pf_expf)。
 
-/// `DENNO_PF_EXP_HC_FUSE` の解釈 (純関数)。既定 off。明示的な真値だけ on。
+/// `DENNO_PF_EXP_HC_FUSE` の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
 pub(crate) fn pf_exp_hc_fuse_from_value(v: Option<&str>) -> bool {
-    match v.map(|s| s.trim().to_ascii_lowercase()) {
-        None => false,
-        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-    }
+    denno_telemetry::env_parse::bool_or(v, true)
 }
 
 #[cfg(test)]
@@ -2024,7 +2021,7 @@ pub(crate) fn pf_exp_hc_fuse_on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        pf_exp_hc_fuse_from_value(std::env::var("DENNO_PF_EXP_HC_FUSE").ok().as_deref())
+        denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_EXP_HC_FUSE").ok().as_deref(), true)
     })
 }
 
@@ -7370,19 +7367,22 @@ mod pf_combine2_tests {
 mod pf_accum_hc_tests {
     use super::*;
 
-    /// task 4697: `DENNO_PF_EXP_HC_FUSE` は既定 off。明示的な真値だけ on。
+    /// task 4697 / 4745: `DENNO_PF_EXP_HC_FUSE` は既定 on。明示的な偽値だけ off。
     #[test]
     fn pf_exp_hc_fuse_gate_truth_table() {
-        assert!(!pf_exp_hc_fuse_from_value(None), "未設定が on になった");
+        assert!(pf_exp_hc_fuse_from_value(None), "未設定が on でない");
         for v in [
             Some("0"),
             Some("off"),
             Some("false"),
             Some("no"),
-            Some(""),
             Some(" 0 "),
         ] {
             assert!(!pf_exp_hc_fuse_from_value(v), "{v:?} が on になった");
+        }
+        // 空・未知の綴りは既定 (on) へ落ちる。
+        for v in [Some(""), Some("2"), Some("maybe")] {
+            assert!(pf_exp_hc_fuse_from_value(v), "{v:?} が既定 on でない");
         }
         for v in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
             assert!(pf_exp_hc_fuse_from_value(v), "{v:?} が on でない");
