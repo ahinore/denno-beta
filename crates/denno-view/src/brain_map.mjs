@@ -26,6 +26,16 @@ export const DEFAULT_SHAPE = Object.freeze({
 // 針の最大長 (正規化脳座標)。depth=1 でこの長さだけ刺さる。
 export const MAX_NEEDLE_LEN = 2.2;
 
+// task 4884: 上流の shape や針座標が壊れていても配列確保で固まらないための上限。
+// 実モデルの既定 (48 層 / 512 expert / 4 stream) より十分大きく、DoS にならない値。
+const MAX_SHAPE_LAYER = 1024;
+const MAX_SHAPE_EXPERT = 8192;
+const MAX_SHAPE_STREAM = 64;
+
+// 針の入口座標の絶対値上限。正規化脳座標は -1..1、既定入口は 1.35。
+// 桁外れの有限値 (1e300 など) をそのまま幾何計算へ流さない。
+const MAX_ENTRY_COORD = 64;
+
 // twist による効果半径の増幅率。|twistDeg|=180 で radius が 1+TWIST_GAIN 倍。
 export const TWIST_GAIN = 0.35;
 
@@ -122,9 +132,21 @@ function round3(v) {
 /** 部分指定の shape を既定値で埋め、整数の範囲へ丸める。 */
 export function normaliseShape(shape) {
   const src = shape && typeof shape === 'object' ? shape : {};
-  const nLayer = Math.max(1, Math.floor(num(src.n_layer, DEFAULT_SHAPE.n_layer)));
-  const nExpert = Math.max(0, Math.floor(num(src.n_expert, DEFAULT_SHAPE.n_expert)));
-  const nStream = Math.max(1, Math.floor(num(src.n_stream, DEFAULT_SHAPE.n_stream)));
+  const nLayer = clampRange(
+    Math.max(1, Math.floor(num(src.n_layer, DEFAULT_SHAPE.n_layer))),
+    1,
+    MAX_SHAPE_LAYER,
+  );
+  const nExpert = clampRange(
+    Math.max(0, Math.floor(num(src.n_expert, DEFAULT_SHAPE.n_expert))),
+    0,
+    MAX_SHAPE_EXPERT,
+  );
+  const nStream = clampRange(
+    Math.max(1, Math.floor(num(src.n_stream, DEFAULT_SHAPE.n_stream))),
+    1,
+    MAX_SHAPE_STREAM,
+  );
   let nUsed = Math.max(0, Math.floor(num(src.n_expert_used, DEFAULT_SHAPE.n_expert_used)));
   if (nExpert === 0) nUsed = 0;
   else nUsed = Math.min(nUsed, nExpert);
@@ -177,13 +199,23 @@ function unitDir(dir) {
   const y = num(d[1], 0);
   const z = num(d[2], 1);
   const len = Math.hypot(x, y, z);
-  if (!(len > 0)) return [0, 0, 1];
-  return [x / len, y / len, z / len];
+  // 0 長だけでなく、桁外れの有限値で hypot が Infinity になる場合も既定へ落とす
+  // (task 4884)。有限でない成分が 1 つでも混ざれば単位ベクトルにならない。
+  if (!Number.isFinite(len) || !(len > 0)) return [0, 0, 1];
+  const ux = x / len;
+  const uy = y / len;
+  const uz = z / len;
+  if (!Number.isFinite(ux) || !Number.isFinite(uy) || !Number.isFinite(uz)) return [0, 0, 1];
+  return [ux, uy, uz];
 }
 
 function asPoint(p, fallback) {
   const a = Array.isArray(p) ? p : [];
-  return [num(a[0], fallback[0]), num(a[1], fallback[1]), num(a[2], fallback[2])];
+  return [
+    clampRange(num(a[0], fallback[0]), -MAX_ENTRY_COORD, MAX_ENTRY_COORD),
+    clampRange(num(a[1], fallback[1]), -MAX_ENTRY_COORD, MAX_ENTRY_COORD),
+    clampRange(num(a[2], fallback[2]), -MAX_ENTRY_COORD, MAX_ENTRY_COORD),
+  ];
 }
 
 function needleDepth(needle) {
