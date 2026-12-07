@@ -132,6 +132,7 @@ targets_all=(
     sh_gu2
     mix_dn7c
     mix_nongemm
+    gdn_pre2_split
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
@@ -483,6 +484,10 @@ spec() {
         # task 3866: パス 1 の生値 4 トークン先読み版。conv の演算順は変えない
         # (値はビット一致) ので fmad のままでよい。
         gdn_pre2)     echo "kernels_gdn_pre2.cu|fmad|compute_90" ;;
+        # task 4866: パス 1 の q と k を別ブロックへ割り、1 ブロックの動的
+        # smem を 66.8 KB -> 33.8 KB にする版 (2-3 block/SM)。演算列は pre2 と
+        # 同一で値はビット一致するので fmad のままでよい。
+        gdn_pre2_split) echo "kernels_gdn_pre2_split.cu|fmad|compute_90" ;;
         # task 218: 残差の平均の記録 (加算) とステアリング (引き算 / 射影)。
         # 加算は要素ごとに t 昇順、適用は h - alpha*v / h - alpha*(h.vhat)*vhat で、
         # ホスト側の実装と同じ演算列にするため -fmad=false (明示 __*_rn のみ)。

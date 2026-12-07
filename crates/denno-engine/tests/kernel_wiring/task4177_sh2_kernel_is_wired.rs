@@ -77,7 +77,7 @@ fn task4177_sh2_is_wired_on_the_host() {
     // build_ptx.sh: --list と target。
     // targets_all の末尾に足す (他ブランチとの衝突を避ける規約)。
     assert!(
-        BUILD_PTX_SH.contains("    mix_tcsk\n    sh_gu2\n    mix_dn7c\n    mix_nongemm\n)"),
+        BUILD_PTX_SH.contains("    mix_tcsk\n    sh_gu2\n    mix_dn7c\n    mix_nongemm\n    gdn_pre2_split\n)"),
         "build_ptx.sh の targets_all の末尾に無い"
     );
     assert!(

@@ -3888,6 +3888,15 @@ pub(crate) fn c64_pre_smem_bytes(chunk: usize) -> usize {
     2 * chunk * GDN_C64_DK * 4 + 5 * chunk * 4
 }
 
+/// task 4866: `dno_gdn_pre2_split` の動的共有メモリ。
+///
+/// q ヘッド / k ヘッド / v ヘッドを別ブロックへ割ったので、1 ブロックが持つ
+/// 大きい置き場は `sa[C][128]` の 1 枚だけになる。小さな置き場は 4 本
+/// (q/k は `s0` だけ、v は `s0..s3` を使う)。C = 64 で 33,792 B (48 KB 未満)。
+pub(crate) fn c64_pre_smem_bytes_split(chunk: usize) -> usize {
+    chunk * GDN_C64_DK * 4 + 4 * chunk * 4
+}
+
 /// パス 2 の動的共有メモリ (`C64_WY_SMEM_C64` と一致することをテストで固定)。
 pub(crate) fn c64_wy_smem_bytes(chunk: usize) -> usize {
     let _ = chunk;
@@ -4913,6 +4922,160 @@ fn gdn_pre2_fn() -> Option<CUfunction> {
     F.get_or_init(gdn_pre2_load).as_ref().map(|k| k.pre2)
 }
 
+// ---------------------------------------------------------------------------
+// task 4866: パス 1 の q ヘッドと k ヘッドを別ブロックへ割る版
+// (`DENNO_PF_GDN_PRE2_SPLIT`)
+// ---------------------------------------------------------------------------
+//
+// P4857 の ncu: `dno_gdn_pre2` は動的 smem 66.82 KB/block のため 1 block/SM
+// (占有率 8.32%、Eligible 0.11)。q と k を同じブロックで処理して
+// sa[C][128] と sb[C][128] を同時に持つのが原因。別ブロックへ割ると 1 枚で
+// 済み、C = 64 で 33,792 B (48 KB 未満) になって 2-3 block/SM になる。
+// どちらの正規化も自分の列だけで閉じるので、演算列は 1 命令も変わらず
+// **値はビット一致**する。
+//
+// PTX: `bash build_ptx.sh gdn_pre2_split` (lab は `PTX=gdn_pre2_split` で再生成する)。
+pub const PF_GDN_PRE2_SPLIT_ENV: &str = "DENNO_PF_GDN_PRE2_SPLIT";
+
+/// [`PF_GDN_PRE2_SPLIT_ENV`] の既定 (**task 4866 から on**)。
+///
+/// lab t4866a (depth8kaux、load 5-7、SHA ed1ac797) の 14k `[gdn-pf-kprof]`
+/// c64_pre は base 47.6 / 47.7 ms に対し分割版 31.4 ms (-34%)。同じ run の
+/// r2 は 40.4 ms だったが、その回の expert 上げ待ち (`up_wait`) が 1,344 ms で
+/// 他 COND の 535-717 ms より 2 倍あり、GPU の取り合いで膨らんだ値。
+/// 14k の出力 md5 は全 COND で f71632f9 のまま (値はビット一致)、errors 0、
+/// VRAM 追加 0 (smem は 66.8 KB -> 33.8 KB に減る)。切り戻しは `=0`。
+pub const DEFAULT_GDN_PRE2_SPLIT: bool = true;
+
+/// [`PF_GDN_PRE2_SPLIT_ENV`] の解釈 (純関数)。未設定・空は既定、明示的な真値だけ on。
+pub(crate) fn gdn_pre2_split_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => DEFAULT_GDN_PRE2_SPLIT,
+        Some(s) if s.is_empty() => DEFAULT_GDN_PRE2_SPLIT,
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+    }
+}
+
+#[cfg(test)]
+static GDN_PRE2_SPLIT_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用にゲートを固定する (`None` で env に戻す)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pre2_split_for_test(v: Option<bool>) {
+    GDN_PRE2_SPLIT_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// q/k 分割版のパス 1 を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pre2_split_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_PRE2_SPLIT_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        gdn_pre2_split_from_value(std::env::var(PF_GDN_PRE2_SPLIT_ENV).ok().as_deref())
+    })
+}
+
+fn gdn_pre2_split_ptx_path() -> std::path::PathBuf {
+    match std::env::var("DENNO_PF_GDN_PRE2_SPLIT_PTX") {
+        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("kernels_gdn_pre2_split.ptx"),
+    }
+}
+
+/// q/k 分割版のパス 1 のモジュール (PTX を落とさないため保持する)。
+struct GdnPre2SplitKernels {
+    #[allow(dead_code)]
+    module: CUmodule,
+    pre2: CUfunction,
+}
+
+unsafe impl Send for GdnPre2SplitKernels {}
+unsafe impl Sync for GdnPre2SplitKernels {}
+
+/// q/k 分割版のパス 1 を掴む。失敗 (PTX が無い / 古い) は None を焼き付ける。
+fn gdn_pre2_split_load() -> Option<GdnPre2SplitKernels> {
+    let tag = "[gdn-pre2-split]";
+    let path = gdn_pre2_split_ptx_path();
+    let mut image = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "{tag} PTX が読めない ({}) : {e} → 旧 pre2 へ",
+                path.display()
+            );
+            return None;
+        }
+    };
+    image.push(0);
+    let lib = lib().ok()?;
+    let mut module: CUmodule = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+            eprintln!("{tag} cuModuleLoadData 失敗 → 旧 pre2 へ");
+            return None;
+        }
+    }
+    let mut f_pre2: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_pre2,
+            module,
+            b"dno_gdn_pre2_split\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            eprintln!("{tag} PTX に dno_gdn_pre2_split が無い → 旧 pre2 へ");
+            return None;
+        }
+    }
+    // 動的共有メモリの opt-in。33,792 B (C = 64) は 48 KiB 未満なので必須では
+    // ないが、旧 pre と同じ手順で上限を明示しておく (C = 32 はその内側)。
+    let bytes = c64_pre_smem_bytes_split(64);
+    let limit = attn_pf_dynamic_smem_limit();
+    if bytes > limit {
+        eprintln!("{tag} 動的 smem {bytes} B が上限 {limit} B を超える → 旧 pre2 へ");
+        return None;
+    }
+    match lib.func_set_attribute {
+        Some(fn_attr) => unsafe {
+            if (fn_attr)(f_pre2, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int) != 0 {
+                eprintln!("{tag} 動的 smem {bytes} B の opt-in に失敗 → 旧 pre2 へ");
+                return None;
+            }
+        },
+        None => {
+            eprintln!("{tag} func_set_attribute が無い → 旧 pre2 へ");
+            return None;
+        }
+    }
+    log_kernel_attr(lib, f_pre2, "dno_gdn_pre2_split");
+    Some(GdnPre2SplitKernels {
+        module,
+        pre2: f_pre2,
+    })
+}
+
+/// q/k 分割版のパス 1 (1 回だけ読む)。
+fn gdn_pre2_split_fn() -> Option<CUfunction> {
+    static F: OnceLock<Option<GdnPre2SplitKernels>> = OnceLock::new();
+    F.get_or_init(gdn_pre2_split_load).as_ref().map(|k| k.pre2)
+}
+
 /// 3 パス版を撃つ (pre -> wy -> scan -> norm)。
 ///
 /// `nchunks = ceil(n / chunk)`。作業域は 9 本 (qn/kn/vn/lam/rlm/b/w/u/g) を
@@ -4985,18 +5148,36 @@ fn gdn_pf_c64_launch(
             &mut qsi as *mut _ as *mut c_void,
         ];
         gdn_pf_kprof::begin(gdn_pf_kprof::C64_PRE);
-        // task 3866: 生値の 4 トークン先読み版 (`DENNO_PF_GDN_C64_PRE2`)。
-        // 引数・grid・smem は旧カーネルと同一で、値もビット一致する。
-        let pre2 = if gdn_pre2_on() { gdn_pre2_fn() } else { None };
+        // task 4866: q/k を別ブロックへ割った版 (`DENNO_PF_GDN_PRE2_SPLIT`) を
+        // 最優先。grid は (2*nk + nv, nchunks) で、値は pre2 / 旧 pre と
+        // ビット一致する。PTX が無ければ pre2 -> 旧 pre へ fail closed。
+        let pre2_split = if gdn_pre2_split_on() {
+            gdn_pre2_split_fn()
+        } else {
+            None
+        };
         unsafe {
-            let f = pre2.unwrap_or(fns.f_c64_pre);
-            ctx.launch_async(
-                f,
-                ((nk + nv) as u32, nchunks as u32, 1),
-                (GDN_C64_PRE_THREADS as u32, 1, 1),
-                c64_pre_smem_bytes(chunk) as u32,
-                &mut args,
-            )?;
+            if let Some(f) = pre2_split {
+                ctx.launch_async(
+                    f,
+                    ((2 * nk + nv) as u32, nchunks as u32, 1),
+                    (GDN_C64_PRE_THREADS as u32, 1, 1),
+                    c64_pre_smem_bytes_split(chunk) as u32,
+                    &mut args,
+                )?;
+            } else {
+                // task 3866: 生値の 4 トークン先読み版 (`DENNO_PF_GDN_C64_PRE2`)。
+                // 引数・grid・smem は旧カーネルと同一で、値もビット一致する。
+                let pre2 = if gdn_pre2_on() { gdn_pre2_fn() } else { None };
+                let f = pre2.unwrap_or(fns.f_c64_pre);
+                ctx.launch_async(
+                    f,
+                    ((nk + nv) as u32, nchunks as u32, 1),
+                    (GDN_C64_PRE_THREADS as u32, 1, 1),
+                    c64_pre_smem_bytes(chunk) as u32,
+                    &mut args,
+                )?;
+            }
         }
         gdn_pf_kprof::end(gdn_pf_kprof::C64_PRE);
     }

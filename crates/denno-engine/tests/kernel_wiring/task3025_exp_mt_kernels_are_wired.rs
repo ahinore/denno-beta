@@ -64,7 +64,7 @@ fn task3025_exp_mt_kernels_are_wired() {
     let targets = build_ptx_targets_all_text();
     assert!(targets.contains(" exp_mt "), "targets_all に exp_mt が無い");
     assert!(
-        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk mix_fuse gdn_norm2 gdn_pre2 attn_pf5 attn_pf6 attn_pf7 attn_pf9 mix_tcsk sh_gu2 mix_dn7c mix_nongemm"),
+        targets.trim_end().ends_with("attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk mix_fuse gdn_norm2 gdn_pre2 attn_pf5 attn_pf6 attn_pf7 attn_pf9 mix_tcsk sh_gu2 mix_dn7c mix_nongemm gdn_pre2_split"),
         "targets_all の末尾が動いた"
     );
 }

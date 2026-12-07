@@ -118,7 +118,7 @@ fn t945_cuda_kv_q8_is_wired() {
     );
     let targets = build_ptx_targets_all_text();
     assert!(
-        targets.ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk mix_fuse gdn_norm2 gdn_pre2 attn_pf5 attn_pf6 attn_pf7 attn_pf9 mix_tcsk sh_gu2 mix_dn7c mix_nongemm"),
+        targets.ends_with("attn_dec6 attn_kvq8 gdn_dec_v2 gdn_pf_c64 mix_sk mix_fuse gdn_norm2 gdn_pre2 attn_pf5 attn_pf6 attn_pf7 attn_pf9 mix_tcsk sh_gu2 mix_dn7c mix_nongemm gdn_pre2_split"),
         "targets_all の末尾に attn_kvq8 が無い: {targets}"
     );
 

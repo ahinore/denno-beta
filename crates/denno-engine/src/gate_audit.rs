@@ -573,6 +573,18 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PRE2_PTX",
         on: crate::cuda::gdn::gdn_pre2_on,
     },
+    // task 4866: GDN prefill のパス 1 で q ヘッドと k ヘッドを別ブロックへ割り、
+    // 1 ブロックの動的 smem を 66.8 KB -> 33.8 KB にする。P4857 の ncu で
+    // `dno_gdn_pre2` は 1 block/SM・占有率 8.32% だった。値は pre2 とビット一致。
+    // task 4866 の lab t4866a で 14k c64_pre が -34% (47.6/47.7 -> 31.4 ms)
+    // だったので既定 on。`=0` で切り戻す。
+    GatePtx {
+        env: "DENNO_PF_GDN_PRE2_SPLIT",
+        ptx: "kernels_gdn_pre2_split.ptx",
+        entries: &["dno_gdn_pre2_split"],
+        path_env: "DENNO_PF_GDN_PRE2_SPLIT_PTX",
+        on: crate::cuda::gdn::gdn_pre2_split_on,
+    },
     // task 3866: 出力 gated RMS norm の合体読み版。既定 on。
     GatePtx {
         env: "DENNO_PF_GDN_NORM2",
