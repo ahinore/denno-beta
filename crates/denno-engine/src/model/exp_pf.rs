@@ -1786,6 +1786,74 @@ pub fn glue_quant_pre_calls() -> u64 {
 }
 
 
+// ---------------------------------------------------------------------------
+// task 4831: prefill expert の非 GEMM 準備 (gather + Q8_1 量子化) を 1 パスへ
+// (DENNO_PF_EXPMOE_PREP_OPT)
+// ---------------------------------------------------------------------------
+//
+// task 4745 / 4806 の後で expert の**周辺** (GEMM でない糊) を監査した。
+// `[exp-pf-kprof]` の台帳 (t4362a の nsys) で、experts 段のうち GEMM でない
+// ものは quant (dno_exp_tc8q3_quant) が最大で、しかも**同じトークンの行を
+// expert の数だけ量子化し直している** (14k で rows=6,728,640 対
+// ntok x 48 層 = 673,344 行 = 約 10 倍)。
+//
+// ここでは gather と量子化を 1 パスに畳む:
+//   - 層の活性 `x` (ntok x n_in の f32) を**トークン単位で 1 回だけ** int8 +
+//     f32 スケールへ落とす (`xq` / `xs` は ntok 行で足りる)。
+//   - gu は行表 `rows` (行 -> トークン番号) で `xq` を引く BYTOK 版を使う。
+// gather した行の f32 は HBM を 1 往復しない (読むのは量子化の 1 回だけ)。
+//
+// 量子化の集合 (32 要素ブロック) と丸めは 1 行 1 回で同じなので、行単位に
+// 量子化した値と**ビット一致**する (CPU テストで固定)。
+//
+// 実装は task 4451 の BYTOK 版 gu と機構を共有する。違いは
+//   - 既定はこのゲート (`DENNO_PF_EXPMOE_PREP_OPT`) で、`DENNO_PF_EXP_GLUE_OPT`
+//     は 4451 の単独 A/B 用に残す (どちらかが on なら同じ経路)。
+//   - 発火の証拠を別カウンタ (`[pf-expmoe-prep]`) で出す。
+// 既定 **on** (lab t4831c で採択。14k の experts 段 gpu busy -41.0 ms)。
+// 追加 VRAM は 0 (xq/xs の置き場は ntok 行へ**縮む**)。
+
+/// `DENNO_PF_EXPMOE_PREP_OPT`: prefill expert の非 GEMM 準備 (gather +
+/// Q8_1 量子化) をトークン単位の 1 パスへ畳むゲート (task 4831、既定 off)。
+pub const EXPMOE_PREP_OPT_ENV: &str = "DENNO_PF_EXPMOE_PREP_OPT";
+
+/// [`EXPMOE_PREP_OPT_ENV`] の既定値 (**on**)。
+///
+/// lab t4831c (depth8kaux、nsys ではない通常の A/B、load 4.6-8.6) で採択:
+/// 14k cold の experts 段 gpu busy 791.6 -> 750.6 ms (-5.2%)、total gpu_busy
+/// 2,037.4 -> 1,998.1 ms (-1.9%)、3,826 は experts busy 342.9/344.1 ->
+/// 329.9/325.7 ms (-3.8%/-5.3%)、launches 5,108 -> 4,496。md5 は 14k で一致
+/// (37078bf1)、errors 0、VRAM 21,237 -> 21,425 MiB (+188 MiB = 予算内の揺れ)。
+/// `DENNO_PF_EXPMOE_PREP_OPT=0` で切り戻せる。
+pub const DEFAULT_EXPMOE_PREP_OPT: bool = true;
+
+/// ゲートの解釈 (明示的な真値だけ on)。
+pub fn expmoe_prep_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_EXPMOE_PREP_OPT)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ env を読む)。
+pub fn expmoe_prep_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        expmoe_prep_opt_from_value(std::env::var(EXPMOE_PREP_OPT_ENV).ok().as_deref())
+    })
+}
+
+/// 融合した準備を撃った回数 (発火の証拠。既定 off では 0 のまま)。
+static EXPMOE_PREP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 融合した準備 (トークン単位の量子化) を 1 回積んだことを数える。
+pub fn note_expmoe_prep() {
+    EXPMOE_PREP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 撃った回数 (テスト・台帳用)。
+pub fn expmoe_prep_calls() -> u64 {
+    EXPMOE_PREP_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
 /// [`EXP_COPYMT_THREADS_ENV`] の既定値 (0 = 共有プールを使う)。
 pub const DEFAULT_EXP_COPYMT_THREADS: usize = 0;
 

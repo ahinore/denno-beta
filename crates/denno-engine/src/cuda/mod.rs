@@ -5166,6 +5166,11 @@ pub(crate) const TC8Q3_GU256_TOK_NAMES: [&str; 2] =
 pub(crate) const TC8Q3_GU_OPT_NAMES: [&str; 2] =
     ["dno_exp_tc8q3_gu_iq2s_opt", "dno_exp_tc8q3_gu_iq3xxs_opt"];
 
+/// task 4831: BYTOK + 整数 dequant の gu (IQ2_S だけ)。起動形は `_tok` と同じ
+/// 13 引数 / BM=128 / 256 スレッド。IQ3_XXS は元から表引きなので専用版を持たない
+/// (ホストは slot 1 に `_tok` を使う)。
+pub(crate) const TC8Q3_GU_TOK_OPT_NAME: &str = "dno_exp_tc8q3_gu_iq2s_tok_opt";
+
 /// task 4416: BM=256 版の gu のトークンタイル (`.cu` の `T8Q2_BM2`)。
 pub(crate) const EXTC8_BM2: usize = 256;
 
@@ -5197,6 +5202,9 @@ pub(crate) struct ExpTc8q3Kernels {
     /// task 4661: `DENNO_PF_EXP_GU_OPT` の gu (BM=128 / 256 スレッド /
     /// 非 BYTOK)。旧い PTX には入っていないので `None` を許す。
     gu_opt: Option<[CUfunction; 2]>,
+    /// task 4831: BYTOK + 整数 dequant の gu (IQ2_S だけ)。旧い PTX には
+    /// 入っていないので `None` を許す (そのときは `_tok` で回す)。
+    gu_tok_opt: Option<CUfunction>,
 }
 
 pub(crate) static EXP_TC8Q3_KERNELS: OnceLock<Option<ExpTc8q3Kernels>> = OnceLock::new();

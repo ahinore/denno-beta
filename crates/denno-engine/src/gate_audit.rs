@@ -127,6 +127,24 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_TC8Q3_PTX",
         on: crate::model::exp_pf::pf_exp_gu_opt_on,
     },
+    // task 4831: prefill expert の非 GEMM 準備 (gather + Q8 量子化) を
+    // **トークン単位の 1 パス**へ畳む (`DENNO_PF_EXPMOE_PREP_OPT`)。層の活性を
+    // ntok 行だけ量子化し、gu は行表でトークン番号を引く BYTOK 版
+    // (`_tok` / IQ2_S は `_tok_opt` = 整数 dequant 込み) で回す。lab t4831c で
+    // 14k の experts 段 gpu busy -5.2%、total gpu_busy -1.9%、3,826 は
+    // -3.8/-5.3%。`DENNO_PF_EXPMOE_PREP_OPT=0` で切り戻し。
+    GatePtx {
+        env: "DENNO_PF_EXPMOE_PREP_OPT",
+        ptx: "kernels_exp_iq_tc8q3.ptx",
+        entries: &[
+            "dno_exp_tc8q3_quant",
+            "dno_exp_tc8q3_gu_iq2s_tok_opt",
+            "dno_exp_tc8q3_gu_iq2s_tok",
+            "dno_exp_tc8q3_gu_iq3xxs_tok",
+        ],
+        path_env: "DENNO_EXP_TC8Q3_PTX",
+        on: crate::model::exp_pf::expmoe_prep_opt_on,
+    },
     // task 4265: ルータ (`ffn_gate_inp`) の F32 重みを読み込み時に Q8_0 へ量子化する
     // (VRAM 常駐 240 -> 64 MiB・decode は mix の鎖に dn6 を載せ、prefill は既存の
     // 量子 GEMM)。lab t4265c で採否 yes。`DENNO_DEC_ROUTER_Q8=0` で切り戻し。

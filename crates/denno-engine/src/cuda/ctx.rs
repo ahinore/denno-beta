@@ -3014,6 +3014,16 @@ impl TcSet {
         }
     }
 
+    /// task 4831: BYTOK + 整数 dequant の gu。IQ2_S (slot 0) だけ専用版を持ち、
+    /// IQ3_XXS は元から表引きなので `_tok` で足りる。旧い PTX では `None`。
+    pub(crate) fn gu_tok_opt(&self, slot_gu: usize) -> Option<CUfunction> {
+        match self {
+            TcSet::Iq8q3(t) if slot_gu == 0 => t.gu_tok_opt,
+            TcSet::Iq8q3(t) => t.gu_tok.map(|f| f[slot_gu]),
+            _ => None,
+        }
+    }
+
     /// task 4661: `DENNO_PF_EXP_GU_OPT` の gu (BM=128 / 非 BYTOK)。
     /// 旧い PTX には入っていないので `None` を許す。
     pub(crate) fn gu_opt(&self, slot_gu: usize) -> Option<CUfunction> {
