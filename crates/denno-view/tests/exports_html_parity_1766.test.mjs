@@ -32,6 +32,7 @@ import * as reconnect from '../src/reconnect.mjs';
 import * as brain_map from '../src/brain_map.mjs';
 import * as game_engine from '../src/game_engine.mjs';
 import * as game_scene from '../src/game_scene.mjs';
+import * as game_live from '../src/game_live.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '../src');
@@ -49,6 +50,7 @@ const MODULES = {
   brain_map,
   game_engine,
   game_scene,
+  game_live,
 };
 const HTML_FILES = ['index.html', 'index2d.html', 'index3d.html', 'chat.html', 'game.html'];
 

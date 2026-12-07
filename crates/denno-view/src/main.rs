@@ -778,6 +778,8 @@ fn build_router(app: AppState) -> Router {
         .route("/brain_map.mjs", get(brain_map_mjs))
         .route("/game_engine.mjs", get(game_engine_mjs))
         .route("/game_scene.mjs", get(game_scene_mjs))
+        // task 6003: ライブ LLM ブリッジ (shape 検出 / intervene / steer / SSE / WS パルス)。
+        .route("/game_live.mjs", get(game_live_mjs))
         .route("/frames.mjs", get(frames_mjs))
         .route("/view2d.mjs", get(view2d_mjs))
         .route("/arch2d.mjs", get(arch2d_mjs))
@@ -1417,9 +1419,14 @@ async fn game_engine_mjs() -> axum::response::Response {
     js_response(include_str!("game_engine.mjs"))
 }
 
-/// GET /game_scene.mjs — 画面の足場 (task 6002 で 3D に置き換える)。
+/// GET /game_scene.mjs — 3D 脳と針の画面 (task 6002)。
 async fn game_scene_mjs() -> axum::response::Response {
     js_response(include_str!("game_scene.mjs"))
+}
+
+/// GET /game_live.mjs — ライブ LLM ブリッジ (task 6003)。DOM 非依存。
+async fn game_live_mjs() -> axum::response::Response {
+    js_response(include_str!("game_live.mjs"))
 }
 
 /// GET /chat — 最小のチャット画面 (task 889)。プロンプトを投げると

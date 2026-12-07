@@ -398,9 +398,19 @@ export function compileInterventions(needles, shape, opts) {
     const pf = regions.find((r) => r.id === 'prefrontal');
     const refPos = typeof options.refPos === 'string' && options.refPos ? options.refPos : 'refusal_pos';
     const refNeg = typeof options.refNeg === 'string' && options.refNeg ? options.refNeg : 'refusal_neg';
+    // task 6003: ライブの自動キャリブレーションが返した推奨区間で
+    // Prefrontal の層範囲を絞れるようにする (不正なら既定へ)。
+    let layers = [pf.layerFrom, pf.layerTo];
+    if (Array.isArray(options.refLayers) && options.refLayers.length === 2) {
+      const from = Math.floor(Number(options.refLayers[0]));
+      const to = Math.floor(Number(options.refLayers[1]));
+      if (Number.isFinite(from) && Number.isFinite(to) && from >= 0 && to >= from && to < s.n_layer) {
+        layers = [from, to];
+      }
+    }
     steer = {
       mode: 'project',
-      layers: [pf.layerFrom, pf.layerTo],
+      layers,
       alpha: round3(bestAlpha),
       terms: [
         { snapshot: refPos, coef: 1 },
