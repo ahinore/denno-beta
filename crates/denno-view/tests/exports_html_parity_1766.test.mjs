@@ -33,6 +33,9 @@ import * as brain_map from '../src/brain_map.mjs';
 import * as game_engine from '../src/game_engine.mjs';
 import * as game_scene from '../src/game_scene.mjs';
 import * as game_live from '../src/game_live.mjs';
+// task 6004: EEG / カスタムステージ / 剖検 / ランクと手続き型 SFX。
+import * as game_progression from '../src/game_progression.mjs';
+import * as game_audio from '../src/game_audio.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '../src');
@@ -51,6 +54,8 @@ const MODULES = {
   game_engine,
   game_scene,
   game_live,
+  game_progression,
+  game_audio,
 };
 const HTML_FILES = ['index.html', 'index2d.html', 'index3d.html', 'chat.html', 'game.html'];
 

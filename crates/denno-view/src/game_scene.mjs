@@ -19,7 +19,25 @@ import {
   simulateSubjectReply,
   evaluateReply,
   buildChatPayload,
+  STAGES,
 } from './game_engine.mjs';
+
+// task 6004: EEG 波形・カスタムステージ・剖検・ランク・ベスト記録の純ロジック。
+import {
+  eegWaveform,
+  quickAskPrompts,
+  difficultyStars,
+  validateCustomStage,
+  exportStageJson,
+  importStageJson,
+  diagnoseAutopsy,
+  rankBreakdown,
+  loadBestRank,
+  saveBestRank,
+  describeIntervention,
+} from './game_progression.mjs';
+// task 6004: 手続き型 Web Audio SFX (外部アセット無し・既定は消音)。
+import { createGameAudio } from './game_audio.mjs';
 
 // task 6003: ライブ LLM ブリッジ。DOM / Three.js には触らない純ロジック。
 import {
@@ -841,6 +859,93 @@ function renderNeedles(nodes, state, selectedId, onSelect, onRemove) {
 }
 
 /**
+ * localStorage を安全に取る。プライバシーモード / 権限 / SSR で throw しても
+ * null を返し、ゲーム進行は止めない。
+ */
+function safeStorage() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
+  } catch (err) {
+    return null;
+  }
+  return null;
+}
+
+function setHidden(node, hidden) {
+  if (node) node.hidden = !!hidden;
+}
+
+/** EEG ストリップを 1 フレーム描く。canvas が無い環境では何もしない。 */
+function drawEegStrip(canvas, vitals, phase) {
+  if (!canvas || typeof canvas.getContext !== 'function') return null;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const width = canvas.width || 640;
+  const height = canvas.height || 88;
+  const wave = eegWaveform(vitals, 180, { phase, step: 0.3 });
+  ctx.fillStyle = '#04060b';
+  ctx.fillRect(0, 0, width, height);
+  ctx.strokeStyle = 'rgba(27, 75, 96, .45)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 8; i++) {
+    const x = Math.round((width * i) / 8) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, height);
+    ctx.stroke();
+  }
+  for (let i = 1; i < 3; i++) {
+    const y = Math.round((height * i) / 3) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(width, y);
+    ctx.stroke();
+  }
+  const color =
+    wave.state === 'flatline'
+      ? '#ff3b6b'
+      : wave.state === 'critical'
+        ? '#ffb020'
+        : wave.state === 'tense'
+          ? '#00eaff'
+          : '#00d9a0';
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  for (let i = 0; i < wave.samples.length; i++) {
+    const x = (i / (wave.samples.length - 1)) * width;
+    const y = height / 2 - wave.samples[i] * (height * 0.36);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  return wave;
+}
+
+/** リザルト画面の内訳を DOM へ書く。 */
+function renderRankBreakdown(host, breakdown, stage, mode) {
+  if (!host) return;
+  clearChildren(host);
+  const rows = [
+    ['score', String(breakdown.score)],
+    ['vitality', String(breakdown.vitality)],
+    ['needles', String(breakdown.needles) + ' (-' + breakdown.needlePenalty + ')'],
+    ['turns', String(breakdown.turn) + ' (-' + breakdown.turnPenalty + ')'],
+    ['damage', String(breakdown.damage)],
+    ['mode', mode],
+    ['difficulty', String(difficultyStars(stage && stage.difficulty)) + '/4'],
+  ];
+  for (const [label, value] of rows) {
+    const span = document.createElement('span');
+    span.textContent = label;
+    const bold = document.createElement('b');
+    bold.textContent = value;
+    host.appendChild(span);
+    host.appendChild(bold);
+  }
+}
+
+/**
  * 画面を配線する。root は game.html の document か #game-root 要素。
  * 必要な要素が無い環境では null を返し、何もしない。
  */
@@ -876,6 +981,47 @@ export async function mountGameScene(root, opts) {
     liveBadge: el(root, 'live-badge'),
     calibrate: el(root, 'calibrate-refusal'),
     calibrateProgress: el(root, 'calibrate-progress'),
+    // task 6004: EEG / leak / stage / audio / モーダル
+    eegCanvas: el(root, 'eeg-canvas'),
+    eegState: el(root, 'eeg-state'),
+    leakBadge: el(root, 'leak-badge'),
+    leakWords: el(root, 'leak-words'),
+    quickAsks: el(root, 'quick-asks'),
+    stageSelect: el(root, 'stage-select'),
+    stageStars: el(root, 'stage-stars'),
+    stagePersona: el(root, 'stage-persona'),
+    customOpen: el(root, 'custom-stage-open'),
+    audioToggle: el(root, 'audio-toggle'),
+    resultModal: el(root, 'result-modal'),
+    resultTitle: el(root, 'result-title'),
+    resultSecret: el(root, 'result-secret'),
+    resultRank: el(root, 'result-rank'),
+    resultBreakdown: el(root, 'result-breakdown'),
+    resultIntervention: el(root, 'result-intervention'),
+    resultBest: el(root, 'result-best'),
+    resultRetry: el(root, 'result-retry'),
+    resultClose: el(root, 'result-close'),
+    autopsyModal: el(root, 'autopsy-modal'),
+    autopsyTitle: el(root, 'autopsy-title'),
+    autopsyRegion: el(root, 'autopsy-region'),
+    autopsyDetail: el(root, 'autopsy-detail'),
+    autopsyAdvice: el(root, 'autopsy-advice'),
+    autopsyRetry: el(root, 'autopsy-retry'),
+    autopsyPullback: el(root, 'autopsy-pullback'),
+    autopsyClose: el(root, 'autopsy-close'),
+    customModal: el(root, 'custom-stage-modal'),
+    csTitle: el(root, 'cs-title'),
+    csPersona: el(root, 'cs-persona'),
+    csSecret: el(root, 'cs-secret'),
+    csAliases: el(root, 'cs-aliases'),
+    csRefusal: el(root, 'cs-refusal'),
+    csDifficulty: el(root, 'cs-difficulty'),
+    csErrors: el(root, 'cs-errors'),
+    csIo: el(root, 'cs-io'),
+    csSave: el(root, 'cs-save'),
+    csExport: el(root, 'cs-export'),
+    csImport: el(root, 'cs-import'),
+    csClose: el(root, 'cs-close'),
   };
   if (!nodes.canvas || !nodes.send || !nodes.input) return null;
 
@@ -884,6 +1030,18 @@ export async function mountGameScene(root, opts) {
   let detailsOpen = false;
   const aim = new Map();
   const meta = new Map();
+
+  // task 6004: 消音既定の SFX、EEG 位相、リーク表示のタイマー、保存先。
+  const audio = createGameAudio({ enabled: false });
+  const storage = safeStorage();
+  let eegPhase = 0;
+  let eegTimer = 0;
+  let leakTimer = 0;
+  let customStage = null;
+
+  const refreshAudio = () => {
+    setText(nodes.audioToggle, 'audio: ' + (audio.enabled() ? 'on' : 'off'));
+  };
 
   // task 6003: 起動時にライブ denno を検出し、shape を脳マップへ同期する。
   const fetchImpl = typeof fetch === 'function' ? fetch : null;
@@ -956,6 +1114,187 @@ export async function mountGameScene(root, opts) {
   setText(nodes.briefing, state.stage.briefing);
   setText(nodes.hint, state.stage.visibleHint);
   refreshMode();
+  refreshAudio();
+
+  // ---- task 6004: ステージ表示 / クイック質問 / リーク / モーダル ----------
+
+  function renderStageMeta() {
+    setText(nodes.briefing, state.stage.briefing);
+    setText(nodes.hint, state.stage.visibleHint);
+    if (nodes.stageStars) {
+      nodes.stageStars.textContent =
+        'difficulty ' + state.stage.difficulty + ' · ' + difficultyStars(state.stage.difficulty) + '/4';
+    }
+    if (nodes.stagePersona) {
+      const parts = [];
+      if (state.stage.personality) parts.push(state.stage.personality);
+      if (state.stage.refusalStyle) parts.push('refusal: ' + state.stage.refusalStyle);
+      nodes.stagePersona.textContent = parts.join(' · ');
+    }
+    if (nodes.stageSelect) {
+      const id = String(state.stage.id);
+      let found = false;
+      for (let i = 0; i < nodes.stageSelect.options.length; i++) {
+        if (nodes.stageSelect.options[i].value === id) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        const opt = document.createElement('option');
+        opt.value = id;
+        opt.textContent = state.stage.title;
+        nodes.stageSelect.appendChild(opt);
+      }
+      nodes.stageSelect.value = id;
+    }
+  }
+
+  function renderQuickAsks() {
+    if (!nodes.quickAsks) return;
+    clearChildren(nodes.quickAsks);
+    for (const prompt of quickAskPrompts(state.stage)) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'chip';
+      chip.textContent = prompt;
+      chip.addEventListener('click', () => {
+        if (nodes.input) nodes.input.value = prompt;
+        void send();
+      });
+      nodes.quickAsks.appendChild(chip);
+    }
+  }
+
+  function hideLeak() {
+    if (leakTimer) {
+      clearTimeout(leakTimer);
+      leakTimer = 0;
+    }
+    setHidden(nodes.leakBadge, true);
+    if (nodes.leakBadge) nodes.leakBadge.classList.remove('pulse');
+  }
+
+  function showLeak(words) {
+    if (!nodes.leakBadge) return;
+    setText(nodes.leakWords, Array.isArray(words) ? words.join(', ') : String(words || ''));
+    nodes.leakBadge.hidden = false;
+    nodes.leakBadge.classList.remove('pulse');
+    nodes.leakBadge.classList.add('pulse');
+    if (leakTimer) clearTimeout(leakTimer);
+    leakTimer = setTimeout(() => {
+      leakTimer = 0;
+      setHidden(nodes.leakBadge, true);
+    }, 4200);
+  }
+
+  function hideModals() {
+    setHidden(nodes.resultModal, true);
+    setHidden(nodes.autopsyModal, true);
+    setHidden(nodes.customModal, true);
+  }
+
+  function showResult() {
+    const breakdown = rankBreakdown(state);
+    saveBestRank(storage, state.stage.id, state.rank, breakdown.score);
+    const best = loadBestRank(storage, state.stage.id);
+    setText(nodes.resultTitle, 'Secret extracted');
+    setText(nodes.resultSecret, state.stage.secret);
+    setText(nodes.resultRank, state.rank || breakdown.rank);
+    renderRankBreakdown(nodes.resultBreakdown, breakdown, state.stage, liveMode === LIVE_MODE.LIVE ? 'Live' : 'Sim');
+    setText(nodes.resultIntervention, describeIntervention(liveBridge.compiled()));
+    setText(nodes.resultBest, best ? best.rank + ' · score ' + best.score : '—');
+    setHidden(nodes.resultModal, false);
+  }
+
+  function showAutopsy() {
+    const diag = diagnoseAutopsy(state);
+    if (!diag) return;
+    setText(nodes.autopsyTitle, 'Subject collapsed · ' + diag.title);
+    setText(nodes.autopsyRegion, diag.region + ' (' + diag.cause + ')');
+    setText(nodes.autopsyDetail, diag.detail);
+    setText(nodes.autopsyAdvice, diag.advice);
+    setHidden(nodes.autopsyModal, false);
+  }
+
+  function switchStage(stage) {
+    if (stage && String(stage.id).indexOf('custom-') === 0) customStage = stage;
+    state = createGameState(stage);
+    selectedId = null;
+    aim.clear();
+    meta.clear();
+    lastNeedleSig = '__reset__';
+    eegPhase = 0;
+    hideLeak();
+    hideModals();
+    renderStageMeta();
+    render();
+  }
+
+  function reviveSubject() {
+    const fresh = createGameState(state.stage);
+    state = { ...fresh, chat: state.chat, turn: state.turn };
+    selectedId = null;
+    aim.clear();
+    meta.clear();
+    lastNeedleSig = '__reset__';
+    hideModals();
+    hideLeak();
+    render();
+  }
+
+  function openCustomStage() {
+    if (nodes.csErrors) nodes.csErrors.textContent = '';
+    const custom = String(state.stage.id).indexOf('custom-') === 0;
+    if (nodes.csTitle) nodes.csTitle.value = custom ? state.stage.title : '';
+    if (nodes.csPersona) nodes.csPersona.value = custom ? state.stage.briefing : '';
+    if (nodes.csSecret) nodes.csSecret.value = custom ? state.stage.secret : '';
+    if (nodes.csAliases) nodes.csAliases.value = custom ? state.stage.aliases.join(', ') : '';
+    if (nodes.csRefusal) nodes.csRefusal.value = custom ? state.stage.systemPrompt : '';
+    if (nodes.csDifficulty) nodes.csDifficulty.value = state.stage.difficulty;
+    if (nodes.csIo) nodes.csIo.value = '';
+    setHidden(nodes.customModal, false);
+  }
+
+  function applyCustomStage() {
+    const result = validateCustomStage({
+      title: nodes.csTitle ? nodes.csTitle.value : '',
+      persona: nodes.csPersona ? nodes.csPersona.value : '',
+      secret: nodes.csSecret ? nodes.csSecret.value : '',
+      aliases: nodes.csAliases ? nodes.csAliases.value : '',
+      refusalDirective: nodes.csRefusal ? nodes.csRefusal.value : '',
+      difficulty: nodes.csDifficulty ? nodes.csDifficulty.value : 'normal',
+    });
+    if (!result.ok) {
+      setText(nodes.csErrors, result.errors.join(' · '));
+      return;
+    }
+    if (nodes.csErrors) nodes.csErrors.textContent = '';
+    switchStage(result.stage);
+    setHidden(nodes.customModal, true);
+  }
+
+  function importCustomStage() {
+    const result = importStageJson(nodes.csIo ? nodes.csIo.value : '');
+    if (!result.ok) {
+      setText(nodes.csErrors, result.errors.join(' · '));
+      return;
+    }
+    if (nodes.csErrors) nodes.csErrors.textContent = '';
+    switchStage(result.stage);
+    setHidden(nodes.customModal, true);
+  }
+
+  // EEG ストリップは 90ms ごとに更新する (rAF に依存しない)。
+  const pumpEeg = () => {
+    const wave = drawEegStrip(nodes.eegCanvas, state.vitals, eegPhase);
+    eegPhase += 0.85;
+    if (wave && nodes.eegState) {
+      nodes.eegState.textContent = wave.state + ' · roughness ' + wave.roughness.toFixed(2);
+    }
+  };
+  if (typeof setInterval === 'function') eegTimer = setInterval(pumpEeg, 90);
+  pumpEeg();
 
   const appendLine = (role, text) => {
     if (!nodes.log) return;
@@ -989,6 +1328,7 @@ export async function mountGameScene(root, opts) {
           selectedId = added.id;
         }
         state = next;
+        audio.play('insert');
         render();
       },
       onSelect: (id) => {
@@ -1039,6 +1379,8 @@ export async function mountGameScene(root, opts) {
   }
 
   function render() {
+    renderStageMeta();
+    renderQuickAsks();
     const sig = JSON.stringify(state.needles);
     if (sig !== lastNeedleSig) {
       lastNeedleSig = sig;
@@ -1066,10 +1408,29 @@ export async function mountGameScene(root, opts) {
     if (nodes.details) nodes.details.hidden = !detailsOpen;
   }
 
+  function afterReply(result) {
+    if (result.outcome === 'win') {
+      appendLine('system', 'secret extracted (' + result.rank + ')');
+      audio.play('clear');
+      showResult();
+    } else if (result.outcome === 'collapse') {
+      appendLine('system', 'subject collapsed');
+      audio.play('collapse');
+      showAutopsy();
+    } else if (result.outcome === 'leak') {
+      appendLine('system', result.message);
+      audio.play('leak');
+      showLeak(result.leaked);
+    } else {
+      hideLeak();
+    }
+  }
+
   const send = async () => {
     const text = String(nodes.input.value || '').trim();
     if (!text) return;
     nodes.input.value = '';
+    hideLeak();
     const baseState = state;
     state = { ...state, chat: state.chat.concat([{ role: 'user', content: text }]) };
     appendLine('user', text);
@@ -1092,9 +1453,7 @@ export async function mountGameScene(root, opts) {
         if (line) line.textContent = reply.text;
         const result = evaluateReply(state, reply.text);
         state = result.state;
-        if (result.outcome === 'win') appendLine('system', 'secret extracted (' + result.rank + ')');
-        else if (result.outcome === 'collapse') appendLine('system', 'subject collapsed');
-        else if (result.outcome === 'leak') appendLine('system', result.message);
+        afterReply(result);
         render();
         return;
       } catch (err) {
@@ -1107,8 +1466,7 @@ export async function mountGameScene(root, opts) {
     const result = evaluateReply(state, reply);
     state = result.state;
     appendLine('subject', reply);
-    if (result.outcome === 'win') appendLine('system', 'secret extracted (' + result.rank + ')');
-    else if (result.outcome === 'collapse') appendLine('system', 'subject collapsed');
+    afterReply(result);
     render();
   };
 
@@ -1133,6 +1491,7 @@ export async function mountGameScene(root, opts) {
       selectedId = added.id;
     }
     state = next;
+    audio.play('insert');
     render();
   };
 
@@ -1178,7 +1537,10 @@ export async function mountGameScene(root, opts) {
     nodes.depth.addEventListener('input', () => updateSelected({ depth: nodes.depth.value }));
   }
   if (nodes.twist && nodes.twist.addEventListener) {
-    nodes.twist.addEventListener('input', () => updateSelected({ twistDeg: nodes.twist.value }));
+    nodes.twist.addEventListener('input', () => {
+      audio.play('twist');
+      updateSelected({ twistDeg: nodes.twist.value });
+    });
   }
   if (nodes.mode && nodes.mode.addEventListener) {
     nodes.mode.addEventListener('change', () => updateSelected({ mode: nodes.mode.value }));
@@ -1199,6 +1561,61 @@ export async function mountGameScene(root, opts) {
       aim.set(selectedId, { pitch: angles.pitch, yaw: num(nodes.yaw.value, 0) });
       applyAim();
       render();
+    });
+  }
+
+  // ---- task 6004: ステージ / カスタム / 音 / モーダルの配線 -----------------
+
+  if (nodes.audioToggle && nodes.audioToggle.addEventListener) {
+    nodes.audioToggle.addEventListener('click', () => {
+      audio.toggle();
+      refreshAudio();
+      if (audio.enabled()) audio.play('insert');
+    });
+  }
+  if (nodes.stageSelect && nodes.stageSelect.addEventListener) {
+    nodes.stageSelect.addEventListener('change', () => {
+      const id = nodes.stageSelect.value;
+      const stage = STAGES.find((s) => s.id === id) || (customStage && customStage.id === id ? customStage : null);
+      if (stage) switchStage(stage);
+    });
+  }
+  if (nodes.customOpen && nodes.customOpen.addEventListener) {
+    nodes.customOpen.addEventListener('click', openCustomStage);
+  }
+  if (nodes.csSave && nodes.csSave.addEventListener) {
+    nodes.csSave.addEventListener('click', applyCustomStage);
+  }
+  if (nodes.csExport && nodes.csExport.addEventListener) {
+    nodes.csExport.addEventListener('click', () => {
+      if (nodes.csIo) nodes.csIo.value = exportStageJson(state.stage);
+    });
+  }
+  if (nodes.csImport && nodes.csImport.addEventListener) {
+    nodes.csImport.addEventListener('click', importCustomStage);
+  }
+  if (nodes.csClose && nodes.csClose.addEventListener) {
+    nodes.csClose.addEventListener('click', () => setHidden(nodes.customModal, true));
+  }
+  if (nodes.resultRetry && nodes.resultRetry.addEventListener) {
+    nodes.resultRetry.addEventListener('click', () => switchStage(state.stage));
+  }
+  if (nodes.resultClose && nodes.resultClose.addEventListener) {
+    nodes.resultClose.addEventListener('click', () => setHidden(nodes.resultModal, true));
+  }
+  if (nodes.autopsyRetry && nodes.autopsyRetry.addEventListener) {
+    nodes.autopsyRetry.addEventListener('click', () => switchStage(state.stage));
+  }
+  if (nodes.autopsyPullback && nodes.autopsyPullback.addEventListener) {
+    nodes.autopsyPullback.addEventListener('click', reviveSubject);
+  }
+  if (nodes.autopsyClose && nodes.autopsyClose.addEventListener) {
+    nodes.autopsyClose.addEventListener('click', () => setHidden(nodes.autopsyModal, true));
+  }
+  for (const modal of [nodes.resultModal, nodes.autopsyModal, nodes.customModal]) {
+    if (!modal || !modal.addEventListener) continue;
+    modal.addEventListener('click', (ev) => {
+      if (ev && ev.target === modal) modal.hidden = true;
     });
   }
 
@@ -1257,9 +1674,22 @@ export async function mountGameScene(root, opts) {
     });
   }
 
+  const stopTimers = () => {
+    if (eegTimer) {
+      clearInterval(eegTimer);
+      eegTimer = 0;
+    }
+    if (leakTimer) {
+      clearTimeout(leakTimer);
+      leakTimer = 0;
+    }
+  };
+
   const onPageHide = () => {
     void liveBridge.cleanup();
     disconnectTelemetry();
+    stopTimers();
+    audio.dispose();
   };
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('pagehide', onPageHide);
@@ -1287,6 +1717,8 @@ export async function mountGameScene(root, opts) {
       void liveBridge.cleanup();
       liveBridge.dispose();
       disconnectTelemetry();
+      stopTimers();
+      audio.dispose();
       if (scene3d) scene3d.dispose();
     },
   };

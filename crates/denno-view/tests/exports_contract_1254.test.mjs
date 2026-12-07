@@ -23,6 +23,9 @@ import * as game_engine from '../src/game_engine.mjs';
 import * as game_scene from '../src/game_scene.mjs';
 // task 6003: ライブ LLM ブリッジ。
 import * as game_live from '../src/game_live.mjs';
+// task 6004: EEG / カスタムステージ / 剖検 / ランクと手続き型 SFX。
+import * as game_progression from '../src/game_progression.mjs';
+import * as game_audio from '../src/game_audio.mjs';
 
 const MODULES = {
   frames,
@@ -38,6 +41,8 @@ const MODULES = {
   game_engine,
   game_scene,
   game_live,
+  game_progression,
+  game_audio,
 };
 
 // スナップショット: 期待する export 面。キーは Object.keys(ns).sort() と一致させる。
@@ -120,6 +125,18 @@ const SNAPSHOT = {
     objects: ["LIVE_ENDPOINTS", "LIVE_MODE"],
     consts: {"LIVE_SCHEMA": 1},
   },
+  game_progression: {
+    fns: ["bestScoreKey", "derivePartialLeaks", "describeIntervention", "diagnoseAutopsy", "difficultyStars", "eegSample", "eegSignalState", "eegWaveform", "exportStageJson", "importStageJson", "loadBestRank", "normaliseAliases", "quickAskPrompts", "rankBreakdown", "rankFromScore", "rankScore", "rankWeight", "sanitiseText", "saveBestRank", "stageProfiles", "validateCustomStage"],
+    classes: [],
+    objects: ["RANK_ORDER"],
+    consts: {"MAX_ALIASES": 12, "MAX_PARTIAL_LEAKS": 8, "MAX_SECRET_LEN": 160, "MAX_TEXT_LEN": 400, "MAX_TITLE_LEN": 80, "PROGRESSION_SCHEMA": 1, "STAGE_EXPORT_KIND": "denno-view/game-stage", "STAGE_EXPORT_VERSION": 1},
+  },
+  game_audio: {
+    fns: ["createGameAudio", "cueFor", "isAudioSupported", "planTones"],
+    classes: [],
+    objects: ["SOUND_CUES"],
+    consts: {"AUDIO_SCHEMA": 1},
+  },
 };
 
 const MODULE_NAMES = Object.keys(SNAPSHOT);
@@ -128,8 +145,8 @@ function namesOf(ns) {
   return Object.keys(ns).sort();
 }
 
-test('スナップショット対象は全 13 モジュールを網羅する', () => {
-  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_engine', 'game_live', 'game_scene', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
+test('スナップショット対象は全 15 モジュールを網羅する', () => {
+  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_audio', 'game_engine', 'game_live', 'game_progression', 'game_scene', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
 });
 
 for (const name of MODULE_NAMES) {
@@ -187,5 +204,6 @@ test('総 export 数がスナップショットで固定される', () => {
   // + task 6001 の brain_map / game_engine / game_scene の 27 export
   // + task 6002 の game_scene 幾何ヘルパ 5 export
   // + task 6003 の game_live の 21 export
-  assert.equal(total, 418);
+  // + task 6004 の game_progression の 30 export と game_audio の 6 export
+  assert.equal(total, 454);
 });
