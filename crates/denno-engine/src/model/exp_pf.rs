@@ -5213,6 +5213,10 @@ pub fn pf_res_xprof() -> bool {
 /// - decode ms/tok と c2000 の prefill に 1% 以上の回帰なし。
 /// - 14k の壁そのものは 1 COND 1 サンプルで 3.2-48.9 s と振れ、判定に使えない
 ///   (主張しない)。
+/// - 既定 on の最終確認 (lab t4706c、sha b5d2c7e6): env を付けない COND は
+///   14k の作業域 3,398 MiB で完走 (md5 37078bf1、2/2)。`DENNO_PF_D2D_FUSE=0`
+///   の COND は 3,478 MiB で、14k の最中に `cuMemAlloc 3 MiB` が
+///   空き 3 MiB・released 0 で失敗し空応答になった。
 pub const PF_D2D_FUSE_ENV: &str = "DENNO_PF_D2D_FUSE";
 
 /// [`PF_D2D_FUSE_ENV`] の既定 (on。lab t4706a/t4706b で採択)。
