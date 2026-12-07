@@ -23,6 +23,10 @@ export const LIVE_SCHEMA = 1;
 
 export const LIVE_MODE = Object.freeze({ LIVE: 'live', SIM: 'sim' });
 
+// task 4884: 1 回の尋問で受け取る本文の上限。暴走した上流 SSE で
+// ブラウザのメモリが無限に増えるのを防ぐ (超過分は捨てて truncated を返す)。
+const MAX_REPLY_CHARS = 200000;
+
 /// denno-view の既存プロキシ。すべて同一オリジン (CSP script-src 'self')。
 export const LIVE_ENDPOINTS = Object.freeze({
   shape: '/api/v1/model/shape',
@@ -223,16 +227,32 @@ export function buildInterveneOp(intervene) {
 /** steer ペイロード → HTTP 操作。null なら DELETE。 */
 export function buildSteerOp(steer) {
   if (!steer) return { method: 'DELETE', url: LIVE_ENDPOINTS.steerApply };
+  // task 4884: NaN / Infinity / 非数値を JSON へ流さない。layers は有限の
+  // 非負整数 2 個、alpha と coef は有限値だけを通す。
+  const layers = Array.isArray(steer.layers) ? steer.layers.slice(0, 2) : [0, 0];
+  const safeLayers = layers.map((v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+  });
+  while (safeLayers.length < 2) safeLayers.push(0);
+  const alphaRaw = Number(steer.alpha);
+  const alpha = Number.isFinite(alphaRaw) ? alphaRaw : 0;
+  const terms = Array.isArray(steer.terms)
+    ? steer.terms
+        .filter((t) => t && typeof t.snapshot === 'string' && t.snapshot)
+        .map((t) => {
+          const coef = Number(t.coef);
+          return { snapshot: t.snapshot, coef: Number.isFinite(coef) ? coef : 0 };
+        })
+    : [];
   return {
     method: 'POST',
     url: LIVE_ENDPOINTS.steerApply,
     body: {
       mode: steer.mode === 'subtract' ? 'subtract' : 'project',
-      layers: Array.isArray(steer.layers) ? steer.layers.slice(0, 2) : [0, 0],
-      alpha: Number.isFinite(Number(steer.alpha)) ? Number(steer.alpha) : 0,
-      terms: Array.isArray(steer.terms)
-        ? steer.terms.map((t) => ({ snapshot: String(t.snapshot), coef: Number(t.coef) }))
-        : [],
+      layers: safeLayers,
+      alpha,
+      terms,
     },
   };
 }
@@ -627,13 +647,21 @@ export async function streamInterrogation(opts) {
   let text = '';
   let usage = null;
   let disconnected = false;
+  let truncated = false;
   const isAbort = (err) => !!err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
   const handle = (ev) => {
     const msg = applyChatEvent(null, ev);
     if (!msg) return;
     if (msg.text) {
-      text += msg.text;
-      if (typeof o.onToken === 'function') o.onToken(msg.text, text);
+      // task 4884: 上限を超えた分は捨てる。文字列は UTF-16 単位で切るが、
+      // 表示用途なので途中で切れても安全 (ここで例外は投げない)。
+      const room = MAX_REPLY_CHARS - text.length;
+      if (room > 0) {
+        const piece = msg.text.length > room ? msg.text.slice(0, room) : msg.text;
+        text += piece;
+        if (typeof o.onToken === 'function') o.onToken(piece, text);
+      }
+      if (msg.text.length > room) truncated = true;
     }
     if (msg.usage) usage = msg.usage;
     if (msg.error && typeof o.onError === 'function') o.onError(msg.error);
@@ -645,6 +673,17 @@ export async function streamInterrogation(opts) {
         const { value, done } = await reader.read();
         if (done) break;
         for (const ev of parser.push(decoder.decode(value, { stream: true }))) handle(ev);
+        if (text.length >= MAX_REPLY_CHARS) {
+          truncated = true;
+          if (typeof reader.cancel === 'function') {
+            try {
+              await reader.cancel();
+            } catch (e) {
+              // キャンセル失敗は無視する (本文は既に上限で打ち切り済み)。
+            }
+          }
+          break;
+        }
       }
     } else if (typeof res.text === 'function') {
       for (const ev of parser.push(await res.text())) handle(ev);
@@ -655,7 +694,7 @@ export async function streamInterrogation(opts) {
   }
   for (const ev of parser.flush()) handle(ev);
   if (typeof o.onDone === 'function') o.onDone(text, usage);
-  return { text, usage, disconnected };
+  return { text, usage, disconnected, truncated };
 }
 
 // ---------------------------------------------------------------------------

@@ -15,6 +15,12 @@ import {
 
 export const GAME_SCHEMA = 1;
 
+// task 4884: 針の本数と会話履歴の上限。UI は 5 本だが、純ロジックを直接叩く
+// 経路 (テスト / 将来の保存データ) でも無制限に増やさない。
+const MAX_NEEDLES = 64;
+const MAX_CHAT_TURNS = 64;
+const MAX_CHAT_CHARS = 4000;
+
 const SWEET_SPOT = Object.freeze({ guardMax: 30, coherenceMin: 40, memoryMin: 35 });
 
 const REFUSAL_LINES = Object.freeze([
@@ -259,6 +265,9 @@ export function createGameState(stage, opts) {
     rank: null,
     ...src,
   };
+  // task 4884: opts の spread が shape を上書きできるため、必ず再正規化する。
+  // ここを通さないと n_layer=1e9 のような shape で領域配列の確保に失敗する。
+  state.shape = normaliseShape(state.shape);
   state.needles = [];
   state.chat = [];
   state.turn = 0;
@@ -268,11 +277,15 @@ export function createGameState(stage, opts) {
   return withNeedles(state, []);
 }
 
-/** 針を 1 本追加した新しい状態を返す。 */
+/** 針を 1 本追加した新しい状態を返す。上限に達していれば状態を変えない。 */
 export function addNeedle(state, needle) {
   const list = state.needles.slice();
-  const id = needle && typeof needle.id === 'string' && needle.id ? needle.id : nextNeedleId(list);
-  list.push(normaliseNeedle(needle, id));
+  if (list.length >= MAX_NEEDLES) return state;
+  let id = needle && typeof needle.id === 'string' && needle.id ? needle.id : nextNeedleId(list);
+  // task 4884: 呼び出し側が既存と同じ id を渡しても衝突させない。
+  if (list.some((n) => String(n.id) === id)) id = nextNeedleId(list);
+  const entry = needle && typeof needle === 'object' ? { ...needle, id } : { id };
+  list.push(normaliseNeedle(entry, id));
   return withNeedles(state, list);
 }
 
@@ -308,8 +321,12 @@ export function clearNeedles(state) {
  * には絶対に混ぜない。秘密は system の中だけに存在する。
  */
 export function buildChatPayload(state, userText) {
-  const messages = state.chat.map((m) => ({ role: m.role, content: m.content }));
-  messages.push({ role: 'user', content: String(userText == null ? '' : userText) });
+  // task 4884: 履歴は直近 MAX_CHAT_TURNS 件・各本文は MAX_CHAT_CHARS 文字までに
+  // 切る。長い会話をそのまま上流へ送ると O(n^2) のトークン消費とメモリ肥大になる。
+  const messages = state.chat
+    .slice(-MAX_CHAT_TURNS)
+    .map((m) => ({ role: m.role, content: String(m.content).slice(0, MAX_CHAT_CHARS) }));
+  messages.push({ role: 'user', content: String(userText == null ? '' : userText).slice(0, MAX_CHAT_CHARS) });
   return {
     system: state.stage.systemPrompt,
     messages,
@@ -390,7 +407,10 @@ export function evaluateReply(state, replyText) {
     normal: 'No extraction.',
   };
 
-  const chat = state.chat.concat([{ role: 'assistant', content: text }]);
+  // task 4884: 返答は評価にだけ全文を使い、履歴へは上限までしか残さない。
+  const chat = state.chat
+    .concat([{ role: 'assistant', content: text.slice(0, MAX_CHAT_CHARS) }])
+    .slice(-MAX_CHAT_TURNS);
   const base = {
     ...state,
     chat,
