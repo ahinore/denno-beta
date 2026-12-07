@@ -10843,3 +10843,67 @@ mod pf4211_tests {
         assert_eq!(BA2_TOKS, 32);
     }
 }
+
+
+/// task 4705: decode full attention の MAXB=2 版 (`DENNO_DEC_FULL_ATTN_OPT`) の
+/// 真理値表と、形の門 (dh <= 256) が `DNO_FDT_MAXB = 2` と一致すること。
+#[cfg(test)]
+mod fa4705_tests {
+    use super::*;
+
+    /// 既定 on (task 4705 の lab t4705c で full 段が全条件で下がった)、
+    /// 明示的な偽値だけ off (typo は on のまま)。
+    #[test]
+    fn dec_full_attn_opt_truth_table() {
+        assert!(dec_full_attn_opt_from_value(None), "既定 on");
+        for v in ["1", "on", "true", "yes", " ON ", "Yes", "", "opt", "2"] {
+            assert!(dec_full_attn_opt_from_value(Some(v)), "v={v:?} は on のはず");
+        }
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!dec_full_attn_opt_from_value(Some(v)), "v={v:?} は off のはず");
+        }
+        // 既定 on の台帳に載っている (PTX と 2 エントリを宣言している)。
+        #[cfg(feature = "cuda")]
+        {
+            let rows: Vec<_> = crate::gate_audit::DEFAULT_ON_GATES
+                .iter()
+                .filter(|g| g.env == DEC_FULL_ATTN_OPT_ENV)
+                .collect();
+            assert_eq!(rows.len(), 1, "DENNO_DEC_FULL_ATTN_OPT が台帳に無い/重複");
+            assert_eq!(rows[0].ptx, "kernels_attn_dec7.ptx");
+            assert_eq!(rows[0].path_env, "DENNO_DEC_FA_DEC7_PTX");
+            assert_eq!(
+                rows[0].entries,
+                &["dno_attn_flashdec_t2b", "dno_kv_f32_to_bf16_d"]
+            );
+            assert!((rows[0].on)(), "既定 on でない");
+            assert!(
+                !crate::gate_audit::DEFAULT_OFF_GATES
+                    .iter()
+                    .any(|o| o.env == DEC_FULL_ATTN_OPT_ENV),
+                "既定 on のゲートが既定 off の台帳にも載っている"
+            );
+        }
+    }
+
+    /// 形の門: `DNO_FDT_MAXB = 2` は `2 * 128 = 256` 要素までしか覆わない。
+    /// 既定モデルの `dh = 256` はちょうど覆い、257 以上は dec6 (MAXB=4) へ落ちる。
+    #[test]
+    fn dec7_shape_gate_matches_maxb2() {
+        assert_eq!(DEC7_MAX_DH, 2 * 128);
+        assert!(dec7_shape_ok(256));
+        assert!(dec7_shape_ok(128));
+        assert!(!dec7_shape_ok(257));
+        assert!(!dec7_shape_ok(512));
+    }
+
+    /// 既定モデル (flash-next) の full 層は dh = 256 なので門の内側に居る
+    /// (このテストが赤になったら既定モデルの形が変わった = カーネルを作り直す)。
+    #[test]
+    fn dec7_covers_default_model_head_dim() {
+        assert!(
+            dec7_shape_ok(256),
+            "既定モデルの head_dim 256 が MAXB=2 版の門の外になった"
+        );
+    }
+}

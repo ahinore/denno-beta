@@ -104,6 +104,18 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_TC8Q3_PTX",
         on: crate::model::exp_pf::tc8q_v3_on,
     },
+    // task 4705: decode full attention の bf16 flashdec を `DNO_FDT_MAXB = 2` で
+    // 作り直した PTX (`kernels_attn_dec7.ptx`) に差し替える (dh <= 256 の回だけ。
+    // 演算列・縮約順・part の行は同一なので値はビット一致)。lab t4705c で
+    // full 段が 14k -1.4% / 3.8k -1.3% / 短い文脈 -1.3% (GPU 側は 14k -3.3%)。
+    // `DENNO_DEC_FULL_ATTN_OPT=0` で dec6 へ戻る。
+    GatePtx {
+        env: "DENNO_DEC_FULL_ATTN_OPT",
+        ptx: "kernels_attn_dec7.ptx",
+        entries: &["dno_attn_flashdec_t2b", "dno_kv_f32_to_bf16_d"],
+        path_env: "DENNO_DEC_FA_DEC7_PTX",
+        on: crate::cuda::dec_full_attn_opt_on,
+    },
     // task 4265: ルータ (`ffn_gate_inp`) の F32 重みを読み込み時に Q8_0 へ量子化する
     // (VRAM 常駐 240 -> 64 MiB・decode は mix の鎖に dn6 を載せ、prefill は既存の
     // 量子 GEMM)。lab t4265c で採否 yes。`DENNO_DEC_ROUTER_Q8=0` で切り戻し。
