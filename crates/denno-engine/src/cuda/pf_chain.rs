@@ -2159,14 +2159,17 @@ pub fn pf_accum_hc_launch(
     if ctx.make_current().is_err() {
         return false;
     }
+    let res_need = (row_off + ntok).saturating_mul(hc).saturating_mul(e).saturating_mul(4);
+    let inj_need = (row_off + ntok).saturating_mul(hc).saturating_mul(4);
+    let Some(res) = pf_res_view(res_need) else {
+        return false;
+    };
     PF_DEV.with(|cell| -> bool {
         let d = cell.borrow();
-        let (Some(res), Some(inj)) = (d.res.as_ref(), d.inj.as_ref()) else {
+        let Some(inj) = d.inj.as_ref() else {
             return false;
         };
-        let res_need = (row_off + ntok).saturating_mul(hc).saturating_mul(e).saturating_mul(4);
-        let inj_need = (row_off + ntok).saturating_mul(hc).saturating_mul(4);
-        if res.bytes() < res_need || inj.bytes() < inj_need {
+        if inj.bytes() < inj_need {
             return false;
         }
         let mut pr = res.ptr() + (row_off * hc * e * 4) as u64;

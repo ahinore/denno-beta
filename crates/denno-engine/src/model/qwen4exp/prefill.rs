@@ -7386,7 +7386,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                         iv,
                     )?;
                     if ok && hc_fuse {
-                        fused_any |= Self::pf_hc_fuse_accum(&ranges, 0, nt_all, hc, e)?;
+                        fused_any |= Self::pf_hc_fuse_accum(&ranges, 0, nt_all, hc, e, d2d_fuse)?;
                     }
                     ok
                 } else {
@@ -7411,7 +7411,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                             )?
                         };
                         if ok && hc_fuse {
-                            fused_any |= Self::pf_hc_fuse_accum(&ranges, t0, nt, hc, e)?;
+                            fused_any |= Self::pf_hc_fuse_accum(&ranges, t0, nt, hc, e, d2d_fuse)?;
                         }
                         if !ok {
                             if fused_any {
@@ -7478,18 +7478,27 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             q4prof::add(&q4prof::MOE, t_moe);
             // ---- 3. 全チャンクの combine ----
             if hc_fuse && ffn_dev {
-                // task 4697: res は融合 accum が更新済み (park も保存済み)。
-                // 層の出口の役割記録とフックだけをここで 1 回行う。
+                // task 4697 + task 4706: res は融合 accum が更新済み (d2d_fuse 中は
+                // park[ci] を直接更新、そうでなければ park へ退避済み)。
+                final_res_bound = d2d_fuse;
                 if let Some(r) = roles.as_deref() {
                     emit_role_act(il, r);
                 }
                 if let Some(h) = on_layer.as_deref_mut() {
-                    let (lstart, lend) = *ranges.last().expect("ranges は空でない");
+                    let last_ci = ranges.len() - 1;
+                    let (lstart, lend) = ranges[last_ci];
                     let lnt = lend - lstart;
                     let t = lnt - 1;
                     let mut row = vec![0.0f32; hc_dim];
+                    let on_bound = d2d_fuse && crate::cuda::pf_res_bind_slot(last_ci);
                     if !crate::cuda::pf_download_res_row(t, hc_dim, &mut row) {
+                        if on_bound {
+                            crate::cuda::pf_res_unbind();
+                        }
                         Self::pf_bail("層の出口フック用の res D2H に失敗")?;
+                    }
+                    if on_bound {
+                        crate::cuda::pf_res_unbind();
                     }
                     h(&LayerOut {
                         il,
@@ -7678,6 +7687,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         nt: usize,
         hc: usize,
         e: usize,
+        d2d_fuse: bool,
     ) -> Result<bool> {
         let Some(inp) = crate::cuda::pf_lm_take_accum() else {
             return Err(one("hc_fuse: MoE の accum 入力が無い"));
@@ -7696,18 +7706,27 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             let chunk_nt = ce - cs;
             let local = s0 - t0;
             let row_off = s0 - cs;
-            if !crate::cuda::pf_res_park_load(ci, chunk_nt, hc, e) {
+            let res_bound = d2d_fuse && crate::cuda::pf_res_bind_slot(ci);
+            if !res_bound && !crate::cuda::pf_res_park_load(ci, chunk_nt, hc, e) {
                 return Err(one("hc_fuse: res の復帰に失敗"));
             }
             if !crate::cuda::pf_lm_inj_load(ci, chunk_nt, hc) {
+                if res_bound {
+                    crate::cuda::pf_res_unbind();
+                }
                 return Err(one("hc_fuse: inject の復帰に失敗"));
             }
             let prow = inp.prow + (local * inp.kk * 4) as u64;
             let w = inp.w + (local * inp.kk * 4) as u64;
             if !crate::cuda::pf_accum_hc_launch(inp.h, prow, w, inp.kk, e, hc, s1 - s0, row_off) {
+                if res_bound {
+                    crate::cuda::pf_res_unbind();
+                }
                 return Err(one("hc_fuse: 融合カーネルの起動に失敗"));
             }
-            if !crate::cuda::pf_res_park_save(ci, chunk_nt, hc, e) {
+            if res_bound {
+                crate::cuda::pf_res_unbind();
+            } else if !crate::cuda::pf_res_park_save(ci, chunk_nt, hc, e) {
                 return Err(one("hc_fuse: res の退避に失敗"));
             }
             any = true;
