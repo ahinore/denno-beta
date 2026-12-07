@@ -273,6 +273,25 @@ fn assert_no_leak(label: &str, text: &str, mock_port: u16) {
 // 上流 HTTP モック (スレッド + 生 TCP)
 // ---------------------------------------------------------------------------
 
+/// 上流の記録 (`before` 以降) から、拒否されるべき `/api/v1/x` に対応する
+/// 上流パス `/v1/x` への漏れだけを抽出する。
+///
+/// 背景の上流 WS 再接続 (`GET /v1/telemetry/ws`) は同じモックに記録されるが、
+/// `/v1/x` ではないので無視される。これにより負荷でポーラが割り込んでも
+/// 総ヒット数の比較で誤検知せず、かつ本物の漏れは取りこぼさない。
+fn leaked_v1_x_targets(seen: &[String], before: usize) -> Vec<String> {
+    seen.get(before..)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|l| {
+            l.split_whitespace()
+                .nth(1)
+                .is_some_and(|t| t.starts_with("/v1/x"))
+        })
+        .cloned()
+        .collect()
+}
+
 #[derive(Clone, Default)]
 struct HttpState {
     /// (要求行, 本文) を順に記録する。
@@ -1103,17 +1122,25 @@ async fn malformed_bodies_and_query_targets_are_bounded_and_forwarded_verbatim()
     }
 
     // 8 KB の長いクエリはそのまま上流へ (有界応答)。
+    // 背景の上流 WS 再接続が割り込むと `last()` は別要求を指すため、
+    // 要求前の位置から探す (総件数ではなく内容で判定する)。
+    let before_long = mock.state.count();
     let long_q = format!("/api/v1/x?q={}", "z".repeat(8000));
     let r = http_get(vport, &long_q);
     assert_eq!(r.status, 200, "長いクエリが 200 でない");
     assert!(r.body.len() < 4096, "長いクエリの応答が大きすぎる");
     let seen = mock.state.targets();
     assert!(
-        seen.last().is_some_and(|l| l.contains(&"z".repeat(8000))),
-        "長いクエリが上流へ届いていない"
+        seen[before_long..]
+            .iter()
+            .any(|l| l.contains(&"z".repeat(8000))),
+        "長いクエリが上流へ届いていない: {:?}",
+        &seen[before_long..]
     );
 
     // 壊れたパーセント列は 400、上流へは流さない。
+    // 背景の上流 WS 再接続 (既定 2 秒ごと) が同じモックに記録されるため、
+    // 総ヒット数ではなく「上流ターゲットに `/v1/x` が現れないこと」で判定する。
     let before = mock.state.count();
     for target in ["/api/v1/x?q=%zz", "/api/v1/x?q=%", "/api/v1/x?q=%4"] {
         let r = http_get(vport, target);
@@ -1125,7 +1152,24 @@ async fn malformed_bodies_and_query_targets_are_bounded_and_forwarded_verbatim()
         );
         assert_no_leak(target, &r.text(), mock.port);
     }
-    assert_eq!(mock.state.count(), before, "壊れた %xx が上流へ流れた");
+    let leaked = leaked_v1_x_targets(&mock.state.targets(), before);
+    assert!(leaked.is_empty(), "壊れた %xx が上流へ流れた: {leaked:?}");
+
+    // 回帰: 背景ポーラの WS ハンドシェイクが混ざっても誤検知せず、
+    // かつ本物の `/v1/x` 漏れは取りこぼさないこと。
+    let mixed = vec![
+        "GET /v1/telemetry/ws".to_string(),
+        "GET /v1/x?q=%zz".to_string(),
+    ];
+    assert!(
+        leaked_v1_x_targets(&mixed[..1], 0).is_empty(),
+        "背景ポーラの記録だけで漏れと誤検知した"
+    );
+    assert_eq!(
+        leaked_v1_x_targets(&mixed, 0),
+        vec!["GET /v1/x?q=%zz".to_string()],
+        "本物の /v1/x 漏れを検出できない"
+    );
 
     // 生の `#` は request-target の解析 (http::Uri) で切り捨てられ、handler には
     // `#` より前だけが届く。したがって fragment で上流ターゲットをすり替える
