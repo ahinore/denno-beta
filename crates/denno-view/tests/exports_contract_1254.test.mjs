@@ -106,7 +106,7 @@ const SNAPSHOT = {
     consts: {"GAME_SCHEMA": 1},
   },
   game_scene: {
-    fns: ["mountGameScene", "needleFromInputs", "projectRegion"],
+    fns: ["brainSurfaceDisplacement", "formatMappingDiagramData", "mountGameScene", "needleFromInputs", "needleShaftSegment", "projectRegion", "regionGlowColor", "tiltDirectionVector"],
     classes: [],
     objects: [],
     consts: {"SCENE_SCHEMA": 1},
@@ -176,5 +176,6 @@ test('総 export 数がスナップショットで固定される', () => {
   const total = MODULE_NAMES.reduce((n, m) => n + namesOf(MODULES[m]).length, 0);
   // 352 + reconnect.mjs の 13 export (task 1106 の 10 + task 1521 の 3)
   // + task 6001 の brain_map / game_engine / game_scene の 27 export
-  assert.equal(total, 392);
+  // + task 6002 の game_scene 幾何ヘルパ 5 export
+  assert.equal(total, 397);
 });
