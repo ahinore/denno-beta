@@ -62,9 +62,11 @@
 //!   検証は `crates/denno-server/tests/scheduler_fair_1041.rs`。
 //!
 //!   既知の限界 (挙動は変えていない):
-//!   - キュー内でクライアントが切断したジョブは、worker が pull して admit で
-//!     切断を検知するまでキュー容量を占有する。スロットが埋まっている間は
-//!     新規クライアントが 503 を見ることがある (公平性ではなく容量の話)。
+//!   - task 4749 で解消: 待ち行列の各エントリはクライアントの生存プローブ
+//!     (`job_client_gone`) を持ち、[`Scheduler::pending`] / 次の `enqueue` が
+//!     切断済みエントリの容量を即座に返す (worker の pull を待たない)。`Job`
+//!     自体は worker が pull して admit → ステップ境界の abort を通すため、
+//!     `SessionAdmit`/`SessionDone` の 1 対 1 は保たれる。
 //!   - worker が死んで `try_send` が `Disconnected` を返す場合も [`QueueFull`]
 //!     として返す (`submit_*` の戻り値型を広げないため)。ワーカーの死活は
 //!     `/ready` (`Lifecycle::worker_alive`) が別途報告する。
@@ -75,8 +77,9 @@
 //!   打ち切られ、`in_flight == 0` / `pending == 0` / `slot_busy_count() == 0` に
 //!   戻る。待ち行列の非ストリーム要求の切断も、worker が pull した時点で
 //!   `admit_job` の `client_gone` 判定 (または次のステップ境界スイープ) が拾い、
-//!   キュー容量と KV スロットを解放する — 切断済みジョブが pull までキュー容量を
-//!   占有するのは既知の限界 (漏れではない)。検証は
+//!   キュー容量と KV スロットを解放する。task 4749 以降は pull を待たず、
+//!   `pending()` / `enqueue()` の回収がキュー容量を即座に返す (Job は worker が
+//!   admit → abort してテレメトリ対を保つ)。検証は
 //!   `crates/denno-server/tests/client_disconnect_audit_2401.rs`。
 //!
 //! - task 2451: 遅い読み手 (slow consumer) の配信監査 (実装は変えず、不変条件を
@@ -429,19 +432,67 @@ impl Run {
     }
 }
 
+/// task 4749: 待ち行列に積まれた 1 ジョブ。
+///
+/// `inner` は worker が pull した時点で `take()` される。`released` は
+/// キュー容量 (`queued`) を既に返却したことを示すフラグで、reaper と worker の
+/// 二重減算を防ぐ。reaper は容量だけを即座に返し、`Job` は worker が pull する
+/// まで残す — これにより「切断済みの待ちがキュー容量を占有し続ける」バグを
+/// 直しつつ、`Admit`/`Done` のテレメトリ対 (worker の admit → ステップ境界
+/// スイープの abort) を保つ (task 1761 の不変条件)。
+struct QueuedJob {
+    inner: Mutex<Option<Job>>,
+    /// 受付時刻 (admit 期限 / 無進捗の起点)。
+    submitted: Instant,
+    /// キュー容量 (`queued`) を既に返却したか。
+    released: AtomicBool,
+}
+
+/// 待ち行列中のジョブのクライアントが既に消えているか (s38/s44 と同じ観測)。
+/// 応答チャネルの Receiver が drop されると Sender 側の `is_closed()` が true。
+fn job_client_gone(job: &Job) -> bool {
+    match job {
+        Job::Chat { respond, .. } => respond.is_closed(),
+        Job::Stream { events, .. } => events.is_closed(),
+        Job::OpenaiStream { events, .. } => events.is_closed(),
+    }
+}
+
+/// ミューテックスのポイズンを回復して中身を使う (ログ経路と同じ方針)。
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 待ち行列エントリからジョブを取り出す (worker が pull した時点で 1 回だけ)。
+fn pull_queued_job(entry: &QueuedJob) -> Option<(Instant, Job)> {
+    let job = lock_unpoison(&entry.inner).take()?;
+    Some((entry.submitted, job))
+}
+
 /// リクエストスケジューラ。有界キュー + 単一ワーカースレッド。
 pub struct Scheduler {
-    tx: mpsc::SyncSender<(Instant, Job)>,
+    tx: mpsc::Sender<Arc<QueuedJob>>,
+    /// task 4749: 待ち行列の索引 (切断回収用)。worker が pull したエントリや
+    /// reaper が容量を返したエントリはここから外す。
+    queued_jobs: Mutex<Vec<Arc<QueuedJob>>>,
     /// 現在進行中 (pull 済み未完了) のジョブ数。観測/テスト用
     in_flight: Arc<AtomicUsize>,
     /// P817: 受付済みでワーカーがまだ pull していないジョブ数。
     /// graceful drain は「キュー + 進行中」が 0 になるのを待つ。
+    /// task 4749: これは「未 pull」の数で、切断済みでも worker が pull するまで
+    /// 含む (idle 判定が worker の処理を取りこぼさないため)。
     queued: Arc<AtomicUsize>,
+    /// task 4749: 待ち行列の **容量** を占めている生きた (未回収) ジョブ数。
+    /// 切断済みエントリは reaper がここから即座に外す。`queued` とは別にして
+    /// 「容量は pull を待たずに返す」と「idle は worker の処理を待つ」を両立する。
+    reserved: Arc<AtomicUsize>,
     /// P817: 運用の状態 (`/ready` / drain)。
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
     /// P873: 完了 / 打ち切りの計数 (`/ready` が読む)。
     stats: Arc<RunStats>,
     max_queue: usize,
+    /// 実効の待ち行列容量 (`max_queue.max(1)` — task 2081 の床)。
+    queue_cap: usize,
     limits: Limits,
 }
 
@@ -480,13 +531,20 @@ impl Scheduler {
         limits: Limits,
         ready: bool,
     ) -> Self {
-        let (tx, rx) = mpsc::sync_channel(max_queue.max(1));
+        // task 4749: 容量は `queued` カウンタで厳密に管理し、チャネル自体は
+        // 無界にする。切断済みエントリは reaper が容量を即座に返し (Job は
+        // worker が pull して admit/abort しテレメトリ対を保つ)、チャネルに
+        // 残るのは小さな `Arc<QueuedJob>` だけ。`max_queue.max(1)` は従来の床。
+        let queue_cap = max_queue.max(1);
+        let (tx, rx) = mpsc::channel();
         let in_flight = Arc::new(AtomicUsize::new(0));
         let queued = Arc::new(AtomicUsize::new(0));
+        let reserved = Arc::new(AtomicUsize::new(0));
         let lifecycle = crate::lifecycle::Lifecycle::new(ready);
         let stats = Arc::new(RunStats::default());
         let worker_in_flight = in_flight.clone();
         let worker_queued = queued.clone();
+        let worker_reserved = reserved.clone();
         let worker_lifecycle = lifecycle.clone();
         let worker_stats = stats.clone();
         std::thread::Builder::new()
@@ -497,13 +555,25 @@ impl Scheduler {
                     rx,
                     worker_in_flight,
                     worker_queued,
+                    worker_reserved,
                     worker_lifecycle,
                     worker_stats,
                     limits,
                 )
             })
             .expect("scheduler スレッドの起動に失敗");
-        Self { tx, in_flight, queued, lifecycle, stats, max_queue, limits }
+        Self {
+            tx,
+            queued_jobs: Mutex::new(Vec::new()),
+            in_flight,
+            queued,
+            reserved,
+            lifecycle,
+            stats,
+            max_queue,
+            queue_cap,
+            limits,
+        }
     }
 
     pub fn max_queue(&self) -> usize {
@@ -515,9 +585,28 @@ impl Scheduler {
         &self.lifecycle
     }
 
-    /// P817: 受付済みでまだ実行が始まっていないジョブ数。
+    /// P817: 受付済みでまだ実行が始まっていないジョブ数 (未 pull)。
+    ///
+    /// task 4749: 読む前に切断済みクライアントの **容量** を回収する。ただし
+    /// 返す値は「worker がまだ pull していない本数」で、切断済みでも pull まで
+    /// 含む — idle 判定 (`pending() == 0 && in_flight() == 0`) が worker の
+    /// 後始末 (admit → abort) を取りこぼさないため。
     pub fn pending(&self) -> usize {
+        self.reap_disconnected_queued();
         self.queued.load(Ordering::SeqCst)
+    }
+
+    /// task 4749: 待ち行列の容量を占めている生きたジョブ数 (切断済みは即座に
+    /// 除外)。drain の idle 判定はこちらを使う — 切断済みの待ちで drain が
+    /// 止まらないようにする (worker の pull を待たない)。
+    pub fn drain_pending(&self) -> usize {
+        self.reap_disconnected_queued();
+        self.reserved.load(Ordering::SeqCst)
+    }
+
+    /// task 4749: drain が完了してよいか。容量 (生きた待ち) と進行中が 0。
+    pub fn drain_idle(&self) -> bool {
+        self.drain_pending() == 0 && self.in_flight.load(Ordering::SeqCst) == 0
     }
 
     /// P57: 実際に使われている上限 (観測/テスト用)。
@@ -615,15 +704,105 @@ impl Scheduler {
 
     /// P817: キューへ積む唯一の経路。`queued` の増減をここに閉じ込める
     /// (drain の待ち判定が取りこぼさないため)。
+    ///
+    /// task 4749: 受付前に切断済みエントリの容量を回収し、`queued` の CAS 予約で
+    /// 容量を判定する (チャネルの容量ではなくカウンタが契約)。予約に失敗した
+    /// 要求は `queued` を増やさずに [`QueueFull`] を返すので、拒否が会計や
+    /// KV スロットを汚さない。
     fn enqueue(&self, job: Job) -> Result<(), QueueFull> {
+        self.reap_disconnected_queued();
+        if !self.reserve_queue_slot() {
+            return Err(QueueFull);
+        }
+        let entry = Arc::new(QueuedJob {
+            inner: Mutex::new(Some(job)),
+            submitted: Instant::now(),
+            released: AtomicBool::new(false),
+        });
+        // `queued` は「未 pull」の数 (reaper は触らない)。容量は `reserved`。
         self.queued.fetch_add(1, Ordering::SeqCst);
-        match self.tx.try_send((Instant::now(), job)) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                self.queued.fetch_sub(1, Ordering::SeqCst);
-                Err(QueueFull)
+        lock_unpoison(&self.queued_jobs).push(entry.clone());
+        if self.tx.send(entry.clone()).is_err() {
+            // worker が死んでいる (`Disconnected`)。旧実装と同じく QueueFull。
+            // 回収と競合した場合に二重減算しないよう `released` で判定する。
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            let needs_res = !entry.released.swap(true, Ordering::SeqCst);
+            let mut reg = lock_unpoison(&self.queued_jobs);
+            reg.retain(|e| !Arc::ptr_eq(e, &entry));
+            drop(reg);
+            if needs_res {
+                self.reserved.fetch_sub(1, Ordering::SeqCst);
+            }
+            return Err(QueueFull);
+        }
+        Ok(())
+    }
+
+    /// task 4749: `reserved` (容量) の予約 (CAS ループ)。実効容量は `max_queue.max(1)`。
+    fn reserve_queue_slot(&self) -> bool {
+        let mut cur = self.reserved.load(Ordering::SeqCst);
+        loop {
+            if cur >= self.queue_cap {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => cur = now,
             }
         }
+    }
+
+    /// task 4749: 待ち行列中にクライアントが消えたエントリの **容量だけ** を返す。
+    ///
+    /// worker が pull するまで待たずに `reserved` を減算するので、切断済みの
+    /// 待ちが後続要求の 503 や drain の待ちを生まない。`Job` は取り出さず
+    /// チャネルに残す — worker が pull して通常どおり admit → ステップ境界の
+    /// abort を通るため、`SessionAdmit`/`SessionDone` が 1 対 1 のまま保たれる
+    /// (取り出すと admit されず Done も出ず、task 1761 の会計が崩れる)。
+    /// `queued` (未 pull 数) は減らさないので、idle 判定は worker の後始末を
+    /// 待てる。二重減算はエントリの `released` フラグで防ぐ (worker 側が読む)。
+    fn reap_disconnected_queued(&self) {
+        let entries: Vec<Arc<QueuedJob>> = {
+            let reg = lock_unpoison(&self.queued_jobs);
+            if reg.is_empty() {
+                return;
+            }
+            reg.clone()
+        };
+        let mut stale: Vec<Arc<QueuedJob>> = Vec::new();
+        let mut freed = 0usize;
+        for entry in entries {
+            let slot = lock_unpoison(&entry.inner);
+            match slot.as_ref() {
+                // worker が pull 済み — 索引から外すだけ (容量は worker が返した)。
+                None => {
+                    drop(slot);
+                    stale.push(entry);
+                }
+                Some(job) if job_client_gone(job) => {
+                    drop(slot);
+                    // 容量を 1 度だけ返す。`Job` は worker の admit/abort 用に残す。
+                    if !entry.released.swap(true, Ordering::SeqCst) {
+                        freed += 1;
+                    }
+                    stale.push(entry);
+                }
+                Some(_) => {}
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        if freed > 0 {
+            self.reserved.fetch_sub(freed, Ordering::SeqCst);
+        }
+        let mut reg = lock_unpoison(&self.queued_jobs);
+        reg.retain(|e| !stale.iter().any(|s| Arc::ptr_eq(s, e)));
     }
 
     /// SSE ストリーミング生成をキューに入れる。満杯なら `QueueFull`。
@@ -730,9 +909,10 @@ type StepCallback<'a> = Box<dyn FnMut(&str) + 'a>;
 /// ステップ境界で期限切れの Run を打ち切り、スロットとロックを解放する。
 fn worker(
     engine: Arc<Mutex<Engine>>,
-    rx: mpsc::Receiver<(Instant, Job)>,
+    rx: mpsc::Receiver<Arc<QueuedJob>>,
     in_flight: Arc<AtomicUsize>,
     queued: Arc<AtomicUsize>,
+    reserved: Arc<AtomicUsize>,
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
     stats: Arc<RunStats>,
     limits: Limits,
@@ -755,11 +935,23 @@ fn worker(
         // Disconnected && active.is_empty() と同一)。
         if active.is_empty() {
             match rx.recv() {
-                Ok((submitted, job)) => {
+                Ok(entry) => {
+                    let Some((submitted, job)) = pull_queued_job(&entry) else {
+                        // 既に取り出し済み (防御)。次のジョブへ。
+                        continue;
+                    };
+                    // task 4749: `queued` (未 pull) は必ず減らす。容量 (`reserved`)
+                    // は reaper が返済済みなら二重減算しない。`Job` は取り出さずに
+                    // 残しているので、切断済みでも通常の admit → ステップ境界
+                    // スイープで Admit/Done を 1 対 1 にする。
+                    let needs_res = !entry.released.swap(true, Ordering::SeqCst);
                     // P817: 加算 (in_flight) を減算 (queued) より先に行い、
                     // drain の待ち判定に 0/0 の窓を作らない。
                     in_flight.fetch_add(1, Ordering::SeqCst);
                     queued.fetch_sub(1, Ordering::SeqCst);
+                    if needs_res {
+                        reserved.fetch_sub(1, Ordering::SeqCst);
+                    }
                     admit_job(&engine, job, submitted, &in_flight, &mut active, &stats, limits)
                 }
                 Err(_) => return,
@@ -767,9 +959,18 @@ fn worker(
         }
         while active.len() < MAX_ACTIVE_SESSIONS {
             match rx.try_recv() {
-                Ok((submitted, job)) => {
+                Ok(entry) => {
+                    let Some((submitted, job)) = pull_queued_job(&entry) else {
+                        continue;
+                    };
+                    // task 4749: `queued` (未 pull) は必ず減らす。容量 (`reserved`)
+                    // は reaper が返済済みなら二重減算しない。
+                    let needs_res = !entry.released.swap(true, Ordering::SeqCst);
                     in_flight.fetch_add(1, Ordering::SeqCst);
                     queued.fetch_sub(1, Ordering::SeqCst);
+                    if needs_res {
+                        reserved.fetch_sub(1, Ordering::SeqCst);
+                    }
                     admit_job(&engine, job, submitted, &in_flight, &mut active, &stats, limits)
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
