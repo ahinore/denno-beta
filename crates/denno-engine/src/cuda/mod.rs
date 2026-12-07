@@ -9114,13 +9114,12 @@ thread_local! {
 /// PLE のデバイス経路 (`pf_ple_dev_run`) が、ホストへ落とさずにその場で
 /// 加算するために読む。無ければ 0 (= 従来経路へ)。
 pub(crate) fn pf_res_dev_ptr() -> CUdeviceptr {
-    PF_DEV.with(|cell| -> CUdeviceptr {
-        let d = cell.borrow();
-        match d.res.as_ref() {
-            Some(b) => b.ptr(),
-            None => 0,
-        }
-    })
+    // task 4706: `DENNO_PF_D2D_FUSE` では `PF_DEV.res` が無いので、
+    // 差し替え先 (park の区画) から引く。
+    match pf_chain::pf_res_view(1) {
+        Some(b) => b.ptr(),
+        None => 0,
+    }
 }
 
 
@@ -9171,6 +9170,10 @@ thread_local! {
 
 /// task 154: 連鎖の作業域を解放する (VRAM を返す。prefill の終端で呼ぶ)。
 pub fn pf_release() {
+    // task 4616: D2D の呼び出し元台帳を閉じる (prefill の外は数えない)。
+    crate::model::q4ledger::d2d_end();
+    // task 4616: 残差の差し替えも解く (失敗経路で残っても decode へ漏らさない)。
+    pf_chain::pf_res_unbind();
     PF_DEV.with(|cell| {
         let mut d = cell.borrow_mut();
         *d = PfDev::new();
@@ -9291,12 +9294,17 @@ fn pf_steer_acc_from(nt: usize, hc: usize, e: usize, layer: usize, row0: usize) 
             return pf_fail("steer acc: 加算域が無い");
         };
         PF_DEV.with(|pc| -> bool {
-            let pd = pc.borrow();
-            let Some(res) = pd.res.as_ref() else {
+            let _ = pc;
+            let stride = hc * e;
+            // task 4616: 差し替え中は park の区画を残差として読む。
+            // task 4706: 融合中は `PF_DEV.res` が無い。
+            let Some(res) = pf_chain::pf_res_view(nt * stride * 4) else {
                 return pf_fail("steer acc: 残差の作業域が無い");
             };
-            let stride = hc * e;
-            let (mut pres, mut pacc) = (res.ptr() + (row0 * stride * 4) as u64, acc.ptr());
+            let (mut pres, mut pacc) = (
+                pf_chain::pf_res_base(res.ptr()) + (row0 * stride * 4) as u64,
+                acc.ptr(),
+            );
             let (mut nt_c, mut hc_c, mut e_c, mut l_c) =
                 (nt as i32, hc as i32, e as i32, layer as i32);
             let grid = (stride.div_ceil(256) as u32, 1, 1);
@@ -9418,12 +9426,14 @@ pub fn pf_steer_apply(
             return pf_fail("steer apply: v がデバイスに無い");
         };
         PF_DEV.with(|pc| -> bool {
-            let pd = pc.borrow();
-            let Some(res) = pd.res.as_ref() else {
+            let _ = pc;
+            let stride = hc * e;
+            // task 4616: 差し替え中は park の区画を残差として読む。
+            // task 4706: 融合中は `PF_DEV.res` が無い。
+            let Some(res) = pf_chain::pf_res_view(nt * stride * 4) else {
                 return pf_fail("steer apply: 残差の作業域が無い");
             };
-            let stride = hc * e;
-            let (mut pres, mut pv) = (res.ptr(), v.ptr());
+            let (mut pres, mut pv) = (pf_chain::pf_res_base(res.ptr()), v.ptr());
             let (mut nt_c, mut hc_c, mut e_c, mut l_c) =
                 (nt as i32, hc as i32, e as i32, layer as i32);
             let mut a_c = alpha;

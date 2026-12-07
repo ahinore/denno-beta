@@ -7538,10 +7538,12 @@ pub fn pf_upload_res(res: &[f32]) -> bool {
     let xp = crate::model::exp_pf::pf_res_xprof();
     let mt = crate::model::exp_pf::pf_res_mt();
     let use_xfer = mt || xp;
-    PF_DEV.with(|cell| -> bool {
-        let d = cell.borrow();
-        match d.res.as_ref() {
-            Some(b) if b.bytes() >= res.len() * 4 => {
+    PF_DEV.with(|_cell| -> bool {
+        // task 4616: 差し替え中は park の区画へ上げる (`DENNO_PF_D2D_FUSE`)。
+        // task 4706: 融合中は `PF_DEV.res` が無いので、差し替え先が唯一の行き先。
+        match super::pf_chain::pf_res_view(res.len() * 4) {
+            Some(vb) => {
+                let b = &vb;
                 if use_xfer {
                     if res_xfer::to_dev(b.ptr(), res, mt, xp).is_ok() {
                         return true;

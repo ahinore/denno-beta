@@ -697,6 +697,7 @@ impl DevBuffer {
                     (lib()?.memcpy_dtod)(self.ptr, src, bytes),
                     "cuMemcpyDtoD",
                 )?;
+                crate::model::q4ledger::note_d2d(crate::model::q4ledger::D2D_CTX, bytes);
             }
         }
         launch_dbg::sync(dbg)?;
@@ -726,6 +727,7 @@ impl DevBuffer {
                     (lib()?.memcpy_dtod)(self.ptr + dst_offset_bytes as CUdeviceptr, src, bytes),
                     "cuMemcpyDtoD",
                 )?;
+                crate::model::q4ledger::note_d2d(crate::model::q4ledger::D2D_CTX, bytes);
             }
         }
         launch_dbg::sync(dbg)?;
