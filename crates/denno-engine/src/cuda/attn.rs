@@ -1495,11 +1495,13 @@ pub(crate) mod dec_full_dev {
             {
                 return None;
             }
+            crate::model::q4ledger::note_d2d(crate::model::q4ledger::D2D_MIRROR_K, row_bytes);
             if (lib.memcpy_dtod_async)(row.dst_v, src_v, row_bytes, std::ptr::null_mut())
                 != CUDA_SUCCESS
             {
                 return None;
             }
+            crate::model::q4ledger::note_d2d(crate::model::q4ledger::D2D_MIRROR_V, row_bytes);
         }
         mirror_row_commit(cache_id, layer, len, gen);
         Some((row.kb, row.vb))
@@ -9537,6 +9539,7 @@ pub fn chain_attention_dev(
                 ),
                 "cuMemcpyDtoDAsync (k row)",
             ))?;
+            crate::model::q4ledger::note_d2d(crate::model::q4ledger::D2D_KV_ROW_K, rowb);
             ok(check(
                 (lib.memcpy_dtod_async)(
                     vb.ptr() + (pos0 * rowb) as u64,
@@ -9546,6 +9549,7 @@ pub fn chain_attention_dev(
                 ),
                 "cuMemcpyDtoDAsync (v row)",
             ))?;
+            crate::model::q4ledger::note_d2d(crate::model::q4ledger::D2D_KV_ROW_V, rowb);
         }
         m.len[li] = t_total;
         // roped k/v を pinned ステージへ非同期 D2H (ホスト反映は sync 後)。
@@ -10186,6 +10190,10 @@ pub fn chain_q35_fullattn(
             ),
             "cuMemcpyDtoDAsync (q35 v row)",
         ))?;
+        crate::model::q4ledger::note_d2d(
+            crate::model::q4ledger::D2D_Q35_V_ROW,
+            kv_dim64 as usize,
+        );
     }
     CHAIN.with(|cell| -> Option<()> {
         let mut s = cell.borrow_mut();

@@ -5846,7 +5846,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         // チャンク優先は 1 チャンクぶんの MoE なので、タイル = 最初のチャンク。
         // ガードはこの関数のスコープに置く (早期撤退でも終端で返る)。
         let _pool = self.pf_pool_begin_for(first_nt, first_nt, first_nt, hc, lr);
-        if !crate::cuda::pf_begin(first_nt, hc, e, lr) {
+        if !crate::cuda::pf_begin(first_nt, hc, e, lr, false) {
             Self::pf_note_decline("作業域/PTX/GPU の前提外");
             return Ok(None);
         }
@@ -6533,7 +6533,9 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         );
         // task 3637: 縮小レイアウトは層優先のデバイス経路だけで使う。
         let slim = crate::model::pf_pool::pf_work_slim_on();
-        match crate::model::pf_pool::choose_big_slim(&base, budget, max_chunk, slim) {
+        // task 4706: 融合中は `DevRes` をレイアウトから落とす (84 MB を空ける)。
+        let fuse_res = crate::model::exp_pf::pf_d2d_fuse();
+        match crate::model::pf_pool::choose_big_flags(&base, budget, max_chunk, slim, fuse_res) {
             Some((c, t, l)) if c != base.chunk || t != base.tile => {
                 let passes = nt_all.div_ceil(t.max(1));
                 let base_passes = nt_all.div_ceil(base.tile.max(1));
@@ -6640,15 +6642,17 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         // t270a のように streaming が黙って落ちる)。落ちたら従来の形へ。
         let (need, pool_cap, big, reserve) = self.pf_pool_pick(nt_all, chunk, hc, lr);
         // task 3637: `DENNO_PF_WORK_SLIM_UD` のときは縮小レイアウトで借りる。
-        let _pool = crate::cuda::pf_pool_acquire_capped_slim(&need, pool_cap, reserve);
+        // task 4706: 融合中は残差の作業域 (`PF_DEV.res`) を取らない。
+        let fuse_res = crate::model::exp_pf::pf_d2d_fuse();
+        let _pool = crate::cuda::pf_pool_acquire_capped_slim(&need, pool_cap, reserve, fuse_res);
         let big = big && _pool.is_held();
         // task 3637: 作業域の台帳 (Do #1)。区画ごとの MiB と合計、必要量を 1 行。
         if crate::model::pf_pool::pf_work_ledger_on() {
-            let l = if crate::model::pf_pool::pf_work_slim_on() {
-                crate::model::pf_pool::layout_lm_slim(&need)
-            } else {
-                crate::model::pf_pool::layout(&need)
-            };
+            let l = crate::model::pf_pool::layout_with_flags(
+                &need,
+                crate::model::pf_pool::pf_work_slim_on(),
+                fuse_res,
+            );
             if let Some(l) = l {
                 let need_b = crate::model::pf_pool::lm_work_need(&need, 1);
                 eprintln!(
@@ -6667,7 +6671,11 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             .step_by(chunk)
             .map(|s| (s, (s + chunk).min(nt_all)))
             .collect();
-        if !crate::cuda::pf_begin(chunk.min(nt_all), hc, e, lr) {
+        // task 4616/4706: `DENNO_PF_D2D_FUSE` は残差を退避域のチャンク区画へ
+        // 直接置く。残差の作業域 (`PF_DEV.res`、1 チャンク = 84 MB) は
+        // 確保しない (レイアウトからも落としてある)。
+        let d2d_fuse = crate::model::exp_pf::pf_d2d_fuse();
+        if !crate::cuda::pf_begin(chunk.min(nt_all), hc, e, lr, d2d_fuse) {
             Self::pf_note_decline("作業域/PTX/GPU の前提外");
             return Ok(None);
         }
@@ -6677,6 +6685,11 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             Self::pf_note_decline("残差の退避域を確保できない");
             return Ok(None);
         }
+        // task 4616: `DENNO_PF_D2D_FUSE` では、残差を**そのチャンクの退避域に
+        // 直接**置く。区画は上の ensure が全チャンクぶん確保済みなので追加 VRAM は
+        // 0 で、`res -> park` / `park -> res` の D2D (層 × チャンクで 4 本) が消える。
+        // task 4616: 最終チャンクの残差が park にあるか (最後の D2H の読み先)。
+        let mut final_res_bound = false;
         // task 957: 未設定ならロックを取らない (`apply_on` の原子的読み 1 回だけ)。
         let steer_state = steer::active();
         let steer_apply = steer_state.as_ref().and_then(|s| s.apply.as_ref());
@@ -6952,15 +6965,21 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                 let t_iter = q4ledger::iter_begin();
                 // task 482: `other` の残差 (14k で 672 ms が名前の無い区間) を割る。
                 let _s_itop = q4ledger::sub(q4ledger::SUB_PF_ITTOP);
+                // task 4616: 差し替えが通ったチャンクか (通らなければ従来の往復)。
+                let mut res_bound = false;
                 // 残差をデバイスへ (層 0 はホストの初期値、それ以降は退避域から)。
                 // task 553: `iter_top` のうち残差の復帰を分けて数える。
                 {
                     let _s_ires = q4ledger::sub(q4ledger::SUB_PF_ITRES);
+                    // task 4616: 差し替え中は `res` の読み書きが park[ci] を指す。
+                    // 復帰 (park -> res) は要らない (既にそこにある)。
+                    let bound = d2d_fuse && crate::cuda::pf_res_bind_slot(ci);
+                    res_bound = bound;
                     if il == 0 {
                         if !crate::cuda::pf_upload_res(&res_all[start * hc_dim..end * hc_dim]) {
                             Self::pf_bail("res の H2D に失敗")?;
                         }
-                    } else if !crate::cuda::pf_res_park_load(ci, nt, hc, e) {
+                    } else if !bound && !crate::cuda::pf_res_park_load(ci, nt, hc, e) {
                         Self::pf_bail("res の退避域からの復帰に失敗")?;
                     }
                 }
@@ -7288,7 +7307,8 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                 }
                 q4prof::add(&q4prof::MIX, t_mix);
                 // 残差を退避域へ (次のチャンクが res を使う)。
-                if !crate::cuda::pf_res_park_save(ci, nt, hc, e) {
+                // task 4616: 差し替え中は park[ci] がそのまま残差なので写さない。
+                if !res_bound && !crate::cuda::pf_res_park_save(ci, nt, hc, e) {
                     Self::pf_bail("res の退避に失敗")?;
                 }
                 // task 470: 1 チャンク目の routing をここで解き、残りのチャンクの
@@ -7325,6 +7345,10 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                     );
                 }
                 q4ledger::iter_end(t_iter);
+            }
+            // task 4616: MoE の段は残差を触らないので差し替えを解く。
+            if d2d_fuse {
+                crate::cuda::pf_res_unbind();
             }
             // task 474: ここから先はディスクが主役なので、先読みの実行役は止める
             // (窓 = 残りチャンクの attention は終わった)。
@@ -7428,7 +7452,12 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             // ---- 3. 全チャンクの combine ----
             for (ci, &(start, end)) in ranges.iter().enumerate() {
                 let nt = end - start;
-                if !crate::cuda::pf_res_park_load(ci, nt, hc, e) {
+                // task 4616: 差し替え中は park[ci] をそのまま combine する。
+                let res_bound = d2d_fuse && crate::cuda::pf_res_bind_slot(ci);
+                if end == nt_all {
+                    final_res_bound = res_bound;
+                }
+                if !res_bound && !crate::cuda::pf_res_park_load(ci, nt, hc, e) {
                     Self::pf_bail("res の退避域からの復帰に失敗")?;
                 }
                 // task 233: このチャンクの inject を戻してから、MoE の出力
@@ -7482,7 +7511,8 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
                         })?;
                     }
                 }
-                if !crate::cuda::pf_res_park_save(ci, nt, hc, e) {
+                // task 4616: 差し替え中は park[ci] がそのまま残差なので写さない。
+                if !res_bound && !crate::cuda::pf_res_park_save(ci, nt, hc, e) {
                     Self::pf_bail("res の退避に失敗")?;
                 }
             }
@@ -7494,9 +7524,18 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         // 最終チャンクの残差をホストへ (最終 mixer 用)。
         let (lstart, lend) = *ranges.last().expect("ranges は空でない");
         let lnt = lend - lstart;
+        // task 4616: 差し替え中は最後のチャンクの残差が park[last] にある。
+        // (差し替えが通らなかった回は `PF_DEV.res` に残っているので触らない)
+        if final_res_bound && !crate::cuda::pf_res_bind_slot(ranges.len() - 1) {
+            Self::pf_bail("最後のチャンクの残差の区画が無い")?;
+        }
         let mut res_flat = vec![0.0f32; lnt * hc_dim];
         if !crate::cuda::pf_download_res(&mut res_flat) {
             Self::pf_bail("最終チャンクの res の D2H に失敗")?;
+        }
+        // task 4616: 残差の差し替えはここまで (この後の decode は `PF_DEV.res`)。
+        if d2d_fuse {
+            crate::cuda::pf_res_unbind();
         }
         if denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_LM_DBG").ok().as_deref(), false) {
             eprintln!("[pf-lm-dbg] layers={n_layer} fallback={lm_fallback}");

@@ -1665,6 +1665,40 @@ mod pf_pin_tests {
     }
 
     /// task 317: `DENNO_PF_MIXKEEP_SSM` は既定 on (明示的な偽値だけ off)。
+    /// task 4616: 残差の差し替えは、未設定なら素通し (`PF_DEV.res` をそのまま)。
+    /// 差し替えの実体は GPU の退避域なので、ここでは「未設定なら何も変えない」
+    /// ことだけを固定する (分岐が既定 off で no-op である根拠)。
+    #[test]
+    fn task4616_res_base_passthrough_when_unbound() {
+        pf_res_unbind();
+        assert_eq!(pf_res_base(0x1234_5678), 0x1234_5678);
+        assert_eq!(pf_res_base(0), 0);
+    }
+
+    /// task 4706: 残差のビューは差し替え先 (退避域の区画) から引く。
+    /// `DENNO_PF_D2D_FUSE` では `PF_DEV.res` が無いので、これが唯一の経路。
+    #[test]
+    fn task4706_res_view_uses_the_bound_park_slot() {
+        pf_res_unbind();
+        PF_DEV.with(|cell| {
+            let mut d = cell.borrow_mut();
+            // 所有しないビュー (確保しない)。pf_res_view はポインタだけ見る。
+            d.res = None;
+            d.park.clear();
+            d.park.push(DevBuffer::view(0x1000_0000, 128));
+        });
+        // 差し替えていない + `d.res` が無い → None。
+        assert!(pf_res_view(16).is_none(), "差し替え無しで返った");
+        assert!(pf_res_bind_slot(0), "区画があるのに差し替えに失敗");
+        let v = pf_res_view(128).expect("差し替え先が返らない");
+        assert_eq!(v.ptr(), 0x1000_0000);
+        // 区画より大きい要求は通さない (隣のチャンクを壊さない)。
+        assert!(pf_res_view(129).is_none(), "区画より大きい要求が通った");
+        pf_res_unbind();
+        assert!(pf_res_view(16).is_none(), "解除後も返った");
+        PF_DEV.with(|cell| cell.borrow_mut().park.clear());
+    }
+
     #[test]
     fn pf317_mixkeep_ssm_gate_values() {
         for v in [Some("0"), Some("off"), Some(""), Some("no")] {
@@ -2136,9 +2170,14 @@ impl PfDev {
 /// task 154: チャンクぶんの作業域を用意する。`false` で CPU 経路へ。
 ///
 /// 直前の `res` の中身は保証しない (呼び出し側が `pf_upload_res` で入れる)。
-pub fn pf_begin(nt: usize, hc: usize, e: usize, lr: usize) -> bool {
+///
+/// task 4706: `fuse_res` は `DENNO_PF_D2D_FUSE`。真のときは残差の作業域
+/// (`PF_DEV.res`) を確保しない (残差は退避域のチャンク区画へ直接置く)。
+pub fn pf_begin(nt: usize, hc: usize, e: usize, lr: usize, fuse_res: bool) -> bool {
     // task 209: 前のリクエストの「mixed はデバイスと同一」の記録を捨てる。
     pf_mixed_mark_clear();
+    // task 4616: 残差の差し替えは prefill の中だけ (前の回の残りを引き継がない)。
+    pf_res_unbind();
     if PF_BROKEN.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
@@ -2176,7 +2215,13 @@ pub fn pf_begin(nt: usize, hc: usize, e: usize, lr: usize) -> bool {
         }
         let hc_dim = hc * e;
         // task 257: プールがあれば区画 (prefill 中に cuMemAlloc を出さない)。
-        ensure_region(&mut d.res, crate::model::pf_pool::R::DevRes, 0, nt * hc_dim * 4)?;
+        // task 4706: 融合中は取らない (`DENNO_PF_D2D_FUSE`)。レイアウトも
+        // この区画を落としてあるので、借り直しても 84 MB は戻らない。
+        if fuse_res {
+            d.res = None;
+        } else {
+            ensure_region(&mut d.res, crate::model::pf_pool::R::DevRes, 0, nt * hc_dim * 4)?;
+        }
         ensure_region(&mut d.xn, crate::model::pf_pool::R::DevXn, 0, nt * hc_dim * 4)?;
         ensure_region(&mut d.lo, crate::model::pf_pool::R::DevLo, 0, nt * lr * 4)?;
         ensure_region(&mut d.gate, crate::model::pf_pool::R::DevGate, 0, nt * hc_dim * 4)?;
@@ -2197,7 +2242,11 @@ pub fn pf_begin(nt: usize, hc: usize, e: usize, lr: usize) -> bool {
         Ok(())
     });
     match r {
-        Ok(()) => true,
+        Ok(()) => {
+            // task 4616: ここから prefill の終端まで D2D を呼び出し元ごとに数える。
+            crate::model::q4ledger::d2d_begin();
+            true
+        }
         Err(e) => pf_fail(&format!("作業域の確保に失敗: {e:#}")),
     }
 }
@@ -2220,6 +2269,80 @@ pub(crate) fn pf_sk2_part_ptr(nt: usize, n_out: usize, nsplit: usize) -> Option<
             return None;
         }
         d.sk2.as_ref().map(|b| b.ptr())
+    })
+}
+
+
+thread_local! {
+    /// task 4616: 残差の作業域の差し替え先 (`DENNO_PF_D2D_FUSE`)。
+    ///
+    /// 0 = 差し替えない (`PF_DEV.res` を使う)。非 0 = そのアドレスを残差の
+    /// 先頭として使う (退避域のチャンク区画)。残差を読む・書く側は
+    /// [`pf_res_base`] を通すこと。
+    static RES_BIND: std::cell::Cell<CUdeviceptr> = const { std::cell::Cell::new(0) };
+    /// task 4706: 差し替え先のバイト数 (境界検査に使う)。
+    static RES_BIND_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+
+/// task 4616: チャンク `i` の退避域を残差の作業域として差し替える。
+///
+/// 区画は [`pf_res_park_ensure`] が全チャンクぶん確保済み (追加 VRAM 0)。
+pub fn pf_res_bind_slot(i: usize) -> bool {
+    PF_DEV.with(|cell| {
+        let d = cell.borrow();
+        match d.park.get(i) {
+            Some(b) if b.bytes() > 0 => {
+                RES_BIND.with(|c| c.set(b.ptr()));
+                RES_BIND_BYTES.with(|c| c.set(b.bytes()));
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
+
+/// task 4616: 差し替えを解除する (`PF_DEV.res` に戻す)。
+pub fn pf_res_unbind() {
+    RES_BIND.with(|c| c.set(0));
+    RES_BIND_BYTES.with(|c| c.set(0));
+}
+
+
+/// task 4616: 残差の先頭アドレス (差し替え中ならそのアドレス)。
+///
+/// 差し替えていなければ `fallback` (= `PF_DEV.res` の先頭) をそのまま返す。
+#[inline]
+pub(crate) fn pf_res_base(fallback: CUdeviceptr) -> CUdeviceptr {
+    let b = RES_BIND.with(|c| c.get());
+    if b != 0 {
+        b
+    } else {
+        fallback
+    }
+}
+
+
+/// task 4706: 残差の作業域を `want` バイトの非所有ビューとして返す。
+///
+/// 差し替え中 ([`pf_res_bind_slot`]) はその区画。差し替えていなければ
+/// `PF_DEV.res`。`DENNO_PF_D2D_FUSE` では `PF_DEV.res` を確保していない
+/// (`pf_begin` の `fuse_res`) ので、差し替え中だけが `Some` になる。
+pub(crate) fn pf_res_view(want: usize) -> Option<DevBuffer> {
+    let base = RES_BIND.with(|c| c.get());
+    if base != 0 {
+        let bytes = RES_BIND_BYTES.with(|c| c.get());
+        if bytes >= want {
+            return Some(DevBuffer::view(base, want));
+        }
+    }
+    PF_DEV.with(|cell| {
+        let d = cell.borrow();
+        match d.res.as_ref() {
+            Some(b) if b.bytes() >= want => Some(DevBuffer::view(pf_res_base(b.ptr()), want)),
+            _ => None,
+        }
     })
 }
 
@@ -2279,11 +2402,16 @@ pub fn pf_res_park_save(i: usize, rows: usize, hc: usize, e: usize) -> bool {
         }
         match lib() {
             Ok(l) => unsafe {
-                check(
+                let r = check(
                     (l.memcpy_dtod_async)(dst.ptr(), res.ptr(), bytes, std::ptr::null_mut()),
                     "cuMemcpyDtoDAsync (res park save)",
                 )
-                .is_ok()
+                .is_ok();
+                crate::model::q4ledger::note_d2d(
+                    crate::model::q4ledger::D2D_RES_PARK_SAVE,
+                    bytes,
+                );
+                r
             },
             Err(_) => false,
         }
@@ -2306,11 +2434,16 @@ pub fn pf_res_park_load(i: usize, rows: usize, hc: usize, e: usize) -> bool {
         }
         match lib() {
             Ok(l) => unsafe {
-                check(
+                let r = check(
                     (l.memcpy_dtod_async)(res.ptr(), src.ptr(), bytes, std::ptr::null_mut()),
                     "cuMemcpyDtoDAsync (res park load)",
                 )
-                .is_ok()
+                .is_ok();
+                crate::model::q4ledger::note_d2d(
+                    crate::model::q4ledger::D2D_RES_PARK_LOAD,
+                    bytes,
+                );
+                r
             },
             Err(_) => false,
         }
@@ -2394,8 +2527,15 @@ pub fn pf_pool_acquire_capped_slim(
     n: &crate::model::pf_pool::Need,
     cap: usize,
     reserve: usize,
+    fuse_res: bool,
 ) -> PfPoolGuard {
-    pf_pool_acquire_inner(n, cap, reserve, crate::model::pf_pool::pf_work_slim_on())
+    pf_pool_acquire_inner(
+        n,
+        cap,
+        reserve,
+        crate::model::pf_pool::pf_work_slim_on(),
+        fuse_res,
+    )
 }
 
 
@@ -2415,7 +2555,7 @@ pub fn pf_pool_acquire_capped(
     cap: usize,
     reserve: usize,
 ) -> PfPoolGuard {
-    pf_pool_acquire_inner(n, cap, reserve, false)
+    pf_pool_acquire_inner(n, cap, reserve, false, false)
 }
 
 /// task 3637: レイアウトの `slim` を指定できる本体。
@@ -2425,16 +2565,18 @@ fn pf_pool_acquire_inner(
     cap: usize,
     reserve: usize,
     slim: bool,
+    fuse_res: bool,
 ) -> PfPoolGuard {
     let not_held = PfPoolGuard { owned: false };
     // ゲート / しきい値 / 上限は純関数で決める (既定では何も借りない =
     // 従来の `alloc_tagged` と 1 バイトも変わらない)。
-    let Some(l) = crate::model::pf_pool::borrow_plan_slim(
+    let Some(l) = crate::model::pf_pool::borrow_plan_flags(
         n,
         crate::model::pf_pool::pf_pool_on(),
         crate::model::pf_pool::pf_pool_min_tok(),
         cap,
         slim,
+        fuse_res,
     ) else {
         return not_held;
     };
@@ -2671,11 +2813,16 @@ pub fn pf_lm_inj_save(i: usize, rows: usize, hc: usize) -> bool {
             }
             match lib() {
                 Ok(lib) => unsafe {
-                    check(
+                    let r = check(
                         (lib.memcpy_dtod_async)(dst.ptr(), src.ptr(), bytes, std::ptr::null_mut()),
                         "cuMemcpyDtoDAsync (lm inj park)",
                     )
-                    .is_ok()
+                    .is_ok();
+                    crate::model::q4ledger::note_d2d(
+                        crate::model::q4ledger::D2D_LM_INJ_SAVE,
+                        bytes,
+                    );
+                    r
                 },
                 Err(_) => false,
             }
@@ -2705,11 +2852,16 @@ pub fn pf_lm_inj_load(i: usize, rows: usize, hc: usize) -> bool {
             }
             match lib() {
                 Ok(lib) => unsafe {
-                    check(
+                    let r = check(
                         (lib.memcpy_dtod_async)(dst.ptr(), src.ptr(), bytes, std::ptr::null_mut()),
                         "cuMemcpyDtoDAsync (lm inj load)",
                     )
-                    .is_ok()
+                    .is_ok();
+                    crate::model::q4ledger::note_d2d(
+                        crate::model::q4ledger::D2D_LM_INJ_LOAD,
+                        bytes,
+                    );
+                    r
                 },
                 Err(_) => false,
             }
@@ -2983,10 +3135,12 @@ pub fn pf_download_res(out: &mut [f32]) -> bool {
     let xp = crate::model::exp_pf::pf_res_xprof();
     let mt = crate::model::exp_pf::pf_res_mt();
     let use_xfer = mt || xp;
-    PF_DEV.with(|cell| -> bool {
-        let d = cell.borrow();
-        match d.res.as_ref() {
-            Some(b) if b.bytes() >= out.len() * 4 => {
+    PF_DEV.with(|_cell| -> bool {
+        match pf_res_view(out.len() * 4) {
+            // task 4616: 差し替え中は park の区画から戻す。
+            // task 4706: 融合中は `PF_DEV.res` が無いので、この経路が唯一。
+            Some(vb) => {
+                let b = &vb;
                 if use_xfer {
                     if res_xfer::to_host(b.ptr(), out, mt, xp).is_ok() {
                         return true;
@@ -3025,11 +3179,11 @@ pub fn pf_download_res_row(t: usize, hc_dim: usize, out: &mut [f32]) -> bool {
     if out.len() != hc_dim {
         return false;
     }
-    PF_DEV.with(|cell| -> bool {
-        let d = cell.borrow();
-        match d.res.as_ref() {
-            Some(b) if b.bytes() >= (t + 1) * hc_dim * 4 => {
+    PF_DEV.with(|_cell| -> bool {
+        match pf_res_view((t + 1) * hc_dim * 4) {
+            Some(b) => {
                 let bytes = hc_dim * 4;
+                // task 4616: 差し替え中は park の区画から戻す。
                 let src = b.ptr() + (t * hc_dim * 4) as u64;
                 match lib() {
                     Ok(l) => unsafe {
@@ -4138,7 +4292,8 @@ fn pf_combine_core(
         if nt > d.nt || hc != d.hc || e != d.e {
             return Err(format!("combine の形が違う (nt={nt} hc={hc} e={e})"));
         }
-        let (Some(res), Some(inj)) = (d.res.as_ref(), d.inj.as_ref()) else {
+        // task 4706: 融合中は `PF_DEV.res` が無い (差し替え先の区画を読む)。
+        let (Some(res), Some(inj)) = (pf_res_view(nt * hc * e * 4), d.inj.as_ref()) else {
             return Err("作業域が無い".into());
         };
         // task 200: `dev` が来たら転送しない (attn が既にその位置へ書いている)。
@@ -4159,7 +4314,8 @@ fn pf_combine_core(
             (None, Some(p)) => p,
             (None, None) => return Err("combine の入力が無い".into()),
         };
-        let (mut pr, mut pbv, mut pj) = (res.ptr(), pb, inj.ptr());
+        // task 4616: 差し替え中は park の区画を残差として読む・書く。
+        let (mut pr, mut pbv, mut pj) = (pf_res_base(res.ptr()), pb, inj.ptr());
         let (mut e_c, mut hc_c) = (e as i32, hc as i32);
         // task 4131: トークン単位 + float4 の版 (`DENNO_PF_COMBINE2`)。形が合い、
         // PTX にエントリがあるときだけ撃つ (無ければ従来の 1 行 1 ブロック)。

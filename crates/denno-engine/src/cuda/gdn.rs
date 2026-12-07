@@ -808,6 +808,12 @@ impl GdnStateCache {
                 if n > 0 {
                     if let Ok(l) = lib() {
                         copied = unsafe { (l.memcpy_dtod)(buf.ptr(), old.buf.ptr(), n) } == CUDA_SUCCESS;
+                        if copied {
+                            crate::model::q4ledger::note_d2d(
+                                crate::model::q4ledger::D2D_GDN_SLOT,
+                                n,
+                            );
+                        }
                     }
                 } else {
                     copied = true;
@@ -1401,10 +1407,15 @@ fn gdn_state_commit(
             (lib.memcpy_dtod_async)(pc, conv_out, conv_len * 4, std::ptr::null_mut()),
             "cuMemcpyDtoDAsync (gdn conv)",
         )?;
+        crate::model::q4ledger::note_d2d(crate::model::q4ledger::D2D_GDN_CONV, conv_len * 4);
         check(
             (lib.memcpy_dtod_async)(ps, ssm_out, rows * cols * 4, std::ptr::null_mut()),
             "cuMemcpyDtoDAsync (gdn ssm)",
         )?;
+        crate::model::q4ledger::note_d2d(
+            crate::model::q4ledger::D2D_GDN_SSM,
+            rows * cols * 4,
+        );
     }
     Ok(())
 }

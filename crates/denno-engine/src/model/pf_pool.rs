@@ -156,10 +156,25 @@ pub fn borrow_plan_slim(
     cap: usize,
     slim: bool,
 ) -> Option<Layout> {
+    borrow_plan_flags(n, on, min_tok, cap, slim, false)
+}
+
+/// task 4706: `fuse_res` も指定できる版。
+///
+/// `fuse_res` のときは `DevRes` の区画を取らない (`DENNO_PF_D2D_FUSE` は残差を
+/// 退避域 `DevPark` へ直接置くので、1 チャンクぶんの作業域が要らない)。
+pub fn borrow_plan_flags(
+    n: &Need,
+    on: bool,
+    min_tok: usize,
+    cap: usize,
+    slim: bool,
+    fuse_res: bool,
+) -> Option<Layout> {
     if !on || n.nt_all < min_tok {
         return None;
     }
-    let l = if slim { layout_lm_slim(n)? } else { layout(n)? };
+    let l = layout_with_flags(n, slim, fuse_res)?;
     if l.total > cap {
         return None;
     }
@@ -439,7 +454,20 @@ pub fn layout_lm_slim(n: &Need) -> Option<Layout> {
     layout_with(n, true)
 }
 
+/// task 4706: `fuse_res` も指定できる版。
+///
+/// `fuse_res` のときは `DevRes` (`PF_DEV.res`、1 チャンクぶん) の区画を取らない。
+/// `DENNO_PF_D2D_FUSE` は残差を退避域 `DevPark` のチャンク区画へ直接置くので、
+/// この作業域は 1 バイトも使わない (14k / チャンク 2,047 / hc 4 / e 2,560 で 84 MB)。
+pub fn layout_with_flags(n: &Need, slim: bool, fuse_res: bool) -> Option<Layout> {
+    layout_with_fuse(n, slim, fuse_res)
+}
+
 fn layout_with(n: &Need, slim: bool) -> Option<Layout> {
+    layout_with_fuse(n, slim, false)
+}
+
+fn layout_with_fuse(n: &Need, slim: bool, fuse_res: bool) -> Option<Layout> {
     if n.nt_all == 0 || n.tile == 0 || n.k == 0 || n.e == 0 || n.ff == 0 {
         return None;
     }
@@ -487,7 +515,13 @@ fn layout_with(n: &Need, slim: bool) -> Option<Layout> {
     let per_stage = n.stage_bytes.div_ceil(l.stage_slots);
     l.set(R::Stage, per_stage, l.stage_slots)?;
     // --- チャンク優先の連鎖 (`PfDev`) ---
-    l.set(R::DevRes, elems4(n.chunk, hc_e)?, 1)?;
+    // task 4706: `fuse_res` では `DevRes` を取らない (残差は `DevPark` の
+    // チャンク区画へ直接置く)。
+    if fuse_res {
+        l.set(R::DevRes, 0, 1)?;
+    } else {
+        l.set(R::DevRes, elems4(n.chunk, hc_e)?, 1)?;
+    }
     l.set(R::DevXn, elems4(n.chunk, hc_e)?, 1)?;
     l.set(R::DevGate, elems4(n.chunk, hc_e)?, 1)?;
     l.set(R::DevLo, elems4(n.chunk, n.lr.max(1))?, 1)?;
@@ -1151,13 +1185,20 @@ pub fn choose_big_slim(
     max_chunk: usize,
     slim: bool,
 ) -> Option<(usize, usize, Layout)> {
+    choose_big_flags(n, cap, max_chunk, slim, false)
+}
+
+/// task 4706: `fuse_res` も指定できる版 (残差の作業域 `DevRes` を取らない)。
+pub fn choose_big_flags(
+    n: &Need,
+    cap: usize,
+    max_chunk: usize,
+    slim: bool,
+    fuse_res: bool,
+) -> Option<(usize, usize, Layout)> {
     for (chunk, tile) in big_candidates(n.nt_all, n.chunk, n.tile, max_chunk) {
         let cand = Need { chunk, tile, ..*n };
-        let l = if slim {
-            layout_lm_slim(&cand)
-        } else {
-            layout(&cand)
-        };
+        let l = layout_with_flags(&cand, slim, fuse_res);
         let Some(l) = l else {
             continue;
         };
@@ -1886,6 +1927,61 @@ mod tests {
             assert!(pf_work_slim_from_value(v), "{v:?} が off");
         }
         assert!(DEFAULT_PF_WORK_SLIM, "既定は on (lab t3637b/c で採用)");
+    }
+
+    /// task 4706: `fuse_res` は `DevRes` の区画を落とし、総量がその分だけ減る。
+    #[test]
+    fn task4706_fuse_res_drops_dev_res() {
+        let n = need();
+        let full = layout(&n).expect("通常レイアウト");
+        let slim = layout_lm_slim(&n).expect("縮小レイアウト");
+        let fused = layout_with_flags(&n, true, true).expect("融合レイアウト");
+        // 区画は 0 になり、1 枚ぶんの大きさ (chunk * hc * e * 4) だけ減る。
+        assert_eq!(fused.region(R::DevRes).bytes, 0, "DevRes が残っている");
+        assert_eq!(fused.unit(R::DevRes), 0);
+        // 1 チャンクぶん = chunk * hc * e * 4 (本番 14k のチャンク 2,047 なら 84 MB、
+        // このテストの形 (1,536) なら 60 MB)。
+        let dev_res = n.chunk * n.hc * n.e * 4;
+        assert!(dev_res >= 60 << 20, "想定より小さい: {dev_res} B");
+        assert_eq!(dev_res, 1536 * 4 * 2560 * 4);
+        assert!(
+            slim.total > fused.total,
+            "総量が減っていない: {} vs {}",
+            slim.total,
+            fused.total
+        );
+        // 区画の並びは詰め直すので、減る量は「84 MB + 整列」まで。
+        let d = slim.total - fused.total;
+        assert!(
+            d >= dev_res && d < dev_res + (1 << 20),
+            "減った量が区画と合わない: {d} B (区画 {dev_res} B)"
+        );
+        // 他の区画は同じ (数値経路は変えない)。
+        for r in R::ALL {
+            if r == R::DevRes {
+                continue;
+            }
+            assert_eq!(
+                fused.unit(r),
+                slim.unit(r),
+                "{r:?} の 1 枚が変わった"
+            );
+        }
+        // 融合なしは従来と同じ。
+        assert_eq!(layout_with_flags(&n, true, false).map(|l| l.total), Some(slim.total));
+        assert_eq!(layout_with_flags(&n, false, false).map(|l| l.total), Some(full.total));
+    }
+
+    /// task 4706: 形の選択も `fuse_res` を通すと総量が減る。
+    #[test]
+    fn task4706_choose_big_flags_uses_fused_layout() {
+        let n = need();
+        let cap = DEFAULT_POOL_BIG_MB << 20;
+        let a = choose_big_flags(&n, cap, DEFAULT_BIG_CHUNK, true, false).expect("通常");
+        let b = choose_big_flags(&n, cap, DEFAULT_BIG_CHUNK, true, true).expect("融合");
+        assert_eq!((a.0, a.1), (b.0, b.1), "形が変わった (上限内なので同じはず)");
+        assert!(b.2.total < a.2.total, "総量が減っていない");
+        assert_eq!(b.2.region(R::DevRes).bytes, 0);
     }
 
     /// 台帳のゲートも同じ規約。

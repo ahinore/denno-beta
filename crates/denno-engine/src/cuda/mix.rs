@@ -2030,7 +2030,7 @@ pub fn pf_lm_park_mixed(start: usize, nt: usize, e: usize) -> bool {
             }
             match lib() {
                 Ok(lib) => unsafe {
-                    check(
+                    let r = check(
                         (lib.memcpy_dtod_async)(
                             dst.ptr() + off as u64,
                             src.ptr(),
@@ -2039,7 +2039,12 @@ pub fn pf_lm_park_mixed(start: usize, nt: usize, e: usize) -> bool {
                         ),
                         "cuMemcpyDtoDAsync (lm mixed park)",
                     )
-                    .is_ok()
+                    .is_ok();
+                    crate::model::q4ledger::note_d2d(
+                        crate::model::q4ledger::D2D_LM_MIXED,
+                        bytes,
+                    );
+                    r
                 },
                 Err(_) => false,
             }
@@ -3309,8 +3314,10 @@ pub(crate) fn pf_mix_fuse(
                 d.nt, d.hc, d.e, d.lr
             ));
         }
+        // task 4706: 融合中は `PF_DEV.res` が無い (差し替え先の区画を読む)。
+        let res_v = super::pf_chain::pf_res_view(nt * hc * e * 4);
         let (Some(res), Some(xn), Some(lo), Some(gate), Some(mixed), Some(inj), Some(gamma)) = (
-            d.res.as_ref(),
+            res_v.as_ref(),
             d.xn.as_ref(),
             d.lo.as_ref(),
             d.gate.as_ref(),
@@ -3334,7 +3341,9 @@ pub(crate) fn pf_mix_fuse(
         };
         // 第 0 段: grouped RMS norm (`dno_pf_rmsgroup_p` の写し)。xn を書く。
         {
-            let (mut pres, mut pg, mut pxn) = (res.ptr(), pnorm, xn.ptr());
+            // task 4616: 差し替え中は park の区画を残差として読む。
+            let (mut pres, mut pg, mut pxn) =
+                (super::pf_chain::pf_res_base(res.ptr()), pnorm, xn.ptr());
             let mut rows_c = (nt * hc) as c_int;
             let mut e_c = e as c_int;
             let mut hc_c = hc as c_int;
@@ -3519,8 +3528,10 @@ pub fn pf_mix(
                 d.nt, d.hc, d.e, d.lr
             ));
         }
+        // task 4706: 融合中は `PF_DEV.res` が無い (差し替え先の区画を読む)。
+        let res_v = super::pf_chain::pf_res_view(nt * hc * e * 4);
         let (Some(res), Some(xn), Some(lo), Some(gate), Some(mixed), Some(inj), Some(gamma)) = (
-            d.res.as_ref(),
+            res_v.as_ref(),
             d.xn.as_ref(),
             d.lo.as_ref(),
             d.gate.as_ref(),
@@ -3543,7 +3554,8 @@ pub fn pf_mix(
         let inv_hc = 1.0f32 / hc as f32;
         let mut rows = (nt * hc) as i32;
         let (mut pr, mut px, mut pl, mut pg, mut pm, mut pj, mut pw) = (
-            res.ptr(),
+            // task 4616: 差し替え中は park の区画を残差として読む。
+            super::pf_chain::pf_res_base(res.ptr()),
             xn.ptr(),
             lo.ptr(),
             gate.ptr(),
@@ -10413,7 +10425,7 @@ mod mix_fuse_tests {
             return;
         };
         assert!(
-            pf_begin(nt, hc, e, lr),
+            pf_begin(nt, hc, e, lr, false),
             "pf_begin が false (PTX か context が無い)"
         );
         assert!(pf_upload_res(&res), "pf_upload_res が false");

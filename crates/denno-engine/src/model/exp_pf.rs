@@ -5188,6 +5188,38 @@ pub fn pf_res_xprof() -> bool {
     *ON.get_or_init(|| pf_res_xprof_from_value(std::env::var(PF_RES_XPROF_ENV).ok().as_deref()))
 }
 
+/// task 4616: `DENNO_PF_D2D_FUSE` — 層優先 prefill の残差を、退避域の
+/// **そのチャンクの区画に直接**置く (D2D の save/load を丸ごと消す)。
+///
+/// # 何を消すか
+///
+/// 従来は `PF_DEV.res` が 1 枚しかないので、層ループの各チャンクは
+/// `res -> park[ci]` (save) と `park[ci] -> res` (load) を層 × チャンクごとに
+/// 4 回往復していた (14k / 48 層で約 113 GB の D2D)。park の区画は**既に
+/// 全チャンクぶん確保済み**なので、`res` の読み書きを park[ci] へ向ければ
+/// 往復そのものが不要になる (追加 VRAM 0)。
+///
+/// 値は同じ (同じカーネルに同じバイト列が入る。変わるのはアドレスだけ)。
+/// 既定 off。採否は lab の A/B で決める。
+pub const PF_D2D_FUSE_ENV: &str = "DENNO_PF_D2D_FUSE";
+
+/// [`PF_D2D_FUSE_ENV`] の既定 (off)。
+pub const DEFAULT_PF_D2D_FUSE: bool = false;
+
+/// [`PF_D2D_FUSE_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
+pub fn pf_d2d_fuse_from_value(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        None | Some("") => DEFAULT_PF_D2D_FUSE,
+        Some(s) => matches!(s.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+    }
+}
+
+/// 残差を退避域の区画へ直接置くか (プロセスで 1 回だけ env を読む)。
+pub fn pf_d2d_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pf_d2d_fuse_from_value(std::env::var(PF_D2D_FUSE_ENV).ok().as_deref()))
+}
+
 /// task 394: 層優先 prefill で、**次の層の expert 重み全体**をページキャッシュへ
 /// 先読みする (`DENNO_PF_LAYER_PRE`)。**既定 off** (測ってから決める)。
 ///
@@ -6918,6 +6950,23 @@ mod tests {
         assert!(pf_res_xprof_from_value(Some("ON")));
         assert_ne!(PF_RES_MT_ENV, PF_RES_XPROF_ENV, "2 本は独立に切れること");
         assert_ne!(PF_RES_MT_ENV, PF_RES_PIN_ENV, "pin とは別のゲート");
+    }
+
+    /// task 4616: 残差を退避域の区画へ直接置くゲートは**既定 off**、
+    /// 明示の真値だけ on (採否は lab の A/B で決める)。
+    #[test]
+    fn task4616_d2d_fuse_gate_truth_table() {
+        assert!(!DEFAULT_PF_D2D_FUSE, "既定が on になっている");
+        assert!(!pf_d2d_fuse_from_value(None), "未設定は既定 (off)");
+        assert!(!pf_d2d_fuse_from_value(Some("")), "空も既定 (off)");
+        assert!(!pf_d2d_fuse_from_value(Some("0")));
+        assert!(!pf_d2d_fuse_from_value(Some("off")));
+        assert!(!pf_d2d_fuse_from_value(Some("FALSE")));
+        assert!(!pf_d2d_fuse_from_value(Some(" no ")));
+        assert!(pf_d2d_fuse_from_value(Some("1")));
+        assert!(pf_d2d_fuse_from_value(Some("on")));
+        assert!(pf_d2d_fuse_from_value(Some("TRUE")));
+        assert_ne!(PF_D2D_FUSE_ENV, PF_RES_PIN_ENV, "pin とは別のゲート");
     }
 
     /// task 394: 次の層の先読みのゲートは既定 off、明示の真値だけ on。

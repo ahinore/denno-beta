@@ -23,7 +23,7 @@
 //! ([`line`])、prefill の終端で 1 回 ([`line_prefill`])。decode は **1 トークン
 //! あたり**、prefill は **合計と割合**で出す (task 145)。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -549,6 +549,110 @@ pub fn note_d2h(bytes: usize, t: Option<Instant>) {
     r.d2h_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     r.d2h_ns
         .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// task 4616: D2D (`cuMemcpyDtoD*`) の呼び出し元台帳
+// ---------------------------------------------------------------------------
+// nsys の `[CUDA memcpy Device-to-Device]` は 14k prefill で 25,583 本 / 184 ms
+// あったが、`[q4ledger-pf]` は H2D / D2H しか数えていなかったので、どのサイトが
+// 出しているか読めなかった。サイト番号で回数とバイトを積み、prefill の終端で
+// 1 サイト 1 行で出す。数えるだけで、発行順・引数・ストリームは変えない。
+
+/// 1 行 1 トークンの KV ミラー追記 (k 行。`attn.rs` の `chain_fullattn`)。
+pub const D2D_KV_ROW_K: usize = 0;
+/// 同上 (v 行)。
+pub const D2D_KV_ROW_V: usize = 1;
+/// qwen35 full 層 decode の v 行追記 (`chain_q35_fullattn`。k はカーネル直書き)。
+pub const D2D_Q35_V_ROW: usize = 2;
+/// KV ミラー追記の k 行 (`mirror_append`。bf16 / q8 以外の経路)。
+pub const D2D_MIRROR_K: usize = 3;
+/// 同上 (v 行)。
+pub const D2D_MIRROR_V: usize = 4;
+/// GDN の conv 状態の退避 (`gdn.rs` の conv)。
+pub const D2D_GDN_CONV: usize = 5;
+/// GDN の ssm 状態の退避。
+pub const D2D_GDN_SSM: usize = 6;
+/// GDN のプール slot 境界の同期コピー (`cuMemcpyDtoD`)。
+pub const D2D_GDN_SLOT: usize = 7;
+/// 残差の退避域への保存 (`pf_res_park_save`)。
+pub const D2D_RES_PARK_SAVE: usize = 8;
+/// 残差の退避域からの復帰 (`pf_res_park_load`)。
+pub const D2D_RES_PARK_LOAD: usize = 9;
+/// inject の退避 (`pf_lm_inj_save`)。
+pub const D2D_LM_INJ_SAVE: usize = 10;
+/// inject の復帰 (`pf_lm_inj_load`)。
+pub const D2D_LM_INJ_LOAD: usize = 11;
+/// mixed の置き場への写し (`pf_lm_park_mixed`)。
+pub const D2D_LM_MIXED: usize = 12;
+/// `DevBuffer` の同期 D2D (`ctx.rs` の `copy_from_at` 系)。
+pub const D2D_CTX: usize = 13;
+/// サイト数。
+pub const D2D_N: usize = 14;
+/// サイト名 ([`D2D_KV_ROW_K`] の順)。
+pub const D2D_NAMES: [&str; D2D_N] = [
+    "kv_row_k",
+    "kv_row_v",
+    "q35_v_row",
+    "mirror_k",
+    "mirror_v",
+    "gdn_conv",
+    "gdn_ssm",
+    "gdn_slot",
+    "res_park_save",
+    "res_park_load",
+    "lm_inj_save",
+    "lm_inj_load",
+    "lm_mixed",
+    "ctx",
+];
+static D2D_CALLS: [AtomicU64; D2D_N] = [const { AtomicU64::new(0) }; D2D_N];
+static D2D_BYTES: [AtomicU64; D2D_N] = [const { AtomicU64::new(0) }; D2D_N];
+/// prefill の中だけ数える (`pf_begin` で立て、`pf_release` で落とす)。
+static D2D_ON: AtomicBool = AtomicBool::new(false);
+
+/// prefill の入口で D2D の計数を開く (台帳が off なら何もしない = 素の経路)。
+pub fn d2d_begin() {
+    if enabled() {
+        D2D_ON.store(true, Ordering::Relaxed);
+    }
+}
+
+/// prefill の終端で計数を閉じる。
+pub fn d2d_end() {
+    D2D_ON.store(false, Ordering::Relaxed);
+}
+
+/// D2D 1 回を数える (サイトとバイト数)。計数が閉じていれば何もしない。
+#[inline]
+pub fn note_d2d(site: usize, bytes: usize) {
+    if !D2D_ON.load(Ordering::Relaxed) || site >= D2D_N {
+        return;
+    }
+    D2D_CALLS[site].fetch_add(1, Ordering::Relaxed);
+    D2D_BYTES[site].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// 1 サイトの (回数, バイト)。テストと [`line_prefill`] 用。
+pub fn d2d_of(site: usize) -> (u64, u64) {
+    if site >= D2D_N {
+        return (0, 0);
+    }
+    (
+        D2D_CALLS[site].load(Ordering::Relaxed),
+        D2D_BYTES[site].load(Ordering::Relaxed),
+    )
+}
+
+/// 台帳を (回数, バイト) の合計に畳んで 0 に戻す。
+pub fn d2d_take() -> (u64, u64) {
+    let mut calls = 0u64;
+    let mut bytes = 0u64;
+    for s in 0..D2D_N {
+        calls += D2D_CALLS[s].swap(0, Ordering::Relaxed);
+        bytes += D2D_BYTES[s].swap(0, Ordering::Relaxed);
+    }
+    (calls, bytes)
 }
 
 /// 1 区間ぶんの読み取り値。
@@ -1250,6 +1354,36 @@ pub fn line_prefill(tok: usize) -> Vec<String> {
             parts.join(" ")
         ));
     }
+    // task 4616: D2D の呼び出し元台帳 (prefill の中だけ数えた回数とバイト)。
+    {
+        let mut parts: Vec<String> = Vec::new();
+        let mut calls = 0u64;
+        let mut bytes = 0u64;
+        for i in 0..D2D_N {
+            let (c, b) = d2d_of(i);
+            if c == 0 {
+                continue;
+            }
+            calls += c;
+            bytes += b;
+            parts.push(format!(
+                "{}={}/{:.1}M",
+                D2D_NAMES[i],
+                c,
+                b as f64 / 1e6
+            ));
+        }
+        if calls > 0 {
+            out.push(format!(
+                "[q4ledger-pf] d2d calls={calls} bytes={:.1}MB avg={:.0}B",
+                bytes as f64 / 1e6,
+                bytes as f64 / calls as f64
+            ));
+            out.push(format!("[q4ledger-pf]   d2d {}", parts.join(" ")));
+        }
+        // 次の prefill の計数を 0 から始める (decode の D2D は数えない)。
+        let _ = d2d_take();
+    }
     // task 419: 層ループの 1 回転のうち、どの区間にも入らないホスト時間。
     // `other` の残差のうち層ループの中ぶんがここに閉じる (回転数も出す)。
     {
@@ -1375,11 +1509,44 @@ pub fn reset() {
             }
         }
     }
+    // task 4616: D2D の呼び出し元台帳。
+    for c in D2D_CALLS.iter().chain(D2D_BYTES.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
+    D2D_ON.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// task 4616: D2D の呼び出し元台帳は、計数の窓の中だけ積み、`d2d_take` で
+    /// 合計に畳んで 0 に戻る。サイト名と添字が 1 対 1 であることも固定する。
+    #[test]
+    fn task4616_d2d_ledger_counts_and_resets() {
+        let _g = lock();
+        set_for_test(true);
+        reset();
+        // 窓の外は数えない。
+        note_d2d(D2D_RES_PARK_SAVE, 100);
+        assert_eq!(d2d_of(D2D_RES_PARK_SAVE), (0, 0), "窓の外で数えた");
+        d2d_begin();
+        note_d2d(D2D_RES_PARK_SAVE, 100);
+        note_d2d(D2D_RES_PARK_SAVE, 50);
+        note_d2d(D2D_RES_PARK_LOAD, 200);
+        note_d2d(D2D_N, 999); // 範囲外は無視
+        assert_eq!(d2d_of(D2D_RES_PARK_SAVE), (2, 150));
+        assert_eq!(d2d_of(D2D_RES_PARK_LOAD), (1, 200));
+        d2d_end();
+        note_d2d(D2D_RES_PARK_LOAD, 1); // 窓の外
+        let (calls, bytes) = d2d_take();
+        assert_eq!((calls, bytes), (3, 350), "合計が違う");
+        assert_eq!(d2d_of(D2D_RES_PARK_SAVE), (0, 0), "take で 0 に戻らない");
+        assert_eq!(D2D_NAMES.len(), D2D_N, "名前の本数が D2D_N と違う");
+        assert_eq!(D2D_NAMES[D2D_RES_PARK_SAVE], "res_park_save");
+        assert_eq!(D2D_NAMES[D2D_LM_MIXED], "lm_mixed");
+        set_for_test(false);
+    }
 
     /// task 505: full 層 KV 書き戻しの 2 つの副区間。
     ///
