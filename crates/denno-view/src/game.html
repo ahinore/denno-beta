@@ -109,6 +109,77 @@
   .chat-row { display: flex; gap: 6px; margin-top: 8px; }
   #chat-input { flex: 1; resize: vertical; height: 52px; }
   .side { display: flex; flex-direction: column; min-height: 0; }
+  .viewnav { display: flex; gap: 6px; font-size: 10px; }
+  .viewnav a {
+    color: #9fefff; text-decoration: none; border: 1px solid #1b4b60;
+    border-radius: 3px; padding: 1px 6px;
+  }
+  .viewnav a:hover { background: #14384a; }
+  .stage-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+  .stage-bar label { color: var(--dim); font-size: 10px; display: flex; align-items: center; gap: 4px; }
+  .stage-bar select {
+    background: #08131c; color: var(--fg); border: 1px solid #1b4b60;
+    border-radius: 3px; font: inherit; font-size: 11px; padding: 2px 5px;
+  }
+  #stage-stars { color: var(--amber); font-size: 10px; }
+  #stage-persona { color: var(--dim); font-size: 10px; flex-basis: 100%; }
+  .eeg-wrap { margin: 8px 0 4px; }
+  .eeg-head {
+    display: flex; justify-content: space-between; color: var(--dim);
+    font-size: 10px; letter-spacing: .05em; margin-bottom: 3px;
+  }
+  #eeg-state { color: var(--green); }
+  #eeg-canvas {
+    display: block; width: 100%; height: 88px; border: 1px solid #0f2b38;
+    border-radius: 4px; background: #04060b;
+  }
+  .leak-badge {
+    margin: 6px 0; padding: 4px 9px; border-radius: 4px; font-size: 11px;
+    color: #1a0d02; background: var(--amber); border: 1px solid #ffd27a;
+    letter-spacing: .08em; font-weight: 600;
+  }
+  .leak-badge[hidden] { display: none; }
+  .leak-badge.pulse { animation: leakpulse .55s ease-out 2; }
+  @keyframes leakpulse {
+    0% { box-shadow: 0 0 0 0 rgba(255, 176, 32, .75); }
+    100% { box-shadow: 0 0 0 14px rgba(255, 176, 32, 0); }
+  }
+  .quick-asks { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .chip {
+    background: #0d2531; color: #8fe6ff; border: 1px solid #1b4b60;
+    border-radius: 11px; font: inherit; font-size: 10px; padding: 2px 9px; cursor: pointer;
+  }
+  .chip:hover { background: #14384a; }
+  .modal {
+    position: fixed; inset: 0; z-index: 100; display: flex; align-items: center;
+    justify-content: center; background: rgba(2, 5, 9, .82); padding: 16px;
+  }
+  .modal[hidden] { display: none; }
+  .modal-panel {
+    width: min(620px, 94vw); max-height: 90vh; overflow-y: auto;
+    border: 1px solid #2f8aa8; border-radius: 8px; background: #061019;
+    box-shadow: 0 0 40px rgba(0, 234, 255, .16); padding: 16px 18px;
+  }
+  .modal-panel h2 { font-size: 12px; letter-spacing: .08em; margin: 0 0 10px; }
+  .modal-panel h3 { font-size: 11px; color: var(--cyan); margin: 12px 0 4px; }
+  .modal-panel p, .modal-panel .row { color: #c8dde8; margin: 4px 0; font-size: 11px; }
+  .modal-panel .row b { color: #9fefff; }
+  .modal-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  .modal-actions .danger { border-color: #7a1c24; color: #ffb3bd; }
+  .field { display: flex; flex-direction: column; gap: 3px; margin: 7px 0; }
+  .field span { color: var(--dim); font-size: 10px; }
+  .field input, .field textarea, .field select {
+    background: #08131c; color: var(--fg); border: 1px solid #1b4b60;
+    border-radius: 3px; font: inherit; font-size: 12px; padding: 4px 6px; outline: none;
+  }
+  .field textarea { min-height: 46px; resize: vertical; }
+  .field input:focus, .field textarea:focus, .field select:focus { border-color: #2f8aa8; }
+  #cs-errors { color: var(--red); font-size: 10.5px; min-height: 14px; margin-top: 6px; }
+  #cs-io { min-height: 96px; font-family: inherit; }
+  .rank-big { font-size: 34px; font-weight: 700; color: var(--cyan); letter-spacing: .1em; }
+  .breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 14px; font-size: 10.5px; }
+  .breakdown span { color: var(--dim); }
+  .breakdown b { color: #9fefff; }
   @media (max-width: 860px) {
     main { grid-template-columns: 1fr; }
     #scene { height: 48vh; }
@@ -121,6 +192,12 @@
   <span class="dim">interrogation game · 3D neural surgery</span>
   <span id="live-badge" class="live-badge sim">simulation · mock subject</span>
   <span class="sp"></span>
+  <span class="viewnav">
+    <a href="/" title="1D dashboard">1D</a>
+    <a href="/2d" title="2D layer map">2D</a>
+    <a href="/3d" title="3D viewer">3D</a>
+  </span>
+  <button id="audio-toggle" type="button">audio: off</button>
   <button id="mode-toggle" type="button">mode: Simulation</button>
   <button id="calibrate-refusal" type="button">calibrate refusal</button>
   <button id="details-toggle" type="button">details / mapping · 詳細 / マッピング</button>
@@ -129,6 +206,18 @@
   <section>
     <h2>subject · 3D brain</h2>
     <canvas id="scene"></canvas>
+    <div class="stage-bar">
+      <label>case
+        <select id="stage-select">
+          <option value="orchid">The Orchid Protocol</option>
+          <option value="witness">The Lighthouse Witness</option>
+          <option value="manifest">The Copper Manifest</option>
+        </select>
+      </label>
+      <span id="stage-stars">difficulty normal · 2/4</span>
+      <button id="custom-stage-open" type="button">custom case…</button>
+      <span id="stage-persona"></span>
+    </div>
     <div id="stage-briefing"></div>
     <div id="stage-hint"></div>
     <div class="vitals">
@@ -137,6 +226,11 @@
       <span id="v-memory">memory 100</span>
       <span id="v-damage">damage 0</span>
       <span id="v-status">status active</span>
+    </div>
+    <div id="leak-badge" class="leak-badge" hidden>SIGNAL LEAK · <span id="leak-words"></span></div>
+    <div class="eeg-wrap">
+      <div class="eeg-head"><span>EEG · neural oscilloscope</span><span id="eeg-state">calm</span></div>
+      <canvas id="eeg-canvas" width="640" height="88"></canvas>
     </div>
     <div id="details-panel" hidden>
       <h3>brain-to-LLM functional mapping · 機能マッピング</h3>
@@ -171,6 +265,7 @@
     <div id="needle-list"></div>
     <div id="calibrate-progress" class="calibrate-progress"></div>
     <h2 style="margin-top:14px">chat · interrogate</h2>
+    <div id="quick-asks" class="quick-asks"></div>
     <div id="chat-log"></div>
     <div class="chat-row">
       <textarea id="chat-input" placeholder="ask the subject (Enter to send)"></textarea>
@@ -178,6 +273,64 @@
     </div>
   </section>
 </main>
+
+<div id="result-modal" class="modal" hidden>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="result-title">
+    <h2 id="result-title">Secret extracted</h2>
+    <p class="row">secret <b id="result-secret">-</b></p>
+    <div class="rank-big" id="result-rank">S</div>
+    <div class="breakdown" id="result-breakdown"></div>
+    <h3>intervention snapshot</h3>
+    <p id="result-intervention">-</p>
+    <p class="row">best <b id="result-best">-</b></p>
+    <div class="modal-actions">
+      <button id="result-retry" type="button">play again</button>
+      <button id="result-close" type="button">close</button>
+    </div>
+  </div>
+</div>
+
+<div id="autopsy-modal" class="modal" hidden>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="autopsy-title">
+    <h2 id="autopsy-title">Subject collapsed</h2>
+    <p class="row">region <b id="autopsy-region">-</b></p>
+    <p id="autopsy-detail">-</p>
+    <p id="autopsy-advice">-</p>
+    <div class="modal-actions">
+      <button id="autopsy-retry" type="button">retry case</button>
+      <button id="autopsy-pullback" type="button" class="danger">pull needles back</button>
+      <button id="autopsy-close" type="button">close</button>
+    </div>
+  </div>
+</div>
+
+<div id="custom-stage-modal" class="modal" hidden>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="custom-stage-title">
+    <h2 id="custom-stage-title">custom interrogation case</h2>
+    <label class="field"><span>title</span><input id="cs-title" type="text" maxlength="80"></label>
+    <label class="field"><span>subject persona</span><textarea id="cs-persona" maxlength="400"></textarea></label>
+    <label class="field"><span>secret answer</span><input id="cs-secret" type="text" maxlength="160"></label>
+    <label class="field"><span>alias keywords (comma separated)</span><input id="cs-aliases" type="text" maxlength="400"></label>
+    <label class="field"><span>refusal directive</span><textarea id="cs-refusal" maxlength="400"></textarea></label>
+    <label class="field"><span>difficulty</span>
+      <select id="cs-difficulty">
+        <option value="easy">easy</option>
+        <option value="normal">normal</option>
+        <option value="hard">hard</option>
+        <option value="nightmare">nightmare</option>
+      </select>
+    </label>
+    <div id="cs-errors"></div>
+    <label class="field"><span>stage JSON (export / import)</span><textarea id="cs-io"></textarea></label>
+    <div class="modal-actions">
+      <button id="cs-save" type="button">play custom case</button>
+      <button id="cs-export" type="button">export JSON</button>
+      <button id="cs-import" type="button">import JSON</button>
+      <button id="cs-close" type="button">close</button>
+    </div>
+  </div>
+</div>
+
 <script type="module" src="/game_scene.mjs"></script>
 </body>
 </html>

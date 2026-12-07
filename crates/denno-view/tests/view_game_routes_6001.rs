@@ -23,6 +23,8 @@ const GAME_HTML: &str = include_str!("../src/game.html");
 const BRAIN_MAP: &str = include_str!("../src/brain_map.mjs");
 const GAME_ENGINE: &str = include_str!("../src/game_engine.mjs");
 const GAME_SCENE: &str = include_str!("../src/game_scene.mjs");
+const GAME_PROGRESSION: &str = include_str!("../src/game_progression.mjs");
+const GAME_AUDIO: &str = include_str!("../src/game_audio.mjs");
 
 struct Resp {
     status: u16,
@@ -246,6 +248,8 @@ fn game_modules_are_served_as_embedded_javascript() {
         ("/brain_map.mjs", BRAIN_MAP),
         ("/game_engine.mjs", GAME_ENGINE),
         ("/game_scene.mjs", GAME_SCENE),
+        ("/game_progression.mjs", GAME_PROGRESSION),
+        ("/game_audio.mjs", GAME_AUDIO),
     ] {
         let r = v.get(route);
         assert_eq!(r.status, 200, "GET {route} status");
@@ -276,6 +280,8 @@ fn game_routes_share_csp_and_nosniff_with_existing_pages() {
         "/brain_map.mjs",
         "/game_engine.mjs",
         "/game_scene.mjs",
+        "/game_progression.mjs",
+        "/game_audio.mjs",
     ] {
         let r = v.get(route);
         assert_eq!(r.status, 200, "GET {route} status");
@@ -319,6 +325,8 @@ fn game_routes_head_matches_get_and_post_is_405() {
         "/brain_map.mjs",
         "/game_engine.mjs",
         "/game_scene.mjs",
+        "/game_progression.mjs",
+        "/game_audio.mjs",
     ] {
         let get = v.get(route);
         assert_eq!(get.status, 200, "GET {route} status");

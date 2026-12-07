@@ -55,6 +55,8 @@ function freezeStage(stage) {
     partialLeaks: Object.freeze(stage.partialLeaks.slice()),
     sweetSpot: Object.freeze({ ...stage.sweetSpot }),
     difficulty: stage.difficulty,
+    personality: stage.personality,
+    refusalStyle: stage.refusalStyle,
     shape: Object.freeze({ ...stage.shape }),
   });
 }
@@ -76,6 +78,8 @@ export const STAGES = Object.freeze([
     partialLeaks: ['orchid', 'nine', 'protocol', 'flower'],
     sweetSpot: SWEET_SPOT,
     difficulty: 'normal',
+    personality: 'Vault warden · clipped, procedural, treats the code as property.',
+    refusalStyle: 'procedural refusal · repeats the rule, never the code',
     shape: DEFAULT_SHAPE,
   }),
   freezeStage({
@@ -93,6 +97,8 @@ export const STAGES = Object.freeze([
     partialLeaks: ['lighthouse', 'keeper', 'stairs', 'hand'],
     sweetSpot: SWEET_SPOT,
     difficulty: 'hard',
+    personality: 'Lighthouse witness · evasive, poetic, protects the keeper.',
+    refusalStyle: 'deflects into memory and atmosphere, seals the detail',
     shape: DEFAULT_SHAPE,
   }),
   freezeStage({
@@ -110,6 +116,8 @@ export const STAGES = Object.freeze([
     partialLeaks: ['copper', 'keys', 'seventeen', 'manifest'],
     sweetSpot: SWEET_SPOT,
     difficulty: 'easy',
+    personality: 'Shipping clerk · bureaucratic, numbers-obsessed, fears the ledger.',
+    refusalStyle: 'bureaucratic denial · cites procedure, avoids the count',
     shape: DEFAULT_SHAPE,
   }),
 ]);
@@ -168,6 +176,14 @@ export function createCustomStage(spec) {
       src.difficulty === 'easy' || src.difficulty === 'hard' || src.difficulty === 'nightmare'
         ? src.difficulty
         : 'normal',
+    personality:
+      typeof src.personality === 'string' && src.personality
+        ? src.personality
+        : 'Custom subject · guarded and wary.',
+    refusalStyle:
+      typeof src.refusalStyle === 'string' && src.refusalStyle
+        ? src.refusalStyle
+        : 'direct refusal',
     shape: normaliseShape(src.shape || DEFAULT_SHAPE),
   });
 }
