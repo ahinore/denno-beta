@@ -13683,6 +13683,80 @@ fn task4656_i8w3_opt2_kernel_and_wiring() {
 
 
 // ---------------------------------------------------------------------------
+// task 4902: shared expert 用 small-tile int8 GEMM (`dno_gemm_tc_i8_w3s`、
+// DENNO_PF_SHARED_I8_OPT)。k ステップ 128 要素 (K=640 と K=2560 が割り切れる)、
+// 128 トークン x 64 行、smem 18,432 B、`__launch_bounds__(256, 2)`。
+// ---------------------------------------------------------------------------
+#[test]
+fn task4902_shared_i8_kernel_and_wiring() {
+    let d = defines(Q8_I8MMA_SRC);
+    assert_eq!(eval_define("GI_S_BN", &d), 64, "GI_S_BN");
+    assert_eq!(eval_define("GI_S_NBLK", &d), 4, "GI_S_NBLK");
+    assert_eq!(eval_define("GI_S_LD", &d), 136, "GI_S_LD");
+    let smem = eval_define("GI_S_SMEM_BYTES", &d);
+    let expect = 2 * 64 * 136 + 2 * 4 * 64 * 2;
+    assert_eq!(expect, smem, "GI_S_SMEM_BYTES の見積りが違う");
+    assert!(expect <= 32 * 1024, "w3s の静的 smem {expect} B が 32 KiB を超える");
+    // k ステップ 128 は Q8_0 ブロック 4 個 = 136 B。
+    assert_eq!(4 * 34, eval_define("GI_S_LD", &d), "k ステップのバイト数が 4 ブロックでない");
+    assert!(
+        Q8_I8MMA_SRC.contains(
+            "extern \"C\" __global__ void __launch_bounds__(256, 2) dno_gemm_tc_i8_w3s("
+        ),
+        "入口 dno_gemm_tc_i8_w3s が __launch_bounds__(256, 2) 付きで無い"
+    );
+    assert!(
+        Q8_I8MMA_SRC.contains("dno_gi_body3<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes);"),
+        "w3s が body3 を呼んでいない"
+    );
+    // body3 の中身: ステップ barrier は 1 回、k ステップは NBLK*32。
+    let start = Q8_I8MMA_SRC.find("void dno_gi_body3(").expect("body3 が無い");
+    let rest = &Q8_I8MMA_SRC[start..];
+    let body = &rest[..rest.find("extern \"C\" __global__ void __launch_bounds__(256, 2) dno_gemm_tc_i8_w3s(").unwrap_or(rest.len())];
+    assert_eq!(
+        body.matches("__syncthreads();").count(),
+        1,
+        "body3 のステップ内 __syncthreads が 1 回でない"
+    );
+    assert!(body.contains("const int nstep = (n_in >> 5) / NBLK;"), "nstep が NBLK で割っていない");
+    assert!(body.contains("const int k0 = st * (NBLK * 32);"), "k0 が NBLK*32 でない");
+    assert!(body.contains("float facc[8][NTOK][4];"), "facc の形が違う");
+
+    // ホスト: 任意ロード、ゲート on のときだけ w3s を選ぶ分岐、grid は 64 行 / 128 トークン。
+    let gemm = include_str!("../src/cuda/gemm.rs");
+    assert!(gemm.contains("b\"dno_gemm_tc_i8_w3s\\0\""), "ホストが w3s を読んでいない");
+    assert!(
+        gemm.contains("if pf_shared_i8_opt_on() && pf_shared_i8_eligible(ty, nt, n_in, n_out)"),
+        "shared の分岐が無い"
+    );
+    assert!(
+        gemm.contains("q8_i8mma_prepare_shared(ctx, x, nt, n_in)?"),
+        "prepare_shared を呼んでいない"
+    );
+    assert!(
+        gemm.contains("q8_i8mma_gemm_shared(ctx, w, y, nt, n_in, n_out, rb)?"),
+        "gemm_shared を呼んでいない"
+    );
+    assert!(
+        gemm.contains("let gx = (n_out / PF_SHARED_I8_BN) as u32;")
+            && gemm.contains("let gy = nt.div_ceil(PF_SHARED_I8_BM) as u32;"),
+        "w3s の grid が 64 行 / 128 トークンでない"
+    );
+    assert!(cuda_rs().contains("w3s: Option<CUfunction>"), "Q8I8MmaGemm に w3s の器が無い");
+
+    // ゲートの台帳: OPT_IN に載り、既定 off。
+    assert!(
+        GATE_AUDIT_SRC.contains("env: \"DENNO_PF_SHARED_I8_OPT\""),
+        "gate_audit に DENNO_PF_SHARED_I8_OPT が無い"
+    );
+    let env_gates = include_str!("../src/env_gates.rs");
+    assert!(
+        env_gates.contains("(\"DENNO_PF_SHARED_I8_OPT\", \"off\")"),
+        "KNOWN_ENV_DEFAULTS で DENNO_PF_SHARED_I8_OPT が既定 off でない"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // task 4705: decode full attention (bf16 flashdec) の MAXB=2 版
 // ---------------------------------------------------------------------------
 

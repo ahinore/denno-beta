@@ -7966,6 +7966,10 @@ pub(crate) struct Q8I8MmaGemm {
     /// task 4656: 2 ブロック/SM 版 (出力行 32 / ブロック、w3 とビット一致)。
     /// PTX に無ければ None (w3o / w3 へ落ちる)。
     w3p: Option<CUfunction>,
+    /// task 4902: shared expert 用の small-tile 版 (128 トークン x 64 行、
+    /// k ステップ 128 要素 = K=640 と K=2560 の両方が割り切れる)。
+    /// PTX に無ければ None (従来の GEMM へ落ちる)。
+    w3s: Option<CUfunction>,
 }
 
 

@@ -1351,3 +1351,246 @@ extern "C" __global__ void dno_gemm_tc_i8_w6(
 {
     dno_gi5_body<32>(qs, dp, xq, xs, out, nt, n_in, n_out);
 }
+
+// ===========================================================================
+// task 4902: shared expert 用の small-tile int8 GEMM (`DENNO_PF_SHARED_I8_OPT`、
+// `dno_gemm_tc_i8_w3s`)。
+//
+// shared expert の射影は gate/up が (N=640, K=2560)、down が (N=2560, K=640)。
+// 既存の行スケール版 (w3o / w3p) は k ステップを Q8_0 ブロック 8 個 = 256 要素に
+// 固定しているので K=640 (= 2.5 x 256) が割り切れない。ここでは 1 ステップを
+// ブロック 4 個 = 128 要素に固定し、K=640 (5 ステップ) と K=2560 (20 ステップ) の
+// 両方が割り切れるようにする。タイルは 128 トークン x 64 出力行 (1 warp = 16
+// トークン)。
+//
+// 数値: 積算順は w3o と同一 (k 昇順 -> 32 要素ブロック昇順 -> c*dW の f32 fma、
+// 最後に dX を 1 回)。タイルの切り方だけが違うので w3o とは丸めが変わる
+// (prefill の射影はビット一致契約の外)。
+//
+// smem: sW 2 x 64 x 136 = 17,408 B + sWd 2 x 4 x 64 x 2 = 1,024 B = 18,432 B。
+// `__launch_bounds__(256, 2)` で 2 ブロック/SM (33.3%) を狙う。
+// ===========================================================================
+#define GI_S_BN 64
+#define GI_S_NBLK 4
+#define GI_S_LD 136
+#define GI_S_SMEM_BYTES 18432
+
+// cp.async の 8 B 版 (136 B = 8 x 16 B + 8 B。16 B で読むと行末を越えるため)。
+__device__ __forceinline__ void dno_gi_cp8(void* dst, const void* src)
+{
+    const unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(d), "l"(src));
+}
+
+// 1 ステップ (GI_S_NBLK x 32 = 128 要素 = 136 B) の重みを smem へ流し込む。
+// 1 行 8 スレッド (wc = 0..7)。136 B = 8 x 16 B チャンク + 8 B 端数。
+__device__ __forceinline__ void dno_gi_fill_s(unsigned char* sW,
+                                              const unsigned char* __restrict__ w,
+                                              int n0, int row_bytes, int st, int stage,
+                                              int wr, int wc)
+{
+    const unsigned char* src = w + (size_t)(n0 + wr) * row_bytes + (size_t)st * GI_S_LD;
+    unsigned char* dst = sW + stage * (GI_S_BN * GI_S_LD) + wr * GI_S_LD;
+    dno_gi_cp16(dst + wc * 16, src + wc * 16);
+    if (wc == 0) dno_gi_cp8(dst + 128, src + 128);
+}
+
+template <int TPW>
+__device__ __forceinline__ void dno_gi_body3(
+    const unsigned char* __restrict__ w,
+    const signed char* __restrict__ xq,
+    const __half* __restrict__ xs,
+    float* __restrict__ out,
+    int nt, int n_in, int n_out, int row_bytes)
+{
+    constexpr int NTOK = TPW / 16;  // A 断片の本数
+    constexpr int NB = GI_S_BN;
+    constexpr int NBLK = GI_S_NBLK;
+    constexpr int LD = GI_S_LD;
+
+    __shared__ __align__(16) unsigned char sW[2 * NB * LD];
+    __shared__ __align__(16) unsigned short sWd[2 * NBLK * NB];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    const int n0 = (int)blockIdx.x * NB;
+    const int m0 = (int)blockIdx.y * (GI_BM * NTOK);
+    const int nstep = (n_in >> 5) / NBLK;
+    const int nblk = n_in >> 5;
+
+    const int wr = tid >> 3;  // 行 (0..63)
+    const int wc = tid & 7;   // 16 B チャンクの担当 (0..7)
+
+    int tok[NTOK][2];
+    float dx[NTOK][2];
+#pragma unroll
+    for (int r = 0; r < NTOK; ++r) {
+        tok[r][0] = m0 + warp * TPW + r * 16 + g;
+        tok[r][1] = tok[r][0] + 8;
+        dx[r][0] = (tok[r][0] < nt) ? __half2float(xs[(size_t)tok[r][0] * (size_t)nblk]) : 0.0f;
+        dx[r][1] = (tok[r][1] < nt) ? __half2float(xs[(size_t)tok[r][1] * (size_t)nblk]) : 0.0f;
+    }
+
+    float facc[8][NTOK][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int r = 0; r < NTOK; ++r)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) facc[j][r][i] = 0.0f;
+
+    dno_gi_fill_s(sW, w, n0, row_bytes, 0, 0, wr, wc);
+    dno_gi_cp_commit();
+
+    for (int st = 0; st < nstep; ++st) {
+        const int cur = st & 1;
+        // 現在のステップの cp.async group を待つ (in-flight は常に 1 本)。
+        dno_gi_cp_wait<0>();
+
+        // 自分の 16 B チャンクが運んだ d を sWd へ詰め直す。ブロック b の d は
+        // バイト位置 34*b で、チャンク 2*b (wc = 2*b) の中に入る (b < 4)。
+        {
+            const unsigned char* sr = sW + cur * (NB * LD) + wr * LD;
+            unsigned short* sd = sWd + cur * (NBLK * NB) + wr;
+            if ((wc & 1) == 0) {
+                const int b = wc >> 1;
+                if (b < NBLK)
+                    sd[b * NB] = *reinterpret_cast<const unsigned short*>(sr + b * 34);
+            }
+        }
+        __syncthreads();
+
+        // 次のステップの重みを流し込む (前ステップの compute は barrier の向こう)。
+        if (st + 1 < nstep) {
+            dno_gi_fill_s(sW, w, n0, row_bytes, st + 1, (st + 1) & 1, wr, wc);
+            dno_gi_cp_commit();
+        }
+
+        const unsigned char* base = sW + cur * (NB * LD);
+        const unsigned short* db = sWd + cur * (NBLK * NB);
+
+        // b=0 の A 断片を先に読む。
+        unsigned int an[NTOK][4];
+        {
+            const int k0 = st * (NBLK * 32);
+#pragma unroll
+            for (int r = 0; r < NTOK; ++r) {
+                if (tok[r][0] < nt) {
+                    const signed char* p =
+                        xq + (size_t)tok[r][0] * (size_t)n_in + (size_t)k0;
+                    const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                    an[r][0] = v.x;
+                    an[r][2] = v.y;
+                } else {
+                    an[r][0] = 0u;
+                    an[r][2] = 0u;
+                }
+                if (tok[r][1] < nt) {
+                    const signed char* p =
+                        xq + (size_t)tok[r][1] * (size_t)n_in + (size_t)k0;
+                    const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                    an[r][1] = v.x;
+                    an[r][3] = v.y;
+                } else {
+                    an[r][1] = 0u;
+                    an[r][3] = 0u;
+                }
+            }
+        }
+
+#pragma unroll 1
+        for (int b = 0; b < NBLK; ++b) {
+            unsigned int a[NTOK][4];
+#pragma unroll
+            for (int r = 0; r < NTOK; ++r)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) a[r][i] = an[r][i];
+            if (b + 1 < NBLK) {
+                const int k0n = st * (NBLK * 32) + (b + 1) * 32;
+#pragma unroll
+                for (int r = 0; r < NTOK; ++r) {
+                    if (tok[r][0] < nt) {
+                        const signed char* p =
+                            xq + (size_t)tok[r][0] * (size_t)n_in + (size_t)k0n;
+                        const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                        an[r][0] = v.x;
+                        an[r][2] = v.y;
+                    } else {
+                        an[r][0] = 0u;
+                        an[r][2] = 0u;
+                    }
+                    if (tok[r][1] < nt) {
+                        const signed char* p =
+                            xq + (size_t)tok[r][1] * (size_t)n_in + (size_t)k0n;
+                        const uint2 v = *reinterpret_cast<const uint2*>(p + 8 * t);
+                        an[r][1] = v.x;
+                        an[r][3] = v.y;
+                    } else {
+                        an[r][1] = 0u;
+                        an[r][3] = 0u;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned char* wq = base + (j * 8 + g) * LD + b * 34;
+                unsigned int b0, b1;
+                if (b & 1) {
+                    b0 = *reinterpret_cast<const unsigned int*>(wq + 2 + 4 * t);
+                    b1 = *reinterpret_cast<const unsigned int*>(wq + 2 + 16 + 4 * t);
+                } else {
+                    b0 = dno_gi_ldu32(wq + 2 + 4 * t);
+                    b1 = dno_gi_ldu32(wq + 2 + 16 + 4 * t);
+                }
+                const __half2 h2 = *reinterpret_cast<const __half2*>(
+                    db + b * NB + j * 8 + 2 * t);
+                const float2 f2 = __half22float2(h2);
+#pragma unroll
+                for (int r = 0; r < NTOK; ++r) {
+                    unsigned int c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+                    dno_gi_mma(c0, c1, c2, c3, a[r][0], a[r][1], a[r][2], a[r][3],
+                               b0, b1);
+                    facc[j][r][0] = fmaf((float)(int)c0, f2.x, facc[j][r][0]);
+                    facc[j][r][1] = fmaf((float)(int)c1, f2.y, facc[j][r][1]);
+                    facc[j][r][2] = fmaf((float)(int)c2, f2.x, facc[j][r][2]);
+                    facc[j][r][3] = fmaf((float)(int)c3, f2.y, facc[j][r][3]);
+                }
+            }
+        }
+    }
+
+    // ---- 書き出し (行スケールをここで 1 回だけ掛ける) ----
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = n0 + j * 8 + 2 * t;
+#pragma unroll
+        for (int r = 0; r < NTOK; ++r) {
+            if (tok[r][0] < nt) {
+                float* dst = out + (size_t)tok[r][0] * n_out + col;
+                *reinterpret_cast<float2*>(dst) =
+                    make_float2(facc[j][r][0] * dx[r][0], facc[j][r][1] * dx[r][0]);
+            }
+            if (tok[r][1] < nt) {
+                float* dst = out + (size_t)tok[r][1] * n_out + col;
+                *reinterpret_cast<float2*>(dst) =
+                    make_float2(facc[j][r][2] * dx[r][1], facc[j][r][3] * dx[r][1]);
+            }
+        }
+    }
+}
+
+// shared expert 用 (128 トークン x 64 行、k ステップ 128 要素)。
+extern "C" __global__ void __launch_bounds__(256, 2) dno_gemm_tc_i8_w3s(
+    const unsigned char* __restrict__ w,
+    const signed char* __restrict__ xq,
+    const __half* __restrict__ xs,
+    float* __restrict__ out,
+    int nt, int n_in, int n_out, int row_bytes)
+{
+    dno_gi_body3<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes);
+}
