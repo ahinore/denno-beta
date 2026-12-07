@@ -3155,7 +3155,10 @@ async fn drain_on_signal(state: Arc<AppState>) {
         "drain 開始: 新規リクエストは 503。進行中の生成を最大 {:.1}s 待つ",
         timeout.as_secs_f64()
     );
-    let is_idle = || state.scheduler.pending() == 0 && state.scheduler.in_flight() == 0;
+    // task 4749: 切断済みの待ち行列エントリで drain が止まらないよう、
+    // 容量 (生きた待ち) と進行中だけを見る。切断済みの待ちは worker が
+    // 後始末するが、drain の完了を待たせない。
+    let is_idle = || state.scheduler.drain_idle();
     let idle = lifecycle::wait_for_idle(
         is_idle,
         timeout,
