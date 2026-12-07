@@ -894,6 +894,10 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
     // fuse 81.6 + red 1.3 = 82.8 ms (-51.0 ms / -38%)、14k の mix busy
     // 502.6 -> 385.2 ms だったので**既定 on** (`DENNO_PF_MIX_NON_GEMM_FUSE=0`
     // で従来の 2 段へ戻る)。PTX が無い / 形が合わない回は従来へ落ちる。
+    // task 4806 (int-auto への再上陸): lab t4806c の depth8kaux A/B/B/A で
+    // 14k の mix busy 382.7 -> 340.6 ms (-42.1)、total gpu_busy 2143.3 ->
+    // 2100.4 ms (-2.0%)、launches -670。t4806b では -55.4 ms。stage / decode の
+    // 1% 超の退行なし、VRAM 増 0。
     GatePtx {
         env: "DENNO_PF_MIX_NON_GEMM_FUSE",
         ptx: "kernels_mix_nongemm.ptx",
