@@ -131,6 +131,7 @@ targets_all=(
     mix_tcsk
     sh_gu2
     mix_dn7c
+    mix_nongemm
 )
 
 # 名前 -> "ソース|fmad[|arch]" (fmad: nofmad = -fmad=false / fmad = 既定。
@@ -507,6 +508,10 @@ spec() {
         # shared へ置いてから 4 レーンで読む)。積和と縮約は dn7 と同一なので
         # 値はビット一致 (-fmad=false で 1 積和 1 丸めを保つ)。
         mix_dn7c)     echo "kernels_mix_dn7c.cu|nofmad" ;;
+        # task 4722: prefill hc mix の末尾 3 段 (mixed / inject / inject の 1/hc) を
+        # 1 起動に畳む (xn の読みを 1 回にする)。従来の 3 起動とビット一致を狙って
+        # 1 積和 1 丸めで書いてあるので -fmad=false。
+        mix_nongemm)  echo "kernels_mix_nongemm.cu|nofmad" ;;
         *)            return 1 ;;
     esac
 }

@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 824 names.
+Total: 826 names.
 
-## PF (289)
+## PF (290)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -182,6 +182,7 @@ Total: 824 names.
 | `DENNO_PF_MIX_INJ` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_INJ2` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_KPROF` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_PF_MIX_NON_GEMM_FUSE` | `crates/denno-engine/src/cuda/mix.rs` | on |
 | `DENNO_PF_MIX_NORMP` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_Q8TC` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_SMALL_BATCH` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
@@ -492,7 +493,7 @@ Total: 824 names.
 | `DENNO_EXPERT_WARM_FILE` | `crates/denno-engine/src/model/exp_stats.rs` | - |
 | `DENNO_EXPERT_W_STATS` | `crates/denno-engine/src/model/qwen4exp/moe.rs` | - |
 
-## MIX (40)
+## MIX (41)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -520,6 +521,7 @@ Total: 824 names.
 | `DENNO_MIX_INJ_R4` | `crates/denno-engine/src/model/qwen4exp/mix.rs` | - |
 | `DENNO_MIX_KPROF` | `crates/denno-engine/src/model/qwen4exp/prof.rs` | off |
 | `DENNO_MIX_MCOL_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_MIX_NONGEMM_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_NORM_HOST` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_NOWAIT` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_MIX_PF_PTX` | `crates/denno-engine/src/cuda/mix.rs` | - |

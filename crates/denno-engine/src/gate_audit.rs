@@ -888,6 +888,23 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_PTX",
         on: crate::cuda::pf_exp_hc_fuse_on,
     },
+    // task 4722: prefill hc mix の末尾 3 段 (mixed / inject / inject の 1/hc) を
+    // 2 起動に畳む。lab t4722c (nsys) で 864 呼び出しの
+    // mixed_fs 73.5 + inj2 59.7 + inj 0.7 = 133.8 ms ->
+    // fuse 81.6 + red 1.3 = 82.8 ms (-51.0 ms / -38%)、14k の mix busy
+    // 502.6 -> 385.2 ms だったので**既定 on** (`DENNO_PF_MIX_NON_GEMM_FUSE=0`
+    // で従来の 2 段へ戻る)。PTX が無い / 形が合わない回は従来へ落ちる。
+    // task 4806 (int-auto への再上陸): lab t4806c の depth8kaux A/B/B/A で
+    // 14k の mix busy 382.7 -> 340.6 ms (-42.1)、total gpu_busy 2143.3 ->
+    // 2100.4 ms (-2.0%)、launches -670。t4806b では -55.4 ms。stage / decode の
+    // 1% 超の退行なし、VRAM 増 0。
+    GatePtx {
+        env: "DENNO_PF_MIX_NON_GEMM_FUSE",
+        ptx: "kernels_mix_nongemm.ptx",
+        entries: &["dno_pf_mix_nongemm_fuse", "dno_pf_mix_nongemm_red"],
+        path_env: "DENNO_MIX_NONGEMM_PTX",
+        on: crate::cuda::pf_mix_nongemm_on,
+    },
 ];
 
 // ---------------------------------------------------------------------------
