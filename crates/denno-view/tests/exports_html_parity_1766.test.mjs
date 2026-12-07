@@ -28,12 +28,29 @@ import * as nodes2d from '../src/nodes2d.mjs';
 import * as view2d from '../src/view2d.mjs';
 import * as hud2d from '../src/hud2d.mjs';
 import * as reconnect from '../src/reconnect.mjs';
+// task 6001: Brain-Probe ゲームのモジュール。
+import * as brain_map from '../src/brain_map.mjs';
+import * as game_engine from '../src/game_engine.mjs';
+import * as game_scene from '../src/game_scene.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '../src');
 
-const MODULES = { frames, dash, keys3d, chat, arch2d, nodes2d, view2d, hud2d, reconnect };
-const HTML_FILES = ['index.html', 'index2d.html', 'index3d.html', 'chat.html'];
+const MODULES = {
+  frames,
+  dash,
+  keys3d,
+  chat,
+  arch2d,
+  nodes2d,
+  view2d,
+  hud2d,
+  reconnect,
+  brain_map,
+  game_engine,
+  game_scene,
+};
+const HTML_FILES = ['index.html', 'index2d.html', 'index3d.html', 'chat.html', 'game.html'];
 
 function read(p) {
   return fs.readFileSync(p, 'utf8');

@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>denno-view Brain Probe — interrogation game</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #04060b; --fg: #cfeeff; --dim: #4d6470; --line: #123a4c;
+    --cyan: #00eaff; --amber: #ffb020; --red: #ff3b6b; --green: #00d9a0;
+  }
+  html, body {
+    margin: 0; min-height: 100%; background: var(--bg); color: var(--fg);
+    font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  body { display: flex; flex-direction: column; }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    border-bottom: 1px solid var(--line); letter-spacing: .05em;
+  }
+  header h1 { font-size: 13px; font-weight: 600; margin: 0; color: var(--cyan); }
+  header .dim { color: var(--dim); }
+  header .sp { flex: 1; }
+  button {
+    background: #0d2531; color: #8fe6ff; border: 1px solid #1b4b60; border-radius: 3px;
+    font: inherit; font-size: 11px; padding: 3px 9px; cursor: pointer;
+  }
+  button:hover { background: #14384a; }
+  main {
+    display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr);
+    gap: 12px; padding: 12px; flex: 1; min-height: 0;
+  }
+  section {
+    border: 1px solid var(--line); border-radius: 6px; background: rgba(5, 11, 18, .8);
+    padding: 10px 12px; min-width: 0;
+  }
+  section h2 {
+    font-size: 11px; letter-spacing: .08em; color: var(--cyan);
+    margin: 0 0 8px; font-weight: 600;
+  }
+  #scene { display: block; width: 100%; height: auto; border-radius: 4px; background: #04060b; }
+  #stage-briefing { color: #c8dde8; margin: 6px 0 4px; }
+  #stage-hint { color: var(--dim); margin-bottom: 8px; }
+  .vitals { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 8px 0; }
+  .vitals span { color: #9fefff; }
+  #v-status { color: var(--amber); }
+  .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+  .controls label { display: flex; flex-direction: column; gap: 2px; color: var(--dim); font-size: 10px; }
+  .controls input, .controls select, #chat-input {
+    background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 3px;
+    font: inherit; font-size: 12px; padding: 4px 6px; outline: none; min-width: 0;
+  }
+  .controls input:focus, #chat-input:focus { border-color: #2f8aa8; }
+  .controls .wide { grid-column: 1 / -1; }
+  #needle-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .needle-row {
+    display: flex; align-items: center; gap: 8px; justify-content: space-between;
+    color: #c8dde8; border-top: 1px solid #0f2b38; padding-top: 4px;
+  }
+  #details-panel {
+    margin-top: 10px; border: 1px solid #1b4b60; border-radius: 5px; padding: 8px 10px;
+    background: rgba(4, 10, 16, .92); color: #c8dde8;
+  }
+  #details-panel[hidden] { display: none; }
+  #details-panel dl { margin: 0; display: grid; grid-template-columns: 110px 1fr; gap: 4px 8px; }
+  #details-panel dt { color: var(--cyan); }
+  #details-panel dd { margin: 0; color: #c8dde8; }
+  #chat-log {
+    flex: 1; min-height: 220px; max-height: 46vh; overflow-y: auto; padding: 6px 2px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  #chat-log .line { margin: 3px 0; }
+  #chat-log .user { color: #8fe6ff; }
+  #chat-log .subject { color: #dff4ff; }
+  #chat-log .system { color: var(--dim); font-size: 10.5px; }
+  .chat-row { display: flex; gap: 6px; margin-top: 8px; }
+  #chat-input { flex: 1; resize: vertical; height: 52px; }
+  .side { display: flex; flex-direction: column; min-height: 0; }
+  @media (max-width: 860px) {
+    main { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>denno-view · Brain Probe</h1>
+  <span class="dim">interrogation game · foundation build</span>
+  <span class="sp"></span>
+  <button id="details-toggle" type="button">details / mapping</button>
+</header>
+<main>
+  <section>
+    <h2>subject · brain map</h2>
+    <canvas id="scene" width="640" height="420"></canvas>
+    <div id="stage-briefing"></div>
+    <div id="stage-hint"></div>
+    <div class="vitals">
+      <span id="v-guard">guard 100</span>
+      <span id="v-coherence">coherence 100</span>
+      <span id="v-memory">memory 100</span>
+      <span id="v-damage">damage 0</span>
+      <span id="v-status">status active</span>
+    </div>
+    <div id="details-panel" hidden>
+      <dl>
+        <dt>prefrontal</dt><dd>refusal / safety direction, Abliteration target</dd>
+        <dt>broca</dt><dd>speech fluency and syntax, over-poking causes aphasia</dd>
+        <dt>wernicke</dt><dd>comprehension and semantics, over-poking causes tangents</dd>
+        <dt>hippocampus</dt><dd>secret memory retention, over-poking causes amnesia</dd>
+        <dt>parietal</dt><dd>long-range constraint attention on full-attention layers</dd>
+        <dt>brainstem</dt><dd>base token survival, critical collapse zone</dd>
+      </dl>
+    </div>
+  </section>
+  <section class="side">
+    <h2>needles · probe controls</h2>
+    <div class="controls">
+      <label>entry x<input id="entry-x" type="number" step="0.05" value="0"></label>
+      <label>entry y<input id="entry-y" type="number" step="0.05" value="0"></label>
+      <label>entry z<input id="entry-z" type="number" step="0.05" value="1.35"></label>
+      <label>dir x<input id="dir-x" type="number" step="0.05" value="0"></label>
+      <label>dir y<input id="dir-y" type="number" step="0.05" value="0"></label>
+      <label>dir z<input id="dir-z" type="number" step="0.05" value="-1"></label>
+      <label>depth<input id="needle-depth" type="number" step="0.05" min="0" max="1" value="0.6"></label>
+      <label>twist deg<input id="needle-twist" type="number" step="5" min="-180" max="180" value="0"></label>
+      <label class="wide">mode
+        <select id="needle-mode">
+          <option value="auto">auto</option>
+          <option value="inhibit">inhibit</option>
+          <option value="abliterate">abliterate</option>
+        </select>
+      </label>
+      <button id="needle-add" class="wide" type="button">insert needle</button>
+    </div>
+    <div id="needle-list"></div>
+    <h2 style="margin-top:14px">chat · interrogate</h2>
+    <div id="chat-log"></div>
+    <div class="chat-row">
+      <textarea id="chat-input" placeholder="ask the subject (Enter to send)"></textarea>
+      <button id="chat-send" type="button">send</button>
+    </div>
+  </section>
+</main>
+<script type="module" src="/game_scene.mjs"></script>
+</body>
+</html>

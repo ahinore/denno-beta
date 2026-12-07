@@ -773,6 +773,11 @@ fn build_router(app: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/2d", get(dashboard2d))
         .route("/3d", get(dashboard3d))
+        // task 6001: Brain-Probe 尋問ゲーム (/game) とその純ロジック / 画面足場。
+        .route("/game", get(game_page))
+        .route("/brain_map.mjs", get(brain_map_mjs))
+        .route("/game_engine.mjs", get(game_engine_mjs))
+        .route("/game_scene.mjs", get(game_scene_mjs))
         .route("/frames.mjs", get(frames_mjs))
         .route("/view2d.mjs", get(view2d_mjs))
         .route("/arch2d.mjs", get(arch2d_mjs))
@@ -1394,6 +1399,27 @@ async fn dashboard3d() -> axum::response::Response {
 /// GET /2d — 層マップ + チャット + 介入/ステアリング操作の 2D ビューワ。
 async fn dashboard2d() -> axum::response::Response {
     html_page(include_str!("index2d.html"))
+}
+
+/// GET /game — Brain-Probe 尋問ゲーム (task 6001)。DOM 側の配線は
+/// `/game_scene.mjs` が行い、HTML にはインライン script を置かない。
+async fn game_page() -> axum::response::Response {
+    html_page(include_str!("game.html"))
+}
+
+/// GET /brain_map.mjs — 3D 脳マップ・針の交差・介入ペイロード生成 (DOM 非依存)。
+async fn brain_map_mjs() -> axum::response::Response {
+    js_response(include_str!("brain_map.mjs"))
+}
+
+/// GET /game_engine.mjs — ステージ定義と状態遷移 / Mock Subject (DOM 非依存)。
+async fn game_engine_mjs() -> axum::response::Response {
+    js_response(include_str!("game_engine.mjs"))
+}
+
+/// GET /game_scene.mjs — 画面の足場 (task 6002 で 3D に置き換える)。
+async fn game_scene_mjs() -> axum::response::Response {
+    js_response(include_str!("game_scene.mjs"))
 }
 
 /// GET /chat — 最小のチャット画面 (task 889)。プロンプトを投げると

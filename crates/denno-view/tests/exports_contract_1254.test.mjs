@@ -17,8 +17,25 @@ import * as view2d from '../src/view2d.mjs';
 import * as hud2d from '../src/hud2d.mjs';
 // task 1106: 再接続バックオフ / 接続状態の純関数。
 import * as reconnect from '../src/reconnect.mjs';
+// task 6001: Brain-Probe ゲームの純ロジックと画面足場。
+import * as brain_map from '../src/brain_map.mjs';
+import * as game_engine from '../src/game_engine.mjs';
+import * as game_scene from '../src/game_scene.mjs';
 
-const MODULES = { frames, dash, keys3d, chat, arch2d, nodes2d, view2d, hud2d, reconnect };
+const MODULES = {
+  frames,
+  dash,
+  keys3d,
+  chat,
+  arch2d,
+  nodes2d,
+  view2d,
+  hud2d,
+  reconnect,
+  brain_map,
+  game_engine,
+  game_scene,
+};
 
 // スナップショット: 期待する export 面。キーは Object.keys(ns).sort() と一致させる。
 const SNAPSHOT = {
@@ -76,6 +93,24 @@ const SNAPSHOT = {
     objects: ["RECONNECT_DEFAULTS"],
     consts: {"RECONNECT_SCHEMA": 1, "STALE_AFTER_MS": 5000},
   },
+  brain_map: {
+    fns: ["compileInterventions", "computeNeedleTrack", "normaliseShape", "regionById", "resolveRegions"],
+    classes: [],
+    objects: ["DEFAULT_SHAPE", "REGION_LAYOUT"],
+    consts: {"BRAIN_SCHEMA": 1, "MAX_NEEDLE_LEN": 2.2, "TWIST_GAIN": 0.35},
+  },
+  game_engine: {
+    fns: ["addNeedle", "buildChatPayload", "clearNeedles", "computeRank", "createCustomStage", "createGameState", "evaluateReply", "removeNeedle", "simulateSubjectReply", "stageById", "updateNeedle"],
+    classes: [],
+    objects: ["STAGES"],
+    consts: {"GAME_SCHEMA": 1},
+  },
+  game_scene: {
+    fns: ["mountGameScene", "needleFromInputs", "projectRegion"],
+    classes: [],
+    objects: [],
+    consts: {"SCENE_SCHEMA": 1},
+  },
 };
 
 const MODULE_NAMES = Object.keys(SNAPSHOT);
@@ -84,8 +119,8 @@ function namesOf(ns) {
   return Object.keys(ns).sort();
 }
 
-test('スナップショット対象は全 9 モジュールを網羅する', () => {
-  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'chat', 'dash', 'frames', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
+test('スナップショット対象は全 12 モジュールを網羅する', () => {
+  assert.deepEqual([...MODULE_NAMES].sort(), ['arch2d', 'brain_map', 'chat', 'dash', 'frames', 'game_engine', 'game_scene', 'hud2d', 'keys3d', 'nodes2d', 'reconnect', 'view2d']);
 });
 
 for (const name of MODULE_NAMES) {
@@ -140,5 +175,6 @@ for (const name of MODULE_NAMES) {
 test('総 export 数がスナップショットで固定される', () => {
   const total = MODULE_NAMES.reduce((n, m) => n + namesOf(MODULES[m]).length, 0);
   // 352 + reconnect.mjs の 13 export (task 1106 の 10 + task 1521 の 3)
-  assert.equal(total, 365);
+  // + task 6001 の brain_map / game_engine / game_scene の 27 export
+  assert.equal(total, 392);
 });
