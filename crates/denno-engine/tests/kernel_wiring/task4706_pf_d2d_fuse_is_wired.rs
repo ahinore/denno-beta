@@ -19,6 +19,8 @@ fn task4706_pf_d2d_fuse_is_wired() {
         "pub const DEFAULT_PF_D2D_FUSE: bool =",
         "pub fn pf_d2d_fuse_from_value(",
         "pub fn pf_d2d_fuse()",
+        // task 4706: lab t4706a/t4706b で採択して既定 on にした。
+        "pub const DEFAULT_PF_D2D_FUSE: bool = true",
     ] {
         assert!(EXP_PF_SRC.contains(k), "exp_pf に {k} が無い");
     }

@@ -5200,11 +5200,23 @@ pub fn pf_res_xprof() -> bool {
 /// 往復そのものが不要になる (追加 VRAM 0)。
 ///
 /// 値は同じ (同じカーネルに同じバイト列が入る。変わるのはアドレスだけ)。
-/// 既定 off。採否は lab の A/B で決める。
+///
+/// # 採択 (task 4706、lab t4706a / t4706b)
+///
+/// - 14k の作業域が **3,478 → 3,398 MiB (-80 MiB)** (4/4 の 14k run で同値)。
+///   `pf_begin` が確保しない 1 チャンクぶん (チャンク 2,047 / hc 4 / e 2,560 =
+///   83,845,120 B) がそのままプールから消える。
+/// - fuse on の 14k は 5/5 完走 (OOM 0)。fuse off は t4706a の base で 14k の
+///   最中に `cuMemAlloc 3 MiB` が空き 3 MiB で失敗し、空応答になった
+///   (REPORT_P4616 4.3 が予告した縁)。
+/// - 14k の出力はビット一致 (md5 37078bf1、完走した 8 run すべて)。
+/// - decode ms/tok と c2000 の prefill に 1% 以上の回帰なし。
+/// - 14k の壁そのものは 1 COND 1 サンプルで 3.2-48.9 s と振れ、判定に使えない
+///   (主張しない)。
 pub const PF_D2D_FUSE_ENV: &str = "DENNO_PF_D2D_FUSE";
 
-/// [`PF_D2D_FUSE_ENV`] の既定 (off)。
-pub const DEFAULT_PF_D2D_FUSE: bool = false;
+/// [`PF_D2D_FUSE_ENV`] の既定 (on。lab t4706a/t4706b で採択)。
+pub const DEFAULT_PF_D2D_FUSE: bool = true;
 
 /// [`PF_D2D_FUSE_ENV`] の解釈 (純関数)。**明示的な真値だけ on**。
 pub fn pf_d2d_fuse_from_value(v: Option<&str>) -> bool {
@@ -6952,13 +6964,14 @@ mod tests {
         assert_ne!(PF_RES_MT_ENV, PF_RES_PIN_ENV, "pin とは別のゲート");
     }
 
-    /// task 4616: 残差を退避域の区画へ直接置くゲートは**既定 off**、
-    /// 明示の真値だけ on (採否は lab の A/B で決める)。
+    /// task 4616/4706: 残差を退避域の区画へ直接置くゲートは**既定 on**
+    /// (lab t4706a/t4706b で採択: 14k の作業域 -80 MiB、OOM 0、出力ビット一致)。
+    /// 明示的な偽値だけ off。
     #[test]
     fn task4616_d2d_fuse_gate_truth_table() {
-        assert!(!DEFAULT_PF_D2D_FUSE, "既定が on になっている");
-        assert!(!pf_d2d_fuse_from_value(None), "未設定は既定 (off)");
-        assert!(!pf_d2d_fuse_from_value(Some("")), "空も既定 (off)");
+        assert!(DEFAULT_PF_D2D_FUSE, "既定が off に戻っている");
+        assert!(pf_d2d_fuse_from_value(None), "未設定は既定 (on)");
+        assert!(pf_d2d_fuse_from_value(Some("")), "空も既定 (on)");
         assert!(!pf_d2d_fuse_from_value(Some("0")));
         assert!(!pf_d2d_fuse_from_value(Some("off")));
         assert!(!pf_d2d_fuse_from_value(Some("FALSE")));
