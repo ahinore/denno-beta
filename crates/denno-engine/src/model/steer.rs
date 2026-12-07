@@ -670,6 +670,11 @@ fn build_apply(
             }
         }
     }
+    // task 4829: 項ごとの積は有限でも、合成の和が f32 で桁あふれすると `v` が
+    // `Inf` になり、正規化で `Inf * 0 = NaN` が残差へ伝染する。適用を組む前に閉じる。
+    if !v.iter().all(|x| x.is_finite()) {
+        return Err("合成した v が非有限 (項の和が桁あふれ)".into());
+    }
     // `v_hat`: (layer, stream) ごとに正規化する。0 ベクトルはそのまま 0。
     let vhat = normalize_layers(shape, &v, from, to);
     Ok(Apply {
@@ -699,7 +704,9 @@ fn normalize_layers(shape: &Shape, v: &[f32], from: usize, to: usize) -> Vec<f32
             for &x in src {
                 ss += (x as f64) * (x as f64);
             }
-            if ss <= 0.0 {
+            // task 4829: 非有限の二乗和 (桁あふれ) は `1/sqrt(Inf)=0` を経て
+            // `Inf * 0 = NaN` になる。0 ベクトルと同じく「そのまま 0」に落とす。
+            if !ss.is_finite() || ss <= 0.0 {
                 continue;
             }
             let inv = 1.0 / ss.sqrt();
@@ -892,6 +899,11 @@ fn build_rules_apply_opt(
                     dst[d] += y;
                 }
             }
+        }
+        // task 4829: 項の和が f32 で桁あふれすると `v` が `Inf` になり、正規化で
+        // `Inf * 0 = NaN` が残差へ伝染する。この規則の適用を組む前に閉じる。
+        if !v.iter().all(|x| x.is_finite()) {
+            return Err(format!("rules[{i}].terms の合成 v が非有限 (桁あふれ)"));
         }
         let vhat = normalize_layers(shape, &v, sp.from, sp.to);
         for (c, x) in combined.iter_mut().zip(v.iter()) {
