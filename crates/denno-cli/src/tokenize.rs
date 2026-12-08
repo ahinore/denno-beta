@@ -375,9 +375,21 @@ fn parse_messages_json(
 /// 標準入力から UTF-8 を読む。
 fn read_stdin() -> std::result::Result<String, TokenizeError> {
     let mut buf = Vec::new();
+    // task 5054: `--stdin` が終わらないパイプ (`/dev/zero` など) でも
+    // 上限で止める。上限 + 1 まで読み、超えたら 4 で落とす。
     std::io::stdin()
+        .take(crate::fsutil::MAX_TEXT_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| TokenizeError::new(EXIT_INPUT, format!("標準入力を読めない: {e}")))?;
+    if buf.len() as u64 > crate::fsutil::MAX_TEXT_BYTES {
+        return Err(TokenizeError::new(
+            EXIT_INPUT,
+            format!(
+                "標準入力が大きすぎる (上限 {} bytes)",
+                crate::fsutil::MAX_TEXT_BYTES
+            ),
+        ));
+    }
     String::from_utf8(buf)
         .map_err(|_| TokenizeError::new(EXIT_INPUT, "標準入力が UTF-8 ではない".to_string()))
 }
@@ -417,7 +429,7 @@ pub fn run(args: RunArgs<'_>) -> std::result::Result<(), TokenizeError> {
                     "--messages-json と --system / --user は同時に指定できない",
                 ));
             }
-            let raw = std::fs::read_to_string(path).map_err(|e| {
+            let raw = crate::fsutil::read_text_bounded(path).map_err(|e| {
                 TokenizeError::usage(format!(
                     "--messages-json {} を読めない: {e} (UTF-8 の JSON ファイルを指定する)",
                     path.display()

@@ -1493,7 +1493,8 @@ pub fn parse_report_json(text: &str) -> Result<BenchReport> {
 
 /// JSON レポートファイルを読む。
 pub fn load_report_file(path: &std::path::Path) -> Result<BenchReport> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let text = crate::fsutil::read_text_bounded(path)
+        .with_context(|| format!("read {}", path.display()))?;
     parse_report_json(&text).with_context(|| format!("parse {}", path.display()))
 }
 

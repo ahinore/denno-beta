@@ -733,7 +733,7 @@ impl Client {
 // ---------------------------------------------------------------------------
 
 fn read_prompts(path: &Path) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)
+    let text = crate::fsutil::read_text_bounded(path)
         .with_context(|| format!("read prompts {}", path.display()))?;
     let prompts = parse_prompts(&text);
     if prompts.is_empty() {
