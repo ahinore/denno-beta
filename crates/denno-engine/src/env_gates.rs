@@ -529,6 +529,9 @@ pub const KNOWN_ENV_GATES: &[&str] = &[
     "DENNO_PF_F32BLK_SMALL",
     "DENNO_PF_FADV_END",
     "DENNO_PF_FFN_FUSED",
+    // task 5016: full 層 prefill attention の 64 行タイル版 (v9b) とその診断。
+    "DENNO_PF_FULL_ATTN_OPT3",
+    "DENNO_PF_FULL_ATTN_OPT3_CHECK",
     "DENNO_PF_FULL_DEV",
     "DENNO_PF_FULL_DEVRES",
     "DENNO_PF_FULL_FUSED",
@@ -590,6 +593,7 @@ pub const KNOWN_ENV_GATES: &[&str] = &[
     "DENNO_PF_MIXKEEP",
     "DENNO_PF_MIXKEEP_SSM",
     "DENNO_PF_MIX_D2H",
+    "DENNO_PF_MIX_ELEM_OPT",
     "DENNO_PF_MIX_FAST",
     "DENNO_PF_MIX_FASTSIG",
     "DENNO_PF_MIX_FUSE",

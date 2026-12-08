@@ -4269,6 +4269,171 @@ pub(crate) fn pf_attn_pf9_diff(a: &[f32], b: &[f32]) -> (f32, usize, usize, usiz
 }
 
 
+// ---------------------------------------------------------------------------
+// task 5016: full 層 prefill attention の行タイル 64 行版 (`DENNO_PF_FULL_ATTN_OPT3`)
+// ---------------------------------------------------------------------------
+//
+// lab t5016a (nsys、14k) の full 層の非 GEMM カーネルは
+// `dno_attention_prefill9` 264.7 ms / 108 発が 1 位 (次は `dno_pf2_qknorm_rope_par`
+// 7.4 ms、`dno_pf3_gate_mul` 6.1 ms、`dno_pf2_gather16` 0.6 ms)。
+// ncu t5016b は 1 ブロック = 6 warp / 250 reg で `Block Limit Registers 1`、
+// `Achieved Occupancy 12.5 %`、Tensor 29% / L1 31% / L2 hit 96% / DRAM 2% =
+// 遅延律速と出した。v9b は行タイルを 48 -> 64 行 (6 -> 8 warp) に広げ、
+// smem を 1 ブロック上限の 101,376 B まで使う。1 行あたりの計算は v9 と同一。
+
+/// `DENNO_PF_FULL_ATTN_OPT3` の env 名。
+pub const PF_FULL_ATTN_OPT3_ENV: &str = "DENNO_PF_FULL_ATTN_OPT3";
+
+/// v9b の静的共有メモリ (`kernels_attn_pf9b.cu` の A9B_SMEM_BYTES と一致)。
+pub(crate) const ATTN_PF9B_SMEM_BYTES: usize = 101_376;
+
+/// v9b が 1 ブロックで担当する行数 (`kernels_attn_pf9b.cu` の A9B_BQ と一致)。
+pub(crate) const ATTN_PF9B_BQ: usize = 64;
+
+/// v9b のスレッド数 (`kernels_attn_pf9b.cu` の A9B_THREADS と一致)。
+pub(crate) const ATTN_PF9B_THREADS: usize = 256;
+
+
+/// `DENNO_PF_FULL_ATTN_OPT3` の解釈 (純関数)。**既定 on** (lab t5016d/e で採択。
+/// 14k の total gpu_busy が 1937-2041 -> 1872-1897 ms、3 サンプルすべてが
+/// base の 4 サンプルより低い)。切り戻しは `=0`。
+pub(crate) fn pf_full_attn_opt3_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+
+#[cfg(test)]
+static PF_FULL_ATTN_OPT3_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+
+/// full 層 prefill attention を v9b (64 行タイル) で回すか (**既定 off**)。
+pub(crate) fn pf_full_attn_opt3_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_FULL_ATTN_OPT3_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_full_attn_opt3_from_value(std::env::var(PF_FULL_ATTN_OPT3_ENV).ok().as_deref())
+    })
+}
+
+
+/// テスト用: ゲートを差し替える (`None` で env の解釈に戻す)。
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_pf_full_attn_opt3_for_test(v: Option<bool>) {
+    PF_FULL_ATTN_OPT3_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+
+fn pf_attn_pf9b_ptx_path() -> std::path::PathBuf {
+    // v9b は v9 と同じ `kernels_attn_pf9.ptx` の中の別エントリなので、置き場所も同じ。
+    pf_attn_pf9_ptx_path()
+}
+
+
+/// v9b の入口 (attention 本体だけ。K/V の bf16 ミラーは v4 のものを使う)。
+pub(crate) struct PfAttnV9b {
+    pub(crate) attn9b: CUfunction,
+}
+
+
+unsafe impl Send for PfAttnV9b {}
+
+unsafe impl Sync for PfAttnV9b {}
+
+
+/// v9b カーネルのハンドル (ゲート off / PTX 無し / opt-in 失敗は `None`)。
+pub(crate) fn pf_attn_pf9b_kernels() -> Option<&'static PfAttnV9b> {
+    static K: OnceLock<Option<PfAttnV9b>> = OnceLock::new();
+    K.get_or_init(|| {
+        if !pf_full_attn_opt3_on() {
+            return None;
+        }
+        let path = pf_attn_pf9b_ptx_path();
+        let mut image = match std::fs::read(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[pf-attn9b] PTX が無い ({}) : {e} → v9 へ", path.display());
+                return None;
+            }
+        };
+        image.push(0);
+        let l = lib().ok()?;
+        unsafe {
+            let mut module: CUmodule = std::ptr::null_mut();
+            if (l.module_load_data)(&mut module, image.as_ptr() as *const c_void) != CUDA_SUCCESS {
+                eprintln!("[pf-attn9b] PTX を読めない → v9 へ");
+                return None;
+            }
+            let mut attn9b: CUfunction = std::ptr::null_mut();
+            if (l.module_get_function)(
+                &mut attn9b,
+                module,
+                b"dno_attention_prefill9b\0".as_ptr() as *const c_char,
+            ) != CUDA_SUCCESS
+            {
+                eprintln!("[pf-attn9b] 入口 dno_attention_prefill9b が無い → v9 へ");
+                return None;
+            }
+            let ok = match l.func_set_attribute {
+                Some(fn_attr) => {
+                    (fn_attr)(
+                        attn9b,
+                        CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        ATTN_PF9B_SMEM_BYTES as c_int,
+                    ) == 0
+                }
+                None => false,
+            };
+            if !ok {
+                eprintln!("[pf-attn9b] 動的 smem の opt-in に失敗 → v9 へ");
+                return None;
+            }
+            log_kernel_attr(l, attn9b, "dno_attention_prefill9b");
+            eprintln!(
+                "[pf-attn9b] 64 行 x 8 warp の prefill attention を使う (smem {} B)",
+                ATTN_PF9B_SMEM_BYTES
+            );
+            Some(PfAttnV9b { attn9b })
+        }
+    })
+    .as_ref()
+}
+
+
+/// v9b が使える形か (v9 と同じ条件: 2 head が同じ GQA グループに入る)。
+pub(crate) fn pf_attn_pf9b_shape_ok(heads: usize, group: usize, dh: usize) -> bool {
+    pf_attn_pf9_shape_ok(heads, group, dh)
+}
+
+
+/// `DENNO_PF_FULL_ATTN_OPT3_CHECK` の解釈 (純関数)。**既定 off**。
+///
+/// on のとき、v9b を撃つ前に同じ入力で v9 を撃って出力を控え、両者の差
+/// (最大絶対値・NaN/Inf の数) とビット一致を 1 行だけ出す。層ごと・チャンクごとに
+/// 2 回 D2H するので**測定用** (timing は取らない)。
+pub(crate) fn pf_full_attn_opt3_check_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+
 pub(crate) struct PfAttnV4Kv {
     k: Option<DevBuffer>,
     v: Option<DevBuffer>,

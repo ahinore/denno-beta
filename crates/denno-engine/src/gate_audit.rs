@@ -223,6 +223,21 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_ATTN9_PTX",
         on: crate::cuda::pf_attn_pf9_on,
     },
+    // task 5016: prefill attention の 64 行タイル版 (`dno_attention_prefill9b`。
+    // v9 と同じ `kernels_attn_pf9.ptx` の中の別エントリ)。v9 の行タイル 48 行 /
+    // 6 warp を 64 行 / 8 warp に広げただけで、1 行あたりの計算は v9 と同一
+    // (出力はビット一致。lab t5016d の `DENNO_PF_FULL_ATTN_OPT3_CHECK` 108 発が
+    // すべて max_abs=0 / bits_equal=true)。ncu t5016b の 12.5% 占有
+    // (250 reg, 1 ブロック/SM) を 16.7% へ上げ、K/V の再読みも 0.75 倍にする。
+    // lab t5016d/e の 14k total gpu_busy が 1937-2041 -> 1872-1897 ms なので
+    // **既定 on**。切り戻しは `DENNO_PF_FULL_ATTN_OPT3=0` (v9 へ落ちる)。
+    GatePtx {
+        env: "DENNO_PF_FULL_ATTN_OPT3",
+        ptx: "kernels_attn_pf9.ptx",
+        entries: &["dno_attention_prefill9b"],
+        path_env: "DENNO_PF_ATTN9_PTX",
+        on: crate::cuda::pf_full_attn_opt3_on,
+    },
     // task 4211: prefill の F32 射影 (beta/alpha と router の logits) の
     // 128 行 x 32 トークン版。PTX が無い / エントリが無いと従来の 48 x 64 タイルへ
     // (値はどちらもビット一致)。
@@ -1004,6 +1019,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 //   - `DENNO_CUDA_FAST_INIT` (起動時の構築を 1 回にするだけ)
 #[cfg(feature = "cuda")]
 pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
+    // task 4996: prefill hc mix の up (Q8_0) + mixed + inject 部分和を 1 起動に
+    // 畳む (`dno_pf_mix_upmixed_q8`、kernels_mix_nongemm.ptx)。**既定 off のまま**。
+    // lab t4996b/t4996c で 1 呼び出し 670 us = 置き換える 2 段 (191 us) の 3.5 倍
+    // 遅かった (up の MAC は int8 TC の方が dp4a より 6.6 倍速い)。
+    GatePtx {
+        env: "DENNO_PF_MIX_ELEM_OPT",
+        ptx: "kernels_mix_nongemm.ptx",
+        entries: &["dno_pf_mix_upmixed_q8"],
+        path_env: "DENNO_MIX_NONGEMM_PTX",
+        on: crate::cuda::pf_mix_elem_opt_on,
+    },
     // task 4387: GDN prefill のパス 3 を v 列 1/8 版 (`dno_gdn_c64_scan_opt3`、
     // 384 ブロック / smem 25.6 KB) で撃つ。既定 off。
     GatePtx {
@@ -1341,6 +1367,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_MIX_I8BUNDLE",
         parse: crate::cuda::pf_mix_i8bundle_from_value,
+    },
+    // task 4996: prefill hc mix の up + mixed + inject 部分和の融合。lab で
+    // 3.5 倍遅かったので既定 off のまま (opt-in 台帳と対)。
+    OffGate {
+        env: "DENNO_PF_MIX_ELEM_OPT",
+        parse: crate::cuda::pf_mix_elem_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。

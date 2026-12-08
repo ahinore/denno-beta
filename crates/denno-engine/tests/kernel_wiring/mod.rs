@@ -53,6 +53,7 @@ mod pf209_pin_and_mixdevin_gates_default_on_and_are_wired;
 mod pf222_attn_pf2_gate_is_wired_and_default_on;
 mod pf222_sn3_gates_are_wired_and_default_on;
 mod pf230_gates_are_wired_and_defaults_set;
+mod pf5016_full_attn_opt3_is_wired;
 mod pf_attn_devres_gate_defaults_on_and_is_wired;
 mod pf_attn_flat_gate_defaults_on_and_is_wired;
 mod pf_inj_f32_bf16_is_wired;
@@ -150,6 +151,7 @@ mod task4906_host_prep_opt_is_wired;
 mod task4946_mix_i8zero_is_wired;
 mod task496_mix_dn8_lane_packed_gemv_is_wired;
 mod task4991_mix_i8zero2_is_wired;
+mod task4996_mix_elem_opt_is_wired;
 mod task520_flashdec_two_key_kernel_and_wiring;
 mod task657_gdn_pf_c64_kernel_is_wired;
 
