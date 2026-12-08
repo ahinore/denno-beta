@@ -479,6 +479,35 @@ fn security_and_cache_headers_hold_on_replay_and_static_assets() {
     assert_security_headers(&r, "/traces/nope.jsonl");
 }
 
+/// task 5069: `/replay` の 200 応答は生テレメトリの記録そのものなので、
+/// 兄弟の `/capture.bin` と同じく `no-store` で共有キャッシュ / ブラウザに
+/// 残さない (旧実装は 200 だけ Cache-Control を落としていた)。バイト透過と
+/// CSP / nosniff も同時に固定する。スリープに頼らず、起動 probe ののち
+/// 1 リクエストで判定する。
+#[test]
+fn replay_200_is_no_store_and_byte_transparent() {
+    let scratch = Scratch::new("replay200");
+    // magic "DNTL" + version + kind + 0x00/0xff: 文字列化すると落ちるバイト列。
+    let want: Vec<u8> = b"DNTL\x01\x09\x03\x00\x00\xff".to_vec();
+    let rec = scratch.write("rec.bin", &want);
+    let view = start_view(&[("VIEW_REPLAY", rec.display().to_string())]);
+
+    let r = view.get("/replay");
+    assert_eq!(r.status, 200, "GET /replay (configured)");
+    assert_eq!(r.content_type(), "application/octet-stream");
+    assert_eq!(
+        r.header("cache-control"),
+        Some("no-store"),
+        "/replay 200 が no-store でない (共有キャッシュに記録が残り得る): {:?}",
+        r.header("cache-control")
+    );
+    // 公開キャッシュ指示 (public / max-age) を絶対に出さない。
+    let cc = r.header("cache-control").unwrap_or("").to_ascii_lowercase();
+    assert!(!cc.contains("public") && !cc.contains("max-age"), "cc={cc:?}");
+    assert_security_headers(&r, "/replay 200");
+    assert_eq!(r.body, want, "/replay 200 がバイト透過でない");
+}
+
 #[test]
 fn unset_trace_dir_is_404_and_does_not_leak_paths() {
     let view = start_view(&[]);
