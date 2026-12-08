@@ -1709,6 +1709,32 @@ impl Engine {
         on_deltas: &mut [Box<dyn FnMut(&str) + '_>],
     ) -> Result<Vec<bool>> {
         debug_assert_eq!(batch.len(), on_deltas.len());
+        // task 5149: 全セッションが「常駐 (install 済み) かつ prefill 完了」で
+        // あることを **サンプル前に** 検査する。旧実装は 1) で無条件に
+        // サンプルして `generated` に push・ストリーム送出してから、2) で
+        // slot を引いてエラーにしていた。このため
+        //   - 未 install のセッション: Err を返しつつ 1 トークン生成/送出済み
+        //   - prefill 途中のセッション: 空の logits からトークンを引き、その
+        //     1 トークンを **prefill 途中の KV に forward して汚す**
+        //     (Ok を返すので呼び出し側は成功と誤認する)
+        // という fail-open があった。ここで弾けば状態は一切変わらない。
+        // 有効な経路 (install + prefill 完了済み) の挙動は不変。
+        for (i, sess) in batch.iter().enumerate() {
+            // 既に生成上限へ達したセッションは 1) で done になり、サンプルも
+            // forward もしない (スロットを解放済みでもよい)。検査対象は
+            // 「このステップで実際にサンプル/forward する」セッションだけ。
+            if sess.generated.len() >= sess.max_tokens {
+                continue;
+            }
+            if sess.slot.is_none() {
+                anyhow::bail!("session is not installed (install_session を先に呼ぶ) [batch {i}]");
+            }
+            if !sess.prefill_done {
+                anyhow::bail!(
+                    "step_chat_batch: batch {i} の prefill が未完了 (step_chat で prefill を完了させること)"
+                );
+            }
+        }
         let mut done = vec![false; batch.len()];
         let mut toks: Vec<u32> = Vec::new();
         let mut need_fwd: Vec<usize> = Vec::new();
