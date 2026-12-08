@@ -576,6 +576,10 @@ impl Qwen35 {
         let theta = rp["rope_theta"].as_f64().unwrap_or(10_000_000.0) as f32;
         let partial = rp["partial_rotary_factor"].as_f64().unwrap_or(0.25) as f64;
         let n_rot = (dh as f64 * partial).round() as usize;
+        // eps / theta は正の有限値でなければならない (0 除算・NaN の角度計算を
+        // 静かに通さない)。GGUF を開く前に拒否する。
+        crate::model::validate_rms_eps(eps, "rms_norm_eps")?;
+        crate::model::validate_rope_theta(theta, "rope_parameters.rope_theta")?;
 
         // 壊れた config.json は GGUF を開く前に拒否する (0 除算・形状の潰れ・
         // RoPE の範囲外をロード後の panic や静かな誤読にしない)。

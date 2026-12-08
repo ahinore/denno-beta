@@ -213,6 +213,29 @@ pub fn validate_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
     Ok(())
 }
 
+/// RMSNorm の eps が正の有限値であることを要求する。
+///
+/// 0 / 負 / NaN / inf は `1/sqrt(var + eps)` を壊し (0 除算・NaN)、panic せず
+/// 静かに NaN logits を生む。qwen4exp の `from_meta` と同じ規約を config.json
+/// 系ローダ (llama / qwen35) にも適用するための共通関門。
+pub fn validate_rms_eps(eps: f32, key: &str) -> Result<()> {
+    if !(eps.is_finite() && eps > 0.0) {
+        bail!("config.json の {key} = {eps} が正の有限値でない (RMSNorm の 0 除算・NaN を防ぐ)");
+    }
+    Ok(())
+}
+
+/// RoPE の底 (`rope_theta` / `rope.freq_base`) が正の有限値であることを要求する。
+///
+/// 0 / 負 / NaN / inf は角度計算 `theta^(-2j/n_rot)` を壊し、panic せず静かに
+/// NaN / inf の logits を生む。
+pub fn validate_rope_theta(theta: f32, key: &str) -> Result<()> {
+    if !(theta.is_finite() && theta > 0.0) {
+        bail!("config.json の {key} = {theta} が正の有限値でない (RoPE の角度計算を壊す)");
+    }
+    Ok(())
+}
+
 /// `hidden_size == num_attention_heads * head_dim` を要求するファミリー
 /// (GPT-2 / Llama 系) 用の追加検査。Qwen3.5 は `heads*dh != hidden` が正
 /// (27B: 6144→5120) なので呼ばない。
