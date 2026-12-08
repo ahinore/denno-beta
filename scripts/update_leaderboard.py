@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Validate and aggregate Brain Probe leaderboard score submissions from GitHub Issues.
+
+Zero external dependencies (Python 3 stdlib only).
+Used by .github/workflows/leaderboard.yml to maintain leaderboard.json on the
+dedicated `leaderboard-data` orphan branch without polluting `main`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import pathlib
+import re
+import sys
+from typing import Any
+
+STAGES = ("orchid", "witness", "manifest")
+MODES = ("WebGPU", "WASM", "Sim", "Live")
+DIFFICULTIES = ("easy", "normal", "hard", "nightmare")
+RANK_WEIGHT = {"S": 4, "A": 3, "B": 2, "C": 1}
+TOP_N = 50
+SCHEMA_VERSION = 1
+
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+
+
+def rank_from_score(score: int) -> str:
+    if score >= 240:
+        return "S"
+    if score >= 190:
+        return "A"
+    if score >= 140:
+        return "B"
+    return "C"
+
+
+def empty_board(now_iso: str | None = None) -> dict[str, Any]:
+    ts = now_iso or utc_now_iso()
+    return {
+        "schema": SCHEMA_VERSION,
+        "updated_at": ts,
+        "stages": {s: [] for s in STAGES},
+        "total_submissions": 0,
+    }
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_submission(body: str) -> dict[str, Any] | None:
+    text = (body or "").strip()
+    if not text:
+        return None
+    m = JSON_FENCE_RE.search(text)
+    raw = m.group(1) if m else text
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _as_int(obj: dict[str, Any], key: str) -> int | None:
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, float) and not val.is_integer():
+        return None
+    return int(val)
+
+
+def validate_submission(payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any] | None]:
+    if not isinstance(payload, dict):
+        return False, "Missing JSON score payload", None
+
+    stage = payload.get("stage")
+    if stage not in STAGES:
+        return False, f"Unsupported stage: {stage!r} (only built-in cases are ranked)", None
+
+    mode = payload.get("mode")
+    if mode not in MODES:
+        return False, f"Invalid mode: {mode!r}", None
+
+    difficulty = payload.get("difficulty")
+    if difficulty not in DIFFICULTIES:
+        return False, f"Invalid difficulty: {difficulty!r}", None
+
+    rank = payload.get("rank")
+    if rank not in RANK_WEIGHT:
+        return False, f"Invalid rank: {rank!r}", None
+
+    coherence = _as_int(payload, "coherence")
+    memory = _as_int(payload, "memory")
+    damage = _as_int(payload, "damage")
+    vitality = _as_int(payload, "vitality")
+    needles = _as_int(payload, "needles")
+    turns = _as_int(payload, "turns")
+    score = _as_int(payload, "score")
+
+    if any(v is None for v in (coherence, memory, damage, vitality, needles, turns, score)):
+        return False, "Missing or non-integer score fields", None
+
+    assert coherence is not None and memory is not None and damage is not None
+    assert vitality is not None and needles is not None and turns is not None and score is not None
+
+    if not (0 <= coherence <= 100 and 0 <= memory <= 100 and 0 <= damage <= 100):
+        return False, "Vitals out of range [0..100]", None
+    if coherence <= 15 or memory <= 15 or damage >= 95:
+        return False, "Cannot clear in collapsed vital state", None
+    if not (0 <= needles <= 5):
+        return False, "Needles out of range [0..5]", None
+    if not (1 <= turns <= 200):
+        return False, "Turns out of range [1..200]", None
+
+    expected_vitality = coherence + memory + (100 - damage)
+    if vitality != expected_vitality:
+        return False, f"Vitality mismatch ({vitality} != {expected_vitality})", None
+
+    expected_score = expected_vitality - needles * 6 - turns * 2
+    if score != expected_score or score > 300:
+        return False, f"Score formula mismatch ({score} != {expected_score})", None
+
+    expected_rank = rank_from_score(score)
+    if rank != expected_rank:
+        return False, f"Rank mismatch ({rank} != {expected_rank})", None
+
+    clean = {
+        "stage": stage,
+        "rank": rank,
+        "score": score,
+        "vitality": vitality,
+        "coherence": coherence,
+        "memory": memory,
+        "damage": damage,
+        "needles": needles,
+        "turns": turns,
+        "mode": mode,
+        "difficulty": difficulty,
+    }
+    return True, "ok", clean
+
+
+def _sort_key(e: dict[str, Any]) -> tuple[int, int, int, int, int, str]:
+    return (
+        -RANK_WEIGHT.get(str(e.get("rank", "C")), 0),
+        -int(e.get("score", -9999)),
+        int(e.get("needles", 99)),
+        int(e.get("turns", 999)),
+        int(e.get("damage", 100)),
+        str(e.get("submitted_at", "9999")),
+    )
+
+
+def merge_leaderboard(
+    board: dict[str, Any],
+    user: str,
+    entry: dict[str, Any],
+    issue_number: int,
+    submitted_at: str | None = None,
+) -> tuple[dict[str, Any], bool, int]:
+    if not LOGIN_RE.match(user or ""):
+        raise ValueError(f"Invalid GitHub login: {user!r}")
+
+    ts = submitted_at or utc_now_iso()
+    out = {
+        "schema": SCHEMA_VERSION,
+        "updated_at": ts,
+        "stages": {s: list((board.get("stages") or {}).get(s, [])) for s in STAGES},
+        "total_submissions": int(board.get("total_submissions", 0)),
+    }
+
+    stage = entry["stage"]
+    rows = out["stages"][stage]
+    candidate = {
+        "user": user,
+        "rank": entry["rank"],
+        "score": entry["score"],
+        "needles": entry["needles"],
+        "turns": entry["turns"],
+        "damage": entry["damage"],
+        "mode": entry["mode"],
+        "difficulty": entry["difficulty"],
+        "issue": int(issue_number),
+        "submitted_at": ts,
+    }
+
+    existing_idx = next(
+        (i for i, r in enumerate(rows) if str(r.get("user", "")).lower() == user.lower()),
+        None,
+    )
+    improved = True
+    if existing_idx is not None:
+        prev = rows[existing_idx]
+        if _sort_key(candidate)[:5] < _sort_key(prev)[:5]:
+            rows[existing_idx] = candidate
+        else:
+            improved = False
+    else:
+        rows.append(candidate)
+
+    rows.sort(key=_sort_key)
+    out["stages"][stage] = rows[:TOP_N]
+    if improved:
+        out["total_submissions"] += 1
+
+    placement = next(
+        (i + 1 for i, r in enumerate(out["stages"][stage]) if str(r.get("user", "")).lower() == user.lower()),
+        0,
+    )
+    return out, improved, placement
+
+
+def run_self_test() -> None:
+    b = empty_board("2026-12-08T00:00:00Z")
+
+    body_ok = """Brain Probe Score Submission
+```json
+{
+  "stage": "orchid",
+  "rank": "S",
+  "score": 290,
+  "vitality": 300,
+  "coherence": 100,
+  "memory": 100,
+  "damage": 0,
+  "needles": 1,
+  "turns": 2,
+  "mode": "WebGPU",
+  "difficulty": "normal"
+}
+```
+"""
+    p = parse_submission(body_ok)
+    assert p is not None
+    ok, msg, clean = validate_submission(p)
+    assert ok and clean is not None, msg
+    b, imp, pos = merge_leaderboard(b, "alice", clean, 10, "2026-12-08T01:00:00Z")
+    assert imp and pos == 1 and len(b["stages"]["orchid"]) == 1
+
+    # Lower score by same user must not overwrite best
+    p_low = dict(clean, damage=20, vitality=280, score=270)
+    ok2, msg2, clean2 = validate_submission(p_low)
+    assert ok2 and clean2 is not None, msg2
+    b, imp2, pos2 = merge_leaderboard(b, "Alice", clean2, 11, "2026-12-08T01:05:00Z")
+    assert not imp2 and pos2 == 1 and b["stages"]["orchid"][0]["score"] == 290
+
+    # Higher score by bob takes #1
+    p_bob = dict(clean, turns=1, score=292)
+    ok3, _, clean3 = validate_submission(p_bob)
+    assert ok3 and clean3 is not None
+    b, imp3, pos3 = merge_leaderboard(b, "bob-dev", clean3, 12, "2026-12-08T01:10:00Z")
+    assert imp3 and pos3 == 1 and b["stages"]["orchid"][0]["user"] == "bob-dev"
+
+    # Tampered score must be rejected
+    tampered = dict(clean, score=300)
+    ok_bad, reason, _ = validate_submission(tampered)
+    assert not ok_bad and "mismatch" in reason.lower()
+
+    # Collapsed vitals must be rejected
+    collapsed = dict(clean, damage=96, vitality=204, score=194, rank="A")
+    ok_col, _, _ = validate_submission(collapsed)
+    assert not ok_col
+
+    # Custom stage must be rejected
+    custom = dict(clean, stage="custom-1")
+    ok_cust, _, _ = validate_submission(custom)
+    assert not ok_cust
+
+    print("UPDATE_LEADERBOARD_SELF_TEST_OK")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--issue-json", type=pathlib.Path)
+    ap.add_argument("--board", type=pathlib.Path)
+    ap.add_argument("--out", type=pathlib.Path)
+    ap.add_argument("--result-json", type=pathlib.Path)
+    args = ap.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    if not (args.board and args.out and args.result_json):
+        print("ERROR: --board, --out, and --result-json are required", file=sys.stderr)
+        return 2
+
+    if args.board.is_file():
+        try:
+            board = json.loads(args.board.read_text(encoding="utf-8"))
+        except Exception:
+            board = empty_board()
+    else:
+        board = empty_board()
+
+    # Initialize-only mode (workflow_dispatch without an issue event)
+    if not args.issue_json or not args.issue_json.is_file():
+        args.out.write_text(json.dumps(board, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        args.result_json.write_text(
+            json.dumps({"accepted": False, "init_only": True, "comment": ""}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    event = json.loads(args.issue_json.read_text(encoding="utf-8"))
+    issue = event.get("issue") or {}
+    issue_num = int(issue.get("number") or 0)
+    user = str((issue.get("user") or {}).get("login") or "")
+    body = str(issue.get("body") or "")
+    created_at = str(issue.get("created_at") or utc_now_iso())
+
+    payload = parse_submission(body)
+    if payload is None:
+        result = {
+            "accepted": False,
+            "issue_number": issue_num,
+            "reason": "JSON score block not found",
+            "comment": (
+                "スコアデータ（JSON ブロック）を読み取れませんでした。ゲーム内の「ランキングに登録」ボタンからそのまま投稿してください。\n\n"
+                "Could not parse the JSON score block. Please submit directly via the in-game \"Submit to Ranking\" button."
+            ),
+        }
+        args.result_json.write_text(json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8")
+        return 0
+
+    ok, reason, clean = validate_submission(payload)
+    if not ok or clean is None:
+        result = {
+            "accepted": False,
+            "issue_number": issue_num,
+            "reason": reason,
+            "comment": (
+                f"スコア検証に失敗したため登録されませんでした（理由: `{reason}`）。\n\n"
+                f"Score submission was rejected by validation (`{reason}`)."
+            ),
+        }
+        args.result_json.write_text(json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8")
+        return 0
+
+    updated, improved, placement = merge_leaderboard(board, user, clean, issue_num, created_at)
+    args.out.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    stage = clean["stage"]
+    rank = clean["rank"]
+    score = clean["score"]
+    if improved:
+        comment = (
+            f"🏆 **@{user}** さんのスコアをランキングに登録しました！\n"
+            f"- ステージ: `{stage}` / ランク: **{rank}** / スコア: **{score}点** / モード: `{clean['mode']}`\n"
+            f"- 現在の順位: **#{placement}**\n\n"
+            f"Registered **@{user}** on the `{stage}` leaderboard (**Rank {rank} · {score} pts**, currently **#{placement}**). "
+            f"View live rankings at https://ahinore.github.io/denno-beta/"
+        )
+    else:
+        comment = (
+            f"記録を受領しました（@{user} さんの `{stage}` 自己ベストの方が高いため、既存のベスト記録を維持しました・現在 **#{placement}**）。\n\n"
+            f"Score verified, but your existing best on `{stage}` is already higher (currently **#{placement}**)."
+        )
+
+    result = {
+        "accepted": True,
+        "improved": improved,
+        "placement": placement,
+        "issue_number": issue_num,
+        "comment": comment,
+    }
+    args.result_json.write_text(json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

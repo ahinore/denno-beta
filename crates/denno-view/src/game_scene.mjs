@@ -2835,6 +2835,18 @@ export async function mountGameScene(root, opts) {
     setText(nodes.resultBest, best ? best.rank + ' · ' + best.score + t.ptsUnit : '—');
     setText(nodes.resultShare, t.resultShare);
     renderHistoryRows(nodes.resultHistoryList, allHistory.slice(0, 5), { compact: true, t });
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(
+        new CustomEvent('denno:game-clear', {
+          detail: {
+            ...entry,
+            vitality: breakdown.vitality,
+            coherence: breakdown.coherence,
+            memory: breakdown.memory,
+          },
+        }),
+      );
+    }
     setHidden(nodes.resultModal, false);
   }
 

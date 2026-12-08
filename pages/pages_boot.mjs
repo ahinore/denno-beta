@@ -4,6 +4,7 @@
 // both instant Simulation mode and real in-browser Qwen3.5-0.8B WASM inference.
 
 import { createWasmBackend, resolveSafeModelUrl } from './game_wasm_bridge.mjs';
+import { buildScoreIssueUrl, fetchLeaderboard, parseLeaderboardJson } from './game_leaderboard.mjs';
 
 const nativeFetch = window.fetch.bind(window);
 const NativeWebSocket = window.WebSocket;
@@ -24,7 +25,17 @@ const ui = {
   fileBtn: document.getElementById('wasm-file-btn'),
   fileInput: document.getElementById('wasm-file-input'),
   clearBtn: document.getElementById('wasm-clear-btn'),
+  leaderboardBtn: document.getElementById('wasm-leaderboard-btn'),
   noticeBtn: document.getElementById('wasm-notice-btn'),
+  submitScoreBtn: document.getElementById('wasm-submit-score-btn'),
+  lbModal: document.getElementById('wasm-leaderboard-modal'),
+  lbTitle: document.getElementById('wasm-lb-title'),
+  lbRefreshBtn: document.getElementById('wasm-lb-refresh'),
+  lbCloseBtn: document.getElementById('wasm-lb-close'),
+  lbTabs: document.getElementById('wasm-lb-tabs'),
+  lbMeta: document.getElementById('wasm-lb-meta'),
+  lbList: document.getElementById('wasm-lb-list'),
+  lbNote: document.getElementById('wasm-lb-note'),
   progressWrap: document.getElementById('wasm-progress-wrap'),
   progressFill: document.getElementById('wasm-progress-fill'),
   progressText: document.getElementById('wasm-progress-text'),
@@ -46,6 +57,11 @@ const ui = {
 };
 
 let cacheInfo = { cached: false, bytes: 0, webgpuAvailable: false, gpuAdapter: '' };
+let lastClearDetail = null;
+let lbActiveStage = 'orchid';
+let lbCache = parseLeaderboardJson(null);
+let lbLoaded = false;
+let lbLastErr = '';
 
 function currentLang() {
   if (document.documentElement && document.documentElement.lang === 'en') return 'en';
@@ -74,7 +90,30 @@ function renderLocalizedUi() {
 
   if (ui.fileBtn) ui.fileBtn.textContent = ja ? 'ローカル .gguf' : 'Local .gguf';
   if (ui.clearBtn) ui.clearBtn.textContent = ja ? 'キャッシュ削除' : 'Clear Cache';
+  if (ui.leaderboardBtn) ui.leaderboardBtn.textContent = ja ? '🏆 ランキング' : '🏆 Ranking';
   if (ui.noticeBtn) ui.noticeBtn.textContent = ja ? '⚠ 通信量について' : '⚠ Bandwidth Info';
+  if (ui.submitScoreBtn) {
+    ui.submitScoreBtn.textContent = ja ? '🌐 ランキングに登録 (GitHub)' : '🌐 Submit to Ranking (GitHub)';
+  }
+  if (ui.lbTitle) {
+    ui.lbTitle.textContent = ja ? '🏆 グローバルランキング（GitHub 共有）' : '🏆 Global Leaderboard (GitHub)';
+  }
+  if (ui.lbRefreshBtn) ui.lbRefreshBtn.textContent = ja ? '更新' : 'Refresh';
+  if (ui.lbNote) {
+    ui.lbNote.textContent = ja
+      ? 'クリア画面の「🌐 ランキングに登録 (GitHub)」からスコアを送信すると、GitHub Actions が数式検証のうえ自動集計します（投稿には GitHub アカウントが必要・1 ユーザー各事件 1 件の自己ベストのみ掲載・閲覧はログイン不要）。'
+      : 'Click "🌐 Submit to Ranking (GitHub)" on the clear screen to post your score. GitHub Actions validates the score formula automatically and keeps each GitHub user’s single best score per case (GitHub sign-in required to submit; viewing is open to everyone).';
+  }
+  if (ui.lbTabs) {
+    const names = ja
+      ? { orchid: 'オーキッド・プロトコル', witness: '灯台の目撃者', manifest: '銅の積荷目録' }
+      : { orchid: 'The Orchid Protocol', witness: 'The Lighthouse Witness', manifest: 'The Copper Manifest' };
+    for (const btn of ui.lbTabs.querySelectorAll('.lb-tab')) {
+      const stKey = btn.dataset.stage;
+      if (stKey && names[stKey]) btn.textContent = names[stKey];
+    }
+  }
+  if (ui.lbModal && !ui.lbModal.hidden) renderLeaderboardView();
 
   if (st.status === 'idle') {
     if (ui.status) {
@@ -158,6 +197,94 @@ function setNoticeOpen(open) {
   if (!ui.noticeModal) return;
   ui.noticeModal.hidden = !open;
   if (open) renderLocalizedUi();
+}
+
+function renderLeaderboardView() {
+  if (!ui.lbList) return;
+  const ja = currentLang() === 'ja';
+  const rows = (lbCache.stages && lbCache.stages[lbActiveStage]) || [];
+  if (ui.lbMeta) {
+    if (lbLastErr) {
+      ui.lbMeta.textContent = ja
+        ? `取得エラー (${lbLastErr}) — まだランキングが初期化されていないかオフラインです`
+        : `Could not fetch rankings (${lbLastErr}) — offline or not initialized yet`;
+    } else if (!lbLoaded) {
+      ui.lbMeta.textContent = ja ? '読込中…' : 'Loading…';
+    } else {
+      const upd = lbCache.updatedAt ? lbCache.updatedAt.replace('T', ' ').replace('Z', ' UTC') : '—';
+      ui.lbMeta.textContent = ja
+        ? `登録件数: ${rows.length} 件（上位 50 位まで表示） · 最終更新: ${upd}`
+        : `Entries: ${rows.length} (Top 50) · Updated: ${upd}`;
+    }
+  }
+  while (ui.lbList.firstChild) ui.lbList.removeChild(ui.lbList.firstChild);
+  if (rows.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'lb-empty';
+    empty.textContent = ja
+      ? 'この事件のランキング登録はまだありません。クリアして最初の記録を登録しましょう！'
+      : 'No rankings submitted for this case yet. Clear the case and be the first on the board!';
+    ui.lbList.appendChild(empty);
+    return;
+  }
+  const medals = ['🥇', '🥈', '🥉'];
+  const ptsUnit = ja ? '点' : ' pts';
+  rows.forEach((r, idx) => {
+    const row = document.createElement('div');
+    row.className = idx === 0 ? 'lb-row top1' : 'lb-row';
+
+    const pos = document.createElement('span');
+    pos.className = 'lb-medal';
+    pos.textContent = idx < 3 ? medals[idx] : `#${idx + 1}`;
+    row.appendChild(pos);
+
+    const user = document.createElement('span');
+    user.className = 'lb-user';
+    user.textContent = '@' + r.user;
+    row.appendChild(user);
+
+    const pill = document.createElement('span');
+    pill.className = 'rank-pill rank-' + r.rank;
+    pill.textContent = r.rank;
+    row.appendChild(pill);
+
+    const sc = document.createElement('span');
+    sc.className = 'lb-score';
+    sc.textContent = String(r.score) + ptsUnit;
+    row.appendChild(sc);
+
+    const stat = document.createElement('span');
+    stat.className = 'lb-stat';
+    const dtStr = r.submittedAt ? r.submittedAt.slice(0, 10) : '';
+    stat.textContent = `${r.mode} · n=${r.needles} · t=${r.turns} · dmg=${r.damage}${dtStr ? ' · ' + dtStr : ''}`;
+    row.appendChild(stat);
+
+    ui.lbList.appendChild(row);
+  });
+}
+
+async function refreshLeaderboard() {
+  lbLoaded = false;
+  lbLastErr = '';
+  renderLeaderboardView();
+  const res = await fetchLeaderboard(nativeFetch);
+  lbLoaded = true;
+  if (res.ok) {
+    lbCache = res.board;
+    lbLastErr = '';
+  } else {
+    lbLastErr = res.error || 'error';
+  }
+  renderLeaderboardView();
+}
+
+function setLeaderboardOpen(open) {
+  if (!ui.lbModal) return;
+  ui.lbModal.hidden = !open;
+  if (open) {
+    renderLocalizedUi();
+    void refreshLeaderboard();
+  }
 }
 
 function updateLiveBadgeIfWasm(ready) {
@@ -312,6 +439,47 @@ if (ui.clearBtn) {
 if (ui.noticeBtn) {
   ui.noticeBtn.addEventListener('click', () => setNoticeOpen(true));
 }
+if (ui.leaderboardBtn) {
+  ui.leaderboardBtn.addEventListener('click', () => setLeaderboardOpen(true));
+}
+if (ui.lbRefreshBtn) {
+  ui.lbRefreshBtn.addEventListener('click', () => {
+    void refreshLeaderboard();
+  });
+}
+if (ui.lbCloseBtn) {
+  ui.lbCloseBtn.addEventListener('click', () => setLeaderboardOpen(false));
+}
+if (ui.lbModal) {
+  ui.lbModal.addEventListener('click', (ev) => {
+    if (ev.target === ui.lbModal) setLeaderboardOpen(false);
+  });
+}
+if (ui.lbTabs) {
+  ui.lbTabs.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('.lb-tab') : null;
+    if (!btn || !btn.dataset.stage) return;
+    lbActiveStage = btn.dataset.stage;
+    for (const b of ui.lbTabs.querySelectorAll('.lb-tab')) {
+      b.classList.toggle('active', b === btn);
+    }
+    renderLeaderboardView();
+  });
+}
+if (ui.submitScoreBtn) {
+  ui.submitScoreBtn.addEventListener('click', () => {
+    if (!lastClearDetail) return;
+    const url = buildScoreIssueUrl(lastClearDetail);
+    if (url) window.open(url, '_blank', 'noopener,noreferrer');
+  });
+}
+window.addEventListener('denno:game-clear', (ev) => {
+  lastClearDetail = ev && ev.detail ? ev.detail : null;
+  if (ui.submitScoreBtn) {
+    const url = lastClearDetail ? buildScoreIssueUrl(lastClearDetail) : null;
+    ui.submitScoreBtn.hidden = !url;
+  }
+});
 if (ui.noticeCloseBtn) {
   ui.noticeCloseBtn.addEventListener('click', () => setNoticeOpen(false));
 }
@@ -348,6 +516,9 @@ if (ui.noticeModal) {
 window.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape' && ui.noticeModal && !ui.noticeModal.hidden) {
     setNoticeOpen(false);
+  }
+  if (ev.key === 'Escape' && ui.lbModal && !ui.lbModal.hidden) {
+    setLeaderboardOpen(false);
   }
 });
 

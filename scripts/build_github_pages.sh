@@ -55,6 +55,7 @@ cp "$ROOT/crates/denno-view/src/assets/brain_sculta.glb" "$OUT/assets/brain_scul
 cp "$ROOT/pages/game_webgpu_engine.mjs" "$OUT/game_webgpu_engine.mjs"
 cp "$ROOT/pages/game_wasm_worker.mjs" "$OUT/game_wasm_worker.mjs"
 cp "$ROOT/pages/game_wasm_bridge.mjs" "$OUT/game_wasm_bridge.mjs"
+cp "$ROOT/pages/game_leaderboard.mjs" "$OUT/game_leaderboard.mjs"
 cp "$ROOT/pages/pages_boot.mjs" "$OUT/pages_boot.mjs"
 cp "$ROOT/pages/pages.css" "$OUT/pages.css"
 cp "$ROOT/pages/THIRD_PARTY_NOTICES.md" "$OUT/THIRD_PARTY_NOTICES.md"
@@ -93,7 +94,7 @@ csp_meta = (
     "worker-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
-    "connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co; "
+    "connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co https://raw.githubusercontent.com; "
     "object-src 'none'; "
     "base-uri 'self'"
     '">\n'
@@ -107,6 +108,7 @@ wasm_bar = """
   <button id="wasm-file-btn" class="wasm-btn ghost" type="button">ローカル .gguf</button>
   <input id="wasm-file-input" type="file" accept=".gguf" hidden>
   <button id="wasm-clear-btn" class="wasm-btn ghost" type="button" hidden>キャッシュ削除</button>
+  <button id="wasm-leaderboard-btn" class="wasm-btn lb-btn" type="button">🏆 ランキング</button>
   <button id="wasm-notice-btn" class="wasm-btn ghost" type="button">⚠ 通信量について</button>
   <div id="wasm-progress-wrap" class="wasm-progress-wrap" hidden>
     <div class="wasm-progress-track"><div id="wasm-progress-fill" class="wasm-progress-fill"></div></div>
@@ -153,6 +155,25 @@ drop_overlay = """
     </div>
   </div>
 </div>
+<div id="wasm-leaderboard-modal" class="wasm-notice-backdrop" role="dialog" aria-modal="true" aria-labelledby="wasm-lb-title" hidden>
+  <div class="wasm-notice-card lb-card">
+    <div class="wasm-notice-head">
+      <h2 id="wasm-lb-title">🏆 グローバルランキング（GitHub 共有）</h2>
+      <div class="wasm-notice-head-r">
+        <button id="wasm-lb-refresh" class="wasm-btn ghost" type="button">更新</button>
+        <button id="wasm-lb-close" class="wasm-btn ghost" type="button" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <div id="wasm-lb-tabs" class="lb-tabs" role="tablist">
+      <button type="button" class="wasm-btn lb-tab active" data-stage="orchid">オーキッド・プロトコル</button>
+      <button type="button" class="wasm-btn lb-tab" data-stage="witness">灯台の目撃者</button>
+      <button type="button" class="wasm-btn lb-tab" data-stage="manifest">銅の積荷目録</button>
+    </div>
+    <div id="wasm-lb-meta" class="lb-meta">読込中…</div>
+    <div id="wasm-lb-list" class="lb-list"></div>
+    <p id="wasm-lb-note" class="lb-note">クリア画面の「🌐 ランキングに登録 (GitHub)」からスコアを送信すると、GitHub Actions が数式検証のうえ自動集計します（投稿には GitHub アカウントが必要・1 ユーザー各事件 1 件の自己ベストのみ掲載・閲覧はログイン不要）。</p>
+  </div>
+</div>
 """
 
 html = src_html
@@ -164,6 +185,11 @@ assert '<script type="module" src="/game_scene.mjs"></script>' in html, 'missing
 html = html.replace('</head>', csp_meta + '</head>', 1)
 html = html.replace('</header>', '</header>' + wasm_bar, 1)
 html = html.replace('</aside>', license_details + '</aside>', 1)
+html = html.replace(
+    '<button id="result-share" type="button" class="ghost">スコアをコピー</button>',
+    '<button id="result-share" type="button" class="ghost">スコアをコピー</button>\n      <button id="wasm-submit-score-btn" type="button" class="wasm-btn lb-submit" hidden>🌐 ランキングに登録 (GitHub)</button>',
+    1,
+)
 html = html.replace(
     '<script type="module" src="/game_scene.mjs"></script>',
     drop_overlay + '<script type="module" src="./pages_boot.mjs"></script>',
