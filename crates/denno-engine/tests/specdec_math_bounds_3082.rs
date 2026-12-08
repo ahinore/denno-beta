@@ -826,19 +826,21 @@ fn eos_mid_draft_stops_before_eos() {
     assert_eq!(bits(&l0), bits(&lon));
 
     let q0 = greedy(&lon);
-    // draft[0]=want[1] は受理、その次の貪欲予測 = want[2] を EOS にする。
-    let e = want[2];
-    let draft = vec![want[1], want[2], want[3]];
+    // want = [q0, want1, want2, want3, want4]。want4 を EOS にする
+    // (task 5119: q0 と別の値。q0 == EOS は食わずに停止する別経路)。
+    let e = want[4];
+    assert_ne!(e, q0, "EOS が q0 と同じ (want={want:?})");
+    let draft = vec![want[1], want[2], want[3], want[4]];
     let st = on.spec_verify(q0, &draft, Some(e)).expect("spec_verify");
     assert!(st.eos, "draft 途中の EOS を検知していない: {st:?}");
     assert_eq!(
         st.confirmed,
-        vec![q0, want[1]],
+        vec![q0, want[1], want[2], want[3]],
         "EOS の手前までが確定列: {st:?}"
     );
-    assert_eq!(st.n_accepted, 1, "{st:?}");
+    assert_eq!(st.n_accepted, 3, "{st:?}");
     assert!(st.logits.is_empty(), "EOS 後の logits は空: {st:?}");
-    assert_eq!(on.tokens().len(), PROMPT.len() + 2, "EOS を食っていない");
+    assert_eq!(on.tokens().len(), PROMPT.len() + 4, "EOS を食っていない");
 }
 
 /// 全受理の直後に EOS: 継続トークンが EOS なら打ち切る (食わない)。
@@ -852,14 +854,19 @@ fn eos_after_full_accept_is_detected() {
     assert_eq!(bits(&l0), bits(&lon));
 
     let q0 = greedy(&lon);
-    let e = want[2];
-    let draft = vec![want[1]];
+    let e = want[4];
+    assert_ne!(e, q0, "EOS が q0 と同じ (want={want:?})");
+    let draft = vec![want[1], want[2], want[3]];
     let st = on.spec_verify(q0, &draft, Some(e)).expect("spec_verify");
     assert!(st.eos, "全受理直後の EOS を検知していない: {st:?}");
-    assert_eq!(st.confirmed, vec![q0, want[1]], "{st:?}");
-    assert_eq!(st.n_accepted, 1, "{st:?}");
+    assert_eq!(
+        st.confirmed,
+        vec![q0, want[1], want[2], want[3]],
+        "{st:?}"
+    );
+    assert_eq!(st.n_accepted, 3, "{st:?}");
     assert!(st.logits.is_empty(), "{st:?}");
-    assert_eq!(on.tokens().len(), PROMPT.len() + 2, "EOS を食っていない");
+    assert_eq!(on.tokens().len(), PROMPT.len() + 4, "EOS を食っていない");
 }
 
 /// 先頭の貪欲予測が EOS: draft を 1 個も受理せず打ち切る。
