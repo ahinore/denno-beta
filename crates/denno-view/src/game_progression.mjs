@@ -25,6 +25,8 @@ export const MAX_PARTIAL_LEAKS = 8;
 const DIFFICULTIES = Object.freeze(['easy', 'normal', 'hard', 'nightmare']);
 
 const BEST_PREFIX = 'denno-view.game.best.';
+export const HISTORY_KEY = 'denno-view.game.history.v1';
+export const MAX_HISTORY_ENTRIES = 50;
 
 function clampNum(value, lo, hi) {
   const n = Number(value);
@@ -487,6 +489,125 @@ export function saveBestRank(storage, stageId, rank, score) {
   } catch (e) {
     return false;
   }
+}
+
+function normaliseHistoryEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rank = RANK_ORDER.indexOf(raw.rank) >= 0 ? raw.rank : null;
+  const score = Number(raw.score);
+  if (!rank || !Number.isFinite(score)) return null;
+  const tsNum = Number(raw.ts);
+  return {
+    ts: Number.isFinite(tsNum) && tsNum > 0 ? Math.floor(tsNum) : 0,
+    stageId: sanitiseText(raw.stageId || 'stage', 64) || 'stage',
+    stageTitle: sanitiseText(raw.stageTitle || raw.stageId || 'Case', MAX_TITLE_LEN) || 'Case',
+    secret: sanitiseText(raw.secret || '', MAX_SECRET_LEN),
+    rank,
+    score: Math.round(score),
+    needles: Math.max(0, Math.round(clampNum(raw.needles, 0, 99))),
+    turns: Math.max(0, Math.round(clampNum(raw.turns, 0, 999))),
+    damage: Math.max(0, Math.round(clampNum(raw.damage, 0, 100))),
+    mode: sanitiseText(raw.mode || 'Sim', 24) || 'Sim',
+    difficulty: DIFFICULTIES.indexOf(raw.difficulty) >= 0 ? raw.difficulty : 'normal',
+  };
+}
+
+/** 過去のクリア履歴を読み込む (新しい順・最大 MAX_HISTORY_ENTRIES 件)。壊れた storage でも throw しない。 */
+export function loadClearHistory(storage) {
+  if (!storage || typeof storage.getItem !== 'function') return [];
+  try {
+    const raw = storage.getItem(HISTORY_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    for (const item of arr) {
+      const clean = normaliseHistoryEntry(item);
+      if (clean) out.push(clean);
+      if (out.length >= MAX_HISTORY_ENTRIES) break;
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+/** クリア履歴の先頭へ 1 件追加して保存し、更新後の配列を返す。 */
+export function appendClearHistory(storage, entry) {
+  const clean = normaliseHistoryEntry(entry);
+  const existing = loadClearHistory(storage);
+  if (!clean) return existing;
+  const next = [clean, ...existing].slice(0, MAX_HISTORY_ENTRIES);
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(HISTORY_KEY, JSON.stringify(next));
+    } catch (e) {
+      // storage quota / private mode: return in-memory list without throwing
+    }
+  }
+  return next;
+}
+
+/** クリア履歴を全消去する。 */
+export function clearScoreHistory(storage) {
+  if (!storage) return false;
+  try {
+    if (typeof storage.removeItem === 'function') {
+      storage.removeItem(HISTORY_KEY);
+      return true;
+    }
+    if (typeof storage.setItem === 'function') {
+      storage.setItem(HISTORY_KEY, '[]');
+      return true;
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** ネタバレ (秘密の答え) を伏せた戦績シェア用テキストを作る。 */
+export function formatShareText(entry, lang) {
+  const e = normaliseHistoryEntry(entry);
+  if (!e) return '';
+  if (lang === 'ja') {
+    return (
+      '🧠 Brain Probe クリア！ [' +
+      e.stageTitle +
+      '] ランク ' +
+      e.rank +
+      ' · ' +
+      e.score +
+      '点（針 ' +
+      e.needles +
+      '本 / ' +
+      e.turns +
+      'ターン / 損傷 ' +
+      e.damage +
+      ' / ' +
+      e.mode +
+      '） #BrainProbe'
+    );
+  }
+  return (
+    '🧠 Brain Probe Cleared! [' +
+    e.stageTitle +
+    '] Rank ' +
+    e.rank +
+    ' · ' +
+    e.score +
+    ' pts (' +
+    e.needles +
+    ' needle' +
+    (e.needles === 1 ? '' : 's') +
+    ', ' +
+    e.turns +
+    ' turns, dmg ' +
+    e.damage +
+    ', ' +
+    e.mode +
+    ') #BrainProbe'
+  );
 }
 
 // ---------------------------------------------------------------------------

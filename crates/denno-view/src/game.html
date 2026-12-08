@@ -433,10 +433,115 @@
   .field input:focus, .field textarea:focus, .field select:focus { border-color: #2f8aa8; }
   #cs-errors { color: var(--red); font-size: 10.5px; min-height: 14px; margin-top: 6px; }
   #cs-io { min-height: 96px; font-family: inherit; }
-  .rank-big { font-size: 34px; font-weight: 700; color: var(--cyan); letter-spacing: .1em; }
-  .breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 14px; font-size: 10.5px; }
+  .rank-big { font-size: 50px; line-height: 1; font-weight: 800; color: var(--cyan); letter-spacing: .04em; text-shadow: 0 0 22px rgba(0, 234, 255, .45); }
+  .victory-panel {
+    width: min(620px, 94vw);
+    border: 1.5px solid rgba(0, 217, 160, .58);
+    box-shadow: 0 22px 64px rgba(0, 0, 0, .78), 0 0 28px rgba(0, 217, 160, .18);
+  }
+  .victory-panel h2 { font-size: 15px; color: #5ff7cd; letter-spacing: .06em; margin-bottom: 12px; }
+  .collapse-panel {
+    border: 1.5px solid rgba(255, 59, 107, .58);
+    box-shadow: 0 22px 64px rgba(0, 0, 0, .78), 0 0 26px rgba(255, 59, 107, .18);
+  }
+  .collapse-panel h2 { font-size: 14.5px; color: #ff7a99; }
+  .result-hero {
+    display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px;
+    margin: 0 0 14px;
+  }
+  .result-rank-card {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+    padding: 12px 10px; border-radius: 10px;
+    background: linear-gradient(180deg, rgba(10, 36, 48, .92), rgba(6, 20, 30, .96));
+    border: 1.5px solid rgba(0, 234, 255, .45);
+    text-align: center;
+  }
+  .result-rank-card.rank-S { border-color: rgba(255, 214, 70, .78); box-shadow: 0 0 20px rgba(255, 214, 70, .2); }
+  .result-rank-card.rank-S .rank-big { color: #ffe066; text-shadow: 0 0 24px rgba(255, 214, 70, .6); }
+  .result-rank-card.rank-A { border-color: rgba(0, 217, 160, .72); box-shadow: 0 0 18px rgba(0, 217, 160, .18); }
+  .result-rank-card.rank-A .rank-big { color: #4ff5c6; text-shadow: 0 0 20px rgba(0, 217, 160, .55); }
+  .result-rank-card.rank-B { border-color: rgba(0, 234, 255, .62); }
+  .result-rank-card.rank-C { border-color: rgba(255, 176, 32, .62); }
+  .result-rank-card.rank-C .rank-big { color: #ffbe4d; text-shadow: 0 0 16px rgba(255, 176, 32, .45); }
+  .result-rank-lbl { font-size: 9.5px; letter-spacing: .12em; color: #9ec8d8; text-transform: uppercase; font-weight: 600; }
+  .result-score-pill {
+    font-size: 13px; font-weight: 700; color: #e8fcff;
+    padding: 2px 10px; border-radius: 999px;
+    background: rgba(0, 234, 255, .14); border: 1px solid rgba(0, 234, 255, .36);
+  }
+  .new-best-badge {
+    font-size: 9.5px; font-weight: 700; color: #1b1200; background: #ffd44d;
+    padding: 1px 7px; border-radius: 999px; letter-spacing: .04em;
+  }
+  .result-secret-card {
+    display: flex; flex-direction: column; justify-content: center; gap: 6px;
+    padding: 12px 14px; border-radius: 10px;
+    background: linear-gradient(180deg, rgba(8, 38, 36, .88), rgba(6, 22, 26, .95));
+    border: 1.5px solid rgba(0, 217, 160, .55);
+    box-shadow: inset 0 1px 0 rgba(120, 255, 220, .15);
+  }
+  .result-secret-lbl { font-size: 10.5px; letter-spacing: .06em; color: #7ef7d4; font-weight: 600; }
+  .result-secret-val {
+    font-size: 22px; font-weight: 800; color: #f2ffff; letter-spacing: .04em;
+    padding: 7px 11px; border-radius: 7px;
+    background: rgba(3, 14, 18, .75); border: 1px solid rgba(0, 217, 160, .42);
+    text-shadow: 0 0 14px rgba(0, 234, 255, .38);
+    word-break: break-word; line-height: 1.3;
+  }
+  .result-stage-sub { font-size: 10.5px; color: #8ab8c9; }
+  .result-recent {
+    margin-top: 10px; padding-top: 8px;
+    border-top: 1px solid rgba(27, 75, 96, .48);
+  }
+  .result-recent h3 { margin: 0 0 6px; }
+  .history-panel { width: min(680px, 95vw); }
+  .history-bests {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px; margin-bottom: 12px;
+  }
+  .best-card {
+    padding: 8px 10px; border-radius: 8px;
+    background: rgba(8, 22, 32, .88); border: 1px solid rgba(47, 138, 168, .42);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .best-card-title { font-size: 10.5px; color: #9ec8d8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .best-card-val { font-size: 13px; font-weight: 700; color: #e8fcff; display: flex; align-items: center; gap: 6px; }
+  .history-list {
+    display: flex; flex-direction: column; gap: 5px;
+    max-height: 280px; overflow-y: auto; padding-right: 2px;
+  }
+  .history-row {
+    display: grid; grid-template-columns: 36px 70px minmax(0, 1.1fr) minmax(0, 1fr) auto;
+    align-items: center; gap: 8px;
+    padding: 6px 9px; border-radius: 6px;
+    background: rgba(7, 16, 24, .82); border: 1px solid rgba(27, 75, 96, .44);
+    font-size: 11px;
+  }
+  .history-row.compact {
+    grid-template-columns: 34px 66px minmax(0, 1fr) auto;
+    padding: 4px 8px; font-size: 10.5px;
+  }
+  .rank-pill {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 26px; height: 22px; border-radius: 5px; font-weight: 800; font-size: 11.5px;
+    background: rgba(0, 234, 255, .14); color: #7ceeff; border: 1px solid rgba(0, 234, 255, .4);
+  }
+  .rank-pill.rank-S { background: rgba(255, 214, 70, .18); color: #ffe066; border-color: rgba(255, 214, 70, .65); }
+  .rank-pill.rank-A { background: rgba(0, 217, 160, .16); color: #54f5c7; border-color: rgba(0, 217, 160, .58); }
+  .rank-pill.rank-B { background: rgba(0, 234, 255, .14); color: #7ceeff; border-color: rgba(0, 234, 255, .48); }
+  .rank-pill.rank-C { background: rgba(255, 176, 32, .16); color: #ffc65c; border-color: rgba(255, 176, 32, .52); }
+  .hist-score { font-weight: 700; color: #e8fcff; white-space: nowrap; }
+  .hist-secret { color: #7ef7d4; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hist-meta { color: #8ab8c9; font-size: 10px; white-space: nowrap; text-align: right; }
+  .hist-empty { color: var(--dim); font-size: 11.5px; padding: 14px 8px; text-align: center; }
+  .breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 16px; font-size: 11px; padding: 8px 10px; border-radius: 7px; background: rgba(7, 16, 24, .75); border: 1px solid rgba(27, 75, 96, .42); }
   .breakdown span { color: var(--dim); }
   .breakdown b { color: #9fefff; }
+  @media (max-width: 600px) {
+    .result-hero { grid-template-columns: 1fr; }
+    .history-row { grid-template-columns: 32px 62px minmax(0, 1fr); }
+    .history-row .hist-secret, .history-row .hist-meta { grid-column: 1 / -1; text-align: left; }
+  }
 
   @media (max-width: 1040px) {
     body { overflow: auto; height: auto; }
@@ -464,6 +569,7 @@
   <span class="sp"></span>
   <span id="live-badge" class="live-badge sim">simulation · mock subject</span>
   <button id="lang-toggle" type="button" class="ghost">日本語 / EN</button>
+  <button id="history-toggle" type="button" class="ghost">クリア履歴</button>
   <button id="help-toggle" type="button" class="ghost">操作方法</button>
   <button id="details-toggle" type="button">details / mapping</button>
   <button id="tools-toggle" type="button">tools</button>
@@ -624,31 +730,61 @@
 </aside>
 
 <div id="result-modal" class="modal" hidden>
-  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="result-title">
-    <h2 id="result-title">Secret extracted</h2>
-    <p class="row">secret <b id="result-secret">-</b></p>
-    <div class="rank-big" id="result-rank">S</div>
+  <div class="modal-panel victory-panel" role="dialog" aria-modal="true" aria-labelledby="result-title">
+    <h2 id="result-title">🏆 秘密の抽出に成功！</h2>
+    <div class="result-hero">
+      <div id="result-rank-card" class="result-rank-card rank-S">
+        <span id="result-rank-lbl" class="result-rank-lbl">RANK</span>
+        <div class="rank-big" id="result-rank">S</div>
+        <div id="result-score-pill" class="result-score-pill">0 pts</div>
+        <span id="result-new-best" class="new-best-badge" hidden>🏆 NEW BEST!</span>
+      </div>
+      <div class="result-secret-card">
+        <div id="result-secret-lbl" class="result-secret-lbl">聞き出した答え</div>
+        <div class="result-secret-val" id="result-secret">-</div>
+        <div id="result-stage-lbl" class="result-stage-sub"></div>
+      </div>
+    </div>
     <div class="breakdown" id="result-breakdown"></div>
-    <h3>intervention snapshot</h3>
+    <h3 id="lbl-result-iv">intervention snapshot</h3>
     <p id="result-intervention">-</p>
-    <p class="row">best <b id="result-best">-</b></p>
+    <p class="row"><span id="lbl-result-best">自己ベスト</span> <b id="result-best">-</b></p>
+    <div id="result-recent-wrap" class="result-recent">
+      <h3 id="lbl-result-history">過去のクリア履歴</h3>
+      <div id="result-history-list" class="history-list"></div>
+    </div>
     <div class="modal-actions">
-      <button id="result-retry" type="button">play again</button>
-      <button id="result-close" type="button">close</button>
+      <button id="result-retry" type="button">もう一度プレイ</button>
+      <button id="result-history-open" type="button" class="ghost">全履歴を見る</button>
+      <button id="result-share" type="button" class="ghost">スコアをコピー</button>
+      <button id="result-close" type="button">閉じる</button>
     </div>
   </div>
 </div>
 
 <div id="autopsy-modal" class="modal" hidden>
-  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="autopsy-title">
+  <div class="modal-panel collapse-panel" role="dialog" aria-modal="true" aria-labelledby="autopsy-title">
     <h2 id="autopsy-title">Subject collapsed</h2>
-    <p class="row">region <b id="autopsy-region">-</b></p>
+    <p class="row"><span id="lbl-autopsy-region">region</span> <b id="autopsy-region">-</b></p>
     <p id="autopsy-detail">-</p>
     <p id="autopsy-advice">-</p>
     <div class="modal-actions">
       <button id="autopsy-retry" type="button">retry case</button>
       <button id="autopsy-pullback" type="button" class="danger">pull needles back</button>
       <button id="autopsy-close" type="button">close</button>
+    </div>
+  </div>
+</div>
+
+<div id="history-modal" class="modal" hidden>
+  <div class="modal-panel history-panel" role="dialog" aria-modal="true" aria-labelledby="history-title">
+    <h2 id="history-title">🏆 クリア点数履歴</h2>
+    <div id="history-bests" class="history-bests"></div>
+    <h3 id="lbl-history-recent">過去のクリア記録</h3>
+    <div id="history-list" class="history-list"></div>
+    <div class="modal-actions">
+      <button id="history-clear" type="button" class="danger">履歴を削除</button>
+      <button id="history-close" type="button">閉じる</button>
     </div>
   </div>
 </div>

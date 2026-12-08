@@ -134,10 +134,10 @@ const SNAPSHOT = {
     consts: {"LIVE_SCHEMA": 1},
   },
   game_progression: {
-    fns: ["bestScoreKey", "derivePartialLeaks", "describeIntervention", "diagnoseAutopsy", "difficultyStars", "eegSample", "eegSignalState", "eegWaveform", "exportStageJson", "importStageJson", "loadBestRank", "normaliseAliases", "quickAskPrompts", "rankBreakdown", "rankFromScore", "rankScore", "rankWeight", "sanitiseText", "saveBestRank", "stageProfiles", "validateCustomStage"],
+    fns: ["appendClearHistory", "bestScoreKey", "clearScoreHistory", "derivePartialLeaks", "describeIntervention", "diagnoseAutopsy", "difficultyStars", "eegSample", "eegSignalState", "eegWaveform", "exportStageJson", "formatShareText", "importStageJson", "loadBestRank", "loadClearHistory", "normaliseAliases", "quickAskPrompts", "rankBreakdown", "rankFromScore", "rankScore", "rankWeight", "sanitiseText", "saveBestRank", "stageProfiles", "validateCustomStage"],
     classes: [],
     objects: ["RANK_ORDER"],
-    consts: {"MAX_ALIASES": 12, "MAX_PARTIAL_LEAKS": 8, "MAX_SECRET_LEN": 160, "MAX_TEXT_LEN": 400, "MAX_TITLE_LEN": 80, "PROGRESSION_SCHEMA": 1, "STAGE_EXPORT_KIND": "denno-view/game-stage", "STAGE_EXPORT_VERSION": 1},
+    consts: {"HISTORY_KEY": "denno-view.game.history.v1", "MAX_ALIASES": 12, "MAX_HISTORY_ENTRIES": 50, "MAX_PARTIAL_LEAKS": 8, "MAX_SECRET_LEN": 160, "MAX_TEXT_LEN": 400, "MAX_TITLE_LEN": 80, "PROGRESSION_SCHEMA": 1, "STAGE_EXPORT_KIND": "denno-view/game-stage", "STAGE_EXPORT_VERSION": 1},
   },
   glb_loader: {
     fns: ["computeCorticalShading", "parseGlb"],
@@ -244,5 +244,6 @@ test('総 export 数がスナップショットで固定される', () => {
   // + task 6006 の game_scene 皮質ヘルパ 4 export
   // + task 6008 の brain_anatomy_guide の 8 export
   // + task 6009 の brain_physics の 11 export
-  assert.equal(total, 479);
+  // + クリア履歴永続化 / シェア整形の 6 export (game_progression)
+  assert.equal(total, 485);
 });

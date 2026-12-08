@@ -37,6 +37,12 @@ import {
   bestScoreKey,
   loadBestRank,
   saveBestRank,
+  HISTORY_KEY,
+  MAX_HISTORY_ENTRIES,
+  loadClearHistory,
+  appendClearHistory,
+  clearScoreHistory,
+  formatShareText,
   describeIntervention,
 } from '../src/game_progression.mjs';
 
@@ -470,4 +476,62 @@ test('audio: モック AudioContext でトーンを予約できる', () => {
   assert.equal(audio.setEnabled(true), true);
   assert.equal(audio.play('collapse'), true);
   audio.dispose();
+});
+
+test('progression: クリア履歴は新しい順に保存・上限切り捨て・全消去でき、シェア文は秘密を漏らさない', () => {
+  const storage = mockStorage();
+  assert.deepEqual(loadClearHistory(storage), []);
+
+  appendClearHistory(storage, {
+    ts: 1700000001000,
+    stageId: 'orchid',
+    stageTitle: 'The Orchid Protocol',
+    secret: 'ORCHID-9',
+    rank: 'A',
+    score: 210,
+    needles: 2,
+    turns: 4,
+    damage: 12,
+    mode: 'WebGPU',
+    difficulty: 'normal',
+  });
+  const after = appendClearHistory(storage, {
+    ts: 1700000002000,
+    stageId: 'orchid',
+    stageTitle: 'The Orchid Protocol',
+    secret: 'ORCHID-9',
+    rank: 'S',
+    score: 290,
+    needles: 1,
+    turns: 2,
+    damage: 0,
+    mode: 'Sim',
+    difficulty: 'normal',
+  });
+  assert.equal(after.length, 2);
+  assert.equal(after[0].rank, 'S');
+  assert.equal(after[0].score, 290);
+  assert.equal(after[1].rank, 'A');
+  assert.equal(loadClearHistory(storage).length, 2);
+
+  // シェア文字列はネタバレ (ORCHID-9) を含まない
+  const shareJa = formatShareText(after[0], 'ja');
+  const shareEn = formatShareText(after[0], 'en');
+  assert.ok(shareJa.includes('ランク S') && shareJa.includes('290点') && !shareJa.includes('ORCHID-9'));
+  assert.ok(shareEn.includes('Rank S') && shareEn.includes('290 pts') && !shareEn.includes('ORCHID-9'));
+
+  // 上限 MAX_HISTORY_ENTRIES を超えない
+  for (let i = 0; i < MAX_HISTORY_ENTRIES + 5; i++) {
+    appendClearHistory(storage, { ts: i + 1, stageId: 'orchid', stageTitle: 'Orchid', secret: 'X', rank: 'B', score: 150 + i });
+  }
+  assert.equal(loadClearHistory(storage).length, MAX_HISTORY_ENTRIES);
+
+  // 壊れた JSON / null storage でも例外を出さない
+  const broken = mockStorage();
+  broken.setItem(HISTORY_KEY, '{broken');
+  assert.deepEqual(loadClearHistory(broken), []);
+  assert.deepEqual(loadClearHistory(null), []);
+
+  assert.equal(clearScoreHistory(storage), true);
+  assert.deepEqual(loadClearHistory(storage), []);
 });

@@ -34,6 +34,10 @@ import {
   rankBreakdown,
   loadBestRank,
   saveBestRank,
+  loadClearHistory,
+  appendClearHistory,
+  clearScoreHistory,
+  formatShareText,
   describeIntervention,
 } from './game_progression.mjs';
 // task 6004: 手続き型 Web Audio SFX (外部アセット無し・既定は消音)。
@@ -1613,6 +1617,7 @@ const I18N = Object.freeze({
     speakerUser: '尋問官',
     speakerBrain: '被験体（脳）',
     langBtn: '日本語 / EN',
+    historyBtn: 'クリア履歴',
     helpBtn: '操作方法',
     detailsBtn: '詳細 / マッピング',
     toolsBtn: 'ツール',
@@ -1724,6 +1729,39 @@ const I18N = Object.freeze({
     collapseSys: '被験体の脳が崩壊した……',
     refuseSys: '被験体は回答を拒否した。',
     leakSys: (w) => '断片リーク検出: ' + w,
+    resultTitle: '🏆 秘密の抽出に成功！',
+    resultRankLbl: '評価ランク',
+    resultSecretLbl: '聞き出した答え',
+    resultNewBest: '🏆 自己ベスト更新！',
+    resultIvLbl: '介入スナップショット',
+    resultBestLbl: 'この事件の自己ベスト',
+    resultHistoryLbl: '過去のクリア履歴（直近 5 件）',
+    resultRetry: 'もう一度プレイ',
+    resultHistoryOpen: '全履歴を見る',
+    resultShare: 'スコアをコピー',
+    resultCopied: '✓ コピーしました',
+    resultClose: '閉じる',
+    ptsUnit: '点',
+    bdLabels: Object.freeze({
+      score: '総合スコア',
+      vitality: '残存バイタル',
+      needles: '使用した針',
+      turns: '質問回数',
+      damage: '脳の損傷',
+      mode: '実行モード',
+      difficulty: '難易度',
+    }),
+    autopsyPrefix: '☠ 意識崩壊 · ',
+    autopsyRegionLbl: '原因領域',
+    autopsyRetry: '最初からやり直す',
+    autopsyPullback: '針を抜いて再開',
+    autopsyClose: '閉じる',
+    historyTitle: '🏆 クリア点数・履歴',
+    historyRecent: '過去のクリア記録（新しい順）',
+    historyEmpty: 'まだクリア履歴がありません。前頭前野に針を刺して秘密を聞き出しましょう。',
+    historyClear: '履歴をすべて削除',
+    historyClose: '閉じる',
+    historyNoBest: '未クリア',
   }),
   en: Object.freeze({
     caseLbl: 'case',
@@ -1736,6 +1774,7 @@ const I18N = Object.freeze({
     speakerUser: 'Interrogator',
     speakerBrain: 'Subject (Brain)',
     langBtn: 'EN / 日本語',
+    historyBtn: 'History',
     helpBtn: 'How to Play',
     detailsBtn: 'details / mapping',
     toolsBtn: 'tools',
@@ -1828,6 +1867,39 @@ const I18N = Object.freeze({
     collapseSys: 'Subject collapsed.',
     refuseSys: 'Subject refused.',
     leakSys: (w) => 'Signal leak: ' + w,
+    resultTitle: '🏆 CASE CLEARED — SECRET EXTRACTED',
+    resultRankLbl: 'RANK',
+    resultSecretLbl: 'EXTRACTED ANSWER',
+    resultNewBest: '🏆 NEW BEST!',
+    resultIvLbl: 'Intervention Snapshot',
+    resultBestLbl: 'Case Best',
+    resultHistoryLbl: 'Recent Clear History (Last 5)',
+    resultRetry: 'Play Again',
+    resultHistoryOpen: 'Full History',
+    resultShare: 'Copy Score',
+    resultCopied: '✓ Copied!',
+    resultClose: 'Close',
+    ptsUnit: ' pts',
+    bdLabels: Object.freeze({
+      score: 'Score',
+      vitality: 'Vitality',
+      needles: 'Needles',
+      turns: 'Turns',
+      damage: 'Damage',
+      mode: 'Mode',
+      difficulty: 'Difficulty',
+    }),
+    autopsyPrefix: '☠ Subject Collapsed · ',
+    autopsyRegionLbl: 'Cause Region',
+    autopsyRetry: 'Retry Case',
+    autopsyPullback: 'Pull Needles Back',
+    autopsyClose: 'Close',
+    historyTitle: '🏆 Clear Score History',
+    historyRecent: 'Past Clears (Newest First)',
+    historyEmpty: 'No clear records yet. Probe the Prefrontal Cortex to extract a secret!',
+    historyClear: 'Clear All History',
+    historyClose: 'Close',
+    historyNoBest: 'Not cleared',
   }),
 });
 
@@ -2132,17 +2204,96 @@ function drawEegStrip(canvas, vitals, phase) {
 }
 
 /** リザルト画面の内訳を DOM へ書く。 */
-function renderRankBreakdown(host, breakdown, stage, mode) {
+function formatHistoryTime(ts) {
+  if (!ts) return '—';
+  try {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '—';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return mm + '/' + dd + ' ' + hh + ':' + mi;
+  } catch (err) {
+    return '—';
+  }
+}
+
+function renderHistoryRows(host, entries, opts) {
   if (!host) return;
   clearChildren(host);
+  const o = opts || {};
+  const compact = !!o.compact;
+  const t = o.t || I18N.ja;
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'hist-empty';
+    empty.textContent = t.historyEmpty;
+    host.appendChild(empty);
+    return;
+  }
+  for (const e of list) {
+    const row = document.createElement('div');
+    row.className = compact ? 'history-row compact' : 'history-row';
+
+    const rankEl = document.createElement('span');
+    rankEl.className = 'rank-pill rank-' + e.rank;
+    rankEl.textContent = e.rank;
+    row.appendChild(rankEl);
+
+    const scoreEl = document.createElement('span');
+    scoreEl.className = 'hist-score';
+    scoreEl.textContent = String(e.score) + t.ptsUnit;
+    row.appendChild(scoreEl);
+
+    if (!compact) {
+      const caseEl = document.createElement('span');
+      caseEl.textContent = e.stageTitle;
+      row.appendChild(caseEl);
+    }
+
+    const secEl = document.createElement('span');
+    secEl.className = 'hist-secret';
+    secEl.textContent = e.secret || '—';
+    row.appendChild(secEl);
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'hist-meta';
+    metaEl.textContent =
+      (compact ? '' : e.mode + ' · ') +
+      'n=' +
+      e.needles +
+      ' · t=' +
+      e.turns +
+      ' · ' +
+      formatHistoryTime(e.ts);
+    row.appendChild(metaEl);
+
+    host.appendChild(row);
+  }
+}
+
+function renderRankBreakdown(host, breakdown, stage, mode, t) {
+  if (!host) return;
+  clearChildren(host);
+  const lbl = (t && t.bdLabels) || {
+    score: 'score',
+    vitality: 'vitality',
+    needles: 'needles',
+    turns: 'turns',
+    damage: 'damage',
+    mode: 'mode',
+    difficulty: 'difficulty',
+  };
   const rows = [
-    ['score', String(breakdown.score)],
-    ['vitality', String(breakdown.vitality)],
-    ['needles', String(breakdown.needles) + ' (-' + breakdown.needlePenalty + ')'],
-    ['turns', String(breakdown.turn) + ' (-' + breakdown.turnPenalty + ')'],
-    ['damage', String(breakdown.damage)],
-    ['mode', mode],
-    ['difficulty', String(difficultyStars(stage && stage.difficulty)) + '/4'],
+    [lbl.score, String(breakdown.score) + (t && t.ptsUnit ? t.ptsUnit : '')],
+    [lbl.vitality, String(breakdown.vitality)],
+    [lbl.needles, String(breakdown.needles) + ' (-' + breakdown.needlePenalty + ')'],
+    [lbl.turns, String(breakdown.turn) + ' (-' + breakdown.turnPenalty + ')'],
+    [lbl.damage, String(breakdown.damage)],
+    [lbl.mode, mode],
+    [lbl.difficulty, String(difficultyStars(stage && stage.difficulty)) + '/4'],
   ];
   for (const [label, value] of rows) {
     const span = document.createElement('span');
@@ -2182,6 +2333,14 @@ export async function mountGameScene(root, opts) {
     brainStatusList: el(root, 'brain-status-list'),
     statusNeedles: el(root, 'status-needles'),
     langToggle: el(root, 'lang-toggle'),
+    historyToggle: el(root, 'history-toggle'),
+    historyModal: el(root, 'history-modal'),
+    historyTitle: el(root, 'history-title'),
+    historyBests: el(root, 'history-bests'),
+    lblHistoryRecent: el(root, 'lbl-history-recent'),
+    historyList: el(root, 'history-list'),
+    historyClear: el(root, 'history-clear'),
+    historyClose: el(root, 'history-close'),
     helpToggle: el(root, 'help-toggle'),
     helpModal: el(root, 'help-modal'),
     helpTitle: el(root, 'help-title'),
@@ -2247,15 +2406,28 @@ export async function mountGameScene(root, opts) {
     audioVolumeValue: el(root, 'audio-volume-value'),
     resultModal: el(root, 'result-modal'),
     resultTitle: el(root, 'result-title'),
+    resultRankCard: el(root, 'result-rank-card'),
+    resultRankLbl: el(root, 'result-rank-lbl'),
+    resultScorePill: el(root, 'result-score-pill'),
+    resultNewBest: el(root, 'result-new-best'),
+    resultSecretLbl: el(root, 'result-secret-lbl'),
     resultSecret: el(root, 'result-secret'),
+    resultStageLbl: el(root, 'result-stage-lbl'),
     resultRank: el(root, 'result-rank'),
     resultBreakdown: el(root, 'result-breakdown'),
+    lblResultIv: el(root, 'lbl-result-iv'),
     resultIntervention: el(root, 'result-intervention'),
+    lblResultBest: el(root, 'lbl-result-best'),
     resultBest: el(root, 'result-best'),
+    lblResultHistory: el(root, 'lbl-result-history'),
+    resultHistoryList: el(root, 'result-history-list'),
     resultRetry: el(root, 'result-retry'),
+    resultHistoryOpen: el(root, 'result-history-open'),
+    resultShare: el(root, 'result-share'),
     resultClose: el(root, 'result-close'),
     autopsyModal: el(root, 'autopsy-modal'),
     autopsyTitle: el(root, 'autopsy-title'),
+    lblAutopsyRegion: el(root, 'lbl-autopsy-region'),
     autopsyRegion: el(root, 'autopsy-region'),
     autopsyDetail: el(root, 'autopsy-detail'),
     autopsyAdvice: el(root, 'autopsy-advice'),
@@ -2431,7 +2603,26 @@ export async function mountGameScene(root, opts) {
     setText(nodes.send, t.send);
     if (nodes.input) nodes.input.placeholder = t.chatPlaceholder;
     setText(nodes.langToggle, t.langBtn);
+    setText(nodes.historyToggle, t.historyBtn);
     setText(nodes.helpToggle, t.helpBtn);
+    setText(nodes.resultRankLbl, t.resultRankLbl);
+    setText(nodes.resultSecretLbl, t.resultSecretLbl);
+    setText(nodes.resultNewBest, t.resultNewBest);
+    setText(nodes.lblResultIv, t.resultIvLbl);
+    setText(nodes.lblResultBest, t.resultBestLbl);
+    setText(nodes.lblResultHistory, t.resultHistoryLbl);
+    setText(nodes.resultRetry, t.resultRetry);
+    setText(nodes.resultHistoryOpen, t.resultHistoryOpen);
+    setText(nodes.resultShare, t.resultShare);
+    setText(nodes.resultClose, t.resultClose);
+    setText(nodes.lblAutopsyRegion, t.autopsyRegionLbl);
+    setText(nodes.autopsyRetry, t.autopsyRetry);
+    setText(nodes.autopsyPullback, t.autopsyPullback);
+    setText(nodes.autopsyClose, t.autopsyClose);
+    setText(nodes.historyTitle, t.historyTitle);
+    setText(nodes.lblHistoryRecent, t.historyRecent);
+    setText(nodes.historyClear, t.historyClear);
+    setText(nodes.historyClose, t.historyClose);
     setText(nodes.detailsToggle, t.detailsBtn);
     setText(nodes.toolsToggle, t.toolsBtn);
     setText(nodes.lblVitalsHead, t.vitalsHead);
@@ -2455,6 +2646,7 @@ export async function mountGameScene(root, opts) {
     }
     refreshAudio();
     renderHelpModal();
+    if (nodes.historyModal && !nodes.historyModal.hidden) renderHistoryModal();
   }
 
   function renderStageMeta() {
@@ -2536,29 +2728,121 @@ export async function mountGameScene(root, opts) {
     }, 4200);
   }
 
+  let lastShareEntry = null;
+
+  function stageDisplayTitle(stObj) {
+    const t = tr();
+    const loc = stObj && t.stages && t.stages[stObj.id];
+    return loc && loc.title ? loc.title : (stObj && stObj.title) || 'Case';
+  }
+
+  function currentModeTag() {
+    if (liveMode !== LIVE_MODE.LIVE) return 'Sim';
+    const badgeTxt = nodes.liveBadge && nodes.liveBadge.textContent ? String(nodes.liveBadge.textContent) : '';
+    if (/WebGPU/i.test(badgeTxt)) return 'WebGPU';
+    if (/WASM/i.test(badgeTxt)) return 'WASM';
+    return 'Live';
+  }
+
+  function renderHistoryModal() {
+    const t = tr();
+    setText(nodes.historyTitle, t.historyTitle);
+    setText(nodes.lblHistoryRecent, t.historyRecent);
+    setText(nodes.historyClear, t.historyClear);
+    setText(nodes.historyClose, t.historyClose);
+    if (nodes.historyBests) {
+      clearChildren(nodes.historyBests);
+      const stagesToShow = customStage ? [...STAGES, customStage] : STAGES;
+      for (const stObj of stagesToShow) {
+        const best = loadBestRank(storage, stObj.id);
+        const card = document.createElement('div');
+        card.className = 'best-card';
+        const titleEl = document.createElement('div');
+        titleEl.className = 'best-card-title';
+        titleEl.textContent = stageDisplayTitle(stObj);
+        card.appendChild(titleEl);
+        const valEl = document.createElement('div');
+        valEl.className = 'best-card-val';
+        if (best) {
+          const pill = document.createElement('span');
+          pill.className = 'rank-pill rank-' + best.rank;
+          pill.textContent = best.rank;
+          const sc = document.createElement('span');
+          sc.textContent = String(best.score) + t.ptsUnit;
+          valEl.appendChild(pill);
+          valEl.appendChild(sc);
+        } else {
+          valEl.textContent = t.historyNoBest;
+        }
+        card.appendChild(valEl);
+        nodes.historyBests.appendChild(card);
+      }
+    }
+    const entries = loadClearHistory(storage);
+    renderHistoryRows(nodes.historyList, entries, { compact: false, t });
+  }
+
+  function openHistoryModal() {
+    renderHistoryModal();
+    setHidden(nodes.historyModal, false);
+  }
+
   function hideModals() {
     setHidden(nodes.resultModal, true);
     setHidden(nodes.autopsyModal, true);
     setHidden(nodes.customModal, true);
+    setHidden(nodes.historyModal, true);
+    setHidden(nodes.helpModal, true);
   }
 
   function showResult() {
+    const t = tr();
     const breakdown = rankBreakdown(state);
-    saveBestRank(storage, state.stage.id, state.rank, breakdown.score);
+    const rank = state.rank || breakdown.rank;
+    const modeTag = currentModeTag();
+    const isNewBest = saveBestRank(storage, state.stage.id, rank, breakdown.score);
     const best = loadBestRank(storage, state.stage.id);
-    setText(nodes.resultTitle, 'Secret extracted');
+    const entry = {
+      ts: Date.now(),
+      stageId: state.stage.id,
+      stageTitle: stageDisplayTitle(state.stage),
+      secret: state.stage.secret,
+      rank,
+      score: breakdown.score,
+      needles: breakdown.needles,
+      turns: breakdown.turn,
+      damage: breakdown.damage,
+      mode: modeTag,
+      difficulty: state.stage.difficulty,
+    };
+    lastShareEntry = entry;
+    const allHistory = appendClearHistory(storage, entry);
+
+    setText(nodes.resultTitle, t.resultTitle);
+    setText(nodes.resultRankLbl, t.resultRankLbl);
+    setText(nodes.resultRank, rank);
+    if (nodes.resultRankCard) nodes.resultRankCard.className = 'result-rank-card rank-' + rank;
+    setText(nodes.resultScorePill, String(breakdown.score) + t.ptsUnit);
+    setHidden(nodes.resultNewBest, !isNewBest);
+    setText(nodes.resultSecretLbl, t.resultSecretLbl);
     setText(nodes.resultSecret, state.stage.secret);
-    setText(nodes.resultRank, state.rank || breakdown.rank);
-    renderRankBreakdown(nodes.resultBreakdown, breakdown, state.stage, liveMode === LIVE_MODE.LIVE ? 'Live' : 'Sim');
+    setText(
+      nodes.resultStageLbl,
+      entry.stageTitle + ' · ' + modeTag + ' · ' + state.stage.difficulty + ' (' + difficultyStars(state.stage.difficulty) + '/4)',
+    );
+    renderRankBreakdown(nodes.resultBreakdown, breakdown, state.stage, modeTag, t);
     setText(nodes.resultIntervention, describeIntervention(liveBridge.compiled()));
-    setText(nodes.resultBest, best ? best.rank + ' · score ' + best.score : '—');
+    setText(nodes.resultBest, best ? best.rank + ' · ' + best.score + t.ptsUnit : '—');
+    setText(nodes.resultShare, t.resultShare);
+    renderHistoryRows(nodes.resultHistoryList, allHistory.slice(0, 5), { compact: true, t });
     setHidden(nodes.resultModal, false);
   }
 
   function showAutopsy() {
+    const t = tr();
     const diag = diagnoseAutopsy(state);
     if (!diag) return;
-    setText(nodes.autopsyTitle, 'Subject collapsed · ' + diag.title);
+    setText(nodes.autopsyTitle, t.autopsyPrefix + diag.title);
     setText(nodes.autopsyRegion, diag.region + ' (' + diag.cause + ')');
     setText(nodes.autopsyDetail, diag.detail);
     setText(nodes.autopsyAdvice, diag.advice);
@@ -3231,8 +3515,42 @@ export async function mountGameScene(root, opts) {
   if (nodes.resultRetry && nodes.resultRetry.addEventListener) {
     nodes.resultRetry.addEventListener('click', () => switchStage(state.stage));
   }
+  if (nodes.resultHistoryOpen && nodes.resultHistoryOpen.addEventListener) {
+    nodes.resultHistoryOpen.addEventListener('click', () => {
+      setHidden(nodes.resultModal, true);
+      openHistoryModal();
+    });
+  }
+  if (nodes.resultShare && nodes.resultShare.addEventListener) {
+    nodes.resultShare.addEventListener('click', () => {
+      if (!lastShareEntry) return;
+      const text = formatShareText(lastShareEntry, lang);
+      const t = tr();
+      const markCopied = () => {
+        setText(nodes.resultShare, t.resultCopied);
+        setTimeout(() => setText(nodes.resultShare, tr().resultShare), 1800);
+      };
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).then(markCopied).catch(markCopied);
+      } else {
+        markCopied();
+      }
+    });
+  }
   if (nodes.resultClose && nodes.resultClose.addEventListener) {
     nodes.resultClose.addEventListener('click', () => setHidden(nodes.resultModal, true));
+  }
+  if (nodes.historyToggle && nodes.historyToggle.addEventListener) {
+    nodes.historyToggle.addEventListener('click', openHistoryModal);
+  }
+  if (nodes.historyClear && nodes.historyClear.addEventListener) {
+    nodes.historyClear.addEventListener('click', () => {
+      clearScoreHistory(storage);
+      renderHistoryModal();
+    });
+  }
+  if (nodes.historyClose && nodes.historyClose.addEventListener) {
+    nodes.historyClose.addEventListener('click', () => setHidden(nodes.historyModal, true));
   }
   if (nodes.autopsyRetry && nodes.autopsyRetry.addEventListener) {
     nodes.autopsyRetry.addEventListener('click', () => switchStage(state.stage));
@@ -3243,7 +3561,7 @@ export async function mountGameScene(root, opts) {
   if (nodes.autopsyClose && nodes.autopsyClose.addEventListener) {
     nodes.autopsyClose.addEventListener('click', () => setHidden(nodes.autopsyModal, true));
   }
-  for (const modal of [nodes.resultModal, nodes.autopsyModal, nodes.customModal]) {
+  for (const modal of [nodes.resultModal, nodes.autopsyModal, nodes.customModal, nodes.historyModal, nodes.helpModal]) {
     if (!modal || !modal.addEventListener) continue;
     modal.addEventListener('click', (ev) => {
       if (ev && ev.target === modal) modal.hidden = true;
