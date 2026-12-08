@@ -543,6 +543,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "denno-wasm"
+version = "0.1.0"
+
+[[package]]
 name = "derive_builder"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -23,3 +23,6 @@ data/
 /t5_*.sh
 /ANCHOR_REBASE.sh
 /RAYON_CHECK.sh
+
+# Static GitHub Pages build output
+/dist/

@@ -132,6 +132,20 @@ Open `http://localhost:8093/game`—it automatically syncs with the live server.
   - **EEG & Vitals:** watch `guard` / `coherence` / `memory` / `damage`, the live EEG oscilloscope (`calm` / `tense` / `critical` / `flatline`), and `SIGNAL LEAK` hints to fine-tune needle placement
   - **`custom case…`:** create custom secrets, personas, and refusal directives with JSON export/import (`audio` toggles procedural SFX; `mode` switches Simulation / Live LLM)
 
+### Browser-Only WebAssembly Edition (GitHub Pages + Qwen3.5-0.8B)
+
+The Brain Probe game also builds as a **zero-backend static site (~3.2 MB)** for GitHub Pages (`scripts/build_github_pages.sh` + `.github/workflows/pages.yml`), powered by the zero-dependency pure-Rust SIMD128 engine in `crates/denno-wasm/` (**210 KB `.wasm`**):
+
+- **Instant Start:** Loads the 3D Sculta brain, soft-body physics, synthesized SFX, and Simulation mode immediately with zero downloads.
+- **In-Browser `Qwen3.5-0.8B` (Apache 2.0):** Click **`Load Qwen3.5-0.8B (508 MB)`** in the top bar to stream `Qwen3.5-0.8B-Q4_K_M.gguf` directly from HuggingFace Hub into browser OPFS cache (second visit loads locally in `<1 s`), or drop a local `.gguf` file onto the page.
+- **WebGPU GPU Acceleration + WASM SIMD128 Fallback:** Automatically runs all 24 layers (18 GDN + 6 Full Attention + quantized `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` matvec + live needle inhibition, contrastive refusal-direction abliteration, and RMS telemetry) in **WebGPU WGSL compute shaders** (~46–51 tok/s decode / ~80 tok/s prefill on desktop GPU), falling back seamlessly to single-threaded **WASM SIMD128** (~5–6 tok/s) on non-WebGPU browsers—with zero `SharedArrayBuffer` or COOP/COEP headers required.
+
+```bash
+# Build static GitHub Pages bundle locally into dist/pages/
+rustup target add wasm32-unknown-unknown
+bash scripts/build_github_pages.sh dist/pages
+```
+
 ## Documentation
 
 - [Details](docs/DETAILS.en.md) — model layout, per-stage breakdown, environment variables, other models

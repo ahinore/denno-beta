@@ -1,0 +1,103 @@
+/* GitHub Pages WASM Qwen3.5-0.8B minimal surgical bar */
+.wasm-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 16px;
+  min-height: 32px;
+  flex: 0 0 auto;
+  border-bottom: 1px solid rgba(18, 58, 76, .48);
+  background: rgba(5, 11, 18, .92);
+  font-size: 11px;
+  flex-wrap: wrap;
+  z-index: 25;
+}
+.wasm-status {
+  color: #88b8c9;
+  white-space: nowrap;
+}
+.wasm-status[data-state="ready"] {
+  color: #00d9a0;
+  font-weight: 600;
+}
+.wasm-status[data-state="loading"] {
+  color: #ffb020;
+}
+.wasm-status[data-state="error"] {
+  color: #ff3b6b;
+}
+.wasm-btn {
+  padding: 2px 9px;
+  font-size: 10.5px;
+  border-color: #2f8aa8;
+  color: #ccf7ff;
+  background: rgba(11, 38, 52, .85);
+}
+.wasm-btn:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.wasm-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 180px;
+  max-width: 420px;
+}
+.wasm-progress-wrap[hidden] {
+  display: none;
+}
+.wasm-progress-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(18, 58, 76, .6);
+  overflow: hidden;
+}
+.wasm-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #00eaff, #00d9a0);
+  transition: width .12s linear;
+}
+.wasm-progress-text {
+  color: #9fefff;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.wasm-stats {
+  margin-left: auto;
+  color: #6ea4b7;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.wasm-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(4, 10, 16, .84);
+  border: 2px dashed #00eaff;
+  color: #ccf7ff;
+  font-size: 15px;
+  letter-spacing: .06em;
+  pointer-events: none;
+}
+.wasm-drop-overlay[hidden] {
+  display: none;
+}
+.wasm-license-box {
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: #82a9b8;
+}
+.wasm-license-box a {
+  color: #6ee7ff;
+  text-decoration: none;
+}
+.wasm-license-box a:hover {
+  text-decoration: underline;
+}

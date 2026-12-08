@@ -6,6 +6,7 @@ members = [
     "crates/denno-cli",
     "crates/denno-telemetry",
     "crates/denno-view",
+    "crates/denno-wasm",
 ]
 
 [workspace.package]

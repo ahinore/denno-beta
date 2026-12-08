@@ -1,0 +1,11 @@
+[package]
+name = "denno-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency pure-Rust WebAssembly inference engine for Qwen3.5-0.8B with live brain-probe layer inhibition and refusal-direction abliteration"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
