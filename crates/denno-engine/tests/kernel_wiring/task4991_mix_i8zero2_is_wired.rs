@@ -49,8 +49,8 @@ fn task4991_w3k_kernel_has_split_and_tail() {
     }
     // 端数を落とさない: b ループは GI_BLOCKS 固定ではなく nb で回す。
     assert!(
-        !cu.contains("for (int b = 0; b < GI_BLOCKS; ++b) {\n            const int k0 = st * GI_BK + b * 32;"),
-        "dno_gi_body2 の b ループが端数を落とす形のまま"
+        cu.contains("for (int b = 0; b < nb; ++b) {"),
+        "dno_gi_body2 の b ループが nb で回っていない (端数を落とす)"
     );
     // w3 / w4 は分割なし (nsplit = 1) で従来と同じ経路。
     assert!(
@@ -64,7 +64,7 @@ fn task4991_w3k_kernel_has_split_and_tail() {
         "PTX に w3k のエントリが無い (PTX=gemm_tc_i8 で再生成が要る)"
     );
     assert!(
-        ptx.contains(".param .u64 dno_gemm_tc_i8_w3k_param_8"),
+        ptx.contains(".param .u32 dno_gemm_tc_i8_w3k_param_8"),
         "w3k の引数が 9 本 (nsplit 付き) になっていない"
     );
 }
