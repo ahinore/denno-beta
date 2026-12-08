@@ -146,6 +146,7 @@ mod task481_up_split_dma_wiring;
 mod task4831_pf_expmoe_prep_opt_is_wired;
 mod task4836_pf_full_prep_fuse_is_wired;
 mod task4866_gdn_pre2_split_is_wired;
+mod task4906_host_prep_opt_is_wired;
 mod task4946_mix_i8zero_is_wired;
 mod task496_mix_dn8_lane_packed_gemv_is_wired;
 mod task520_flashdec_two_key_kernel_and_wiring;

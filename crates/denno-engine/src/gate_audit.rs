@@ -43,6 +43,13 @@
 //! 2 発減らす。値はビット一致)。これも PTX を読まない (ホストの API 呼び出しだけ)
 //! ので [`DEFAULT_ON_GATES`] には載せず、`cuda::dec_mix_host_opt_on` と
 //! `tests/kernel_wiring/task4500_*.rs` が既定 on を固定する。
+//!
+//! task 4906 で `DENNO_PF_HOST_PREP_OPT` が既定 on になった (層優先 prefill の
+//! 1 チャンク目の router top-k を層で 1 回だけ解き、page cache 速度なら前倒しを
+//! 降りる。値はビット一致)。これも PTX を読まない (ホストの制御フローだけ) ので
+//! [`DEFAULT_ON_GATES`] には載せず、`model::exp_pf::host_prep_opt` と
+//! `tests/kernel_wiring/task4906_*.rs` が既定 on を固定する。lab t4906b の実測は
+//! `model::exp_pf::HOST_PREP_OPT_ENV` の doc にある (`pf_er` -29%、壁は不変)。
 
 // task 3584: 環境変数名の全登録簿。`gate_audit` の一部として再公開する。
 pub use crate::env_gates::{INTERNAL_ENV_GATES, KNOWN_ENV_DEFAULTS, KNOWN_ENV_GATES};
@@ -79,6 +86,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
     // まで先読みする。数値は w3 とビット一致。lab t4656b で 14k の
     // ssm+full busy が -5.5% / -4.9% (2 対) だったので既定 on。
     // `DENNO_PF_I8W3_OPT=0` で w3 へ戻る。
+    // task 4902: shared expert (gate/up K=2560、down K=640) 用の small-tile
+    // int8 GEMM (`dno_gemm_tc_i8_w3s`)。k ステップ 128 要素 / 128 トークン x
+    // 64 行。活性は行スケール版 (quant2) を共有する。lab t4902d で採択
+    // (sn3 98.33 -> w3s 50.45 + quant2 +10.91 = 61.36 ms)。
+    GatePtx {
+        env: "DENNO_PF_SHARED_I8_OPT",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3s"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_shared_i8_opt_on,
+    },
     GatePtx {
         env: "DENNO_PF_I8W3_OPT",
         ptx: "kernels_gemm_tc_i8.ptx",

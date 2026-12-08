@@ -499,7 +499,9 @@ fn unterminated_strings_are_rejected_per_quote_style() {
 fn unsupported_escape_lists_the_accepted_set() {
     let e = file_err("host = \"a\\qb\"\n");
     assert!(e.contains("未対応のエスケープ `\\q`"), "{e}");
-    assert!(e.contains("\\n \\t \\r \\\\ \\\""), "{e}");
+    // task 4914: `\b` / `\f` / `\uXXXX` も受ける (--print-config が制御文字を
+    // `\uXXXX` で出すため、その形を読み戻せる必要がある)。
+    assert!(e.contains("\\n \\t \\r \\b \\f \\uXXXX \\\\ \\\""), "{e}");
 }
 
 #[test]

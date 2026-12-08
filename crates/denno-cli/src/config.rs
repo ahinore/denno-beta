@@ -357,11 +357,38 @@ fn parse_basic_string(s: &str, origin: &str, n: usize) -> Result<(String, usize)
                     'n' => out.push('\n'),
                     't' => out.push('\t'),
                     'r' => out.push('\r'),
+                    'b' => out.push('\u{08}'),
+                    'f' => out.push('\u{0c}'),
                     '\\' => out.push('\\'),
                     '"' => out.push('"'),
+                    // task 4914: `--print-config` が制御文字を `\uXXXX` で出す
+                    // ので、その形を読み戻せるようにする (往復の維持)。
+                    'u' => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            let (_, h) = chars.next().ok_or_else(|| {
+                                format!("{origin}:{n}: `\\u` は 4 桁の 16 進数 (\\uXXXX) で書く")
+                            })?;
+                            let d = h.to_digit(16).ok_or_else(|| {
+                                format!("{origin}:{n}: `\\u` は 4 桁の 16 進数 (\\uXXXX) で書く")
+                            })?;
+                            code = code * 16 + d;
+                        }
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            format!("{origin}:{n}: `\\u{code:04X}` は Unicode スカラ値ではない")
+                        })?;
+                        // task 4844 の NUL 拒否をエスケープ経由で迂回させない。
+                        if ch == '\0' {
+                            return Err(format!(
+                                "{origin}:{n}: NUL バイト (U+0000) は設定ファイルに使えない"
+                            ));
+                        }
+                        out.push(ch);
+                    }
                     other => {
                         return Err(format!(
-                            "{origin}:{n}: 未対応のエスケープ `\\{other}` (\\n \\t \\r \\\\ \\\" のみ)"
+                            "{origin}:{n}: 未対応のエスケープ `\\{other}` \
+                             (\\n \\t \\r \\b \\f \\uXXXX \\\\ \\\" のみ)"
                         ))
                     }
                 }
@@ -539,9 +566,12 @@ impl Resolved {
                     } else {
                         ""
                     };
+                    // task 4914: 出所表示には設定ファイルのパス (CLI 由来) が入る。
+                    // 生の改行 / 制御文字をそのまま書くと `--print-config` の行が
+                    // 増殖し、偽の設定行を混ぜられる。1 行に畳んでから埋める。
                     out.push_str(&format!(
                         "{key} = {text}  # source: {}{note}\n",
-                        slot.origin_label()
+                        escape_comment_controls(&slot.origin_label())
                     ));
                 }
                 None => out.push_str(&format!("# {key} = <unset>\n")),
@@ -618,6 +648,11 @@ pub fn runtime_vram_budget(r: &Resolved) -> Option<String> {
     }
 }
 
+/// 設定ファイルの文字列として 1 行に収める。task 4914: `\n` / `\t` / `\r`
+/// だけでなく `\b` / `\f` とその他の制御文字も TOML のエスケープにする。
+/// 以前は BEL / ESC / DEL などが生のまま `--print-config` に出て、
+/// 端末エスケープの注入や「1 キー 1 行」の崩れを起こせた。
+/// `\uXXXX` は 4 桁 (制御文字は U+0000..=U+009F なので 4 桁で足りる)。
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -628,10 +663,29 @@ fn quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
     out.push('"');
+    out
+}
+
+/// `# source:` コメントに埋める文字列から制御文字を落とす。コメントは
+/// 再読込されないので `\u{..}` 表記でよい (行の増殖だけを防ぐ)。
+fn escape_comment_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
     out
 }
 

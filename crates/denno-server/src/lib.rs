@@ -1169,7 +1169,7 @@ pub fn parse_tool_choice(v: &Option<serde_json::Value>) -> Result<ToolChoice, Ap
                 other => {
                     return Err(ApiError::invalid_request(format!(
                         "tool_choice.type: unsupported value {:?} (auto/none/any/tool)",
-                        other
+                        redact_credential_tokens(other)
                     )))
                 }
             }
@@ -1190,7 +1190,7 @@ fn parse_tool_choice_str(s: &str) -> Result<ToolChoice, ApiError> {
         "any" => Ok(ToolChoice::Any),
         other => Err(ApiError::invalid_request(format!(
             "tool_choice: unsupported value {:?} (auto/none/any)",
-            other
+            redact_credential_tokens(other)
         ))),
     }
 }
@@ -1351,7 +1351,7 @@ pub fn validate_tools(tools: &[ToolDef]) -> Result<serde_json::Value, ApiError> 
         if !t.input_schema.is_object() {
             return Err(ApiError::invalid_request(format!(
                 "tools[{}].input_schema must be an object",
-                t.name
+                redact_credential_tokens(&t.name)
             )));
         }
         out.push(json!({
@@ -3425,7 +3425,7 @@ fn prepare_chat(state: &AppState, req: &MessagesRequest) -> Result<PreparedChat,
         if !tools.iter().any(|t| &t.name == n) {
             return Err(ApiError::invalid_request(format!(
                 "tool_choice: tool {:?} is not defined in tools",
-                n
+                redact_credential_tokens(n)
             )));
         }
     }

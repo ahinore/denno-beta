@@ -3995,6 +3995,88 @@ pub(crate) fn pf_layer_prefetch(lw: &LayerW) -> usize {
     total
 }
 
+// ---- task 4906: 1 チャンク目の router top-k を層で 1 回だけ解く ---------------
+//
+// `pf_early_route_prefetch` と `pf_preup_layer` (task 4306) は、どちらも
+// `pf_lm_mixed_ptr(0)` を入力に `pf_router_dev_topk` を解く。入力も重みも同じ
+// なので結果は同じで、2 回目は捨てられる (`sub other pf_er` 14k 102.2 ms の
+// 一部)。`DENNO_PF_HOST_PREP_OPT` のときだけ、1 回目の `sel32` を層で使い回す。
+// 値は 1 バイトも変えない (MoE 本体の routing は従来どおり)。
+
+/// 1 チャンク目の router top-k の使い回し (task 4906)。
+struct PfRouterTopk {
+    gen: u64,
+    layer: usize,
+    nt: usize,
+    k: usize,
+    ne: usize,
+    sel32: Vec<u32>,
+}
+
+thread_local! {
+    static PF_ROUTER_TOPK: std::cell::RefCell<Option<PfRouterTopk>> =
+        const { std::cell::RefCell::new(None) };
+    static PF_ROUTER_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 使い回しが効いた回数 (`DENNO_PF_LM_DBG=1` の行に出す)。
+static PF_ROUTER_TOPK_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 使い回しの当たり回数 (診断用)。
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn pf_router_topk_hits() -> u64 {
+    PF_ROUTER_TOPK_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// リクエスト (prefill 1 回) の先頭で世代を進め、前の依頼の結果を捨てる。
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn pf_router_topk_begin() {
+    PF_ROUTER_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+    PF_ROUTER_TOPK.with(|c| *c.borrow_mut() = None);
+}
+
+/// 1 回目 (先読み) の結果を置く。
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn pf_router_topk_store(layer: usize, nt: usize, k: usize, ne: usize, sel32: &[u32]) {
+    if !crate::model::exp_pf::host_prep_opt() {
+        return;
+    }
+    let gen = PF_ROUTER_GEN.with(|g| g.get());
+    PF_ROUTER_TOPK.with(|c| {
+        *c.borrow_mut() = Some(PfRouterTopk {
+            gen,
+            layer,
+            nt,
+            k,
+            ne,
+            sel32: sel32.to_vec(),
+        });
+    });
+}
+
+/// 2 回目が同じ層・同じ形なら、1 回目の結果を返す (1 度きり)。
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn pf_router_topk_take(layer: usize, nt: usize, k: usize, ne: usize) -> Option<Vec<u32>> {
+    if !crate::model::exp_pf::host_prep_opt() {
+        return None;
+    }
+    let gen = PF_ROUTER_GEN.with(|g| g.get());
+    PF_ROUTER_TOPK.with(|c| {
+        let mut slot = c.borrow_mut();
+        let hit = match slot.as_ref() {
+            Some(t) => t.gen == gen && t.layer == layer && t.nt == nt && t.k == k && t.ne == ne,
+            None => false,
+        };
+        if !hit {
+            return None;
+        }
+        let v = slot.take().map(|t| t.sel32)?;
+        PF_ROUTER_TOPK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(v)
+    })
+}
+
 /// task 470: 1 チャンク目の routing を**実際に解いて**、選ばれた expert の重みを
 /// ページキャッシュへ先読みする (`DENNO_PF_EARLY_ROUTE`)。
 ///
@@ -4141,6 +4223,8 @@ pub(crate) fn pf_early_route_prefetch(
     ) {
         return None;
     }
+    // task 4906: 同じ層の `pf_preup_layer` が同じ routing を解き直さないように置く。
+    pf_router_topk_store(lw.il, nt0, k, ne, &sel32);
     let mut seen = vec![false; ne];
     let mut nex_pick = 0usize;
     for &s in &sel32 {
@@ -4353,26 +4437,44 @@ pub(crate) fn pf_preup_layer(
         crate::cuda::pf_preup_note_skip("router_ok");
         return;
     }
-    let mut sel32 = vec![0u32; nt0 * k];
-    let mut wts = vec![0.0f32; nt0 * k];
-    let mut rowsum = vec![0.0f32; nt0];
-    if !crate::cuda::pf_router_dev_topk(
-        lw.gate_inp.uid(),
-        lw.gate_inp.blocks().as_slice(),
-        lw.gate_inp.k(),
-        lw.gate_inp.n(),
-        Some(xs0),
-        None,
-        nt0,
-        k,
-        &mut sel32,
-        &mut wts,
-        &mut rowsum,
-        lw.gate_inp.ty(),
-    ) {
-        crate::cuda::pf_preup_note_skip("router");
-        return;
+    // task 4906: ストリームの実測が page cache 速度なら、前倒しは 1 バイトも
+    // 得をしない (task 609 の `pf_er` と同じ判定)。router の GPU 仕事と同期
+    // (層あたり 2 ms 級) だけを払うので、ここで降りる。
+    if crate::model::exp_pf::host_prep_opt() {
+        let (rb, rn) = crate::model::exp_pf::stream_copy_rate();
+        if crate::model::exp_pf::er_stream_page_hit(rb, rn) {
+            crate::cuda::pf_preup_note_skip("page_hit");
+            return;
+        }
     }
+    // task 4906: `pf_early_route_prefetch` が同じ層・同じ入力で解いた top-k が
+    // あれば、そのまま使う (router GEMV + 同期 D2H を 2 回払わない)。
+    let sel32: Vec<u32> = match pf_router_topk_take(lw.il, nt0, k, ne) {
+        Some(v) => v,
+        None => {
+            let mut sel = vec![0u32; nt0 * k];
+            let mut wts = vec![0.0f32; nt0 * k];
+            let mut rowsum = vec![0.0f32; nt0];
+            if !crate::cuda::pf_router_dev_topk(
+                lw.gate_inp.uid(),
+                lw.gate_inp.blocks().as_slice(),
+                lw.gate_inp.k(),
+                lw.gate_inp.n(),
+                Some(xs0),
+                None,
+                nt0,
+                k,
+                &mut sel,
+                &mut wts,
+                &mut rowsum,
+                lw.gate_inp.ty(),
+            ) {
+                crate::cuda::pf_preup_note_skip("router");
+                return;
+            }
+            sel
+        }
+    };
     let mut seen = vec![false; ne];
     for &s in &sel32 {
         let ei = s as usize;
@@ -6943,6 +7045,8 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         if layer_pre_on {
             pf_layer_prefetch(&self.layers[0]);
         }
+        // task 4906: 前の依頼の router top-k を使い回さない (世代を進める)。
+        pf_router_topk_begin();
         for il in 0..n_layer {
             let lw = &self.layers[il];
             if layer_pre_on && il + 1 < n_layer {
@@ -7599,7 +7703,10 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
             crate::cuda::pf_res_unbind();
         }
         if denno_telemetry::env_parse::bool_or(std::env::var("DENNO_PF_LM_DBG").ok().as_deref(), false) {
-            eprintln!("[pf-lm-dbg] layers={n_layer} fallback={lm_fallback}");
+            eprintln!(
+                "[pf-lm-dbg] layers={n_layer} fallback={lm_fallback} router_reuse={}",
+                pf_router_topk_hits()
+            );
         }
         // task 233: 置き場と MoE の作業域 (14k で合計 約 3.5 GB) を decode に返す。
         // task 419: 後片付け (解放・返却・追い出した expert の戻し) を分けて数える。

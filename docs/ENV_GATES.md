@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 833 names.
+Total: 832 names.
 
-## PF (297)
+## PF (296)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -142,6 +142,7 @@ Total: 833 names.
 | `DENNO_PF_GDN_WSTAT` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_GEMM_LOG` | `crates/denno-engine/src/cuda/mod.rs` | - |
 | `DENNO_PF_HOSTPROF` | `crates/denno-engine/src/model/pf_host.rs` | - |
+| `DENNO_PF_HOST_PREP_OPT` | `crates/denno-engine/src/model/exp_pf.rs` | on |
 | `DENNO_PF_I8W3_OPT` | `crates/denno-engine/src/cuda/gemm.rs` | on |
 | `DENNO_PF_I8W3_OPT2` | `crates/denno-engine/src/cuda/gemm.rs` | off |
 | `DENNO_PF_INJ_F32_BF16` | `crates/denno-engine/src/cuda/mod.rs` | - |
@@ -183,9 +184,6 @@ Total: 833 names.
 | `DENNO_PF_MIX_FUSE_ROWS` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_FUSE_TT` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_GAMMA_CACHE` | `crates/denno-engine/src/model/exp_pf.rs` | - |
-| `DENNO_PF_MIX_I8BUNDLE` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_PF_MIX_I8ZERO` | `crates/denno-engine/src/cuda/mix.rs` | - |
-| `DENNO_PF_MIX_I8ZERO_BUNDLE` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_INJ` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_INJ2` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_KPROF` | `crates/denno-engine/src/cuda/mix.rs` | - |
@@ -288,6 +286,7 @@ Total: 833 names.
 | `DENNO_PF_SCAN_WY7_PTX` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_SCAN_WY_PTX` | `crates/denno-engine/src/cuda/gdn.rs` | - |
 | `DENNO_PF_SHARED_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
+| `DENNO_PF_SHARED_I8_OPT` | `crates/denno-engine/src/cuda/gemm.rs` | - |
 | `DENNO_PF_SMALL_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
 | `DENNO_PF_SMALL_SPLITK` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_SMALL_SPLITK2` | `crates/denno-engine/src/cuda/mix.rs` | - |

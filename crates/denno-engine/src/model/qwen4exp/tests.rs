@@ -5010,3 +5010,43 @@ include!("tests_h2.rs");
             "末尾トークンの expert 62 は残る: {line}"
         );
     }
+
+    /// task 4906: 1 チャンク目の router top-k の使い回し。
+    /// 層・形・世代が合うときだけ 1 度当たり、ゲート off では何も残らない。
+    #[test]
+    fn task4906_router_topk_reuse_respects_layer_shape_and_generation() {
+        use crate::model::exp_pf::set_host_prep_opt_for_test;
+        use crate::model::qwen4exp::prefill as pf;
+        set_host_prep_opt_for_test(Some(true));
+        pf::pf_router_topk_begin();
+        assert!(
+            pf::pf_router_topk_take(3, 8, 2, 16).is_none(),
+            "空のときに当たった"
+        );
+        pf::pf_router_topk_store(3, 8, 2, 16, &[1, 2, 3]);
+        // 層か形が違えば当たらない。
+        assert!(pf::pf_router_topk_take(4, 8, 2, 16).is_none(), "層が違うのに当たった");
+        assert!(pf::pf_router_topk_take(3, 9, 2, 16).is_none(), "形が違うのに当たった");
+        // 同じなら 1 度だけ当たる。
+        assert_eq!(pf::pf_router_topk_take(3, 8, 2, 16), Some(vec![1, 2, 3]));
+        assert!(
+            pf::pf_router_topk_take(3, 8, 2, 16).is_none(),
+            "2 度当たった"
+        );
+        // 世代が進むと前の依頼の結果は残らない。
+        pf::pf_router_topk_store(5, 8, 2, 16, &[7]);
+        pf::pf_router_topk_begin();
+        assert!(
+            pf::pf_router_topk_take(5, 8, 2, 16).is_none(),
+            "世代を越えて当たった"
+        );
+        // ゲート off なら置かない。
+        set_host_prep_opt_for_test(Some(false));
+        pf::pf_router_topk_begin();
+        pf::pf_router_topk_store(5, 8, 2, 16, &[7]);
+        assert!(
+            pf::pf_router_topk_take(5, 8, 2, 16).is_none(),
+            "ゲート off で当たった"
+        );
+        set_host_prep_opt_for_test(None);
+    }
