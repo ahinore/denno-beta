@@ -6115,6 +6115,13 @@ pub fn pf_full_out(
             } else {
                 None
             };
+            // task 5016: `DENNO_PF_FULL_ATTN_OPT3` なら 64 行タイル版 (v9b) を
+            // v9 より先に試す。PTX が無い / ゲート off なら v9 へ落ちる。
+            let v9bf = if v4kv.is_some() && pf_attn_pf9b_shape_ok(heads, group, dh) {
+                pf_attn_pf9b_kernels()
+            } else {
+                None
+            };
             let v7f = if v4kv.is_some() && dh == ATTN_PF7_DH {
                 pf_attn_pf7_kernels()
             } else {
@@ -6201,7 +6208,56 @@ pub fn pf_full_out(
                     &mut scale_c as *mut _ as *mut c_void,
                 ];
                 let v4f = if v4kv.is_some() { pf_attn_pf4_kernels() } else { None };
-                if let Some(fns) = v9f {
+                if let Some(fns9b) = v9bf {
+                    // task 5016: `DENNO_PF_FULL_ATTN_OPT3_CHECK=1` のときは同じ入力で
+                    // v9 を先に撃って出力を残し、v9b との差を 1 行出す (ビット一致が期待値)。
+                    let check = pf_full_attn_opt3_check_from_value(
+                        std::env::var("DENNO_PF_FULL_ATTN_OPT3_CHECK").ok().as_deref(),
+                    );
+                    let mut refv: Option<Vec<f32>> = None;
+                    if check {
+                        if let Some(f9) = v9f {
+                            unsafe {
+                                ctx.launch_async(
+                                    f9.attn9,
+                                    (
+                                        (heads / ATTN_PF9_G) as u32,
+                                        nt.div_ceil(ATTN_PF9_BQ) as u32,
+                                        1,
+                                    ),
+                                    (ATTN_PF9_THREADS as u32, 1, 1),
+                                    ATTN_PF9_SMEM_BYTES as u32,
+                                    &mut args,
+                                )?;
+                            }
+                            pf_chain_sync(ctx)?;
+                            refv = Some(attb.to_vec(att_rows * qd)?);
+                        }
+                    }
+                    unsafe {
+                        ctx.launch_async(
+                            fns9b.attn9b,
+                            (
+                                (heads / ATTN_PF9_G) as u32,
+                                nt.div_ceil(ATTN_PF9B_BQ) as u32,
+                                1,
+                            ),
+                            (ATTN_PF9B_THREADS as u32, 1, 1),
+                            ATTN_PF9B_SMEM_BYTES as u32,
+                            &mut args,
+                        )?;
+                    }
+                    if let Some(refv) = refv {
+                        pf_chain_sync(ctx)?;
+                        let gotv: Vec<f32> = attb.to_vec(att_rows * qd)?;
+                        let (mx, nan, inf, bad) = pf_attn_pf9_diff(&refv, &gotv);
+                        let bits_eq = refv.len() == gotv.len()
+                            && refv.iter().zip(gotv.iter()).all(|(a, b)| a.to_bits() == b.to_bits());
+                        eprintln!(
+                            "[pf-attn9b-check] nt={nt} qd={qd} max_abs={mx:.3e} nan={nan} inf={inf} bad(>1e-3)={bad} bits_equal={bits_eq}"
+                        );
+                    }
+                } else if let Some(fns) = v9f {
                     // task 4432: 診断 (`DENNO_PF_ATTN9_CHECK=1`) のときは、同じ入力で
                     // v7 を先に撃って attention の出力を取り、v9 との差を 1 行出す。
                     let mut done = false;

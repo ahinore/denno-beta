@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 837 names.
+Total: 840 names.
 
-## PF (301)
+## PF (304)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -50,6 +50,7 @@ Total: 837 names.
 | `DENNO_PF_ATTN7` | `crates/denno-engine/src/cuda/attn.rs` | - |
 | `DENNO_PF_ATTN7_PTX` | `crates/denno-engine/src/cuda/attn.rs` | - |
 | `DENNO_PF_ATTN9` | `crates/denno-engine/src/cuda/attn.rs` | - |
+| `DENNO_PF_ATTN9B_PTX` | `crates/denno-engine/src/cuda/attn.rs` | - |
 | `DENNO_PF_ATTN9_CHECK` | `crates/denno-engine/src/cuda/pf_chain.rs` | - |
 | `DENNO_PF_ATTN9_DUMP` | `crates/denno-engine/src/cuda/pf_chain.rs` | - |
 | `DENNO_PF_ATTN9_PTX` | `crates/denno-engine/src/cuda/attn.rs` | - |
@@ -116,6 +117,8 @@ Total: 837 names.
 | `DENNO_PF_F32BLK_SMALL` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
 | `DENNO_PF_FADV_END` | `crates/denno-engine/src/model/expert_ram.rs` | - |
 | `DENNO_PF_FFN_FUSED` | `crates/denno-engine/src/cuda/mod.rs` | - |
+| `DENNO_PF_FULL_ATTN_OPT3` | `crates/denno-engine/src/cuda/attn.rs` | - |
+| `DENNO_PF_FULL_ATTN_OPT3_CHECK` | `crates/denno-engine/src/cuda/pf_chain.rs` | - |
 | `DENNO_PF_FULL_DEV` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
 | `DENNO_PF_FULL_DEVRES` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |
 | `DENNO_PF_FULL_FUSED` | `crates/denno-engine/src/model/qwen4exp/prefill.rs` | - |

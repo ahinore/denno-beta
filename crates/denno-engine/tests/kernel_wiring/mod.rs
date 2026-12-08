@@ -53,6 +53,7 @@ mod pf209_pin_and_mixdevin_gates_default_on_and_are_wired;
 mod pf222_attn_pf2_gate_is_wired_and_default_on;
 mod pf222_sn3_gates_are_wired_and_default_on;
 mod pf230_gates_are_wired_and_defaults_set;
+mod pf5016_full_attn_opt3_is_wired;
 mod pf_attn_devres_gate_defaults_on_and_is_wired;
 mod pf_attn_flat_gate_defaults_on_and_is_wired;
 mod pf_inj_f32_bf16_is_wired;

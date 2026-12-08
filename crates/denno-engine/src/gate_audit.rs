@@ -223,6 +223,19 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_ATTN9_PTX",
         on: crate::cuda::pf_attn_pf9_on,
     },
+    // task 5016: prefill attention の 64 行タイル版 (`dno_attention_prefill9b`。
+    // v9 と同じ `kernels_attn_pf9.ptx` の中の別エントリ)。v9 の行タイル 48 行 /
+    // 6 warp を 64 行 / 8 warp に広げただけで、1 行あたりの計算は v9 と同一
+    // (出力はビット一致)。ncu t5016b の 12.5% 占有 (250 reg, 1 ブロック/SM) を
+    // 16.7% へ上げ、K/V の再読みも 0.75 倍にする。
+    // **既定 off** (`DENNO_PF_FULL_ATTN_OPT3=1` で on)。PTX が無ければ v9 へ。
+    GatePtx {
+        env: "DENNO_PF_FULL_ATTN_OPT3",
+        ptx: "kernels_attn_pf9.ptx",
+        entries: &["dno_attention_prefill9b"],
+        path_env: "DENNO_PF_ATTN9_PTX",
+        on: crate::cuda::pf_full_attn_opt3_on,
+    },
     // task 4211: prefill の F32 射影 (beta/alpha と router の logits) の
     // 128 行 x 32 トークン版。PTX が無い / エントリが無いと従来の 48 x 64 タイルへ
     // (値はどちらもビット一致)。
@@ -1358,6 +1371,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_MIX_ELEM_OPT",
         parse: crate::cuda::pf_mix_elem_from_value,
+    },
+    // task 5016: full 層 prefill attention の 64 行タイル版 (v9b)。採否は lab の
+    // A/B で決める (既定 off)。
+    OffGate {
+        env: "DENNO_PF_FULL_ATTN_OPT3",
+        parse: crate::cuda::pf_full_attn_opt3_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。
