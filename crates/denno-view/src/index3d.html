@@ -2047,6 +2047,7 @@ async function runStream(node, baseAcc) {
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + (await res.text()).slice(0, 200));
     const reader = res.body.getReader();
     const dec = new TextDecoder();
+    const SSE_MAX = 1 << 20;   // task 5144: 区切りの無いまま膨らむバッファの上限
     let buf = '';
     for (;;) {
       const chunk = await reader.read();
@@ -2069,6 +2070,7 @@ async function runStream(node, baseAcc) {
           err = (j.error && j.error.message) || 'error';
         }
       }
+      if (buf.length > SSE_MAX) throw new Error('sse: pending event too large');
     }
   } catch (e) {
     err = (e && e.message) ? e.message : String(e);

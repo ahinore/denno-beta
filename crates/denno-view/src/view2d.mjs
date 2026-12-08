@@ -1035,8 +1035,12 @@ export function createMapState(shape, opts = {}) {
       }
       return true;
     }
-    if (f.layer == null || f.layer >= s.layers) return false;
-    const l = f.layer | 0;
+    // task 5144: layer は 0..layers-1 の整数だけを受ける。負値 / 非整数 /
+    // 非有限 / 数値でない値をそのまま `st.*[l]` に使うと undefined を叩いて
+    // 落ちるので、フレームごと捨てる (fail-closed)。
+    if (typeof f.layer !== 'number' || !Number.isInteger(f.layer) ||
+        f.layer < 0 || f.layer >= s.layers) return false;
+    const l = f.layer;
     switch (f.kind) {
       case 'RouterTopK': {
         const w = routerWeights(f, s.n_expert);
@@ -1074,7 +1078,15 @@ export function createMapState(shape, opts = {}) {
         return true;
       }
       case 'RoleAct': {
-        st.role[l] = Object.assign({ attn: 0, gdn: 0, router: 0, shex: 0, ple: 0 }, f.roles || {});
+        // task 5144: roles は既知の 5 キーだけを own property として読む。
+        // `__proto__` / `constructor` を Object.assign で持ち込まない (fail-closed)。
+        // 値は従来どおりそのまま保持する (NaN / Infinity も表示側で clamp される)。
+        const srcRoles = f.roles && typeof f.roles === 'object' && !Array.isArray(f.roles) ? f.roles : {};
+        const nextRole = { attn: 0, gdn: 0, router: 0, shex: 0, ple: 0 };
+        for (const k of ROLE_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(srcRoles, k)) nextRole[k] = srcRoles[k];
+        }
+        st.role[l] = nextRole;
         const rc = st.roleCount[l];
         let any = false;
         for (const k of ROLE_KEYS) {

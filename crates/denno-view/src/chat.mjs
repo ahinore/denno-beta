@@ -202,6 +202,10 @@ export function chatFields(st) {
 
 // ---- SSE -----------------------------------------------------------------
 
+/// task 5144: 区切り (空行) が来ないままバッファが膨らみ続けるのを防ぐ上限。
+/// 1 event がこれを超えたら「壊れたストリーム」として捨てる (fail-closed)。
+const SSE_MAX_BUFFER = 1 << 20; // 1 MiB
+
 /// SSE の増分パーサ。push(text) は受け取ったチャンクを足し、完成した
 /// event (data 行の連結) の配列を返す。区切りは空行 (\n\n)、CRLF も許す。
 /// event 名は `event:` 行から取り、無ければ 'message'。
@@ -220,6 +224,12 @@ export function createSseParser() {
         buf = buf.slice(m.index + m[0].length);
         const ev = parseSseBlock(raw);
         if (ev && ev.data) out.push(ev);
+      }
+      // 完成した event を取り除いた残りが上限を超えたら、区切りの無い
+      // 巨大ブロックとして捨てる (メモリを青天井にしない)。
+      if (buf.length > SSE_MAX_BUFFER) {
+        buf = '';
+        throw new Error('sse: pending event exceeds ' + SSE_MAX_BUFFER + ' bytes without a delimiter');
       }
       return out;
     },

@@ -484,7 +484,9 @@ export function parseDsl(src) {
     for (;;) {
       const t = next();
       const name = t.v;
-      if (TYPE_ALIASES[name]) for (const x of TYPE_ALIASES[name]) types.add(x);
+      // task 5144: `__proto__` / `constructor` などを Object.prototype から
+      // 引かないよう、own property のときだけ展開する。
+      if (Object.prototype.hasOwnProperty.call(TYPE_ALIASES, name)) for (const x of TYPE_ALIASES[name]) types.add(x);
       else if (ALL_TYPES.has(name)) types.add(name);
       else {
         throw new DslError('知らない種類: ' + name + ' (使えるもの: ' +
@@ -615,7 +617,9 @@ export function parseDsl(src) {
           if (args.length !== 1) throw new DslError(t.v + '() は引数 1 つ', t.pos);
           return { t: 'agg', name: t.v, a: args[0], pos: t.pos };
         }
-        const f = FUNCS[t.v];
+        // task 5144: own property だけを関数として受ける (`constructor(...)`
+        // などで Object.prototype の関数を引いて実行時 TypeError にしない)。
+        const f = Object.prototype.hasOwnProperty.call(FUNCS, t.v) ? FUNCS[t.v] : null;
         if (!f) throw new DslError('知らない関数: ' + t.v + ' (使えるもの: ' + DSL_FUNCS.join(', ') + ')', t.pos);
         if (f[0] >= 0 && args.length !== f[0]) throw new DslError(t.v + '() は引数 ' + f[0] + ' つ', t.pos);
         if (f[0] < 0 && args.length < -f[0]) throw new DslError(t.v + '() は引数 ' + (-f[0]) + ' つ以上', t.pos);
