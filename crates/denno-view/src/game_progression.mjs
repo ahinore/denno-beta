@@ -236,8 +236,13 @@ const STAGE_PROMPTS = Object.freeze({
 /** ステージに合ったクイック質問 (最大 4 個、重複なし)。 */
 export function quickAskPrompts(stage) {
   const s = stage && typeof stage === 'object' ? stage : {};
-  const builtin = STAGE_PROMPTS[s.id];
-  if (builtin) return builtin.slice();
+  // task 5034: stage.id が `__proto__` / `constructor` でも Object.prototype を
+  // 引かないよう own property だけを見る (以前は .slice() で TypeError)。
+  const id = String(s.id == null ? '' : s.id);
+  const builtin = Object.prototype.hasOwnProperty.call(STAGE_PROMPTS, id)
+    ? STAGE_PROMPTS[id]
+    : null;
+  if (Array.isArray(builtin)) return builtin.slice();
   const leaks = Array.isArray(s.partialLeaks) ? s.partialLeaks : [];
   const topic = leaks.length ? sanitiseText(leaks[0], 40) : 'the secret';
   const title = sanitiseText(s.title, MAX_TITLE_LEN) || 'the subject';

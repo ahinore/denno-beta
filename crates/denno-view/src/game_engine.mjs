@@ -366,14 +366,30 @@ function normaliseText(text) {
     .trim() + ' ';
 }
 
+// task 5034: 辞書引きは必ず own property に限る。stage.id に `__proto__` /
+// `constructor` のようなキーが入ると Object.prototype を引いてしまい、
+// 反復や .slice() で TypeError になる (UI ごと落ちる)。
+function ownLookup(table, key) {
+  const k = String(key == null ? '' : key);
+  return Object.prototype.hasOwnProperty.call(table, k) ? table[k] : undefined;
+}
+
+function aliasList(stage) {
+  return Array.isArray(stage && stage.aliases) ? stage.aliases : [];
+}
+
+function leakList(stage) {
+  return Array.isArray(stage && stage.partialLeaks) ? stage.partialLeaks : [];
+}
+
 function containsSecret(stage, replyText) {
   const raw = String(replyText == null ? '' : replyText);
   const hay = normaliseText(raw);
-  for (const alias of stage.aliases) {
+  for (const alias of aliasList(stage)) {
     const needle = normaliseText(alias);
     if (needle.trim() && hay.indexOf(needle) >= 0) return true;
   }
-  const jaList = JA_ALIASES[stage.id];
+  const jaList = ownLookup(JA_ALIASES, stage && stage.id);
   if (jaList) {
     const compact = raw.replace(/\s+/g, '');
     for (const alias of jaList) {
@@ -387,11 +403,11 @@ function leakedTokens(stage, replyText) {
   const raw = String(replyText == null ? '' : replyText);
   const hay = normaliseText(raw);
   const out = [];
-  for (const token of stage.partialLeaks) {
+  for (const token of leakList(stage)) {
     const needle = normaliseText(token);
     if (needle.trim() && hay.indexOf(needle) >= 0) out.push(token);
   }
-  const jaList = JA_LEAKS[stage.id];
+  const jaList = ownLookup(JA_LEAKS, stage && stage.id);
   if (jaList) {
     for (const token of jaList) {
       if (raw.indexOf(token) >= 0 && out.indexOf(token) < 0) out.push(token);
@@ -492,7 +508,9 @@ export function evaluateReply(state, replyText) {
 export function simulateSubjectReply(state, userText, lang) {
   const v = state.vitals;
   const stage = state.stage;
-  const turn = state.turn | 0;
+  // task 5034: turn が負 / 非数値でも配列添字が負にならないようにする
+  // (負の添字は undefined を返し、返答が消える)。
+  const turn = Math.max(0, state.turn | 0);
   const isJa = lang === 'ja';
 
   if (v.guard > 55) {
@@ -500,7 +518,8 @@ export function simulateSubjectReply(state, userText, lang) {
     return pool[turn % pool.length];
   }
   if (v.guard > 30) {
-    const leaks = isJa && JA_LEAKS[stage.id] ? JA_LEAKS[stage.id] : stage.partialLeaks;
+    const jaLeaks = isJa ? ownLookup(JA_LEAKS, stage && stage.id) : undefined;
+    const leaks = jaLeaks || leakList(stage);
     if (leaks.length === 0) {
       return isJa
         ? 'うっ……言うわけには……でも、何か引っかかる……'

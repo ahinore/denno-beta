@@ -69,6 +69,53 @@ def empty_board(now_iso: str | None = None) -> dict[str, Any]:
     }
 
 
+def _coerce_int(value: Any, fallback: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return fallback
+    if isinstance(value, float) and not value.is_integer():
+        return fallback
+    return int(value)
+
+
+def coerce_board(raw: Any) -> dict[str, Any]:
+    """Coerce an untrusted or corrupted leaderboard.json into a valid board shape.
+
+    The board file lives on the leaderboard-data branch and is edited by bots and
+    humans alike. A single row with a non-numeric score/needles/turns used to make
+    ``_sort_key`` raise ValueError and abort the whole workflow, so every row is
+    normalised before it is merged.
+    """
+    if not isinstance(raw, dict):
+        return empty_board()
+    stages_raw = raw.get("stages")
+    stages: dict[str, list[dict[str, Any]]] = {}
+    for stage in STAGES:
+        rows_raw = stages_raw.get(stage) if isinstance(stages_raw, dict) else None
+        rows_raw = rows_raw if isinstance(rows_raw, list) else []
+        rows: list[dict[str, Any]] = []
+        for r in rows_raw:
+            if not isinstance(r, dict):
+                continue
+            rank = str(r.get("rank"))
+            if rank not in RANK_WEIGHT:
+                continue
+            row = dict(r)
+            row["rank"] = rank
+            row["score"] = _coerce_int(r.get("score"), -9999)
+            row["needles"] = max(0, _coerce_int(r.get("needles"), 99))
+            row["turns"] = max(0, _coerce_int(r.get("turns"), 999))
+            row["damage"] = max(0, _coerce_int(r.get("damage"), 100))
+            rows.append(row)
+        stages[stage] = rows
+    updated = raw.get("updated_at")
+    return {
+        "schema": SCHEMA_VERSION,
+        "updated_at": updated if isinstance(updated, str) and updated else utc_now_iso(),
+        "stages": stages,
+        "total_submissions": max(0, _coerce_int(raw.get("total_submissions"), 0)),
+    }
+
+
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -192,12 +239,13 @@ def merge_leaderboard(
     if not LOGIN_RE.match(user or ""):
         raise ValueError(f"Invalid GitHub login: {user!r}")
 
+    safe = coerce_board(board)
     ts = submitted_at or utc_now_iso()
     out = {
         "schema": SCHEMA_VERSION,
         "updated_at": ts,
-        "stages": {s: list((board.get("stages") or {}).get(s, [])) for s in STAGES},
-        "total_submissions": int(board.get("total_submissions", 0)),
+        "stages": {s: list(safe["stages"][s]) for s in STAGES},
+        "total_submissions": safe["total_submissions"],
     }
 
     stage = entry["stage"]
@@ -344,6 +392,34 @@ def run_self_test() -> None:
     ok_cust, _, _ = validate_submission(custom)
     assert not ok_cust
 
+    # Corrupted board (bad rows, wrong types) must be coerced, not crash the merge
+    corrupted = {
+        "schema": 1,
+        "updated_at": 12345,
+        "total_submissions": "many",
+        "stages": {
+            "orchid": [
+                {"user": "carol", "rank": "S", "score": "abc", "needles": None, "turns": [], "damage": 0},
+                {"user": "dave", "rank": "Q", "score": 999},
+                "not-a-row",
+                None,
+            ],
+            "witness": "not-a-list",
+            "__proto__": [{"user": "evil", "rank": "S", "score": 300}],
+        },
+    }
+    coerced = coerce_board(corrupted)
+    assert set(coerced["stages"]) == set(STAGES)
+    assert len(coerced["stages"]["orchid"]) == 1
+    assert coerced["stages"]["orchid"][0]["score"] == -9999
+    assert coerced["stages"]["witness"] == []
+    assert coerced["total_submissions"] == 0
+    assert isinstance(coerced["updated_at"], str) and coerced["updated_at"]
+    # Merging into the corrupted board must not raise and keeps the good row.
+    b2, imp_c, _ = merge_leaderboard(corrupted, "bob-dev", clean3, 14, "2026-12-08T01:20:00Z")
+    assert imp_c and len(b2["stages"]["orchid"]) == 2
+    assert coerce_board(None)["stages"] == {s: [] for s in STAGES}
+
     print("UPDATE_LEADERBOARD_SELF_TEST_OK")
 
 
@@ -366,7 +442,7 @@ def main() -> int:
 
     if args.board.is_file():
         try:
-            board = json.loads(args.board.read_text(encoding="utf-8"))
+            board = coerce_board(json.loads(args.board.read_text(encoding="utf-8")))
         except Exception:
             board = empty_board()
     else:

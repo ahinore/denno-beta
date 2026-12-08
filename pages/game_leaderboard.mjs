@@ -16,6 +16,21 @@ function cleanStr(val, maxLen = 64) {
     .slice(0, maxLen);
 }
 
+// task 5034: JSON の数値は Infinity / NaN / 1e999 / 負値が混ざり得る。
+// 表示・並び替えにそのまま流すと "Infinity pts" や NaN になるので整数へ丸める。
+function finiteInt(val, fallback = 0, lo = null, hi = null) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  let out = Math.round(n);
+  if (lo != null && out < lo) out = lo;
+  if (hi != null && out > hi) out = hi;
+  return out;
+}
+
+const VITAL_LIMITS = Object.freeze({ min: 0, max: 100 });
+const NEEDLE_LIMITS = Object.freeze({ min: 0, max: 5 });
+const TURN_LIMITS = Object.freeze({ min: 1, max: 200 });
+
 function defaultModelForMode(mode) {
   if (mode === 'Sim') return 'Simulation';
   if (mode === 'WebGPU' || mode === 'WASM') return 'Qwen3.5-0.8B-Q4_K_M';
@@ -37,12 +52,21 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
   const stage = String(entry.stageId || entry.stage || '');
   if (!RANKED_STAGES.includes(stage)) return null;
 
-  const coherence = Math.round(Number(entry.coherence));
-  const memory = Math.round(Number(entry.memory));
-  const damage = Math.round(Number(entry.damage));
-  const needles = Math.round(Number(entry.needles));
-  const turns = Math.round(Number(entry.turns));
-  if (![coherence, memory, damage, needles, turns].every(Number.isFinite)) return null;
+  // task 5034: 改竄された localStorage の entry が範囲外の値 (負の needles など) を
+  // 持つと、実際には検証を通らないスコア URL を作ってしまう。サーバ側の
+  // validate_submission と同じ範囲で弾く。
+  const ranged = (val, lo, hi) => {
+    const n = Number(val);
+    // サーバ側 _as_int と同じく非整数 (1.5 など) は受け付けない。
+    return Number.isFinite(n) && Number.isInteger(n) && n >= lo && n <= hi ? n : null;
+  };
+  const coherence = ranged(entry.coherence, VITAL_LIMITS.min, VITAL_LIMITS.max);
+  const memory = ranged(entry.memory, VITAL_LIMITS.min, VITAL_LIMITS.max);
+  const damage = ranged(entry.damage, VITAL_LIMITS.min, VITAL_LIMITS.max);
+  const needles = ranged(entry.needles, NEEDLE_LIMITS.min, NEEDLE_LIMITS.max);
+  const turns = ranged(entry.turns, TURN_LIMITS.min, TURN_LIMITS.max);
+  if ([coherence, memory, damage, needles, turns].some((v) => v === null)) return null;
+  if (coherence <= 15 || memory <= 15 || damage >= 95) return null;
 
   const vitality = coherence + memory + (100 - damage);
   const score = vitality - needles * 6 - turns * 2;
@@ -100,10 +124,10 @@ export function parseLeaderboardJson(data) {
         return {
           user: cleanStr(r.user || 'anonymous', 40) || 'anonymous',
           rank: String(r.rank),
-          score: Math.round(Number(r.score) || 0),
-          needles: Math.max(0, Math.round(Number(r.needles) || 0)),
-          turns: Math.max(0, Math.round(Number(r.turns) || 0)),
-          damage: Math.max(0, Math.round(Number(r.damage) || 0)),
+          score: finiteInt(r.score, 0, -1000, 1000),
+          needles: finiteInt(r.needles, 0, NEEDLE_LIMITS.min, NEEDLE_LIMITS.max),
+          turns: finiteInt(r.turns, 0, 0, 1000),
+          damage: finiteInt(r.damage, 0, VITAL_LIMITS.min, VITAL_LIMITS.max),
           mode,
           model: cleanModelName(r.model, mode),
           difficulty: cleanStr(r.difficulty || 'normal', 16) || 'normal',
@@ -114,14 +138,25 @@ export function parseLeaderboardJson(data) {
   }
   return {
     updatedAt: cleanStr(src.updated_at || '', 32),
-    totalSubmissions: Math.max(0, Math.round(Number(src.total_submissions) || 0)),
+    totalSubmissions: finiteInt(src.total_submissions, 0, 0, 1e9),
     stages,
   };
 }
 
+/** Safely read a stage's row array from a parsed board (never walks the prototype chain). */
+function stageRows(board, stage) {
+  const key = String(stage == null ? '' : stage);
+  const stages = board && typeof board === 'object' ? board.stages : null;
+  if (!stages || typeof stages !== 'object') return [];
+  if (!Object.prototype.hasOwnProperty.call(stages, key)) return [];
+  const rows = stages[key];
+  return Array.isArray(rows) ? rows : [];
+}
+
 /** Collect all model names for a stage (preserving default featured models first). */
 export function listBoardModels(board, stage) {
-  const rows = (board && board.stages && board.stages[stage]) || [];
+  // task 5034: stage が `__proto__` / `constructor` でも prototype を辿らない。
+  const rows = stageRows(board, stage);
   const seen = new Set();
   const out = [];
   for (const m of DEFAULT_MODEL_FILTERS) {
@@ -142,7 +177,7 @@ export function listBoardModels(board, stage) {
 
 /** Filter and return ranked rows for a stage (modelFilter='all' returns all models). */
 export function filterBoardEntries(board, stage, modelFilter = 'all') {
-  const rows = (board && board.stages && board.stages[stage]) || [];
+  const rows = stageRows(board, stage);
   if (!modelFilter || modelFilter === 'all') return rows.slice(0, 50);
   const key = String(modelFilter).toLowerCase();
   return rows.filter((r) => String(r.model || '').toLowerCase() === key).slice(0, 50);
