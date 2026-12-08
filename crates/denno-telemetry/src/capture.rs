@@ -19,6 +19,11 @@
 //!
 //! - `write_frame` / `write_frames` はフレーム境界を壊さない (DNTL は
 //!   `Frame::encode` の連結、NDJSON は 1 フレーム 1 行 + `\n`)。
+//! - 読み戻し側 ([`crate::Frame::decode_prefix`] / [`crate::parse_frame_line`])
+//!   が拒否する大きさ (DNTL は [`crate::MAX_FRAME_BYTES`]、NDJSON は
+//!   [`crate::MAX_NDJSON_LINE_BYTES`] 超) のフレームは**書く前に** `Err`
+//!   (`InvalidInput`) にして公開しない (task 5099: 読めないキャプチャを
+//!   公開しない)。
 //! - `finish()` は成功時のみ公開パスを更新する。失敗時は一時ファイルを消して
 //!   `Err` を返し、既存の公開パスには触らない。
 //! - `Drop` は `finish()` と同じ公開を best-effort で試み、失敗したら一時
@@ -148,6 +153,21 @@ impl FileSink {
         let res = match self.format {
             Format::Dntl => {
                 let enc = frame.encode();
+                // 再生側 (`Frame::decode_prefix`) は 1 フレームが
+                // MAX_FRAME_BYTES を超えると Err にする。ここで書いてしまうと
+                // 「公開済みだが途中から読めないキャプチャ」になるので、
+                // 書く前に拒否して failed を立てる (fail-closed。公開しない)。
+                if enc.len() > crate::MAX_FRAME_BYTES {
+                    self.failed = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "capture sink: frame {} B > MAX_FRAME_BYTES {}",
+                            enc.len(),
+                            crate::MAX_FRAME_BYTES
+                        ),
+                    ));
+                }
                 let r = w.write_all(&enc);
                 if r.is_ok() {
                     self.bytes += enc.len() as u64;
@@ -157,6 +177,19 @@ impl FileSink {
             Format::Ndjson => {
                 let mut line = frame_to_ndjson(frame);
                 line.push('\n');
+                // 読み戻し (`parse_frame_line`) は改行を除く内容長で上限を掛ける。
+                // 同じ判定で書く前に拒否する。
+                if line.len() - 1 > crate::MAX_NDJSON_LINE_BYTES {
+                    self.failed = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "capture sink: ndjson line {} B > MAX_NDJSON_LINE_BYTES {}",
+                            line.len() - 1,
+                            crate::MAX_NDJSON_LINE_BYTES
+                        ),
+                    ));
+                }
                 let r = w.write_all(line.as_bytes());
                 if r.is_ok() {
                     self.bytes += line.len() as u64;
