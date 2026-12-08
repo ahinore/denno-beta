@@ -3000,6 +3000,48 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// P5089: 層範囲の境界。`from == to` (空範囲) は受理され、どの層にも掛からない
+    /// no-op。`from > to` / `to > n_layer` / 非有限 alpha は rules 経路でも拒否する。
+    #[test]
+    fn empty_layer_range_is_noop_and_rules_reject_bad_bounds() {
+        let _g = LOCK.lock().unwrap();
+        let (_h, s, snaps, dir) = apply_fixture("range5089");
+        let term = || Term {
+            snapshot: "A".into(),
+            coef: 1.0,
+        };
+        // from == to: 空範囲は受理され、covers は全層 false。
+        let a = build_apply(&s, &snaps, &[term()], 1, 1, 1.0, Mode::Subtract)
+            .expect("空範囲は受理される");
+        for il in 0..s.n_layer {
+            assert!(!a.covers(il), "空範囲が層 {il} を覆っている");
+        }
+        let mut data = vec![0.5f32; s.stride()];
+        let before = data.clone();
+        a.apply_one(0, &mut data);
+        assert_eq!(data, before, "空範囲が残差を変えた");
+
+        // rules 経路: 不正な範囲 / 非有限 alpha は Err。
+        let spec = |from: usize, to: usize, alpha: f32| RuleSpec {
+            terms: vec![term()],
+            from,
+            to,
+            alpha,
+            mode: Mode::Subtract,
+        };
+        assert!(build_rules_apply_opt(&s, &snaps, &[spec(2, 1, 1.0)], false).is_err());
+        assert!(build_rules_apply_opt(&s, &snaps, &[spec(0, s.n_layer + 1, 1.0)], false).is_err());
+        assert!(build_rules_apply_opt(&s, &snaps, &[spec(0, s.n_layer, f32::NAN)], false).is_err());
+        assert!(
+            build_rules_apply_opt(&s, &snaps, &[spec(0, s.n_layer, f32::INFINITY)], false).is_err()
+        );
+        // 空範囲の rules も受理され、covers は false。
+        let ok = build_rules_apply_opt(&s, &snaps, &[spec(2, 2, 1.0)], false)
+            .expect("rules の空範囲は受理");
+        assert!(!ok.covers(2));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// `DENNO_STEER_APPLY` の spec パーサ。
     #[test]
     fn parse_apply_spec_forms() {

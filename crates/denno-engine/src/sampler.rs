@@ -37,6 +37,13 @@
 //! - `argmax_first` (ARGMAX_FAST の 8 本経路) が「全要素 -inf/NaN」のとき
 //!   旧比較鎖と違う添字を返すバグを修正 (NaN が -inf より前だと 1 を返していた)。
 //!   有限 logits の結果は不変 (テスト: tests/sampler_penalties_3072.rs)。
+//!
+//! P5089 (2026-12-08): 退化 logits の fail-closed 化。
+//! - 全要素が NaN / -inf のとき、softmax の総和が NaN のまま残り累積走査が
+//!   一度も成立せず **末尾の添字** が返っていた (全 NaN で P942 の「NaN は
+//!   サンプルされない」契約が破れていた)。有効な質量が無い場合は greedy と
+//!   同じ先頭添字 (argmax) に倒す。plain / top-k / top-p の全経路。
+//!   有限 logits は総和 >= 1 なので分岐しない (テスト: tests/sampler_degenerate_5089.rs)。
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -651,6 +658,14 @@ impl Sampler {
                 total += e;
             }
         }
+        // P5089: 全要素が NaN / -inf のときは softmax の総和が NaN のまま残り、
+        // 累積走査が一度も成立せず「末尾の添字」が返っていた (= NaN 語彙が
+        // サンプルされ得た)。有効な質量が無い場合は greedy と同じ先頭添字へ
+        // fail-closed する (決定論・範囲内)。有限 logits では total >= 1 なので
+        // この分岐には入らない。
+        if !total.is_finite() || !(total > 0.0) {
+            return argmax_first(logits);
+        }
         let mut u = self.rng.gen::<f32>() * total;
         for (i, &e) in exps.iter().enumerate() {
             u -= e;
@@ -754,6 +769,12 @@ fn sample_sorted(rng: &mut StdRng, top_p: Option<f32>, sorted: &[(f32, usize)]) 
     // 従来と同一の値・同一の演算順)。
     if probs.iter().any(|p| p.is_nan()) {
         probs = sorted.iter().map(|(x, _)| softmax_term(*x, max)).collect();
+    }
+    // P5089: 全要素が NaN / -inf のときは max が NaN/-inf のままで再計算しても
+    // 確率が全滅する。有効な質量が無い場合は先頭 (greedy の argmax と同値) へ
+    // fail-closed する。有限 logits では全項が有限なのでこの分岐には入らない。
+    if probs.iter().any(|p| !p.is_finite()) {
+        return sorted[0].1;
     }
 
     if let Some(p) = top_p {
