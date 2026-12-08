@@ -123,27 +123,30 @@ fn wave1_gate_is_wired() {
     assert!(!denno_engine::model::exp_iq::wave1_shape_ok(640, 2552, 360));
     #[cfg(feature = "cuda")]
     {
-        // 既定 off の台帳と、on にしたとき PTX が要る台帳の両方に載っている。
-        assert!(
-            denno_engine::gate_audit::DEFAULT_OFF_GATES
-                .iter()
-                .any(|g| g.env == "DENNO_DEC_EXP_IQ4NL_WAVE1"),
-            "DENNO_DEC_EXP_IQ4NL_WAVE1 が既定 off の台帳に無い"
-        );
-        let opt = denno_engine::gate_audit::OPT_IN_PTX_GATES
+        // 既定 on の台帳 (PTX とエントリ付き)。lab t5141b で採否 yes。
+        let on = denno_engine::gate_audit::DEFAULT_ON_GATES;
+        let g = on
             .iter()
             .find(|g| g.env == "DENNO_DEC_EXP_IQ4NL_WAVE1")
-            .expect("opt-in PTX の台帳に無い");
-        assert_eq!(opt.ptx, "kernels_exp_iq_dn2.ptx");
+            .expect("DENNO_DEC_EXP_IQ4NL_WAVE1 が既定 on の台帳に無い");
+        assert_eq!(g.ptx, "kernels_exp_iq_dn2.ptx");
         assert_eq!(
-            opt.entries,
+            g.entries,
             &["dno_exp_gemv_iq4nl_wave1", "dno_exp_gemv_iq4nl_wave1s"]
         );
-        assert_eq!(opt.path_env, "DENNO_EXP_IQ_DN2_PTX");
-        // 既定は off (lab で勝ったら 1 に上げる)。
+        assert_eq!(g.path_env, "DENNO_EXP_IQ_DN2_PTX");
+        assert!((g.on)(), "DENNO_DEC_EXP_IQ4NL_WAVE1 が既定 on でない");
+        // 既定 off の台帳には載せない (二重計上しない)。
         assert!(
-            !denno_engine::model::exp_iq::exp_dn2_wave1_enabled_from_value(None),
-            "既定が off でない"
+            !denno_engine::gate_audit::DEFAULT_OFF_GATES
+                .iter()
+                .any(|g| g.env == "DENNO_DEC_EXP_IQ4NL_WAVE1"),
+            "DENNO_DEC_EXP_IQ4NL_WAVE1 が既定 off の台帳にも載っている"
+        );
+        // 既定は 1 (wave1)。
+        assert!(
+            denno_engine::model::exp_iq::exp_dn2_wave1_enabled_from_value(None),
+            "既定が on でない"
         );
     }
 }

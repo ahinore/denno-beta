@@ -342,13 +342,15 @@ pub fn dn2_launch(nseg: usize, n_out: usize) -> Option<IqLaunch> {
 pub const EXPERT_DN2_WAVE1_ENV: &str = "DENNO_DEC_EXP_IQ4NL_WAVE1";
 
 /// [`EXPERT_DN2_WAVE1_ENV`] の解釈 (純関数)。0 = off / 1 = wave1 / 2 = wave1s。
-/// 未設定は 0 (= x2 のまま)。lab で勝ったら既定を 1 に上げる。
+///
+/// **既定 1** (lab t5141b: ncu のカーネル時間が同じ nseg で -13〜-17%、短い decode の
+/// 中央値 9.0 -> 8.8 ms/tok、text 全 COND looks ok / md5 は off と同一 / errors 0)。
+/// 明示的な偽値だけが x2 に戻す。
 pub fn exp_dn2_wave1_from_value(v: Option<&str>) -> u8 {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => 0,
+        Some("0" | "off" | "false" | "no") => 0,
         Some("2") => 2,
-        Some("1" | "on" | "true" | "yes") => 1,
-        _ => 0,
+        _ => 1,
     }
 }
 
@@ -365,12 +367,9 @@ pub fn exp_dn2_wave1_on() -> bool {
     exp_dn2_wave1_mode() != 0
 }
 
-/// `DEFAULT_OFF_GATES` 用の真偽版 (段 2 も on とみなす)。
+/// `DEFAULT_ON_GATES` 用の真偽版 (段 2 も on とみなす。未設定は on)。
 pub fn exp_dn2_wave1_enabled_from_value(v: Option<&str>) -> bool {
-    matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes" | "2")
-    )
+    exp_dn2_wave1_from_value(v) != 0
 }
 
 /// この形を wave1 / wave1s で回せるか (純関数)。
@@ -2400,15 +2399,19 @@ mod tests {
     /// task 5141: 1 wave 版のゲート解釈 (0 = off / 1 = wave1 / 2 = wave1s)。
     #[test]
     fn wave1_from_value_is_staged() {
-        assert_eq!(exp_dn2_wave1_from_value(None), 0);
-        assert_eq!(exp_dn2_wave1_from_value(Some("")), 0);
-        assert_eq!(exp_dn2_wave1_from_value(Some("0")), 0);
-        assert_eq!(exp_dn2_wave1_from_value(Some("off")), 0);
+        // 既定 on (lab t5141b)。明示的な偽値だけが x2 に戻す。
+        assert_eq!(exp_dn2_wave1_from_value(None), 1);
+        assert_eq!(exp_dn2_wave1_from_value(Some("")), 1);
         assert_eq!(exp_dn2_wave1_from_value(Some("1")), 1);
         assert_eq!(exp_dn2_wave1_from_value(Some(" on ")), 1);
+        assert_eq!(exp_dn2_wave1_from_value(Some("なにか")), 1);
+        assert_eq!(exp_dn2_wave1_from_value(Some("0")), 0);
+        assert_eq!(exp_dn2_wave1_from_value(Some("off")), 0);
+        assert_eq!(exp_dn2_wave1_from_value(Some("false")), 0);
+        assert_eq!(exp_dn2_wave1_from_value(Some("no")), 0);
         assert_eq!(exp_dn2_wave1_from_value(Some("2")), 2);
-        assert_eq!(exp_dn2_wave1_from_value(Some("なにか")), 0);
         assert!(!exp_dn2_wave1_enabled_from_value(Some("0")));
+        assert!(exp_dn2_wave1_enabled_from_value(None));
         assert!(exp_dn2_wave1_enabled_from_value(Some("2")));
     }
 

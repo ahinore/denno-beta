@@ -851,6 +851,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_EXP_IQ_DN2_PTX",
         on: crate::model::exp_iq::exp_dn2_enabled,
     },
+    // task 5141: IQ4_NL の down を 1 warp = 4 行 / 1 ブロック 16 行にして grid を
+    // 1 wave に収める版 (既定 on。lab t5141b: 同じ nseg のカーネル時間 -13〜-17%、
+    // 短い decode 9.0 -> 8.8 ms/tok、md5 は off と同一)。`=0` で x2 に戻る。
+    // 段 2 (`=2`) の `_wave1s` は sector を減らすが ncu で wave1 より遅い (17.2 -> 19.9 us)。
+    GatePtx {
+        env: "DENNO_DEC_EXP_IQ4NL_WAVE1",
+        ptx: "kernels_exp_iq_dn2.ptx",
+        entries: &["dno_exp_gemv_iq4nl_wave1", "dno_exp_gemv_iq4nl_wave1s"],
+        path_env: "DENNO_EXP_IQ_DN2_PTX",
+        on: crate::model::exp_iq::exp_dn2_wave1_on,
+    },
     // task 3836: 小さい nt の hc mix を 3 起動 (norm / down / up) に畳む。既定 on。
     // PTX が無い / エントリが 3 本でない回は従来の鎖へ静かに落ちる (値は同じ) ので
     // 台帳に載せて起動時に WARN を出す。
@@ -1030,15 +1041,6 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_MIX_NONGEMM_PTX",
         on: crate::cuda::pf_mix_elem_opt_on,
     },
-    // task 5141: IQ4_NL の down の 1 wave 版 (1 warp = 4 行 / 1 ブロック 16 行)。
-    // 既定 off。PTX は既存の kernels_exp_iq_dn2.ptx に 2 エントリを足したもの。
-    GatePtx {
-        env: "DENNO_DEC_EXP_IQ4NL_WAVE1",
-        ptx: "kernels_exp_iq_dn2.ptx",
-        entries: &["dno_exp_gemv_iq4nl_wave1", "dno_exp_gemv_iq4nl_wave1s"],
-        path_env: "DENNO_EXP_IQ_DN2_PTX",
-        on: crate::model::exp_iq::exp_dn2_wave1_on,
-    },
     // task 4387: GDN prefill のパス 3 を v 列 1/8 版 (`dno_gdn_c64_scan_opt3`、
     // 384 ブロック / smem 25.6 KB) で撃つ。既定 off。
     GatePtx {
@@ -1191,13 +1193,6 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_DEC_EXP_HIT2",
         parse: crate::model::expert_vram::dec_exp_hit2_from_value,
-    },
-    // task 5141: IQ4_NL の down を 1 warp = 4 行 / 1 ブロック 16 行にして grid を
-    // 1 wave に収める版 (`dno_exp_gemv_iq4nl_wave1` / `_wave1s`)。値は x2 と同一。
-    // 既定 off (採否は lab の A/B で決める)。
-    OffGate {
-        env: "DENNO_DEC_EXP_IQ4NL_WAVE1",
-        parse: crate::model::exp_iq::exp_dn2_wave1_enabled_from_value,
     },
     // task 4430: decode の mix 鎖 (H2D → down/up GEMV → hc_mixed → ルータ
     // GEMV → D2H) を層ごとに CUDA Graph 1 発へ畳む (VRAM 0 追加。既定 off)。
