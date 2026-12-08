@@ -233,6 +233,59 @@ impl GgufTokenizer {
                 .any(|c| crate::tokenizer::contains_special(c, &self.special_strings))
     }
 
+    /// task 5084: 本文単体ではなく本文の連結境界で特殊トークン文字列が生成されて
+    /// いないかを判定する (HF 経路の同名処理と同一規則)。
+    fn boundary_formed_special(
+        &self,
+        rendered: &str,
+        system: Option<&str>,
+        messages: &[(String, String)],
+        tools: Option<&serde_json::Value>,
+        enable_thinking: bool,
+    ) -> bool {
+        if self.special_strings.is_empty()
+            || !crate::tokenizer::contains_special(rendered, &self.special_strings)
+        {
+            return false;
+        }
+        let blank = self.render_blank_messages(system, messages, tools, enable_thinking);
+        let mut contents: Vec<&str> = Vec::with_capacity(messages.len() + 1);
+        if let Some(s) = system {
+            contents.push(s);
+        }
+        contents.extend(messages.iter().map(|(_, t)| t.as_str()));
+        crate::tokenizer::special_formed_across_boundary(
+            rendered,
+            &contents,
+            &self.special_strings,
+            blank.as_deref(),
+        )
+    }
+
+    /// task 5084: 各本文を 1 文字のプレースホルダ (`U+E000`) に置換して描画した
+    /// 「テンプレート由来の特殊文字列だけ」の版 (minijinja 描画のみ)。
+    fn render_blank_messages(
+        &self,
+        system: Option<&str>,
+        messages: &[(String, String)],
+        tools: Option<&serde_json::Value>,
+        enable_thinking: bool,
+    ) -> Option<String> {
+        const PH: &str = "\u{E000}";
+        let blank_sys = system.map(|s| {
+            if s.is_empty() {
+                String::new()
+            } else {
+                PH.to_string()
+            }
+        });
+        let blank: Vec<(String, String)> = messages
+            .iter()
+            .map(|(r, _)| (r.clone(), PH.to_string()))
+            .collect();
+        self.render_messages(blank_sys.as_deref(), &blank, tools, enable_thinking)
+    }
+
     /// task 4419: 保護対象の本文を囲む一意なマーカー列。
     ///
     /// 本文・テンプレートに現れない私用領域の文字列を作る (衝突したら nonce を進める)。
@@ -338,7 +391,11 @@ impl GgufTokenizer {
             bail!("本文の制御トークン保護トークナイザを構築できません");
         }
         let contents: Vec<&str> = messages.iter().map(|(_, t)| t.as_str()).collect();
-        let (starts, ends, sys_wrapped, msg_wrapped) = self.guard_markers(system, &contents)?;
+        let (starts, ends, _sys_wrapped, _msg_wrapped) = self.guard_markers(system, &contents)?;
+        // task 5084: 保護経路では本文を **すべて** マーカーで囲む (境界連結での
+        // 特殊文字列生成を防ぐ。HF 経路と同一)。
+        let sys_wrapped = system.map(|s| !s.is_empty()).unwrap_or(false);
+        let msg_wrapped = vec![true; messages.len()];
         let wrapped_system = match system {
             Some(s) if sys_wrapped => Some(format!("{}{}{}", starts[0], s, ends[0])),
             other => other.map(|s| s.to_string()),
@@ -383,23 +440,30 @@ impl GgufTokenizer {
     /// 含まれるときは、本文だけを plain トークナイザで符号化する (制御 id への
     /// 注入を防ぐ)。含まれないときは従来どおり描画結果をそのまま符号化する。
     pub fn encode_chat(&self, system: Option<&str>, user: &str) -> Result<Vec<u32>> {
-        if !self.needs_content_guard(system, &[user]) {
-            let text = self.render_chat(system, user)?;
+        let text = self.render_chat(system, user)?;
+        // task 5084: 本文単体に特殊文字列が無くても、本文の連結境界 (テンプレート
+        // 断片との境界を含む) で生成されることがある。描画結果にテンプレート由来を
+        // 超える出現があれば保護経路に入る。
+        let per_content = self.needs_content_guard(system, &[user]);
+        let needs = per_content || {
+            let messages = [("user".to_string(), user.to_string())];
+            self.boundary_formed_special(&text, system, &messages, None, false)
+        };
+        if !needs {
             return self.encode(&text);
         }
         if self.plain.is_none() {
             bail!("本文の制御トークン保護トークナイザを構築できません");
         }
-        let (starts, ends, sys_wrapped, msg_wrapped) = self.guard_markers(system, &[user])?;
+        let (starts, ends, _sw, _mw) = self.guard_markers(system, &[user])?;
+        // task 5084: 保護経路では本文をすべてマーカーで囲む。
+        let sys_wrapped = system.map(|s| !s.is_empty()).unwrap_or(false);
+        let msg_wrapped = vec![true; 1];
         let wrapped_system = match system {
             Some(s) if sys_wrapped => Some(format!("{}{}{}", starts[0], s, ends[0])),
             other => other.map(|s| s.to_string()),
         };
-        let wrapped_user = if msg_wrapped[0] {
-            format!("{}{}{}", starts[1], user, ends[1])
-        } else {
-            user.to_string()
-        };
+        let wrapped_user = format!("{}{}{}", starts[1], user, ends[1]);
         let marked = self.render_chat(wrapped_system.as_deref(), &wrapped_user)?;
         self.split_marked(&marked, &starts, &ends, sys_wrapped, &msg_wrapped)
     }
@@ -487,7 +551,11 @@ impl GgufTokenizer {
         if let Some(s) = self.render_messages(system, messages, tools, enable_thinking) {
             // task 4419: 本文に特殊トークン文字列が無ければ従来経路とビット同一。
             let contents: Vec<&str> = messages.iter().map(|(_, t)| t.as_str()).collect();
-            if !self.needs_content_guard(system, &contents) {
+            // task 5084: 本文単体に無くても連結境界で特殊文字列が生成されることが
+            // あるため、描画結果にテンプレート由来を超える出現があれば保護する。
+            let needs = self.needs_content_guard(system, &contents)
+                || self.boundary_formed_special(&s, system, messages, tools, enable_thinking);
+            if !needs {
                 return Ok((self.encode(&s)?, true));
             }
             let ids = self.encode_messages_guarded(system, messages, tools, enable_thinking)?;
