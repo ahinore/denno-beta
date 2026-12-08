@@ -13,6 +13,7 @@
 //! 依存を増やさないため serde / toml は使わない (Cargo.lock にも無い)。
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// 設定として受け付けるキー (この順で `--print-config` に出る)。
@@ -141,13 +142,64 @@ impl FileConfig {
     }
 }
 
+/// 設定ファイルの上限 (64 MiB)。`fsutil::MAX_TEXT_BYTES` と同じ値。
+///
+/// task 5124: `std::fs::read_to_string` は上限も種別検査も無いため、
+/// `--config /dev/zero` で無限に読み続けて OOM し、`--config <FIFO>` は
+/// 書き手が来るまで `open` でブロックしていた (起動が返らない)。設定ファイルは
+/// 人が書く小さなテキストなので、通常ファイルだけを上限付きで読む (fail-closed)。
+const MAX_CONFIG_BYTES: u64 = 64 << 20;
+
 /// パスから読む。読めない / 解析できないときは人間向けの 1 行エラー。
 #[allow(dead_code)] // bin と config を読むテストだけが使う (mod 取り込み型テストでは未使用)
 pub fn load(path: &Path) -> Result<FileConfig, String> {
-    let text = std::fs::read_to_string(path)
-        // task 3769: どのフラグの値か分かるように `--config` を名乗る。
-        .map_err(|e| format!("`--config` {}: 読めない: {e}", path.display()))?;
+    let text = read_config_text(path)?;
     parse_str(&text, &path.display().to_string())
+}
+
+/// `path` を「通常ファイル + 上限付き」で読む (task 5124)。
+///
+/// 失敗条件: 存在しない / 通常ファイルでない (ディレクトリ・FIFO・デバイス・
+/// 壊れた symlink) / 64 MiB を超える / UTF-8 でない。どれも
+/// 「`--config` <path>: 読めない: ...」の形にそろえる (既存の文言互換)。
+fn read_config_text(path: &Path) -> Result<String, String> {
+    let unreadable = |e: &dyn std::fmt::Display| {
+        format!("`--config` {}: 読めない: {e}", path.display())
+    };
+    // metadata は symlink を辿る。循環 symlink は ELOOP でここに落ちる。
+    let meta = std::fs::metadata(path).map_err(|e| unreadable(&e))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "`--config` {}: 読めない: 通常ファイルでない (ディレクトリ / FIFO / デバイスは読まない)",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "`--config` {}: 読めない: 大きすぎる ({} bytes, 上限 {MAX_CONFIG_BYTES})",
+            path.display(),
+            meta.len()
+        ));
+    }
+    // metadata の後で伸びる競合に備え、読み取り側でも上限 + 1 で頭打ちにする。
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| unreadable(&e))?
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| unreadable(&e))?;
+    if buf.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "`--config` {}: 読めない: 大きすぎる (上限 {MAX_CONFIG_BYTES} bytes を超えた)",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        format!(
+            "`--config` {}: 読めない: UTF-8 として読めない (テキストファイルを指定する)",
+            path.display()
+        )
+    })
 }
 
 /// 文字列から解析する。`origin` はエラー表示に使う (通常はパス)。
