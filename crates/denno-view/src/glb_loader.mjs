@@ -36,8 +36,20 @@ function readAccessor(json, binBytes, accessorIndex) {
   }
   const count = acc.count >>> 0;
   const elemBytes = compCount * compBytes;
-  const stride = bv.byteStride || elemBytes;
-  const baseOffset = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+  // byteOffset / byteStride は非負整数でなければならない (glTF 2.0)。負値や
+  // 小数をそのまま DataView に渡すと RangeError が漏れるので、ここで fail-closed
+  // に落とす。byteStride は要素サイズ以上 (インターリーブ時のみ指定) を要求する。
+  const bvOffset = bv.byteOffset == null ? 0 : bv.byteOffset;
+  const accOffset = acc.byteOffset == null ? 0 : acc.byteOffset;
+  const stride = bv.byteStride == null ? elemBytes : bv.byteStride;
+  if (
+    !Number.isInteger(bvOffset) || bvOffset < 0 ||
+    !Number.isInteger(accOffset) || accOffset < 0 ||
+    !Number.isInteger(stride) || stride < elemBytes
+  ) {
+    throw new Error(`glb: accessor ${accessorIndex} has invalid offset/stride`);
+  }
+  const baseOffset = bvOffset + accOffset;
   const totalElems = count * compCount;
 
   if (baseOffset + (count > 0 ? (count - 1) * stride + elemBytes : 0) > binBytes.byteLength) {
@@ -161,6 +173,9 @@ export function computeCorticalShading(positions, normals, indices, kind = 'cort
   const nVerts = (positions.length / 3) | 0;
   const colors = new Float32Array(nVerts * 3);
   const uvs = new Float32Array(nVerts * 2);
+  // NaN / Infinity の頂点座標・法線は 0 として扱う。汚染された入力で
+  // 色・UV が NaN に伝播しないようにする (描画側は有限値だけを前提にする)。
+  const num = (v) => (Number.isFinite(v) ? v : 0);
 
   // Accumulate neighbor position sums for discrete Laplacian concavity
   const sumX = new Float32Array(nVerts);
@@ -173,9 +188,9 @@ export function computeCorticalShading(positions, normals, indices, kind = 'cort
       const a = indices[i];
       const b = indices[i + 1];
       const c = indices[i + 2];
-      const ax = positions[a * 3], ay = positions[a * 3 + 1], az = positions[a * 3 + 2];
-      const bx = positions[b * 3], by = positions[b * 3 + 1], bz = positions[b * 3 + 2];
-      const cx = positions[c * 3], cy = positions[c * 3 + 1], cz = positions[c * 3 + 2];
+      const ax = num(positions[a * 3]), ay = num(positions[a * 3 + 1]), az = num(positions[a * 3 + 2]);
+      const bx = num(positions[b * 3]), by = num(positions[b * 3 + 1]), bz = num(positions[b * 3 + 2]);
+      const cx = num(positions[c * 3]), cy = num(positions[c * 3 + 1]), cz = num(positions[c * 3 + 2]);
       sumX[a] += bx + cx; sumY[a] += by + cy; sumZ[a] += bz + cz; deg[a] += 2;
       sumX[b] += cx + ax; sumY[b] += cy + ay; sumZ[b] += cz + az; deg[b] += 2;
       sumX[c] += ax + bx; sumY[c] += ay + by; sumZ[c] += az + bz; deg[c] += 2;
@@ -185,9 +200,9 @@ export function computeCorticalShading(positions, normals, indices, kind = 'cort
   // Compute centroid for clean spherical UVs
   let midX = 0, midY = 0, midZ = 0;
   for (let i = 0; i < nVerts; i++) {
-    midX += positions[i * 3];
-    midY += positions[i * 3 + 1];
-    midZ += positions[i * 3 + 2];
+    midX += num(positions[i * 3]);
+    midY += num(positions[i * 3 + 1]);
+    midZ += num(positions[i * 3 + 2]);
   }
   if (nVerts > 0) { midX /= nVerts; midY /= nVerts; midZ /= nVerts; }
 
@@ -199,9 +214,9 @@ export function computeCorticalShading(positions, normals, indices, kind = 'cort
       : { crown: [0.89, 0.67, 0.63], sulcus: [0.32, 0.11, 0.13], gain: 72.0 };
 
   for (let i = 0; i < nVerts; i++) {
-    const px = positions[i * 3];
-    const py = positions[i * 3 + 1];
-    const pz = positions[i * 3 + 2];
+    const px = num(positions[i * 3]);
+    const py = num(positions[i * 3 + 1]);
+    const pz = num(positions[i * 3 + 2]);
 
     // Spherical UV around part centroid (for pial micro-vessel & wet roughness maps)
     const dx = px - midX, dy = py - midY, dz = pz - midZ;
@@ -215,9 +230,9 @@ export function computeCorticalShading(positions, normals, indices, kind = 'cort
       const lx = sumX[i] / d - px;
       const ly = sumY[i] / d - py;
       const lz = sumZ[i] / d - pz;
-      const nx = normals[i * 3];
-      const ny = normals[i * 3 + 1];
-      const nz = normals[i * 3 + 2];
+      const nx = num(normals[i * 3]);
+      const ny = num(normals[i * 3 + 1]);
+      const nz = num(normals[i * 3 + 2]);
       // Positive laplacian dot normal => concave sulcus floor; negative => convex gyral crown
       concavity = lx * nx + ly * ny + lz * nz;
     }

@@ -121,6 +121,17 @@ function clampState(state) {
   }
 }
 
+/// impulse* は createPhysicsState() 以外の (欠損した) state を渡されても
+/// 例外を投げずに no-op 相当で動く必要がある。6 本の軸配列を長さ 3 で用意する。
+function ensureStateArrays(state) {
+  for (const key of ['pos', 'vel', 'rot', 'angVel', 'shear', 'shearVel']) {
+    const arr = state[key];
+    if (!arr || typeof arr.length !== 'number' || arr.length < 3) {
+      state[key] = new Float64Array(3);
+    }
+  }
+}
+
 /**
  * 物理状態を作る。opts.f0 / opts.zeta は安全域 (f0 4.2-6.5, zeta 0.16-0.22) に clamp。
  * @param {{f0?:number, zeta?:number}} [opts]
@@ -165,6 +176,7 @@ export function stepPhysics(state, dt) {
   if (!state.angVel) state.angVel = new Float64Array(3);
   if (!state.shear) state.shear = new Float64Array(3);
   if (!state.shearVel) state.shearVel = new Float64Array(3);
+  ensureStateArrays(state);
 
   const w0 = finite(state.omega0, TAU * PHYSICS_DEFAULTS.f0);
   const zeta = clamp(finite(state.zeta, PHYSICS_DEFAULTS.zeta), 0.16, 0.22);
@@ -226,7 +238,8 @@ function addWave(state, origin, dir, amp, opts) {
  * 針の刺入。脳全体の recoil + 両半球へ広がる進行波を起こす。
  */
 export function impulseInsert(state, point, dir, depth) {
-  if (!state) return state;
+  if (!state || typeof state !== 'object') return state;
+  ensureStateArrays(state);
   const p = vec3(point, [0, 0, 0]);
   const d = unit3(dir, [0, 0, -1]);
   const dep = clamp01(finite(depth, 0.6));
@@ -253,7 +266,8 @@ export function impulseInsert(state, point, dir, depth) {
  * 針の深さ変化。押し込み / 引き抜きの軸力 + 組織抵抗の shudder。
  */
 export function impulseDepthDelta(state, point, dir, deltaDepth) {
-  if (!state) return state;
+  if (!state || typeof state !== 'object') return state;
+  ensureStateArrays(state);
   const dd = clamp(finite(deltaDepth, 0), -1, 1);
   if (Math.abs(dd) < 1e-6) return state;
   const p = vec3(point, [0, 0, 0]);
@@ -274,7 +288,8 @@ export function impulseDepthDelta(state, point, dir, deltaDepth) {
  * 針のねじれ。脳全体の roll/yaw トルク + 刺入軸まわりの vortex shear。
  */
 export function impulseTwistDelta(state, point, dir, deltaTwistDeg) {
-  if (!state) return state;
+  if (!state || typeof state !== 'object') return state;
+  ensureStateArrays(state);
   const deg = clamp(finite(deltaTwistDeg, 0), -180, 180);
   if (Math.abs(deg) < 1e-6) return state;
   const p = vec3(point, [0, 0, 0]);
@@ -296,7 +311,8 @@ export function impulseTwistDelta(state, point, dir, deltaTwistDeg) {
  * deltaDir は旧 dir から新 dir への差分ベクトル。
  */
 export function impulseTilt(state, point, deltaDir) {
-  if (!state) return state;
+  if (!state || typeof state !== 'object') return state;
+  ensureStateArrays(state);
   const dd = vec3(deltaDir, [0, 0, 0]);
   const mag = Math.hypot(dd[0], dd[1], dd[2]);
   if (!(mag > 1e-6)) return state;
@@ -318,7 +334,8 @@ export function impulseTilt(state, point, deltaDir) {
  * 針の抜去。組織が解放される snap-back ("poyon")。
  */
 export function impulseRemove(state, point, dir) {
-  if (!state) return state;
+  if (!state || typeof state !== 'object') return state;
+  ensureStateArrays(state);
   const p = vec3(point, [0, 0, 0]);
   const d = unit3(dir, [0, 0, -1]);
   for (let i = 0; i < 3; i++) {
