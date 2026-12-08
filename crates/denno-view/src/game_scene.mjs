@@ -1606,7 +1606,9 @@ const I18N = Object.freeze({
     caseLbl: '事件',
     chatTitle: '尋問チャット',
     chatLegend: '右: 尋問官 ／ 左: 脳（回答者）',
-    chatPlaceholder: '被験体に質問する (Enter で送信)',
+    chatPlaceholder: 'ここに被験体への質問を入力…',
+    inputHead: '💬 質問を入力（尋問官）',
+    inputHint: 'Enter で送信',
     send: '送信',
     speakerUser: '尋問官',
     speakerBrain: '被験体（脳）',
@@ -1727,7 +1729,9 @@ const I18N = Object.freeze({
     caseLbl: 'case',
     chatTitle: 'Interrogation Chat',
     chatLegend: 'Right: Interrogator / Left: Brain',
-    chatPlaceholder: 'Ask the subject (Enter to send)',
+    chatPlaceholder: 'Type your question to the subject here…',
+    inputHead: '💬 Ask a Question (Interrogator)',
+    inputHint: 'Press Enter to send',
     send: 'Send',
     speakerUser: 'Interrogator',
     speakerBrain: 'Subject (Brain)',
@@ -2186,6 +2190,8 @@ export async function mountGameScene(root, opts) {
     lblCase: el(root, 'lbl-case'),
     lblChatTitle: el(root, 'lbl-chat-title'),
     lblChatLegend: el(root, 'lbl-chat-legend'),
+    lblInputHead: el(root, 'lbl-input-head'),
+    lblInputHint: el(root, 'lbl-input-hint'),
     lblDepth: el(root, 'lbl-depth'),
     lblTwist: el(root, 'lbl-twist'),
     lblMode: el(root, 'lbl-mode'),
@@ -2420,6 +2426,8 @@ export async function mountGameScene(root, opts) {
     setText(nodes.lblCase, t.caseLbl);
     setText(nodes.lblChatTitle, t.chatTitle);
     setText(nodes.lblChatLegend, t.chatLegend);
+    setText(nodes.lblInputHead, t.inputHead);
+    setText(nodes.lblInputHint, t.inputHint);
     setText(nodes.send, t.send);
     if (nodes.input) nodes.input.placeholder = t.chatPlaceholder;
     setText(nodes.langToggle, t.langBtn);

@@ -244,14 +244,43 @@
     white-space: nowrap;
   }
   .chip:hover { background: #12303f; }
-  .chat-row { display: flex; gap: 8px; align-items: flex-end; }
-  #chat-input {
-    flex: 1; resize: none; height: 46px; min-width: 0;
-    background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 8px;
-    font: inherit; font-size: 12px; padding: 8px 10px; outline: none;
+  .chat-composer {
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 9px 10px 10px; border-radius: 10px;
+    background: linear-gradient(180deg, rgba(11, 30, 44, .95), rgba(7, 20, 31, .98));
+    border: 1.5px solid rgba(0, 234, 255, .58);
+    box-shadow: 0 0 20px rgba(0, 234, 255, .16), inset 0 1px 0 rgba(160, 240, 255, .14);
   }
-  #chat-input:focus { border-color: #2f8aa8; }
-  #chat-send { height: 46px; padding: 0 16px; border-radius: 8px; }
+  .chat-composer:focus-within {
+    border-color: #00eaff;
+    box-shadow: 0 0 24px rgba(0, 234, 255, .32), 0 0 0 2px rgba(0, 234, 255, .2);
+  }
+  .composer-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10px; letter-spacing: .05em; color: #7beeff; font-weight: 600;
+  }
+  .composer-hint { color: #7ab3c7; font-size: 9.5px; font-weight: 400; }
+  .chat-row { display: flex; gap: 8px; align-items: stretch; }
+  #chat-input {
+    flex: 1; resize: none; height: 52px; min-width: 0;
+    background: #0d2434; color: #f2fcff; border: 1.5px solid #2fa7cc; border-radius: 8px;
+    font: inherit; font-size: 13px; line-height: 1.45; padding: 9px 11px; outline: none;
+  }
+  #chat-input::placeholder { color: #8ec9dd; opacity: .95; }
+  #chat-input:focus {
+    border-color: #6cf3ff; background: #102d40;
+    box-shadow: 0 0 0 2px rgba(0, 234, 255, .24);
+  }
+  #chat-send {
+    height: 52px; min-width: 72px; padding: 0 16px; border-radius: 8px;
+    background: linear-gradient(180deg, #19e6ff, #00acc7);
+    border: 1px solid #84f6ff; color: #03131b; font-weight: 700; font-size: 12px;
+    letter-spacing: .04em; box-shadow: 0 0 14px rgba(0, 234, 255, .28);
+  }
+  #chat-send:hover {
+    background: linear-gradient(180deg, #52efff, #0cc4e0);
+    border-color: #bffaff; color: #020e14;
+  }
 
   /* ---- right-hand compact status & vitals sidebar ---------------------- */
   .status-sidebar {
@@ -448,9 +477,15 @@
     </div>
     <div id="chat-log"></div>
     <div id="quick-asks" class="quick-asks"></div>
-    <div class="chat-row">
-      <textarea id="chat-input" placeholder="被験体に質問する (Enter で送信)"></textarea>
-      <button id="chat-send" type="button">送信</button>
+    <div class="chat-composer">
+      <div class="composer-head">
+        <span id="lbl-input-head">💬 質問を入力</span>
+        <span id="lbl-input-hint" class="composer-hint">Enter で送信</span>
+      </div>
+      <div class="chat-row">
+        <textarea id="chat-input" placeholder="ここに被験体への質問を入力…"></textarea>
+        <button id="chat-send" type="button">送信</button>
+      </div>
     </div>
   </section>
   <section class="stage">
