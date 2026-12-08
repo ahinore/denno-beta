@@ -4294,9 +4294,11 @@ pub(crate) const ATTN_PF9B_BQ: usize = 64;
 pub(crate) const ATTN_PF9B_THREADS: usize = 256;
 
 
-/// `DENNO_PF_FULL_ATTN_OPT3` の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
+/// `DENNO_PF_FULL_ATTN_OPT3` の解釈 (純関数)。**既定 on** (lab t5016d/e で採択。
+/// 14k の total gpu_busy が 1937-2041 -> 1872-1897 ms、3 サンプルすべてが
+/// base の 4 サンプルより低い)。切り戻しは `=0`。
 pub(crate) fn pf_full_attn_opt3_from_value(v: Option<&str>) -> bool {
-    denno_telemetry::env_parse::bool_or(v, false)
+    denno_telemetry::env_parse::bool_or(v, true)
 }
 
 

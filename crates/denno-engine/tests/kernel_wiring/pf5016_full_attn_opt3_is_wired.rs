@@ -90,7 +90,7 @@ fn pf5016_full_attn_opt3_is_wired() {
         "v9 への切り戻しが無い"
     );
 
-    // 3. 台帳 (既定 off)。未設定で false。
+    // 3. 台帳 (**既定 on**。lab t5016d/e の 14k total gpu_busy で採択)。
     #[cfg(feature = "cuda")]
     {
         use denno_engine::env_gates::KNOWN_ENV_GATES;
@@ -103,23 +103,22 @@ fn pf5016_full_attn_opt3_is_wired() {
             KNOWN_ENV_GATES.contains(&"DENNO_PF_FULL_ATTN_OPT3_CHECK"),
             "診断ゲートが KNOWN_ENV_GATES に無い"
         );
-        let off: Vec<_> = DEFAULT_OFF_GATES
-            .iter()
-            .filter(|g| g.env == "DENNO_PF_FULL_ATTN_OPT3")
-            .collect();
-        assert_eq!(off.len(), 1, "既定 off の台帳に 1 行だけ無い");
         assert!(
-            !(off[0].parse)(None),
-            "未設定で on になった (既定 off でない)"
+            !DEFAULT_OFF_GATES
+                .iter()
+                .any(|g| g.env == "DENNO_PF_FULL_ATTN_OPT3"),
+            "既定 on なのに既定 off の台帳にも載っている"
         );
-        assert!((off[0].parse)(Some("1")), "明示的な真値で on にならない");
         let on: Vec<_> = DEFAULT_ON_GATES
             .iter()
             .filter(|g| g.env == "DENNO_PF_FULL_ATTN_OPT3")
             .collect();
-        assert_eq!(on.len(), 1, "PTX 台帳に 1 行だけ無い");
+        assert_eq!(on.len(), 1, "既定 on の台帳に 1 行だけ無い");
         assert_eq!(on[0].ptx, "kernels_attn_pf9.ptx");
         assert_eq!(on[0].entries, &["dno_attention_prefill9b"]);
         assert_eq!(on[0].path_env, "DENNO_PF_ATTN9_PTX");
+        // 未設定で on (= 既定 on)、`=0` で off。
+        let g = on[0];
+        assert!((g.on)(), "未設定で on にならない (既定 on でない)");
     }
 }
