@@ -18,6 +18,15 @@ const GGML_Q4_K = 12;
 const GGML_Q5_K = 13;
 const GGML_Q6_K = 14;
 
+// Manifest quant type -> WGSL builder key.
+const TY_KIND = {
+  [GGML_F32]: 'f32',
+  [GGML_Q8_0]: 'q8_0',
+  [GGML_Q4_K]: 'q4k',
+  [GGML_Q5_K]: 'q5k',
+  [GGML_Q6_K]: 'q6k',
+};
+
 // Maximum number of prompt tokens batched into one prefill chunk. Must be <= MATMUL_MAX_B.
 export const MAX_PREFILL_B = 8;
 const MATMUL_MAX_B = 16;
@@ -467,6 +476,204 @@ fn main(
   }
 ${loop}
 ${reduce}
+}
+`;
+}
+
+// ---- 1a2. Specialised high-throughput lm_head shader --------------------------
+//
+// The lm_head projection dominates decode bandwidth: VOCAB (248,320) rows read
+// against an E-wide activation. Because E (1024) fits entirely in workgroup
+// shared memory, each workgroup cooperatively stages the whole `xn` vector once
+// (x_smem, 8 KiB for E <= 2048) and reuses it across 8 output rows, so the
+// activation is read from global memory exactly once per workgroup instead of
+// once per row. Each workgroup also fuses the repeat penalty (via a compact
+// token bitmap, preserving baseline semantics exactly) and a per-workgroup
+// top-2 reduction into a tiny candidate buffer, so the second pass never touches
+// the full 993 KiB logits tensor. If E > 2048 the engine falls back to the
+// generic MatVec path.
+
+export const LMHEAD_MAX_E = 2048;
+export const LMHEAD_ROWS_PER_WG = 8;
+
+// Whether the specialised lm_head shader can run for this activation width and
+// quant type. E must fit in the fixed 2048-float workgroup staging buffer and be
+// a whole number of quant blocks for the block-based formats.
+export function lmHeadFusedSupported({ E, ty } = {}) {
+  if (!(E > 0) || E > LMHEAD_MAX_E) return false;
+  if (ty === GGML_Q4_K || ty === GGML_Q5_K || ty === GGML_Q6_K) return E % 256 === 0;
+  if (ty === GGML_Q8_0) return E % 32 === 0;
+  if (ty === GGML_F32) return true;
+  return false;
+}
+
+// Per-row dot-product body against the shared x_smem staging buffer.
+function emitLmHeadRow(kind, acc) {
+  if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k') {
+    const layout = QUANT_LAYOUT[kind];
+    return /* wgsl */ `
+    let mi = 0u;
+    let n_blocks = cols >> 8u;
+    let row_off = row * n_blocks * ${layout.blockBytes}u;
+    for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
+      ${emitCachedBlock(kind, '', acc, (e) => `x_smem[bi * 256u + (${e})]`)}
+    }`;
+  }
+  if (kind === 'q8_0') {
+    return /* wgsl */ `
+    let nb = cols >> 5u;
+    let roff = row * nb * 34u;
+    let subq = tid >> 3u;
+    let ioq = (tid & 7u) * 4u;
+    for (var b0: u32 = 0u; b0 < nb; b0 = b0 + 4u) {
+      let bi = b0 + subq;
+      if (bi < nb) {
+        let base = roff + bi * 34u;
+        let dq = rd_f16(base);
+        let qw = rd_u32(base + 2u + ioq);
+        let xo = bi * 32u + ioq;
+        for (var tq: u32 = 0u; tq < 4u; tq = tq + 1u) {
+          let qb = (qw >> (tq * 8u)) & 0xffu;
+          let qq = f32(select(i32(qb), i32(qb) - 256, qb >= 128u));
+          ${acc}[0] = ${acc}[0] + dq * qq * x_smem[xo + tq];
+        }
+      }
+    }`;
+  }
+  return /* wgsl */ `
+    let rowb = row * cols;
+    for (var k: u32 = tid; k < cols; k = k + 32u) {
+      let wv = bitcast<f32>(w_buf[rowb + k]);
+      ${acc}[0] = ${acc}[0] + wv * x_smem[k];
+    }`;
+}
+
+export function buildLmHeadWgsl(quantKind, opts = {}) {
+  const sgMode = opts.subgroups
+    ? chooseSubgroupMode({
+        hasSubgroups: true,
+        subgroupMinSize: opts.subgroupSize,
+        subgroupMaxSize: opts.subgroupSize,
+      })
+    : 'barrier';
+  const useSg = sgMode === 'subgroup16' || sgMode === 'subgroup32';
+  const sgParams = useSg
+    ? `,
+  @builtin(subgroup_size) sg_size: u32,
+  @builtin(subgroup_invocation_id) sg_id: u32`
+    : '';
+  const enable = useSg ? 'enable subgroups;\n' : '';
+  const rowBody = emitLmHeadRow(quantKind, 'accA');
+  const reduce = useSg
+    ? /* wgsl */ `
+  let part = subgroupAdd(accA[0]);
+  let nsub = 32u / sg_size;
+  if (sg_id == 0u) {
+    red[ry * nsub + (tid / sg_size)] = part;
+  }
+  workgroupBarrier();
+  if (tid == 0u) {
+    var s: f32 = 0.0;
+    for (var q: u32 = 0u; q < nsub; q = q + 1u) {
+      s = s + red[ry * nsub + q];
+    }
+    red[ry * 32u] = s;
+  }
+  workgroupBarrier();`
+    : /* wgsl */ `
+  red[ry * 32u + tid] = accA[0];
+  workgroupBarrier();
+  for (var s: u32 = 16u; s > 0u; s = s >> 1u) {
+    if (tid < s) {
+      red[ry * 32u + tid] = red[ry * 32u + tid] + red[ry * 32u + tid + s];
+    }
+    workgroupBarrier();
+  }`;
+
+  return /* wgsl */ `${enable}${matmulStructs()}
+struct LmHeadParams {
+  rows: u32,
+  cols: u32,
+  row_base: u32,
+  cand_offset: u32,
+  penalty: f32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+}
+@group(0) @binding(0) var<storage, read> w_buf: array<u32>;
+@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> penalty_map: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out_ids: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_vals: array<f32>;
+@group(0) @binding(5) var<uniform> params: LmHeadParams;
+${emitLoaders('', 'w_buf')}
+
+var<workgroup> x_smem: array<f32, 2048>;
+var<workgroup> red: array<f32, 256>;
+var<workgroup> cand_v: array<f32, 8>;
+var<workgroup> cand_i: array<u32, 8>;
+
+@compute @workgroup_size(32, 8, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>${sgParams},
+) {
+  let tid = lid.x;
+  let ry = lid.y;
+  let lin = ry * 32u + tid;
+  let cols = params.cols;
+  let rows = params.rows;
+  let row = wid.x * 8u + ry;
+
+  // Stage the entire activation vector once per workgroup; all 8 rows reuse it.
+  for (var i: u32 = lin; i < cols; i = i + 256u) {
+    x_smem[i] = x_buf[i];
+  }
+  workgroupBarrier();
+
+  var accA: array<f32, 1>;
+  accA[0] = 0.0;
+  if (row < rows) {
+${rowBody}
+  }
+${reduce}
+  if (tid == 0u) {
+    var v = red[ry * 32u];
+    if (row < rows) {
+      let gid = params.row_base + row;
+      let bit = (penalty_map[gid >> 5u] >> (gid & 31u)) & 1u;
+      if (bit != 0u) {
+        v = select(v * params.penalty, v / params.penalty, v > 0.0);
+      }
+      cand_v[ry] = v;
+      cand_i[ry] = gid;
+    } else {
+      cand_v[ry] = -1e30;
+      cand_i[ry] = 0u;
+    }
+  }
+  workgroupBarrier();
+  if (lin == 0u) {
+    var b1v: f32 = -1e30;
+    var b1i: u32 = 0u;
+    var b2v: f32 = -1e30;
+    var b2i: u32 = 0u;
+    for (var q: u32 = 0u; q < 8u; q = q + 1u) {
+      let cv = cand_v[q];
+      let ci = cand_i[q];
+      if (cv > b1v) {
+        b2v = b1v; b2i = b1i; b1v = cv; b1i = ci;
+      } else if (cv > b2v) {
+        b2v = cv; b2i = ci;
+      }
+    }
+    let o = (params.cand_offset + wid.x) * 2u;
+    out_ids[o] = b1i;
+    out_vals[o] = b1v;
+    out_ids[o + 1u] = b2i;
+    out_vals[o + 1u] = b2v;
+  }
 }
 `;
 }
@@ -1520,6 +1727,120 @@ fn main(
 }
 `;
 
+// Compact token bitmap for the fused lm_head repeat penalty. Clearing the bitmap
+// (one clearBuffer per decode token, ~31 KiB for a 248k vocab) and atomicOr-ing a
+// single bit per history token dedupes history exactly like the baseline
+// WGSL_REPEAT_PENALTY first-index-wins scan, but the lm_head shader can then test
+// membership with one bit read per output row instead of materialising logits.
+const WGSL_PENALTY_MAP = /* wgsl */ `
+struct PMapParams {
+  hist_len: u32,
+  vocab_size: u32,
+  _p0: u32,
+  _p1: u32,
+}
+@group(0) @binding(0) var<storage, read_write> bitmap: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> history: array<u32>;
+@group(0) @binding(2) var<uniform> params: PMapParams;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.hist_len) { return; }
+  let tok = history[i];
+  if (tok < params.vocab_size) {
+    atomicOr(&bitmap[tok >> 5u], 1u << (tok & 31u));
+  }
+}
+`;
+
+// Final reduction over the compact lm_head candidate buffer (2 candidates per
+// lm_head workgroup). Each of the 256 groups scans a contiguous slice of the
+// candidate array and keeps its top-2, yielding the 512 telemetry candidates.
+// This replaces the full 248,320-logit strided scan with a ~60k-candidate scan.
+const WGSL_TOPK_CAND = /* wgsl */ `
+struct TopkParams {
+  vocab_size: u32,
+  num_groups: u32,
+  _p0: u32,
+  _p1: u32,
+}
+@group(0) @binding(0) var<storage, read> cand_ids: array<u32>;
+@group(0) @binding(1) var<storage, read> cand_vals: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_ids: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out_vals: array<f32>;
+@group(0) @binding(4) var<uniform> params: TopkParams;
+
+var<workgroup> s_val1: array<f32, 256>;
+var<workgroup> s_id1: array<u32, 256>;
+var<workgroup> s_val2: array<f32, 256>;
+var<workgroup> s_id2: array<u32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let tid = lid.x;
+  let g = wid.x;
+  let chunk = (params.vocab_size + params.num_groups - 1u) / params.num_groups;
+  let start = g * chunk;
+  let end = min(start + chunk, params.vocab_size);
+  var best1_v: f32 = -1e30;
+  var best1_i: u32 = 0u;
+  var best2_v: f32 = -1e30;
+  var best2_i: u32 = 0u;
+
+  for (var idx: u32 = start + tid; idx < end; idx = idx + 256u) {
+    let v = cand_vals[idx];
+    let id = cand_ids[idx];
+    if (v > best1_v) {
+      best2_v = best1_v;
+      best2_i = best1_i;
+      best1_v = v;
+      best1_i = id;
+    } else if (v > best2_v) {
+      best2_v = v;
+      best2_i = id;
+    }
+  }
+
+  s_val1[tid] = best1_v;
+  s_id1[tid] = best1_i;
+  s_val2[tid] = best2_v;
+  s_id2[tid] = best2_i;
+  workgroupBarrier();
+
+  for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+    if (tid < s) {
+      let o = tid + s;
+      var b1v = s_val1[tid]; var b1i = s_id1[tid];
+      var b2v = s_val2[tid]; var b2i = s_id2[tid];
+      let c1v = s_val1[o];   let c1i = s_id1[o];
+      let c2v = s_val2[o];   let c2i = s_id2[o];
+      if (c1v > b1v) {
+        b2v = b1v; b2i = b1i;
+        b1v = c1v; b1i = c1i;
+      } else if (c1v > b2v) {
+        b2v = c1v; b2i = c1i;
+      }
+      if (c2v > b2v) {
+        b2v = c2v; b2i = c2i;
+      }
+      s_val1[tid] = b1v; s_id1[tid] = b1i;
+      s_val2[tid] = b2v; s_id2[tid] = b2i;
+    }
+    workgroupBarrier();
+  }
+  if (tid == 0u) {
+    out_ids[g * 2u] = s_id1[0];
+    out_vals[g * 2u] = s_val1[0];
+    out_ids[g * 2u + 1u] = s_id2[0];
+    out_vals[g * 2u + 1u] = s_val2[0];
+  }
+}
+`;
+
 // Static shader catalogue (used by the invariant tests and for introspection).
 export function shaderSources() {
   return {
@@ -1546,6 +1867,14 @@ export function shaderSources() {
     post_layer: WGSL_POST_LAYER,
     rep_penalty: WGSL_REPEAT_PENALTY,
     topk: WGSL_TOPK_REDUCE,
+    penalty_map: WGSL_PENALTY_MAP,
+    topk_cand: WGSL_TOPK_CAND,
+    lm_head_q4k: buildLmHeadWgsl('q4k'),
+    lm_head_q5k: buildLmHeadWgsl('q5k'),
+    lm_head_q6k: buildLmHeadWgsl('q6k'),
+    lm_head_q8_0: buildLmHeadWgsl('q8_0'),
+    lm_head_f32: buildLmHeadWgsl('f32'),
+    lm_head_q4k_sg32: buildLmHeadWgsl('q4k', { subgroups: true, subgroupSize: 32 }),
   };
 }
 
@@ -1680,6 +2009,89 @@ export function unpackTelemetry(arrayBuffer, { topkTotal, nLayer }) {
   const vals = f32.slice(topkTotal, topkTotal * 2);
   const rms = f32.slice(topkTotal * 2, topkTotal * 2 + nLayer);
   return { ids, vals, rms };
+}
+
+// ---- CPU references for the fused lm_head + repeat-penalty + top-k pipeline ---
+//
+// These mirror the WGSL math exactly so the CPU gate can prove the fused path is
+// numerically identical to the baseline `lm_head -> repPenalty -> topk` chain,
+// including repeated history tokens, negative logits, ties and the split-chunk
+// vocab index offsets (row_base == halfRows for the second weight chunk).
+
+// Baseline repeat-penalty semantics: apply once per unique history token,
+// dividing positive logits and multiplying non-positive ones.
+export function applyRepeatPenaltyInPlace(logits, history, penalty) {
+  if (!(penalty > 1.001) || !history || history.length === 0) return logits;
+  const seen = new Set();
+  for (let i = 0; i < history.length; i++) {
+    const tok = history[i] >>> 0;
+    if (tok >= logits.length || seen.has(tok)) continue;
+    seen.add(tok);
+    const v = logits[tok];
+    logits[tok] = v > 0 ? v / penalty : v * penalty;
+  }
+  return logits;
+}
+
+// Per-workgroup candidate extraction: split [start,end) into blocks of
+// `rowsPerWg` rows, keep each block's top-`candPerWg` by (value desc, id asc),
+// with global ids (row index). Mirrors buildLmHeadWgsl.
+export function jsLmHeadCandidates(logits, start, end, { rowsPerWg = LMHEAD_ROWS_PER_WG, candPerWg = 2 } = {}) {
+  const ids = [];
+  const vals = [];
+  for (let b = start; b < end; b += rowsPerWg) {
+    const block = [];
+    const stop = Math.min(b + rowsPerWg, end);
+    for (let i = b; i < stop; i++) block.push({ id: i, v: logits[i] });
+    block.sort((a, c) => (c.v - a.v) || (a.id - c.id));
+    const keep = Math.min(candPerWg, block.length);
+    for (let k = 0; k < keep; k++) {
+      ids.push(block[k].id);
+      vals.push(block[k].v);
+    }
+  }
+  return { ids, vals };
+}
+
+// Final contiguous-group top-2 reduction over a candidate buffer. Mirrors
+// WGSL_TOPK_CAND (numGroups * 2 outputs, empty groups stay -1e30 / id 0).
+export function jsFinalTopk(candIds, candVals, numGroups = 256) {
+  const n = candIds.length;
+  const outIds = new Uint32Array(numGroups * 2);
+  const outVals = new Float32Array(numGroups * 2).fill(-1e30);
+  const chunk = Math.max(1, Math.ceil(n / numGroups));
+  for (let g = 0; g < numGroups; g++) {
+    const s = g * chunk;
+    const e = Math.min(s + chunk, n);
+    let b1v = -1e30, b1i = 0, b2v = -1e30, b2i = 0;
+    for (let i = s; i < e; i++) {
+      const v = candVals[i];
+      const id = candIds[i];
+      if (v > b1v) {
+        b2v = b1v; b2i = b1i; b1v = v; b1i = id;
+      } else if (v > b2v) {
+        b2v = v; b2i = id;
+      }
+    }
+    outIds[g * 2] = b1i;
+    outVals[g * 2] = b1v;
+    outIds[g * 2 + 1] = b2i;
+    outVals[g * 2 + 1] = b2v;
+  }
+  return { ids: outIds, vals: outVals };
+}
+
+// Full fused pipeline reference: penalise, extract per-block candidates over the
+// two weight chunks (row_base 0 and halfRows), then final top-k reduce.
+export function jsLmHeadTopkFused(logits, history, penalty, opts = {}) {
+  const { rowsPerWg = LMHEAD_ROWS_PER_WG, candPerWg = 2, numGroups = 256, halfRows } = opts;
+  const pen = Float32Array.from(logits);
+  applyRepeatPenaltyInPlace(pen, history, penalty);
+  const vocab = pen.length;
+  const half = halfRows == null ? Math.floor(vocab / 2) : halfRows;
+  const c0 = jsLmHeadCandidates(pen, 0, half, { rowsPerWg, candPerWg });
+  const c1 = jsLmHeadCandidates(pen, half, vocab, { rowsPerWg, candPerWg });
+  return jsFinalTopk(c0.ids.concat(c1.ids), c0.vals.concat(c1.vals), numGroups);
 }
 
 // f16 packing helpers mirroring WGSL pack2x16float/unpack2x16float (little-endian:
@@ -1917,6 +2329,23 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     [GGML_F32]: ff32,
   };
 
+  // Specialised lm_head pipeline (shared-x staging + fused penalty/top-k). Only
+  // compiled when the activation width fits the 2048-float workgroup staging
+  // buffer and the head quant type is supported; otherwise the generic MatVec
+  // path below handles E > 2048 cleanly.
+  const fusedLmHead = lmHeadFusedSupported({ E, ty: manifest.lm_head && manifest.lm_head.ty });
+  let lmHeadPipe = null;
+  let penaltyMapPipe = null;
+  let topkCandPipe = null;
+  if (fusedLmHead) {
+    const lmKind = TY_KIND[manifest.lm_head.ty] || 'f32';
+    [lmHeadPipe, penaltyMapPipe, topkCandPipe] = await Promise.all([
+      mkPipe(buildLmHeadWgsl(lmKind, mmOpts), 'lm_head'),
+      mkPipe(WGSL_PENALTY_MAP, 'penalty_map'),
+      mkPipe(WGSL_TOPK_CAND, 'topk_cand'),
+    ]);
+  }
+
   const pipes = {
     mv: {
       [GGML_Q4_K]: mvQ4k,
@@ -2023,6 +2452,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     fullAttn: new Uint32Array(4),
     postFlags: new Uint32Array(4),
     singleTok: new Uint32Array(1),
+    lmhF32: new Float32Array(1),
     historyDelta: new Uint32Array(cfg.max_ctx),
   };
   tokenViews.fpU32 = new Uint32Array(tokenViews.fpArr);
@@ -2316,22 +2746,96 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const rowBytes = head.bytes / head.rows;
   const halfRows = Math.floor(head.rows / 2);
   const remRows = head.rows - halfRows;
-  const lmHead0 = makeMatvecOp(
-    { off: head.off, bytes: halfRows * rowBytes, ty: head.ty, rows: halfRows, cols: head.cols },
-    scratch.logitXn,
-    scratch.logits,
-    0,
-    logitBatchU,
-    'lm_head.0',
-  );
-  const lmHead1 = makeMatvecOp(
-    { off: head.off + halfRows * rowBytes, bytes: remRows * rowBytes, ty: head.ty, rows: remRows, cols: head.cols },
-    scratch.logitXn,
-    scratch.logits,
-    halfRows,
-    logitBatchU,
-    'lm_head.1',
-  );
+  let lmHead0 = null;
+  let lmHead1 = null;
+  let fusedHead = null;
+  if (fusedLmHead) {
+    // Two weight chunks (row_base 0 and halfRows) both feed one shared candidate
+    // buffer; each workgroup emits its local top-2 for the final tiny reduce.
+    const wg0 = Math.ceil(halfRows / LMHEAD_ROWS_PER_WG);
+    const wg1 = Math.ceil(remRows / LMHEAD_ROWS_PER_WG);
+    const candCount = (wg0 + wg1) * 2;
+    scratch.candIds = createZeroStorage(candCount * 4);
+    scratch.candVals = createZeroStorage(candCount * 4);
+    scratch.penaltyMap = createZeroStorage(Math.ceil(VOCAB / 32) * 4);
+    const w0 = uploadBytes(head.off, halfRows * rowBytes);
+    const w1 = uploadBytes(head.off + halfRows * rowBytes, remRows * rowBytes);
+    const mkHeadU = (rows, rowBase, candOffset) => {
+      const ab = new ArrayBuffer(32);
+      const u = new Uint32Array(ab);
+      new Float32Array(ab)[4] = 1.0;
+      u[0] = rows;
+      u[1] = E;
+      u[2] = rowBase;
+      u[3] = candOffset;
+      const buf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(buf, 0, u);
+      return buf;
+    };
+    const u0 = mkHeadU(halfRows, 0, 0);
+    const u1 = mkHeadU(remRows, halfRows, wg0);
+    const mkHeadBg = (wBuf, uBuf) =>
+      device.createBindGroup({
+        layout: lmHeadPipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: wBuf } },
+          { binding: 1, resource: { buffer: scratch.logitXn } },
+          { binding: 2, resource: { buffer: scratch.penaltyMap } },
+          { binding: 3, resource: { buffer: scratch.candIds } },
+          { binding: 4, resource: { buffer: scratch.candVals } },
+          { binding: 5, resource: { buffer: uBuf } },
+        ],
+      });
+    const penaltyMapU = createUniformU32(new Uint32Array([0, VOCAB, 0, 0]));
+    const penaltyMapBg = device.createBindGroup({
+      layout: penaltyMapPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: scratch.penaltyMap } },
+        { binding: 1, resource: { buffer: scratch.historyBuf } },
+        { binding: 2, resource: { buffer: penaltyMapU } },
+      ],
+    });
+    const topkCandU = createUniformU32(new Uint32Array([candCount, TOPK_GROUPS, 0, 0]));
+    const topkCandBg = device.createBindGroup({
+      layout: topkCandPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: scratch.candIds } },
+        { binding: 1, resource: { buffer: scratch.candVals } },
+        { binding: 2, resource: { buffer: scratch.telemetry, offset: 0, size: TELEM_TOPK_BYTES } },
+        { binding: 3, resource: { buffer: scratch.telemetry, offset: TELEM_TOPK_BYTES, size: TELEM_TOPK_BYTES } },
+        { binding: 4, resource: { buffer: topkCandU } },
+      ],
+    });
+    fusedHead = {
+      wg0,
+      wg1,
+      u0,
+      u1,
+      bg0: mkHeadBg(w0, u0),
+      bg1: mkHeadBg(w1, u1),
+      penaltyMapU,
+      penaltyMapBg,
+      topkCandBg,
+      candCount,
+    };
+  } else {
+    lmHead0 = makeMatvecOp(
+      { off: head.off, bytes: halfRows * rowBytes, ty: head.ty, rows: halfRows, cols: head.cols },
+      scratch.logitXn,
+      scratch.logits,
+      0,
+      logitBatchU,
+      'lm_head.0',
+    );
+    lmHead1 = makeMatvecOp(
+      { off: head.off + halfRows * rowBytes, bytes: remRows * rowBytes, ty: head.ty, rows: remRows, cols: head.cols },
+      scratch.logitXn,
+      scratch.logits,
+      halfRows,
+      logitBatchU,
+      'lm_head.1',
+    );
+  }
   if (onProgress) onProgress('gpu_upload', N_LAYER + 2, N_LAYER + 2);
 
   // Reusable WASM scratch for embedding lookup (BATCH_CAP rows).
@@ -2432,8 +2936,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
 
     // 3. Repeat-penalty history: upload the prompt ONCE, then append only the new
     //    token(s) at the incremental cursor. A max_ctx wrap triggers a full rewrite.
+    let rpPlan = null;
     if (needLogits && history && history.length > 0 && repeatPenalty > 1.001) {
       const plan = historyUpload.plan(history.length);
+      rpPlan = plan;
       if (plan.mode === 'full') {
         for (let k = 0; k < plan.count; k++) v.historyDelta[k] = history[plan.histStart + k] >>> 0;
         device.queue.writeBuffer(scratch.historyBuf, 0, v.historyDelta.subarray(0, plan.count));
@@ -2522,22 +3028,56 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     if (needLogits) {
       // Copy the last token's hidden state into the single-token logits path.
       enc.copyBufferToBuffer(scratch.x, (M - 1) * E * 4, scratch.logitX, 0, E * 4);
-      const lp = enc.beginComputePass();
-      dispatchOp(lp, outputNorm);
-      dispatchOp(lp, lmHead0);
-      dispatchOp(lp, lmHead1);
+      if (fusedHead) {
+        // Fused path: no 993 KiB logits tensor. Rebuild the compact penalty
+        // bitmap (cleared first), let lm_head emit per-workgroup top-2
+        // candidates with the penalty already folded in, then a tiny final
+        // reduce over ~60k candidates -> 512 telemetry entries.
+        const pen = rpPlan ? repeatPenalty : 1.0;
+        const hLen = rpPlan ? rpPlan.histLen : 0;
+        enc.clearBuffer(scratch.penaltyMap);
+        if (hLen > 0) {
+          v.rpU32[0] = hLen;
+          v.rpU32[1] = VOCAB;
+          device.queue.writeBuffer(fusedHead.penaltyMapU, 0, v.rpU32);
+        }
+        v.lmhF32[0] = pen;
+        device.queue.writeBuffer(fusedHead.u0, 16, v.lmhF32);
+        device.queue.writeBuffer(fusedHead.u1, 16, v.lmhF32);
+        const lp = enc.beginComputePass();
+        dispatchOp(lp, outputNorm);
+        if (hLen > 0) {
+          lp.setPipeline(penaltyMapPipe);
+          lp.setBindGroup(0, fusedHead.penaltyMapBg);
+          lp.dispatchWorkgroups(Math.ceil(hLen / 64));
+        }
+        lp.setPipeline(lmHeadPipe);
+        lp.setBindGroup(0, fusedHead.bg0);
+        lp.dispatchWorkgroups(fusedHead.wg0);
+        lp.setBindGroup(0, fusedHead.bg1);
+        lp.dispatchWorkgroups(fusedHead.wg1);
+        lp.setPipeline(topkCandPipe);
+        lp.setBindGroup(0, fusedHead.topkCandBg);
+        lp.dispatchWorkgroups(TOPK_GROUPS);
+        lp.end();
+      } else {
+        const lp = enc.beginComputePass();
+        dispatchOp(lp, outputNorm);
+        dispatchOp(lp, lmHead0);
+        dispatchOp(lp, lmHead1);
 
-      if (history && history.length > 0 && repeatPenalty > 1.001) {
-        const hLen = Math.min(history.length, cfg.max_ctx);
-        lp.setPipeline(pipes.repPenalty);
-        lp.setBindGroup(0, repPenBg);
-        lp.dispatchWorkgroups(Math.ceil(hLen / 64));
+        if (history && history.length > 0 && repeatPenalty > 1.001) {
+          const hLen = Math.min(history.length, cfg.max_ctx);
+          lp.setPipeline(pipes.repPenalty);
+          lp.setBindGroup(0, repPenBg);
+          lp.dispatchWorkgroups(Math.ceil(hLen / 64));
+        }
+
+        lp.setPipeline(pipes.topk);
+        lp.setBindGroup(0, topkBg);
+        lp.dispatchWorkgroups(TOPK_GROUPS);
+        lp.end();
       }
-
-      lp.setPipeline(pipes.topk);
-      lp.setBindGroup(0, topkBg);
-      lp.dispatchWorkgroups(TOPK_GROUPS);
-      lp.end();
 
       // One copy of the whole telemetry region -> one mapAsync in readTopAndRms.
       enc.copyBufferToBuffer(scratch.telemetry, 0, readback.combined, 0, TELEM_BYTES);
