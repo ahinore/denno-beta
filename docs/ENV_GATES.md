@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 839 names.
+Total: 841 names.
 
-## PF (303)
+## PF (304)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -105,6 +105,7 @@ Total: 839 names.
 | `DENNO_PF_EXP_BM256` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_COPYMT` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_COPYMT_THREADS` | `crates/denno-engine/src/model/exp_pf.rs` | - |
+| `DENNO_PF_EXP_COPY_OPT2` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_GLUE_OPT` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_GU_OPT` | `crates/denno-engine/src/model/exp_pf.rs` | - |
 | `DENNO_PF_EXP_HC_FUSE` | `crates/denno-engine/src/cuda/pf_chain.rs` | on |
@@ -346,7 +347,7 @@ Total: 839 names.
 | `DENNO_PF_WORK_SLIM_UD` | `crates/denno-engine/src/model/pf_pool.rs` | - |
 | `DENNO_PF_XFER_DBG` | `crates/denno-engine/src/model/q4ledger.rs` | off |
 
-## DEC (77)
+## DEC (78)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -359,6 +360,7 @@ Total: 839 names.
 | `DENNO_DEC_EXP_DN2` | `crates/denno-engine/src/model/exp_iq.rs` | - |
 | `DENNO_DEC_EXP_HIT2` | `crates/denno-engine/src/model/expert_vram.rs` | off |
 | `DENNO_DEC_EXP_HOSTFAST` | `crates/denno-engine/src/model/exp_iq.rs` | - |
+| `DENNO_DEC_EXP_IQ4NL_WAVE1` | `crates/denno-engine/src/model/exp_iq.rs` | - |
 | `DENNO_DEC_EXP_IQ_LD2` | `crates/denno-engine/src/cuda/moe_dec.rs` | - |
 | `DENNO_DEC_EXP_SUM4` | `crates/denno-engine/src/model/exp_iq.rs` | - |
 | `DENNO_DEC_EXP_SUMDEV` | `crates/denno-engine/src/model/qwen4exp/mod.rs` | - |

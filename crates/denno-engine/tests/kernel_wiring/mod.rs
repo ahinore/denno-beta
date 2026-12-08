@@ -71,6 +71,7 @@ mod t474_ram_readahead_cache_is_wired;
 mod t482_early_route_window_exit_is_wired;
 mod t486_early_route_small_window_is_wired;
 mod t490_wide_window_budget_is_wired;
+mod t5141_exp_iq4nl_wave1_is_wired;
 mod t514_host_page_cache_instruments_and_end_drop_are_wired;
 mod t530_staging_copy_instruments_and_gates_are_wired;
 mod t534_down_q5_1_vector_kernel_is_wired;
