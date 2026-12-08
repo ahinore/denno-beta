@@ -913,10 +913,20 @@ pub(crate) const EXP_DN2_SLOT: usize = 4;
 /// task 4080: PTX のエントリ名。
 pub(crate) const EXP_DN2_KERNEL: &str = "dno_exp_gemv_iq4nl_x2";
 
+/// task 5141: 1 wave 版のエントリ名 (重み global)。
+pub(crate) const EXP_DN2_WAVE1_KERNEL: &str = "dno_exp_gemv_iq4nl_wave1";
+
+/// task 5141: 1 wave 版のエントリ名 (重みを shared へ先読み)。
+pub(crate) const EXP_DN2_WAVE1S_KERNEL: &str = "dno_exp_gemv_iq4nl_wave1s";
+
 pub(crate) struct ExpDn2Kernels {
     #[allow(dead_code)]
     module: CUmodule,
     pub(crate) iq4nl: CUfunction,
+    /// task 5141: 1 wave 版 (重み global)。PTX に無ければ `None`。
+    pub(crate) wave1: Option<CUfunction>,
+    /// task 5141: 1 wave 版 (重み shared 先読み)。PTX に無ければ `None`。
+    pub(crate) wave1s: Option<CUfunction>,
 }
 
 unsafe impl Send for ExpDn2Kernels {}
@@ -977,7 +987,29 @@ pub(crate) fn exp_dn2_kernels() -> Option<&'static ExpDn2Kernels> {
                     return None;
                 }
             }
-            Some(ExpDn2Kernels { module, iq4nl: f })
+            // task 5141: 1 wave 版は任意 (無ければ x2 のまま)。引数の数は同じ 8 本。
+            let mut get_opt = |name: &str| -> Option<CUfunction> {
+                let mut cn = name.as_bytes().to_vec();
+                cn.push(0);
+                let mut g: CUfunction = std::ptr::null_mut();
+                let rc = unsafe {
+                    (lib.module_get_function)(&mut g, module, cn.as_ptr() as *const c_char)
+                };
+                if rc != CUDA_SUCCESS {
+                    return None;
+                }
+                log_kernel_attr(lib, g, name);
+                Some(g)
+            };
+            let wave1 = get_opt(EXP_DN2_WAVE1_KERNEL);
+            let wave1s = get_opt(EXP_DN2_WAVE1S_KERNEL);
+            log_kernel_attr(lib, f, EXP_DN2_KERNEL);
+            Some(ExpDn2Kernels {
+                module,
+                iq4nl: f,
+                wave1,
+                wave1s,
+            })
         })
         .as_ref()
 }
@@ -989,14 +1021,28 @@ pub(crate) fn note_exp_dn2_launch() {
     EXP_DN2_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+static EXP_DN2_WAVE1_LAUNCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// task 5141: 1 wave 版を撃った回数 (発火の証拠)。
+pub(crate) fn note_exp_dn2_wave1_launch() {
+    EXP_DN2_WAVE1_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// task 5141: 1 wave 版を撃った回数 (テスト / 診断用)。
+pub fn exp_dn2_wave1_launches() -> u64 {
+    EXP_DN2_WAVE1_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// task 4080: `[exp-dn2]` の 1 行 (ゲート off なら `None`)。
 pub fn exp_dn2_line() -> Option<String> {
     if !crate::model::exp_iq::exp_dn2_enabled() {
         return None;
     }
     let n = EXP_DN2_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+    let w = exp_dn2_wave1_launches();
     Some(format!(
-        "[exp-dn2] launches={n} ptx={}",
+        "[exp-dn2] launches={n} wave1={w} ptx={}",
         if exp_dn2_kernels().is_some() {
             "ok"
         } else {

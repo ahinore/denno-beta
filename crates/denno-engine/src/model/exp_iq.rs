@@ -322,6 +322,95 @@ pub fn dn2_launch(nseg: usize, n_out: usize) -> Option<IqLaunch> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// task 5141: IQ4_NL の down を 1 wave に収める版 (`DENNO_DEC_EXP_IQ4NL_WAVE1`)
+// ---------------------------------------------------------------------------
+//
+// P5082 (lab t5082a) の ncu: `dno_exp_gemv_iq4nl_x2` は実形 (k=640 / n_out=2,560 /
+// nseg=6) で grid (320, nseg) x 128 = 1,920 ブロック = **1.13 wave**。2 周目に
+// こぼれた 220 ブロックが、ほぼ空の 2 周目を丸ごと待つ (tail)。DRAM 19.7% /
+// sector 43% 余り。
+//
+// `dno_exp_gemv_iq4nl_wave1` / `_wave1s` は **1 warp = 4 行** (x2 は 2 行) にして
+// warp 数を半分へ減らし、1 ブロック 16 行 = grid.x 160 にする。実形 nseg=6 で
+// 960 ブロック、nseg=8 で 1,280 ブロック = 1 wave に収まる。1 行の積和の順は
+// x2 と同一なので **値はビット一致**する見込み。
+//
+// 値: `0`/`off`/`false`/`no` = x2 のまま。`1`/`on`/`true`/`yes` = wave1 (重みは
+// global から)。`2` = wave1s (16 行ぶんの重みを shared へ 32 bit 一括コピーで
+// 先読みしてから計算 = global の sector の余りを消す)。既定は lab の結果で決める。
+pub const EXPERT_DN2_WAVE1_ENV: &str = "DENNO_DEC_EXP_IQ4NL_WAVE1";
+
+/// [`EXPERT_DN2_WAVE1_ENV`] の解釈 (純関数)。0 = off / 1 = wave1 / 2 = wave1s。
+/// 未設定は 0 (= x2 のまま)。lab で勝ったら既定を 1 に上げる。
+pub fn exp_dn2_wave1_from_value(v: Option<&str>) -> u8 {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => 0,
+        Some("2") => 2,
+        Some("1" | "on" | "true" | "yes") => 1,
+        _ => 0,
+    }
+}
+
+/// ゲートの段 (プロセスで 1 回だけ env を読む)。
+pub fn exp_dn2_wave1_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        exp_dn2_wave1_from_value(std::env::var(EXPERT_DN2_WAVE1_ENV).ok().as_deref())
+    })
+}
+
+/// ゲートが on か (既定 on の台帳 `DEFAULT_ON_GATES` 用)。
+pub fn exp_dn2_wave1_on() -> bool {
+    exp_dn2_wave1_mode() != 0
+}
+
+/// `DEFAULT_OFF_GATES` 用の真偽版 (段 2 も on とみなす)。
+pub fn exp_dn2_wave1_enabled_from_value(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes" | "2")
+    )
+}
+
+/// この形を wave1 / wave1s で回せるか (純関数)。
+///
+/// カーネルは 1 warp が 1 周で 4 個の 32 要素ブロックを見るので `k % 128 == 0`、
+/// 1 ブロック 16 行なので `n_out % 16 == 0` (端数の扱いを入れない)。shared 版は
+/// 16 * row_bytes バイトを静的に確保するので 48 KiB を超える形は撃たない。
+pub fn wave1_shape_ok(k: usize, n_out: usize, row_bytes: usize) -> bool {
+    k != 0
+        && n_out != 0
+        && k % 128 == 0
+        && n_out % 16 == 0
+        && row_bytes != 0
+        && row_bytes % 2 == 0
+        && 16 * row_bytes <= 48 * 1024
+}
+
+/// `dno_exp_gemv_iq4nl_wave1(s)` の起動形と動的 shared バイト数 (純関数)。
+/// `None` = この形では撃たない。
+pub fn wave1_launch(nseg: usize, n_out: usize, row_bytes: usize) -> Option<(IqLaunch, u32)> {
+    if nseg == 0 || n_out == 0 || n_out % 16 != 0 || row_bytes == 0 {
+        return None;
+    }
+    let tiles = n_out / 16;
+    if nseg > 65535 || tiles > 65535 {
+        return None;
+    }
+    let smem = 16 * row_bytes;
+    if smem > 48 * 1024 {
+        return None;
+    }
+    Some((
+        IqLaunch {
+            grid: (tiles as u32, nseg as u32, 1),
+            block: (128, 1, 1),
+        },
+        smem as u32,
+    ))
+}
+
 
 // ---------------------------------------------------------------------------
 // task 3720: decode MoE の融合 (`DENNO_DEC_FUSE_MOE`)
@@ -2306,6 +2395,67 @@ mod tests {
         assert!(dn2_shape_ok(2560, 640));
         assert!(!dn2_shape_ok(96, 2560), "k が 128 の倍数でない");
         assert!(!dn2_shape_ok(640, 100), "n_out が 8 の倍数でない");
+    }
+
+    /// task 5141: 1 wave 版のゲート解釈 (0 = off / 1 = wave1 / 2 = wave1s)。
+    #[test]
+    fn wave1_from_value_is_staged() {
+        assert_eq!(exp_dn2_wave1_from_value(None), 0);
+        assert_eq!(exp_dn2_wave1_from_value(Some("")), 0);
+        assert_eq!(exp_dn2_wave1_from_value(Some("0")), 0);
+        assert_eq!(exp_dn2_wave1_from_value(Some("off")), 0);
+        assert_eq!(exp_dn2_wave1_from_value(Some("1")), 1);
+        assert_eq!(exp_dn2_wave1_from_value(Some(" on ")), 1);
+        assert_eq!(exp_dn2_wave1_from_value(Some("2")), 2);
+        assert_eq!(exp_dn2_wave1_from_value(Some("なにか")), 0);
+        assert!(!exp_dn2_wave1_enabled_from_value(Some("0")));
+        assert!(exp_dn2_wave1_enabled_from_value(Some("2")));
+    }
+
+    /// task 5141: 起動形 (実形 k=640 / n_out=2,560 / row_bytes=360)。x2 の
+    /// 1,920 ブロック (ncu: 1.13 wave) に対して 960 ブロック = 1 wave に収まる。
+    #[test]
+    fn wave1_launch_fits_one_wave() {
+        let (p, smem) = wave1_launch(6, 2560, 360).expect("実形");
+        assert_eq!(p.grid, (160, 6, 1));
+        assert_eq!(p.block, (128, 1, 1));
+        assert_eq!(smem, 16 * 360);
+        let x2 = dn2_launch(6, 2560).expect("x2");
+        assert_eq!(x2.grid, (320, 6, 1));
+        let b1 = p.grid.0 as usize * p.grid.1 as usize;
+        let b2 = x2.grid.0 as usize * x2.grid.1 as usize;
+        assert_eq!((b1, b2), (960, 1920));
+        // 170 SM x 12 ブロック (128 スレッド / 40 regs 相当) に収まる。
+        assert!(b1 <= 170 * 12, "1 wave に収まらない: {b1}");
+        // nseg=8 でも 1 wave。
+        let (p8, _) = wave1_launch(8, 2560, 360).expect("nseg=8");
+        assert!(p8.grid.0 as usize * p8.grid.1 as usize <= 170 * 12);
+        // 形の門番: 16 行 / ブロックなので n_out は 16 の倍数、k は 128 の倍数。
+        assert!(wave1_shape_ok(640, 2560, 360));
+        assert!(!wave1_shape_ok(96, 2560, 360));
+        assert!(!wave1_shape_ok(640, 2552, 360));
+        assert!(wave1_launch(1, 12, 360).is_none());
+        // shared 版の 48 KiB 上限 (16 * row_bytes)。
+        assert!(!wave1_shape_ok(640, 2560, 4000));
+    }
+
+    /// task 5141: 16 行 / ブロック x 4 行 / warp が全行をちょうど 1 回覆う。
+    #[test]
+    fn wave1_row_cover_is_a_permutation() {
+        const ROWS_PER_WARP: usize = 4;
+        const WARPS: usize = 4;
+        const ROWS: usize = ROWS_PER_WARP * WARPS;
+        let n_out = 2560;
+        let mut seen = vec![0u32; n_out];
+        for bx in 0..n_out / ROWS {
+            for w in 0..WARPS {
+                let r0 = bx * ROWS + w * ROWS_PER_WARP;
+                for r in 0..ROWS_PER_WARP {
+                    seen[r0 + r] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&c| c == 1), "行の覆いが 1 回ずつでない");
     }
 
     /// task 4080: レーン割り当てが (ブロック, 要素) をちょうど 1 回ずつ覆う。

@@ -183,3 +183,184 @@ extern "C" __global__ void dno_exp_gemv_iq4nl_x2(
         if (lane == 0) out[rowB] = sb;
     }
 }
+
+// ---------------------------------------------------------------------------
+// task 5141: 1 wave に収める版 (`DENNO_DEC_EXP_IQ4NL_WAVE1`)
+// ---------------------------------------------------------------------------
+//
+// P5082 (lab t5082a) の ncu 実測: 実形 (k=640 / n_out=2,560 / nseg=6) では
+//   grid = (320, nseg) x 128 スレッド = 1,920 ブロック = **1.13 wave**。
+//   220 ブロックが 2 周目にこぼれ、ほぼ空の 2 周目を丸ごと待つ (tail)。
+//   DRAM は 346 GB/s = 19.7% しか出ておらず、sector は 43% 余る
+//   (重みの 18 バイトブロックを 8 レーンが 4 バイトずつ読むため)。
+//
+// この版は 2 点だけ変える (1 行の積和の順は x2 と同一 = 値はビット一致見込み):
+//
+//   (a) **1 warp = 4 行** (x2 は 2 行)。warp 数が半分になるので、同じ nseg でも
+//       grid.x が 320 -> 160、ブロック数が 1,920 -> 960 で **1 wave に収まる**
+//       (nseg=8 でも 1,280)。x の float4 は 4 行で使い回すので x の読みも半分。
+//   (b) `wave1s` は 16 行ぶんの重み (16 x 360 B = 5,760 B) を shared へ
+//       **32 bit の一括コピー**で先読みしてから計算する。global の重み読みが
+//       「18 バイトブロックを 8 レーンが 4 バイトずつ (重複あり)」から
+//       「線形コピー 1 回」になるので sector の余りが消える (0 追加 VRAM。
+//       shared は 5,760 B / ブロック)。
+//
+// 端数: n_out が 16 の倍数でない形は、はみ出した行を最終行で代用して読み、
+// 書き出しを `r < nrow` で切る (範囲外は読まない)。実形 2,560 は 16 の倍数。
+
+#define WV1_ROWS_PER_WARP 4                            // 1 warp = 4 行
+#define WV1_WARPS 4                                    // 1 ブロック = 4 warp
+#define WV1_ROWS (WV1_ROWS_PER_WARP * WV1_WARPS)       // 1 ブロック = 16 行
+#define WV1_THREADS (WV1_WARPS * 32)                   // 128 スレッド
+
+// 1 warp が 4 行 (rowp[0..3]) を回す本体。rowp は global でも shared でもよい
+// (wave1 は global、wave1s は shared の先頭を渡す)。
+// 1 行の積和は x2 と同一: 4 アキュムレータ -> fold4 -> warp の 16,8,4,2,1 の木。
+__device__ __forceinline__ void wv1_warp4(const unsigned char* const* rowp,
+                                          const float* __restrict__ x,
+                                          const signed char* kv, int g, int bi, bool hi,
+                                          int npass, float* out, int r0, int nrow, int lane)
+{
+    float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int blk = bi;
+    Dn2W wv[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        wv[r] = dn2_prep(rowp[r] + (size_t)blk * 18u, g);
+    }
+    for (int p = 0; p < npass; ++p) {
+        Dn2W nv[4];
+        const bool more = (p + 1 < npass);
+        if (more) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                nv[r] = dn2_prep(rowp[r] + (size_t)(blk + 4) * 18u, g);
+            }
+        }
+        const float4 xf =
+            __ldg(reinterpret_cast<const float4*>(x + (size_t)blk * 32u + (size_t)g * 4u));
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            dn2_acc4(wv[r], xf, kv, hi, a0[r], a1[r], a2[r], a3[r]);
+            wv[r] = nv[r];
+        }
+        blk += 4;
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float s = dn2_reduce(dn2_fold4(a0[r], a1[r], a2[r], a3[r]));
+        if (lane == 0 && r < nrow) {
+            out[r0 + r] = s;
+        }
+    }
+}
+
+// (a) 重みは global から (x2 と同じ読み方)。1 ブロック = 16 行。
+extern "C" __global__ void dno_exp_gemv_iq4nl_wave1(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ signed char sh_kv[16];
+    for (int i = (int)threadIdx.x; i < 16; i += (int)blockDim.x) {
+        sh_kv[i] = dno_kvalues_iq4nl[i];
+    }
+    __syncthreads();
+
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = seg + (size_t)si * 4u;
+    if ((int)sg[1] != 1) return;
+    const float* x = xbase + (size_t)sg[2];
+    float* out = obase + (size_t)sg[3];
+    const unsigned char* w = wptrs[si];
+
+    const int lane = (int)threadIdx.x & 31;
+    const int r0 = (int)blockIdx.x * WV1_ROWS + (int)(threadIdx.x >> 5) * WV1_ROWS_PER_WARP;
+    if (r0 >= n_out) return;
+    const int nrow = (n_out - r0 < WV1_ROWS_PER_WARP) ? (n_out - r0) : WV1_ROWS_PER_WARP;
+    const int nb = n_in >> 5;
+    const int npass = nb >> 2;
+    if (npass <= 0) return;
+
+    const unsigned char* rowp[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int rr = (r < nrow) ? r : (nrow - 1);
+        rowp[r] = w + (size_t)(r0 + rr) * (size_t)row_bytes;
+    }
+    wv1_warp4(rowp, x, sh_kv, lane & 7, lane >> 3, (lane & 7) >= 4, npass, out, r0, nrow, lane);
+}
+
+// (b) 16 行ぶんの重みを shared へ 32 bit 一括コピーで先読みしてから計算する。
+//     動的 shared は 16 * row_bytes バイト (k=640 なら 5,760 B)。
+extern "C" __global__ void dno_exp_gemv_iq4nl_wave1s(
+    const unsigned char* const* __restrict__ wptrs,
+    const float* __restrict__ xbase,
+    float* __restrict__ obase,
+    const unsigned int* __restrict__ seg,
+    int nseg, int n_in, int n_out, int row_bytes)
+{
+    __shared__ signed char sh_kv[16];
+    extern __shared__ unsigned char sh_w[];
+    const int t = (int)threadIdx.x;
+    for (int i = t; i < 16; i += (int)blockDim.x) {
+        sh_kv[i] = dno_kvalues_iq4nl[i];
+    }
+
+    const int si = (int)blockIdx.y;
+    if (si >= nseg) return;
+    const unsigned int* sg = seg + (size_t)si * 4u;
+    if ((int)sg[1] != 1) return;
+    const float* x = xbase + (size_t)sg[2];
+    float* out = obase + (size_t)sg[3];
+    const unsigned char* w = wptrs[si];
+
+    // ブロックで一様な行範囲 (この return はブロック全体で揃う)。
+    const int r0b = (int)blockIdx.x * WV1_ROWS;
+    if (r0b >= n_out) return;
+    const int nrowb = (n_out - r0b < WV1_ROWS) ? (n_out - r0b) : WV1_ROWS;
+
+    // 重みの先読み: 行は連続 (row_bytes 間隔) なので 16 行 = 1 本の連続領域。
+    // 16 バイト整列していれば uint4 (16 B) で写す (動的 shared の先頭は 16 B 整列)。
+    // 整列しない / 端数がある回だけバイトで写す。どちらも warp は 32 バイト以上の
+    // 連続を読むので sector の余りは 0 (x2 の「18 バイトを 8 レーンが 4 バイトずつ」
+    // 読みとは違う)。
+    const unsigned char* src = w + (size_t)r0b * (size_t)row_bytes;
+    const int nbytes = nrowb * row_bytes;
+    const unsigned long long al = (unsigned long long)src | (unsigned long long)nbytes;
+    if ((al & 15ull) == 0ull) {
+        const int nv = nbytes >> 4;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(sh_w);
+        for (int i = t; i < nv; i += WV1_THREADS) {
+            d4[i] = __ldg(s4 + i);
+        }
+    } else {
+        for (int i = t; i < nbytes; i += WV1_THREADS) {
+            sh_w[i] = src[i];
+        }
+    }
+    __syncthreads();
+
+    const int lane = t & 31;
+    const int r0 = r0b + (t >> 5) * WV1_ROWS_PER_WARP;
+    if (r0 >= n_out) return;
+    const int nrow = (n_out - r0 < WV1_ROWS_PER_WARP) ? (n_out - r0) : WV1_ROWS_PER_WARP;
+    const int nb = n_in >> 5;
+    const int npass = nb >> 2;
+    if (npass <= 0) return;
+
+    const unsigned char* rowp[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int rr = (r0 + ((r < nrow) ? r : (nrow - 1))) - r0b;
+        rowp[r] = sh_w + (size_t)rr * (size_t)row_bytes;
+    }
+    wv1_warp4(rowp, x, sh_kv, lane & 7, lane >> 3, (lane & 7) >= 4, npass, out, r0, nrow, lane);
+}

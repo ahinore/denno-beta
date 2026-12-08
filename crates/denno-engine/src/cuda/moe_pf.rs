@@ -1520,6 +1520,30 @@ where
         } else {
             None
         };
+        // task 5141: 1 wave 版 (`DENNO_DEC_EXP_IQ4NL_WAVE1`)。1 warp = 4 行 /
+        // 1 ブロック 16 行にして grid を 1 wave に収める (x2 は 1.13 wave)。
+        // 値は x2 と同一 (1 行の積和の順を変えない)。PTX にエントリが無ければ x2。
+        let dn2_rb = crate::model::exp_iq::row_bytes(ty_d, ff).unwrap_or(0);
+        let wv1_mode = crate::model::exp_iq::exp_dn2_wave1_mode();
+        let wv1_fn = if wv1_mode > 0
+            && ty_d == crate::kquant::GgmlType::IQ4Nl
+            && crate::model::exp_iq::wave1_shape_ok(ff, e, dn2_rb)
+        {
+            crate::cuda::moe_dec::exp_dn2_kernels().and_then(|k| {
+                if wv1_mode >= 2 {
+                    k.wave1s.or(k.wave1)
+                } else {
+                    k.wave1
+                }
+            })
+        } else {
+            None
+        };
+        let wv1_plan = if wv1_fn.is_some() {
+            crate::model::exp_iq::wave1_launch(nseg, e, dn2_rb)
+        } else {
+            None
+        };
         // 縮約カウンタ (u64 x grid.x)。バッファを作り直したら 0 に戻す (base も 0)。
         // 層をまたいで単調増加させ、起動ごとに `base` を積む (memset を挟まない)。
         if fuse_dc {
@@ -1746,6 +1770,29 @@ where
                 )?;
                 dec_exp_kprof::mark(dec_exp_kprof::DOWN);
                 dec_exp_kprof::mark(dec_exp_kprof::SUM);
+            } else if let (Some(wfn), Some((wplan, wsmem))) = (wv1_fn, wv1_plan) {
+                // task 5141: IQ4_NL の down を 1 wave 版で回す。引数は既存カーネルと
+                // 同じ 8 本。動的 shared は wave1s (段 2) のときだけ確保する。
+                let mut pw = pd_addr as *mut c_void;
+                let mut px = act.ptr;
+                let mut po = h.ptr;
+                let mut ps = sgd_addr as *mut c_void;
+                let (mut ns, mut ni, mut no, mut rb) =
+                    (nseg as c_int, ff as c_int, e as c_int, dn2_rb as c_int);
+                let mut args = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void,
+                    &mut ns as *mut _ as *mut c_void,
+                    &mut ni as *mut _ as *mut c_void,
+                    &mut no as *mut _ as *mut c_void,
+                    &mut rb as *mut _ as *mut c_void,
+                ];
+                let smem = if wv1_mode >= 2 { wsmem } else { 0 };
+                ctx.launch_async(wfn, wplan.grid, wplan.block, smem, &mut args)?;
+                crate::cuda::moe_dec::note_exp_dn2_wave1_launch();
+                dec_exp_kprof::mark(dec_exp_kprof::DOWN);
             } else if let (Some(dfn), Some(dplan)) = (dn2_fn, dn2_plan) {
                 // task 4080: IQ4_NL の down を 2 行 / warp のカーネルで回す。
                 // 引数は既存カーネルと同じ 8 本 (segment 表 / 行長 / x / 出力)。
