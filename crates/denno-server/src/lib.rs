@@ -2744,13 +2744,20 @@ async fn add_timing_headers(resp: Response, elapsed: std::time::Duration) -> Res
 /// 認証は要求しない (`/health` / `/ready` と同じ。スクレイパは API キーを持たない)。
 /// ゲージは既存のスケジューラ状態を読むだけで、ここでは何も変えない。
 async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
+    // task 5104: ready / draining は 1 回のスナップショットから導出する。
+    // 旧実装は `serves_requests()` と `is_draining()` を別々に読んでいたため、
+    // drain 遷移の最中に読みの間でスレッドが止まると `denno_server_ready 1` と
+    // `denno_server_draining 1` を同時に含む矛盾した本文を作り得た (task 3709 が
+    // `/ready` で直したのと同じ窓)。`ReadyState` から両方を導出すれば
+    // 「受付可能」と「drain 中」が同時に真になることはない。
+    let (ready, draining) = state.scheduler.lifecycle().metrics_gauges();
     let body = metrics::render(
         &state.model_name,
         state.scheduler.in_flight(),
         state.scheduler.pending(),
         &state.scheduler.stats(),
-        state.scheduler.lifecycle().serves_requests(),
-        state.scheduler.lifecycle().is_draining(),
+        ready,
+        draining,
     );
     (
         [(
