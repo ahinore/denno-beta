@@ -477,6 +477,14 @@ fn parse_split_name(name: &str) -> Option<(u32, u32)> {
     Some((idx, total))
 }
 
+/// 分割 GGUF のシャード総数の上限 (task 5054)。
+///
+/// engine の `discover_shard_paths` (task 4149) と同じ上限。`of-4294967295`
+/// のような壊れた宣言をそのまま `1..=total` で走査すると、数十億個の
+/// 文字列を確保して OOM する。doctor は engine の解析を通らないので、
+/// ここでも同じ上限を掛ける。
+const MAX_SPLIT_SHARDS: u32 = 65_535;
+
 /// `--dir` の中の `.gguf` を見て、分割命名なら欠けと 0 バイトを検出する。
 fn check_shards(dir: &Path) -> Result<ModelReport> {
     let rd = std::fs::read_dir(dir)
@@ -499,6 +507,14 @@ fn check_shards(dir: &Path) -> Result<ModelReport> {
     let mut present: Vec<u32> = Vec::new();
     for s in &shards {
         if let Some((idx, total)) = parse_split_name(&s.name) {
+            // task 5054: 上限を超える宣言は走査前に止める (OOM / 長時間ハング防止)。
+            if total > MAX_SPLIT_SHARDS {
+                anyhow::bail!(
+                    "{}: 分割シャードの総数 {total} が上限 {MAX_SPLIT_SHARDS} を超える \
+                     (壊れたファイル名か)",
+                    s.name
+                );
+            }
             // 複数の分割系列が混ざるディレクトリは想定外。最大の total を採り、
             // 食い違ったら期待数を増やす側に倒さない (誤検出より過小報告)。
             expected = Some(expected.map_or(total, |e| e.min(total)));

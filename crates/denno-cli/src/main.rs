@@ -6,6 +6,7 @@ mod chat;
 mod config;
 mod doctor;
 mod flash_telemetry;
+mod fsutil;
 mod gguf_ext;
 mod inspect;
 mod output;

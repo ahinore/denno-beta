@@ -110,6 +110,15 @@ pub fn read_header(path: &Path) -> Result<GgufHeader> {
     if meta.is_dir() {
         bail!("{} はディレクトリ (GGUF ファイルを指定する)", path.display());
     }
+    // task 5054: FIFO / ソケット / デバイスを弾く。`File::open` は FIFO で
+    // 書き手が来るまでブロックし、`/dev/zero` は無限に読める。どちらも
+    // 「GGUF のヘッダを読む」入力ではないので、開く前に fail-closed で止める。
+    if !meta.is_file() {
+        bail!(
+            "{} は通常ファイルでない (ディレクトリ / FIFO / デバイスは読まない)",
+            path.display()
+        );
+    }
     let file_len = meta.len();
     let mut size = HEADER_PROBE_START.min(file_len.max(1));
     loop {
