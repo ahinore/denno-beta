@@ -4193,8 +4193,15 @@ pub(crate) fn gdn_pf_c64_opt4_on() -> bool {
 /// opt4 / 旧 wy へ静かに落ちる。
 pub const PF_GDN_OPT5_ENV: &str = "DENNO_PF_GDN_OPT5";
 
-/// [`PF_GDN_OPT5_ENV`] の既定 (**既定 off**。lab の A/B で採否を決める)。
-pub const DEFAULT_GDN_OPT5: bool = false;
+/// [`PF_GDN_OPT5_ENV`] の既定 (**既定 on**。lab の A/B で採択)。
+///
+/// lab t5107c / t5107d の 14k (`tok=14018` の台帳、2 対): `ssm` busy が
+/// 497.5 -> 481.3 ms (-16.2) / 510.2 -> 492.5 ms (-17.7) = -3.3% / -3.5%。
+/// `total gpu_busy` は 2,043 -> 1,950 ms / 2,085 -> 1,984 ms (-94 / -100 ms)
+/// だが、そのうち約 80 ms は `mix` の項で、この変更では動かない
+/// (base が常に先に走る = 冷たい page cache の分)。帰属できる分は ssm の
+/// 17 ms。`=0` で opt4 へ切り戻す。
+pub const DEFAULT_GDN_OPT5: bool = true;
 
 /// [`PF_GDN_OPT5_ENV`] の解釈 (純関数)。未設定・空は既定 (`bool_or` 形式)。
 pub(crate) fn gdn_pf_c64_opt5_from_value(v: Option<&str>) -> bool {
@@ -5317,6 +5324,12 @@ fn gdn_pf_c64_launch(
                     _ => (fns.f_c64_wy, c64_wy_smem_bytes(chunk), "plain"),
                 },
             };
+            // task 5107: opt5 は 512 スレッドで撃つ (smem は同じ)。
+            let wy_threads = if wy_kind == "opt5" {
+                GDN_C64_WY5_THREADS
+            } else {
+                GDN_C64_WY_THREADS
+            };
             // どの実体で撃ったかを 1 回だけ出す (黙って旧 wy へ落ちた場合の証拠)。
             {
                 static LOGGED: std::sync::atomic::AtomicU8 =
@@ -5329,16 +5342,10 @@ fn gdn_pf_c64_launch(
                 if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                     eprintln!(
                         "[gdn-pf-c64] wy の実体: {wy_kind} (smem {wy_smem} B, \
-                         block 256 スレッド, grid nv x nchunks)"
+                         block {wy_threads} スレッド, grid nv x nchunks)"
                     );
                 }
             }
-            // task 5107: opt5 は 512 スレッドで撃つ (smem は同じ)。
-            let wy_threads = if wy_kind == "opt5" {
-                GDN_C64_WY5_THREADS
-            } else {
-                GDN_C64_WY_THREADS
-            };
             ctx.launch_async(
                 wy_fn,
                 (nv as u32, nchunks as u32, 1),
@@ -5493,11 +5500,11 @@ mod gdn_c64_tests {
     use super::*;
 
     /// task 5107: `DENNO_PF_GDN_OPT5` (wy のワイドブロック版) の真理値表。
-    /// 未設定・空は既定 off。動的 smem は opt4 と同じ (置き場を変えない)。
+    /// 未設定・空は既定 on (lab t5107c/d で採択)。動的 smem は opt4 と同じ。
     #[test]
     fn c64_wy_opt5_gate_truth_table() {
-        assert!(!gdn_pf_c64_opt5_from_value(None), "未設定の既定は off");
-        assert!(!gdn_pf_c64_opt5_from_value(Some("")), "空も既定 (off)");
+        assert!(gdn_pf_c64_opt5_from_value(None), "未設定の既定は on");
+        assert!(gdn_pf_c64_opt5_from_value(Some("")), "空も既定 (on)");
         for v in ["0", "off", "false", "no", " OFF "] {
             assert!(!gdn_pf_c64_opt5_from_value(Some(v)), "{v:?}");
         }
@@ -5509,7 +5516,7 @@ mod gdn_c64_tests {
         set_gdn_pf_c64_opt5_for_test(Some(false));
         assert!(!gdn_pf_c64_opt5_on());
         set_gdn_pf_c64_opt5_for_test(None);
-        assert!(!gdn_pf_c64_opt5_on(), "env 未設定の既定は off");
+        assert!(gdn_pf_c64_opt5_on(), "env 未設定の既定は on");
         // ワイドブロック版は置き場を変えない (opt4 と同じ 101,120 B)。
         assert_eq!(c64_wy_smem_bytes_opt4(64), 101_120);
         assert_eq!(GDN_C64_WY5_THREADS, 512);
