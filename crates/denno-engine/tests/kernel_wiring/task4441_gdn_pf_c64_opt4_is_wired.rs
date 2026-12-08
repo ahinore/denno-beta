@@ -25,11 +25,16 @@ fn task4441_wy_opt4_entry_and_template_are_in_the_cu() {
         GDN_PF_C64_SRC.contains("dno_gdn_c64_wy_opt4"),
         "stride 65 版の entry が .cu に無い"
     );
-    // 本体は 1 本のテンプレートで、2 つの entry がそれを呼ぶ (式の二重管理を避ける)。
+    // 本体は 1 本のテンプレートで、3 つの entry (旧 / opt4 / opt5) がそれを呼ぶ
+    // (式の二重管理を避ける)。task 5107 でワイドブロック版が増えた。
     assert!(
-        GDN_PF_C64_SRC.contains("c64_wy_body<C64_WY_RDEC_STRIDE, C64_DK>(")
-            && GDN_PF_C64_SRC.contains("c64_wy_body<C64_WY_RDEC_STRIDE_OPT4, C64_WY_LDK_OPT4>("),
-        "テンプレートの実体化が 2 本 (旧 / opt4) でない"
+        GDN_PF_C64_SRC.contains("c64_wy_body<C64_WY_RDEC_STRIDE, C64_DK, C64_WY_THREADS>(")
+            && GDN_PF_C64_SRC
+                .contains("c64_wy_body<C64_WY_RDEC_STRIDE_OPT4, C64_WY_LDK_OPT4, C64_WY_THREADS>(")
+            && GDN_PF_C64_SRC.contains(
+                "c64_wy_body<C64_WY_RDEC_STRIDE_OPT4, C64_WY_LDK_OPT4, C64_WY5_THREADS>("
+            ),
+        "テンプレートの実体化が 3 本 (旧 / opt4 / opt5) でない"
     );
     // mma のオペランド (sK / sQ) も行 stride を +8 する (128 bf16 = 64 バンク分)。
     assert!(
