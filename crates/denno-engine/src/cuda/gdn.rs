@@ -3876,6 +3876,9 @@ pub(crate) const GDN_C64_VBLOCKS: usize = 4;
 pub(crate) const GDN_C64_OPT3_VBLOCKS: usize = 8;
 const GDN_C64_PRE_THREADS: usize = 128;
 const GDN_C64_WY_THREADS: usize = 256;
+/// task 5107: パス 2 のワイドブロック版のスレッド数 (`C64_WY5_THREADS` と一致)。
+/// 動的 smem が 101,120 B で 1 block/SM に固定されるので、ワープ数 = 占有。
+const GDN_C64_WY5_THREADS: usize = 512;
 const GDN_C64_SCAN_THREADS: usize = 256;
 /// task 3866: 合体読み版 norm の 1 ブロックのスレッド数 (1 ワープ = 1 組)。
 /// `kernels_gdn_norm2.cu` の `NORM2_THREADS` と一致させること。
@@ -4175,6 +4178,59 @@ pub(crate) fn gdn_pf_c64_opt4_on() -> bool {
     *ON.get_or_init(|| gdn_pf_c64_opt4_from_value(std::env::var(PF_GDN_OPT4_ENV).ok().as_deref()))
 }
 
+/// `DENNO_PF_GDN_OPT5`: GDN prefill の**パス 2 (wy) をワイドブロック (512
+/// スレッド) で撃つ** (task 5107)。既定 off (lab の A/B で採否を決める)。
+///
+/// 動機 (lab t5107b の ncu、`dno_gdn_c64_wy_opt4`、depth8k、1,913 tok):
+/// 動的 smem 101.12 KB で **1 block/SM 固定**、理論占有 16.67% / 実測 16.66%
+/// (8 ワープ/SM)、grid 1,440 = 8.47 waves。DRAM 10.7% / L2 9.1% /
+/// Compute 48.5% / L1 52.1% で、どの資源も飽和していない = レイテンシ律速。
+/// smem を削って 2 block/SM にすると置き場の作り直しになり丸め位置を触るので、
+/// ワープ数だけを 8 -> 16 に増やす。
+///
+/// 値は `dno_gdn_c64_wy_opt4` と**ビット一致** (列 0..255 の担当だけが変わる)。
+/// PTX に `dno_gdn_c64_wy_opt5` が無い / 動的 smem の opt-in に失敗したときは
+/// opt4 / 旧 wy へ静かに落ちる。
+pub const PF_GDN_OPT5_ENV: &str = "DENNO_PF_GDN_OPT5";
+
+/// [`PF_GDN_OPT5_ENV`] の既定 (**既定 off**。lab の A/B で採否を決める)。
+pub const DEFAULT_GDN_OPT5: bool = false;
+
+/// [`PF_GDN_OPT5_ENV`] の解釈 (純関数)。未設定・空は既定 (`bool_or` 形式)。
+pub(crate) fn gdn_pf_c64_opt5_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_GDN_OPT5)
+}
+
+#[cfg(test)]
+static GDN_C64_OPT5_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用: OPT5 のゲートを env 無しで固定する (`None` で解除)。
+#[cfg(test)]
+pub(crate) fn set_gdn_pf_c64_opt5_for_test(v: Option<bool>) {
+    GDN_C64_OPT5_FORCE.store(
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// OPT5 (wy のワイドブロック版) を使うか (プロセスで 1 回だけ env を読む)。
+pub(crate) fn gdn_pf_c64_opt5_on() -> bool {
+    #[cfg(test)]
+    {
+        match GDN_C64_OPT5_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gdn_pf_c64_opt5_from_value(std::env::var(PF_GDN_OPT5_ENV).ok().as_deref()))
+}
+
 /// `DENNO_PF_GDN_C64_PAD`: パス 3 を**パディング版**で撃つ (**task 3541 から既定 on**)。
 ///
 /// lab t3541d (depth8k、6 COND、SHA 26ff2076e) の実測: scan 段の GPU 時間が
@@ -4375,6 +4431,9 @@ struct GdnPfC64Kernels {
     /// task 4441: Rdec の行 stride 65 版のパス 2 (`DENNO_PF_GDN_OPT4`)。
     /// PTX に無い / 動的 smem の opt-in に失敗したら None (旧 wy へ落ちる)。
     f_c64_wy_opt4: Option<CUfunction>,
+    /// task 5107: パス 2 のワイドブロック (512 スレッド) 版
+    /// (`DENNO_PF_GDN_OPT5`)。PTX に無い / opt-in に失敗したら None。
+    f_c64_wy_opt5: Option<CUfunction>,
     norm: CUfunction,
 }
 
@@ -4486,6 +4545,18 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             f_c64_wy_opt4 = std::ptr::null_mut();
         }
     }
+    // task 5107: パス 2 のワイドブロック (512 スレッド) 版も**任意**。
+    let mut f_c64_wy_opt5: CUfunction = std::ptr::null_mut();
+    unsafe {
+        if (lib.module_get_function)(
+            &mut f_c64_wy_opt5,
+            module,
+            b"dno_gdn_c64_wy_opt5\0".as_ptr() as *const c_char,
+        ) != CUDA_SUCCESS
+        {
+            f_c64_wy_opt5 = std::ptr::null_mut();
+        }
+    }
     let (pre, wy, scan) = (f_c64_pre, f_c64_wy, f_c64_scan);
     // 動的共有メモリの opt-in。3 本それぞれの必要量を設定する。
     let need = [
@@ -4586,6 +4657,29 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
                 }
             }
         }
+        // task 5107: ワイドブロック版の動的 smem の opt-in (opt4 と同じ 101,120 B)。
+        if !f_c64_wy_opt5.is_null() {
+            let bytes = c64_wy_smem_bytes_opt4(chunk);
+            if bytes > limit {
+                eprintln!("{tag} wy_opt5 の動的 smem {bytes} B が上限 {limit} B を超える → opt4 へ");
+                f_c64_wy_opt5 = std::ptr::null_mut();
+            } else {
+                match lib.func_set_attribute {
+                    Some(fn_attr) => {
+                        if (fn_attr)(f_c64_wy_opt5, CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int)
+                            != 0
+                        {
+                            eprintln!("{tag} wy_opt5 の動的 smem {bytes} B の opt-in に失敗 → opt4 へ");
+                            f_c64_wy_opt5 = std::ptr::null_mut();
+                        }
+                    }
+                    None => f_c64_wy_opt5 = std::ptr::null_mut(),
+                }
+                if !f_c64_wy_opt5.is_null() {
+                    log_kernel_attr(lib, f_c64_wy_opt5, "dno_gdn_c64_wy_opt5");
+                }
+            }
+        }
         // task 3541: パディング版の動的 smem の opt-in (要る量が違う)。
         if !f_c64_scan_pad.is_null() {
             let bytes = c64_scan_smem_bytes_pad(chunk);
@@ -4633,6 +4727,11 @@ fn gdn_c64_load(chunk: usize) -> Option<GdnPfC64Kernels> {
             None
         } else {
             Some(f_c64_wy_opt4)
+        },
+        f_c64_wy_opt5: if f_c64_wy_opt5.is_null() {
+            None
+        } else {
+            Some(f_c64_wy_opt5)
         },
         norm,
     })
@@ -5209,15 +5308,24 @@ fn gdn_pf_c64_launch(
         unsafe {
             // task 4441: `DENNO_PF_GDN_OPT4` のときだけ Rdec の行 stride 65 版
             // (`dno_gdn_c64_wy_opt4`)。PTX に無ければ旧 wy で撃つ (値は同じ)。
-            let (wy_fn, wy_smem, wy_kind) = match fns.f_c64_wy_opt4 {
-                Some(f) if gdn_pf_c64_opt4_on() => (f, c64_wy_smem_bytes_opt4(chunk), "opt4"),
-                _ => (fns.f_c64_wy, c64_wy_smem_bytes(chunk), "plain"),
+            // task 5107: `DENNO_PF_GDN_OPT5` のワイドブロック版を最優先
+            // (512 スレッド、smem は opt4 と同じ 101,120 B)。値は opt4 と同一。
+            let (wy_fn, wy_smem, wy_kind) = match fns.f_c64_wy_opt5 {
+                Some(f) if gdn_pf_c64_opt5_on() => (f, c64_wy_smem_bytes_opt4(chunk), "opt5"),
+                _ => match fns.f_c64_wy_opt4 {
+                    Some(f) if gdn_pf_c64_opt4_on() => (f, c64_wy_smem_bytes_opt4(chunk), "opt4"),
+                    _ => (fns.f_c64_wy, c64_wy_smem_bytes(chunk), "plain"),
+                },
             };
             // どの実体で撃ったかを 1 回だけ出す (黙って旧 wy へ落ちた場合の証拠)。
             {
                 static LOGGED: std::sync::atomic::AtomicU8 =
                     std::sync::atomic::AtomicU8::new(0);
-                let bit = if wy_kind == "opt4" { 1u8 } else { 2u8 };
+                let bit = match wy_kind {
+                    "opt5" => 4u8,
+                    "opt4" => 1u8,
+                    _ => 2u8,
+                };
                 if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                     eprintln!(
                         "[gdn-pf-c64] wy の実体: {wy_kind} (smem {wy_smem} B, \
@@ -5225,10 +5333,16 @@ fn gdn_pf_c64_launch(
                     );
                 }
             }
+            // task 5107: opt5 は 512 スレッドで撃つ (smem は同じ)。
+            let wy_threads = if wy_kind == "opt5" {
+                GDN_C64_WY5_THREADS
+            } else {
+                GDN_C64_WY_THREADS
+            };
             ctx.launch_async(
                 wy_fn,
                 (nv as u32, nchunks as u32, 1),
-                (GDN_C64_WY_THREADS as u32, 1, 1),
+                (wy_threads as u32, 1, 1),
                 wy_smem as u32,
                 &mut args,
             )?;
@@ -5377,6 +5491,30 @@ fn gdn_pf_c64_launch(
 #[cfg(test)]
 mod gdn_c64_tests {
     use super::*;
+
+    /// task 5107: `DENNO_PF_GDN_OPT5` (wy のワイドブロック版) の真理値表。
+    /// 未設定・空は既定 off。動的 smem は opt4 と同じ (置き場を変えない)。
+    #[test]
+    fn c64_wy_opt5_gate_truth_table() {
+        assert!(!gdn_pf_c64_opt5_from_value(None), "未設定の既定は off");
+        assert!(!gdn_pf_c64_opt5_from_value(Some("")), "空も既定 (off)");
+        for v in ["0", "off", "false", "no", " OFF "] {
+            assert!(!gdn_pf_c64_opt5_from_value(Some(v)), "{v:?}");
+        }
+        for v in ["1", "on", "true", "yes"] {
+            assert!(gdn_pf_c64_opt5_from_value(Some(v)), "{v:?}");
+        }
+        set_gdn_pf_c64_opt5_for_test(Some(true));
+        assert!(gdn_pf_c64_opt5_on());
+        set_gdn_pf_c64_opt5_for_test(Some(false));
+        assert!(!gdn_pf_c64_opt5_on());
+        set_gdn_pf_c64_opt5_for_test(None);
+        assert!(!gdn_pf_c64_opt5_on(), "env 未設定の既定は off");
+        // ワイドブロック版は置き場を変えない (opt4 と同じ 101,120 B)。
+        assert_eq!(c64_wy_smem_bytes_opt4(64), 101_120);
+        assert_eq!(GDN_C64_WY5_THREADS, 512);
+        assert!(GDN_C64_WY5_THREADS > GDN_C64_WY_THREADS);
+    }
 
     #[test]
     fn c64_gate_defaults_on() {
