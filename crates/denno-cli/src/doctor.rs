@@ -493,12 +493,25 @@ fn check_shards(dir: &Path) -> Result<ModelReport> {
     for e in rd.flatten() {
         let p = e.path();
         if crate::gguf_ext::is_gguf(&p) {
+            // task 5124: 通常ファイルだけをシャードとして数える。以前は
+            // `metadata(..).len()` を無条件に採っていたため、`.gguf` で終わる
+            // ディレクトリや FIFO、壊れた symlink までシャード扱いになり、
+            // 欠け検出が通ってしまう (fail-open)。`is_file` は symlink を辿る
+            // ので、実体がファイルの symlink は従来どおり数える。
+            let Ok(meta) = std::fs::metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            shards.push(ShardEntry { name, bytes });
+            shards.push(ShardEntry {
+                name,
+                bytes: meta.len(),
+            });
         }
     }
     shards.sort_by(|a, b| a.name.cmp(&b.name));

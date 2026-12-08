@@ -848,11 +848,15 @@ fn resolve_model_dir(repo: &str) -> Result<PathBuf> {
 }
 
 /// s156: `<dir>/config.json` を読む。無い/壊れている場合は panic せず clean な Err。
+///
+/// task 5124: `File::open` は FIFO で書き手が来るまでブロックし、`/dev/zero` は
+/// 無限に読める。`info` の入力は人が置く JSON なので、通常ファイルだけを
+/// 上限付きで読む (`fsutil::read_text_bounded`)。エラー文言は従来のまま。
 fn read_config(dir: &std::path::Path) -> Result<serde_json::Value> {
     let cfg_path = dir.join("config.json");
-    let file = std::fs::File::open(&cfg_path)
+    let text = crate::fsutil::read_text_bounded(&cfg_path)
         .with_context(|| format!("config.json を開けません: {}", cfg_path.display()))?;
-    serde_json::from_reader(file)
+    serde_json::from_str(&text)
         .with_context(|| format!("config.json を解釈できません: {}", cfg_path.display()))
 }
 
