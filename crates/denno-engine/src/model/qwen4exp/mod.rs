@@ -443,7 +443,23 @@ impl Qwen4ExpParams {
             ple_head_vocab_sizes) = if ple_layers.is_empty() {
             (0u32, 0u32, Vec::new(), Vec::new(), Vec::new())
         } else {
-            let n_heads = ple_ngram_size.saturating_sub(1) * ple_heads_per_ngram;
+            // 2026-12-08 (task 4979): ngram_size / heads_per_ngram は u64 由来なので、
+            // `*` は debug で panic / release で wrap しうる。wrap した値を配列長の
+            // 下限に使うと短い配列を「足りている」と誤認するため、桁溢れは明示エラーに
+            // して下限を 0 にする (acc.errs に積むので後段で必ず Err になる)。
+            let n_heads = match ple_ngram_size
+                .saturating_sub(1)
+                .checked_mul(ple_heads_per_ngram)
+            {
+                Some(n) => n,
+                None => {
+                    acc.push(
+                        "qwen4exp.ple: ngram_size * heads_per_ngram が usize を超える"
+                            .to_string(),
+                    );
+                    0
+                }
+            };
             (
                 acc.u32(f, "ple.eos_token_id").unwrap_or(0),
                 acc.u32_opt(f, "ple.image_token_id").unwrap_or(0),
@@ -691,7 +707,19 @@ impl Qwen4ExpParams {
             }
             // 配列長は必要な数を下回らないこと (llama.cpp の require_arr_len と同じ
             // 「以上」。余りは捨てる)
-            let need = ple_ngram_size.saturating_sub(1) * ple_heads_per_ngram;
+            let need = match ple_ngram_size
+                .saturating_sub(1)
+                .checked_mul(ple_heads_per_ngram)
+            {
+                Some(n) => n,
+                None => {
+                    errs.push(
+                        "qwen4exp.ple: ngram_size * heads_per_ngram が usize を超える"
+                            .to_string(),
+                    );
+                    0
+                }
+            };
             if ple_layer_multipliers.len() < ple_ngram_size {
                 errs.push(format!(
                     "qwen4exp.ple.layer_multipliers: {} 要素が ngram_size = {ple_ngram_size} に足りない",
