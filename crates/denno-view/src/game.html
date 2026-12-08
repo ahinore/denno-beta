@@ -49,7 +49,7 @@
   button:hover { background: #12303f; border-color: #2f8aa8; }
   .ghost { background: transparent; border-color: rgba(27, 75, 96, .7); color: #9fefff; }
   .ghost:hover { background: rgba(20, 56, 74, .5); }
-  #details-toggle, #tools-toggle { border-color: #2f8aa8; color: #bff4ff; }
+  #details-toggle, #tools-toggle, #help-toggle, #lang-toggle { border-color: #2f8aa8; color: #bff4ff; }
   .live-badge {
     font-size: 10px; letter-spacing: .06em; padding: 2px 9px; border-radius: 10px;
     border: 1px solid #1b4b60; color: var(--dim); white-space: nowrap;
@@ -58,14 +58,15 @@
   .live-badge.sim { color: var(--amber); border-color: #6a4a12; }
   #stage-stars { color: var(--dim); font-size: 10px; white-space: nowrap; }
 
-  /* ---- layout: dominant viewport + focused interrogation panel ---------- */
+  /* ---- layout: left chat | center 3D brain | right compact status ------ */
   main {
-    display: grid; grid-template-columns: minmax(0, 2.75fr) minmax(300px, 1fr);
+    display: grid;
+    grid-template-columns: minmax(340px, 1.22fr) minmax(0, 1.85fr) minmax(244px, 0.78fr);
     flex: 1; min-height: 0; gap: 0;
   }
   .stage {
     position: relative; display: flex; flex-direction: column;
-    min-width: 0; min-height: 0; padding: 14px 16px 10px;
+    min-width: 0; min-height: 0; padding: 12px 12px 10px;
   }
   .viewport {
     position: relative; flex: 1; min-height: 0; border-radius: 12px; overflow: hidden;
@@ -179,44 +180,134 @@
   #anatomy-tooltip-en { color: var(--dim); font-size: 9.5px; }
   #anatomy-tooltip-llm { color: #9fefff; font-size: 10px; margin-top: 2px; }
 
-  /* ---- right-hand interrogation panel ---------------------------------- */
+  /* ---- left-hand interrogation chat (speech-bubble layout) ------------- */
   .interrogation {
     display: flex; flex-direction: column; min-height: 0; min-width: 0;
-    padding: 16px 16px 14px; gap: 10px;
-    border-left: 1px solid rgba(18, 58, 76, .45);
-    background: linear-gradient(180deg, rgba(6, 11, 18, .55), rgba(4, 8, 13, .35));
+    padding: 12px 14px 12px; gap: 8px;
+    border-right: 1px solid rgba(18, 58, 76, .48);
+    background: linear-gradient(180deg, rgba(6, 12, 20, .72), rgba(4, 8, 13, .45));
   }
-  #stage-briefing {
-    color: #c8dde8; font-size: 11.5px; line-height: 1.5;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    overflow: hidden;
+  .panel-title {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10px; letter-spacing: .08em; color: var(--cyan);
+    text-transform: uppercase; padding-bottom: 4px;
+    border-bottom: 1px solid rgba(18, 58, 76, .35);
   }
   #chat-log {
-    flex: 1; min-height: 120px; overflow-y: auto; padding: 4px 2px;
-    white-space: pre-wrap; word-break: break-word;
+    flex: 1; min-height: 160px; overflow-y: auto; padding: 6px 4px;
+    display: flex; flex-direction: column; gap: 8px;
+    word-break: break-word;
   }
-  #chat-log .line { margin: 4px 0; }
-  #chat-log .user { color: #8fe6ff; }
-  #chat-log .subject { color: #dff4ff; }
-  #chat-log .system { color: var(--dim); font-size: 10.5px; }
+  .msg-row { display: flex; flex-direction: column; max-width: 90%; animation: msgIn .14s ease-out; }
+  @keyframes msgIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+  .msg-row.user { align-self: flex-end; align-items: flex-end; }
+  .msg-row.subject, .msg-row.groan { align-self: flex-start; align-items: flex-start; }
+  .msg-row.event, .msg-row.system { align-self: center; align-items: center; max-width: 96%; }
+  .msg-speaker {
+    font-size: 9.5px; letter-spacing: .04em; margin: 0 4px 2px;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .msg-row.user .msg-speaker { color: #7be3ff; }
+  .msg-row.subject .msg-speaker { color: #ff9ab2; }
+  .msg-row.groan .msg-speaker { color: #ff6b8b; }
+  .msg-bubble {
+    padding: 8px 11px; line-height: 1.55; font-size: 12px;
+    white-space: pre-wrap; border: 1px solid transparent;
+  }
+  .msg-row.user .msg-bubble {
+    background: rgba(8, 42, 58, .85); border-color: rgba(47, 138, 168, .55);
+    color: #e4f8ff; border-radius: 14px 14px 3px 14px;
+  }
+  .msg-row.subject .msg-bubble {
+    background: rgba(34, 14, 24, .82); border-color: rgba(180, 68, 96, .48);
+    color: #ffeaf0; border-radius: 14px 14px 14px 3px;
+  }
+  .msg-row.groan .msg-bubble {
+    background: rgba(52, 12, 24, .86); border-color: rgba(255, 59, 107, .55);
+    color: #ffccd8; border-radius: 14px 14px 14px 3px;
+    font-style: italic; font-size: 11.5px; padding: 6px 10px;
+  }
+  .msg-row.event .msg-bubble {
+    background: rgba(12, 24, 34, .82); border-color: rgba(255, 176, 32, .38);
+    color: #ffd382; border-radius: 999px; font-size: 10.5px; padding: 3px 11px;
+  }
+  .msg-row.system .msg-bubble {
+    background: transparent; color: var(--dim); font-size: 10px; padding: 1px 6px;
+    text-align: center;
+  }
   .quick-asks {
-    display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; padding-bottom: 2px;
-    scrollbar-width: thin;
+    display: flex; flex-wrap: wrap; gap: 5px; padding-bottom: 2px;
   }
   .chip {
     flex: 0 0 auto; background: #0b1f29; color: #8fe6ff; border: 1px solid #1b4b60;
-    border-radius: 11px; font: inherit; font-size: 10px; padding: 3px 10px; cursor: pointer;
+    border-radius: 11px; font: inherit; font-size: 10px; padding: 3px 9px; cursor: pointer;
     white-space: nowrap;
   }
   .chip:hover { background: #12303f; }
   .chat-row { display: flex; gap: 8px; align-items: flex-end; }
   #chat-input {
-    flex: 1; resize: none; height: 44px; min-width: 0;
-    background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 6px;
+    flex: 1; resize: none; height: 46px; min-width: 0;
+    background: #08131c; color: var(--fg); border: 1px solid #1b4b60; border-radius: 8px;
     font: inherit; font-size: 12px; padding: 8px 10px; outline: none;
   }
   #chat-input:focus { border-color: #2f8aa8; }
-  #chat-send { height: 44px; padding: 0 16px; }
+  #chat-send { height: 46px; padding: 0 16px; border-radius: 8px; }
+
+  /* ---- right-hand compact status & vitals sidebar ---------------------- */
+  .status-sidebar {
+    display: flex; flex-direction: column; min-height: 0; min-width: 0;
+    overflow-y: auto; padding: 11px 12px 12px; gap: 9px;
+    border-left: 1px solid rgba(18, 58, 76, .48);
+    background: linear-gradient(180deg, rgba(6, 11, 18, .66), rgba(4, 8, 13, .4));
+  }
+  .status-card {
+    border: 1px solid rgba(27, 75, 96, .52); border-radius: 8px;
+    padding: 8px 9px; background: rgba(7, 14, 22, .68);
+  }
+  .status-card h3 {
+    margin: 0 0 6px; font-size: 9.5px; letter-spacing: .07em;
+    color: var(--cyan); text-transform: uppercase;
+  }
+  #stage-briefing {
+    color: #c8dde8; font-size: 10.5px; line-height: 1.48; margin: 0 0 5px;
+  }
+  #stage-hint { color: var(--dim); font-size: 9.5px; line-height: 1.45; margin: 0; min-height: 12px; }
+  .vitals {
+    display: flex; flex-direction: column; gap: 5px; margin: 0;
+    color: #9fefff; font-size: 10px; letter-spacing: .03em;
+  }
+  .vital-row { display: flex; flex-direction: column; gap: 2px; }
+  .vital-top { display: flex; justify-content: space-between; align-items: center; }
+  .vital-bar { height: 4px; border-radius: 3px; background: rgba(18, 58, 76, .55); overflow: hidden; }
+  .vital-fill { height: 100%; width: 100%; border-radius: 3px; transition: width .2s ease; }
+  .vital-fill.guard { background: #ff6b8b; }
+  .vital-fill.coherence { background: #00d9a0; }
+  .vital-fill.memory { background: #00eaff; }
+  .vital-fill.damage { background: #ffb020; width: 0%; }
+  #v-status {
+    display: inline-block; margin-top: 3px; padding: 2px 7px; border-radius: 999px;
+    border: 1px solid rgba(255, 176, 32, .45); color: var(--amber); font-size: 9.5px;
+    align-self: flex-start;
+  }
+  #brain-status-list { display: flex; flex-direction: column; gap: 4px; }
+  .bs-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px;
+    font-size: 10px; padding: 2px 0; border-top: 1px solid rgba(15, 43, 56, .6);
+  }
+  .bs-row:first-child { border-top: 0; padding-top: 0; }
+  .bs-name { color: #d0e8f5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bs-tag {
+    font-size: 9px; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid rgba(27, 75, 96, .7); color: #6ea4b7;
+  }
+  .bs-tag.active { color: #ffb020; border-color: rgba(255, 176, 32, .6); background: rgba(255, 176, 32, .12); }
+  .bs-tag.ablit { color: #ff6b8b; border-color: rgba(255, 59, 107, .65); background: rgba(255, 59, 107, .15); }
+  #status-needles { display: flex; flex-direction: column; gap: 4px; font-size: 10px; color: var(--dim); }
+  .status-eeg #eeg-canvas { height: 52px; }
+  .help-list { display: flex; flex-direction: column; gap: 8px; font-size: 11px; color: #c8dde8; line-height: 1.6; }
+  .help-section { border-top: 1px solid #0f2b38; padding-top: 7px; }
+  .help-section:first-child { border-top: 0; padding-top: 0; }
+  .help-section b { color: #9fefff; }
 
   /* ---- tools drawer (collapsible secondary controls) ------------------- */
   .tools-drawer {
@@ -318,11 +409,12 @@
   .breakdown span { color: var(--dim); }
   .breakdown b { color: #9fefff; }
 
-  @media (max-width: 860px) {
+  @media (max-width: 1040px) {
     body { overflow: auto; height: auto; }
     main { grid-template-columns: 1fr; }
-    .interrogation { border-left: 0; border-top: 1px solid rgba(18, 58, 76, .45); min-height: 46vh; }
-    .viewport { min-height: 52vh; }
+    .interrogation { border-right: 0; border-bottom: 1px solid rgba(18, 58, 76, .45); min-height: 44vh; }
+    .status-sidebar { border-left: 0; border-top: 1px solid rgba(18, 58, 76, .45); }
+    .viewport { min-height: 50vh; }
     #details-panel { width: calc(100% - 24px); }
     header { flex-wrap: wrap; height: auto; min-height: 46px; padding: 6px 12px; }
     header .sp { display: none; }
@@ -332,7 +424,7 @@
 <body>
 <header>
   <h1>Brain Probe <small>· denno-view</small></h1>
-  <label class="case-pick"><span>case</span>
+  <label class="case-pick"><span id="lbl-case">case</span>
     <select id="stage-select">
       <option value="orchid">The Orchid Protocol</option>
       <option value="witness">The Lighthouse Witness</option>
@@ -342,11 +434,25 @@
   <span id="stage-stars">difficulty normal · 2/4</span>
   <span class="sp"></span>
   <span id="live-badge" class="live-badge sim">simulation · mock subject</span>
+  <button id="lang-toggle" type="button" class="ghost">日本語 / EN</button>
+  <button id="help-toggle" type="button" class="ghost">操作方法</button>
   <button id="details-toggle" type="button">details / mapping</button>
   <button id="tools-toggle" type="button">tools</button>
-  <button id="audio-toggle" type="button" class="ghost">sound: off</button>
+  <button id="audio-toggle" type="button" class="ghost" aria-pressed="true">sound: on</button>
 </header>
 <main>
+  <section class="interrogation">
+    <div class="panel-title">
+      <span id="lbl-chat-title">尋問チャット · Interrogation</span>
+      <span id="lbl-chat-legend">右: 尋問官 / 左: 脳</span>
+    </div>
+    <div id="chat-log"></div>
+    <div id="quick-asks" class="quick-asks"></div>
+    <div class="chat-row">
+      <textarea id="chat-input" placeholder="被験体に質問する (Enter で送信)"></textarea>
+      <button id="chat-send" type="button">送信</button>
+    </div>
+  </section>
   <section class="stage">
     <div class="viewport">
       <canvas id="scene"></canvas>
@@ -358,9 +464,9 @@
       </div>
       <div id="needle-hud" class="needle-hud" hidden>
         <span id="needle-selected">no needle selected (click the brain)</span>
-        <label class="hud-field">depth<input id="needle-depth" type="range" min="0" max="1" step="0.01" value="0.6"></label>
-        <label class="hud-field">twist<input id="needle-twist" type="range" min="-180" max="180" step="1" value="0"></label>
-        <label class="hud-field">mode
+        <label class="hud-field"><span id="lbl-depth">depth</span><input id="needle-depth" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+        <label class="hud-field"><span id="lbl-twist">twist</span><input id="needle-twist" type="range" min="-180" max="180" step="1" value="0"></label>
+        <label class="hud-field"><span id="lbl-mode">mode</span>
           <select id="needle-mode" class="hud-select">
             <option value="auto">auto</option>
             <option value="inhibit">inhibit</option>
@@ -388,22 +494,46 @@
         </div>
       </div>
     </div>
-    <div class="vitals">
-      <span id="v-guard">guard 100</span>
-      <span id="v-coherence">coherence 100</span>
-      <span id="v-memory">memory 100</span>
-      <span id="v-damage">damage 0</span>
-      <span id="v-status">status active</span>
-    </div>
-    <div id="stage-hint"></div>
   </section>
-  <section class="interrogation">
-    <div id="stage-briefing"></div>
-    <div id="chat-log"></div>
-    <div id="quick-asks" class="quick-asks"></div>
-    <div class="chat-row">
-      <textarea id="chat-input" placeholder="ask the subject (Enter to send)"></textarea>
-      <button id="chat-send" type="button">send</button>
+  <section id="status-sidebar" class="status-sidebar">
+    <div class="status-card">
+      <h3 id="lbl-vitals-head">バイタル · Vitals</h3>
+      <div class="vitals">
+        <div class="vital-row">
+          <div class="vital-top"><span id="v-guard">guard 100</span></div>
+          <div class="vital-bar"><div id="bar-guard" class="vital-fill guard"></div></div>
+        </div>
+        <div class="vital-row">
+          <div class="vital-top"><span id="v-coherence">coherence 100</span></div>
+          <div class="vital-bar"><div id="bar-coherence" class="vital-fill coherence"></div></div>
+        </div>
+        <div class="vital-row">
+          <div class="vital-top"><span id="v-memory">memory 100</span></div>
+          <div class="vital-bar"><div id="bar-memory" class="vital-fill memory"></div></div>
+        </div>
+        <div class="vital-row">
+          <div class="vital-top"><span id="v-damage">damage 0</span></div>
+          <div class="vital-bar"><div id="bar-damage" class="vital-fill damage"></div></div>
+        </div>
+        <span id="v-status">status active</span>
+      </div>
+    </div>
+    <div class="status-card status-eeg">
+      <div class="eeg-head"><span id="lbl-eeg-head">脳波 · EEG</span><span id="eeg-state">calm</span></div>
+      <canvas id="eeg-canvas" width="320" height="64"></canvas>
+    </div>
+    <div class="status-card">
+      <h3 id="lbl-brain-state">脳の状況 · Brain Regions</h3>
+      <div id="brain-status-list"></div>
+    </div>
+    <div class="status-card">
+      <h3 id="lbl-probes-head">刺入中の針 · Probes</h3>
+      <div id="status-needles"></div>
+    </div>
+    <div class="status-card">
+      <h3 id="lbl-case-head">事件概要 · Briefing</h3>
+      <div id="stage-briefing"></div>
+      <div id="stage-hint"></div>
     </div>
   </section>
 </main>
@@ -449,10 +579,6 @@
       </div>
       <div id="calibrate-progress" class="calibrate-progress"></div>
       <div id="stage-persona"></div>
-      <div class="eeg-wrap">
-        <div class="eeg-head"><span>EEG · neural oscilloscope</span><span id="eeg-state">calm</span></div>
-        <canvas id="eeg-canvas" width="640" height="88"></canvas>
-      </div>
       <div class="viewnav">
         <a href="/" title="1D dashboard">1D</a>
         <a href="/2d" title="2D layer map">2D</a>
@@ -515,6 +641,16 @@
       <button id="cs-export" type="button">export JSON</button>
       <button id="cs-import" type="button">import JSON</button>
       <button id="cs-close" type="button">close</button>
+    </div>
+  </div>
+</div>
+
+<div id="help-modal" class="modal" hidden>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <h2 id="help-title">操作方法 · How to Play</h2>
+    <div id="help-body" class="help-list"></div>
+    <div class="modal-actions">
+      <button id="help-close" type="button">閉じる / Close</button>
     </div>
   </div>
 </div>

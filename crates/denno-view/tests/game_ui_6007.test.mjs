@@ -59,11 +59,11 @@ test('JS 契約の主要 DOM ID をすべて保持している', () => {
   }
 });
 
-test('ヘッダはスリムでケース選択 / Live-Sim / Details / Tools / Sound を持つ', () => {
+test('ヘッダはスリムでケース選択 / Live-Sim / 言語 / 操作方法 / Details / Tools / Sound を持つ', () => {
   const header = /<header>([\s\S]*?)<\/header>/.exec(HTML);
   assert.ok(header, 'header が無い');
   const h = header[1];
-  for (const id of ['stage-select', 'live-badge', 'details-toggle', 'tools-toggle', 'audio-toggle']) {
+  for (const id of ['stage-select', 'live-badge', 'lang-toggle', 'help-toggle', 'details-toggle', 'tools-toggle', 'audio-toggle']) {
     assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(h), 'header に #' + id + ' が無い');
   }
 });
@@ -74,12 +74,20 @@ test('二次コントロールは Tools ドロワーに畳まれ、既定で閉�
   assert.match(drawer[1], /\bhidden\b/, 'tools-drawer が既定で開いている');
   const body = drawer[2];
   for (const id of ['needle-add', 'needle-reset', 'needle-pitch', 'needle-yaw', 'needle-list',
-    'mode-toggle', 'calibrate-refusal', 'calibrate-progress', 'eeg-canvas', 'eeg-state',
-    'custom-stage-open']) {
+    'mode-toggle', 'calibrate-refusal', 'calibrate-progress', 'custom-stage-open']) {
     assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(body), 'drawer に #' + id + ' が無い');
   }
   // 畳み込みはネイティブ details (JS 追加配線なしで CSP 安全)。
   assert.match(body, /<details[\s>]/, 'drawer 内に details が無い');
+});
+
+test('左チャット・中央3D脳・右コンパクトステータスの 3 カラム構成と操作解説モーダルを持つ', () => {
+  const status = /<section id="status-sidebar"([^>]*)>([\s\S]*?)<\/section>/.exec(HTML);
+  assert.ok(status, 'status-sidebar が無い');
+  for (const id of ['v-guard', 'v-coherence', 'v-memory', 'v-damage', 'v-status', 'eeg-canvas', 'eeg-state', 'brain-status-list', 'status-needles']) {
+    assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(status[2]), 'status-sidebar に #' + id + ' が無い');
+  }
+  assert.ok(hasId('help-modal'), 'help-modal が無い');
 });
 
 test('マイクロ HUD はビューポート内にあり、既定で hidden', () => {
@@ -90,7 +98,7 @@ test('マイクロ HUD はビューポート内にあり、既定で hidden', ()
     assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(hud[2]), 'HUD に #' + id + ' が無い');
   }
   // ビューポート (.viewport) の内側に置かれている。
-  const viewport = /<div class="viewport">([\s\S]*?)<div class="vitals">/.exec(HTML);
+  const viewport = /<section class="stage">([\s\S]*?)<\/section>/.exec(HTML);
   assert.ok(viewport && viewport[1].includes('id="needle-hud"'), 'HUD がビューポート外');
 });
 
@@ -100,10 +108,11 @@ test('CSP 不変: inline handler / 外部 URL を持たない', () => {
   assert.ok(!/url\(\s*["']?https?:/i.test(HTML), '外部 url() がある');
 });
 
-test('3D ビューポートがデスクトップで支配的 (~70%+) なグリッド', () => {
-  const m = /grid-template-columns:\s*minmax\(0,\s*([\d.]+)fr\)\s+minmax\(\s*(\d+)px,\s*([\d.]+)fr\)/.exec(HTML);
-  assert.ok(m, '支配的なグリッド定義が無い');
-  const left = Number(m[1]);
-  const right = Number(m[3]);
-  assert.ok(left > right * 2.4, `ビューポート比率が小さい: ${left} vs ${right}`);
+test('左チャット・中央 3D ビューポート・右ステータスの 3 カラムグリッド', () => {
+  const m = /grid-template-columns:\s*minmax\(\s*(\d+)px,\s*([\d.]+)fr\)\s+minmax\(0,\s*([\d.]+)fr\)\s+minmax\(\s*(\d+)px,\s*([\d.]+)fr\)/.exec(HTML);
+  assert.ok(m, '3 カラムのグリッド定義が無い');
+  const chat = Number(m[2]);
+  const center = Number(m[3]);
+  const status = Number(m[5]);
+  assert.ok(center > chat && chat > status, `比率が想定外: chat=${chat} center=${center} status=${status}`);
 });

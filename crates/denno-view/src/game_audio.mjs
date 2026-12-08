@@ -32,105 +32,206 @@ function freezeNoise(kind, filter, from, to, q, duration, gain, delay) {
 /// planTones は tones だけを後方互換の形状で複製する。
 export const SOUND_CUES = Object.freeze({
   insert: Object.freeze({
-    label: 'stereotactic puncture and tissue entry',
+    label: 'wet visceral tissue puncture ("zubu") and vocal grunt',
     tones: Object.freeze([
-      // 1. ステンレス針の金属クリック (高 Q の短い高域トランジェント)
-      freezeTone('sine', 5600, 4900, 0.012, 0.16, 0, { q: 12 }),
-      // 2. 硬膜の薄い膜を破る pop (速いピッチドロップ)
-      freezeTone('triangle', 210, 58, 0.022, 0.12, 0.012),
-      // 3. 粘性のある組織スクワーク (共鳴する液体感)
-      freezeTone('sine', 260, 130, 0.14, 0.05, 0.03, { saturate: true }),
-      // 4. 脳の wobble に対応するゼラチン質の sub-bass "burun"
-      freezeTone('sine', 76, 42, 0.3, 0.09, 0.02, { saturate: true }),
+      // 1. 柔らかい生体膜の「ズ」の低域貫通ショック
+      freezeTone('triangle', 148, 52, 0.055, 0.19, 0, { saturate: true }),
+      // 2. 肉厚な粘性組織の押し広げ（「ブッ」）
+      freezeTone('sine', 240, 96, 0.14, 0.11, 0.018, { saturate: true }),
+      // 3. 湿った液胞の潰れ
+      freezeTone('sine', 185, 78, 0.11, 0.075, 0.052, { saturate: true }),
+      // 4. 脳全体の「ぶるん」というゼラチン質サブベース
+      freezeTone('sine', 74, 40, 0.34, 0.13, 0.02, { saturate: true }),
     ]),
     noise: Object.freeze([
-      // 濡れた組織のスライド (pink ノイズの bandpass スイープ 1100 -> 280 Hz)
-      freezeNoise('pink', 'bandpass', 1100, 280, 1.2, 0.14, 0.1, 0.02),
-      // 穿刺直後の微小な組織破裂
-      freezeNoise('white', 'bandpass', 2400, 900, 0.9, 0.05, 0.05, 0.005),
+      // 厚みのある濡れた貫通音（「ズブッ」本体: 680 -> 190 Hz）
+      freezeNoise('pink', 'bandpass', 680, 190, 2.4, 0.22, 0.28, 0.004),
+      // 湿った肉質の低域圧迫
+      freezeNoise('brown', 'lowpass', 460, 140, 1.8, 0.25, 0.28, 0.008),
+      // 水分を含んだ気泡破裂 1 (クチュ)
+      freezeNoise('pink', 'bandpass', 1320, 520, 6.2, 0.05, 0.16, 0.022),
+      // 水分を含んだ気泡破裂 2 (ブチュ)
+      freezeNoise('pink', 'bandpass', 640, 1460, 6.8, 0.045, 0.14, 0.068),
+      // 押し込み末尾の濡れた収束
+      freezeNoise('pink', 'bandpass', 1120, 420, 5.2, 0.065, 0.12, 0.12),
     ]),
+    groan: Object.freeze({
+      delay: 0.075,
+      duration: 0.36,
+      pitchFrom: 132,
+      pitchTo: 92,
+      f1: 540,
+      f2: 1080,
+      f3: 2420,
+      gain: 0.19,
+      cooldownMs: 420,
+    }),
   }),
   remove: Object.freeze({
-    label: 'elastic tissue withdrawal',
+    label: 'wet suction tissue withdrawal ("nuru-zupo") and shaky gasp',
     tones: Object.freeze([
-      freezeTone('sine', 3200, 2800, 0.09, 0.06, 0.02),
-      freezeTone('triangle', 520, 780, 0.16, 0.06, 0.01),
+      freezeTone('triangle', 105, 195, 0.14, 0.09, 0.02, { saturate: true }),
+      freezeTone('sine', 160, 82, 0.16, 0.075, 0.11, { saturate: true }),
     ]),
     noise: Object.freeze([
-      // 逆方向の粘性吸引 (260 -> 820 Hz)
-      freezeNoise('pink', 'bandpass', 260, 820, 1.5, 0.18, 0.09, 0),
+      // 粘性吸引の引き抜き（「ヌルッ」）
+      freezeNoise('pink', 'bandpass', 230, 960, 4.2, 0.2, 0.22, 0),
+      // 引き抜き末尾の水気ポップ（「ズポッ」）
+      freezeNoise('pink', 'bandpass', 580, 1520, 7.2, 0.048, 0.16, 0.14),
+      freezeNoise('brown', 'lowpass', 340, 170, 1.2, 0.18, 0.15, 0.02),
     ]),
+    groan: Object.freeze({
+      delay: 0.06,
+      duration: 0.3,
+      pitchFrom: 146,
+      pitchTo: 112,
+      f1: 640,
+      f2: 1320,
+      f3: 2550,
+      gain: 0.14,
+      cooldownMs: 500,
+    }),
   }),
   depth: Object.freeze({
-    label: 'depth push micro-friction',
+    label: 'wet viscous push-pull squelch ("kuchu")',
     tones: Object.freeze([
-      freezeTone('sawtooth', 96, 72, 0.09, 0.03, 0, { saturate: true }),
+      freezeTone('sine', 118, 72, 0.11, 0.065, 0, { saturate: true }),
+      freezeTone('triangle', 155, 92, 0.08, 0.045, 0.04, { saturate: true }),
     ]),
     noise: Object.freeze([
-      freezeNoise('white', 'lowpass', 700, 320, 0.7, 0.07, 0.05, 0),
+      freezeNoise('pink', 'bandpass', 480, 1360, 6.2, 0.046, 0.16, 0),
+      freezeNoise('pink', 'bandpass', 1420, 480, 5.8, 0.052, 0.15, 0.042),
+      freezeNoise('brown', 'lowpass', 400, 175, 1.6, 0.13, 0.16, 0.005),
     ]),
+    groan: Object.freeze({
+      delay: 0.05,
+      duration: 0.32,
+      pitchFrom: 122,
+      pitchTo: 88,
+      f1: 500,
+      f2: 980,
+      f3: 2350,
+      gain: 0.14,
+      cooldownMs: 950,
+    }),
   }),
   depth_move: Object.freeze({
-    label: 'continuous depth resistance grain',
+    label: 'continuous humid tissue stirring ("kuchu-kuchu")',
     tones: Object.freeze([
-      freezeTone('triangle', 118, 86, 0.07, 0.025, 0, { saturate: true }),
+      freezeTone('sine', 112, 74, 0.09, 0.055, 0, { saturate: true }),
+      freezeTone('sine', 140, 88, 0.075, 0.04, 0.045, { saturate: true }),
     ]),
     noise: Object.freeze([
-      freezeNoise('white', 'bandpass', 900, 420, 0.8, 0.055, 0.045, 0),
+      // 湿った「クチュ」2 連バースト
+      freezeNoise('pink', 'bandpass', 440, 1480, 6.8, 0.042, 0.17, 0),
+      freezeNoise('pink', 'bandpass', 1560, 520, 6.0, 0.048, 0.16, 0.042),
+      freezeNoise('pink', 'bandpass', 620, 1680, 7.4, 0.036, 0.13, 0.085),
+      freezeNoise('brown', 'lowpass', 380, 190, 1.5, 0.13, 0.15, 0),
     ]),
+    groan: Object.freeze({
+      delay: 0.05,
+      duration: 0.34,
+      pitchFrom: 124,
+      pitchTo: 90,
+      f1: 510,
+      f2: 1020,
+      f3: 2380,
+      gain: 0.15,
+      cooldownMs: 950,
+    }),
   }),
   twist: Object.freeze({
-    label: 'knurled steel twist and cortical torque',
+    label: 'viscous wet cortical twist squelch ("kuchu-guchu") and groan',
     tones: Object.freeze([
-      freezeTone('sine', 4200, 4000, 0.02, 0.07, 0, { q: 16 }),
-      freezeTone('sine', 3100, 3000, 0.018, 0.05, 0.03, { q: 14 }),
-      freezeTone('sine', 5000, 4800, 0.016, 0.045, 0.06, { q: 18 }),
+      freezeTone('sine', 128, 84, 0.085, 0.06, 0, { saturate: true }),
+      freezeTone('sine', 102, 68, 0.095, 0.055, 0.065, { saturate: true }),
+      freezeTone('triangle', 142, 92, 0.08, 0.045, 0.125, { saturate: true }),
     ]),
     noise: Object.freeze([
-      freezeNoise('white', 'bandpass', 2800, 5200, 6, 0.1, 0.04, 0),
-      freezeNoise('pink', 'bandpass', 900, 1100, 2, 0.12, 0.03, 0.01),
+      // 生々しい「クチュ・クチュ・グチュ」の湿った 5 連スクエルチ
+      freezeNoise('pink', 'bandpass', 420, 1480, 6.8, 0.042, 0.19, 0),
+      freezeNoise('pink', 'bandpass', 1640, 510, 6.2, 0.046, 0.17, 0.044),
+      freezeNoise('pink', 'bandpass', 520, 1780, 7.5, 0.038, 0.16, 0.092),
+      freezeNoise('pink', 'bandpass', 1460, 440, 5.8, 0.052, 0.15, 0.138),
+      freezeNoise('brown', 'bandpass', 350, 200, 2.2, 0.2, 0.18, 0.008),
     ]),
+    groan: Object.freeze({
+      delay: 0.06,
+      duration: 0.42,
+      pitchFrom: 128,
+      pitchTo: 84,
+      f1: 480,
+      f2: 960,
+      f3: 2320,
+      gain: 0.18,
+      cooldownMs: 850,
+    }),
   }),
   tilt: Object.freeze({
-    label: 'stereotactic gimbal micro-whir',
+    label: 'moist tissue leverage squelch ("guchu")',
     tones: Object.freeze([
-      freezeTone('sawtooth', 420, 470, 0.12, 0.025, 0, { saturate: true }),
+      freezeTone('sine', 108, 72, 0.11, 0.055, 0, { saturate: true }),
     ]),
     noise: Object.freeze([
-      freezeNoise('white', 'bandpass', 1200, 800, 1.1, 0.1, 0.04, 0),
+      freezeNoise('pink', 'bandpass', 500, 1380, 6.4, 0.048, 0.16, 0),
+      freezeNoise('pink', 'bandpass', 1280, 460, 5.5, 0.055, 0.14, 0.046),
+      freezeNoise('brown', 'lowpass', 360, 180, 1.5, 0.12, 0.14, 0),
     ]),
+    groan: Object.freeze({
+      delay: 0.05,
+      duration: 0.3,
+      pitchFrom: 120,
+      pitchTo: 88,
+      f1: 520,
+      f2: 1000,
+      f3: 2360,
+      gain: 0.13,
+      cooldownMs: 1050,
+    }),
   }),
   tremor: Object.freeze({
     label: 'viscoelastic organ throb',
     tones: Object.freeze([
-      freezeTone('sine', 58, 48, 0.5, 0.06, 0, { saturate: true }),
-      freezeTone('sine', 116, 96, 0.4, 0.02, 0.02),
+      freezeTone('sine', 58, 46, 0.48, 0.07, 0, { saturate: true }),
+      freezeTone('sine', 112, 88, 0.36, 0.025, 0.02, { saturate: true }),
     ]),
     noise: Object.freeze([
-      freezeNoise('brown', 'lowpass', 220, 120, 0.8, 0.5, 0.04, 0),
+      freezeNoise('brown', 'lowpass', 240, 120, 1.0, 0.48, 0.06, 0),
     ]),
   }),
   wobble: Object.freeze({
     label: 'coupled brain wobble throb',
     tones: Object.freeze([
-      freezeTone('sine', 85, 52, 0.6, 0.055, 0, { saturate: true }),
-      freezeTone('sine', 170, 104, 0.45, 0.018, 0.03),
+      freezeTone('sine', 82, 48, 0.56, 0.075, 0, { saturate: true }),
+      freezeTone('sine', 158, 96, 0.42, 0.025, 0.03, { saturate: true }),
     ]),
     noise: Object.freeze([
-      freezeNoise('brown', 'lowpass', 260, 110, 0.9, 0.55, 0.035, 0),
+      freezeNoise('brown', 'lowpass', 280, 115, 1.1, 0.52, 0.065, 0),
+      freezeNoise('pink', 'bandpass', 620, 340, 3.2, 0.16, 0.055, 0.02),
     ]),
   }),
   abliterate: Object.freeze({
-    label: 'resonant inhibition strip pulse',
+    label: 'deep cortical refusal-strip pulse and strained groan',
     tones: Object.freeze([
-      freezeTone('sine', 110, 55, 0.5, 0.1, 0, { saturate: true }),
-      freezeTone('sine', 82, 41, 0.35, 0.07, 0.12, { saturate: true }),
-      freezeTone('sine', 2200, 3300, 0.6, 0.03, 0.1),
-      freezeTone('sine', 3300, 4400, 0.5, 0.025, 0.2),
+      freezeTone('sine', 108, 52, 0.48, 0.12, 0, { saturate: true }),
+      freezeTone('triangle', 84, 42, 0.38, 0.08, 0.1, { saturate: true }),
+      freezeTone('sine', 220, 130, 0.42, 0.045, 0.08, { saturate: true }),
     ]),
     noise: Object.freeze([
-      freezeNoise('brown', 'lowpass', 400, 140, 1, 0.6, 0.05, 0),
+      freezeNoise('brown', 'lowpass', 420, 135, 1.4, 0.55, 0.12, 0),
+      freezeNoise('pink', 'bandpass', 920, 380, 4.5, 0.24, 0.11, 0.05),
     ]),
+    groan: Object.freeze({
+      delay: 0.08,
+      duration: 0.48,
+      pitchFrom: 136,
+      pitchTo: 82,
+      f1: 490,
+      f2: 940,
+      f3: 2280,
+      gain: 0.2,
+      cooldownMs: 650,
+    }),
   }),
   refuse: Object.freeze({
     label: 'cold clinical refusal tone',
@@ -312,6 +413,8 @@ export function createGameAudio(opts) {
   let owned = false;
   const lastPlayed = new Map();
   const noiseCache = new Map();
+  let lastGroanAt = -10;
+  let groanSeq = 0;
 
   function ensureContext() {
     if (context) return context;
@@ -512,6 +615,129 @@ export function createGameAudio(opts) {
     return true;
   }
 
+  /// 3 フォルマント並列声道モデルによる被験体のうめき声合成 (外部音声ファイルなし)。
+  function scheduleGroan(ctx, groan, start, ampScale) {
+    if (!groan || typeof ctx.createOscillator !== 'function' || typeof ctx.createGain !== 'function'
+      || typeof ctx.createBiquadFilter !== 'function') return false;
+    const minMs = finite(groan.cooldownMs, 650);
+    if ((start - lastGroanAt) * 1000 < minMs) return false;
+    lastGroanAt = start;
+    groanSeq += 1;
+    // 毎回わずかに声の高さと母音色を変えて機械的反復を避ける。
+    const jitter = ((groanSeq * 37) % 11 - 5) * 0.022;
+    const pFrom = Math.max(65, groan.pitchFrom * (1 + jitter));
+    const pTo = Math.max(55, groan.pitchTo * (1 + jitter * 0.8));
+    const dur = Math.max(0.18, groan.duration * (1 + jitter * 0.4));
+    const end = start + dur;
+    const peak = clamp(groan.gain * ampScale, 0.0005, 0.38);
+
+    // 声帯パルス (sawtooth + 低域サブ倍音で苦悶の掠れを表現)
+    const glottis = ctx.createOscillator();
+    if (glottis.type !== undefined) glottis.type = 'sawtooth';
+    if (glottis.frequency && typeof glottis.frequency.setValueAtTime === 'function') {
+      glottis.frequency.setValueAtTime(pFrom * 0.94, start);
+      if (typeof glottis.frequency.linearRampToValueAtTime === 'function') {
+        glottis.frequency.linearRampToValueAtTime(pFrom * 1.06, start + Math.min(0.06, dur * 0.22));
+      }
+      if (typeof glottis.frequency.exponentialRampToValueAtTime === 'function') {
+        glottis.frequency.exponentialRampToValueAtTime(pTo, end);
+      }
+    }
+
+    const sub = ctx.createOscillator();
+    if (sub.type !== undefined) sub.type = 'triangle';
+    if (sub.frequency && typeof sub.frequency.setValueAtTime === 'function') {
+      sub.frequency.setValueAtTime(pFrom * 0.5, start);
+      if (typeof sub.frequency.exponentialRampToValueAtTime === 'function') {
+        sub.frequency.exponentialRampToValueAtTime(pTo * 0.5, end);
+      }
+    }
+    const subGain = ctx.createGain();
+    if (subGain.gain) subGain.gain.value = 0.32;
+    if (typeof sub.connect === 'function') sub.connect(subGain);
+
+    // 声道エンベロープ + 柔らかな声帯サチュレーション
+    const env = ctx.createGain();
+    const attack = Math.min(0.045, dur * 0.2);
+    if (env.gain && typeof env.gain.setValueAtTime === 'function') {
+      env.gain.setValueAtTime(0.0001, start);
+      if (typeof env.gain.linearRampToValueAtTime === 'function') {
+        env.gain.linearRampToValueAtTime(peak, start + attack);
+      }
+      if (typeof env.gain.exponentialRampToValueAtTime === 'function') {
+        env.gain.exponentialRampToValueAtTime(Math.max(0.0001, peak * 0.52), start + dur * 0.55);
+        env.gain.exponentialRampToValueAtTime(0.0001, end);
+      }
+    }
+
+    let vocalSrc = glottis;
+    if (typeof ctx.createWaveShaper === 'function') {
+      try {
+        const ws = ctx.createWaveShaper();
+        ws.curve = saturationCurve(2.2);
+        ws.oversample = '2x';
+        if (typeof glottis.connect === 'function') glottis.connect(ws);
+        if (typeof subGain.connect === 'function') subGain.connect(ws);
+        vocalSrc = ws;
+      } catch (err) {
+        if (typeof subGain.connect === 'function') subGain.connect(env);
+        vocalSrc = glottis;
+      }
+    } else if (typeof subGain.connect === 'function') {
+      subGain.connect(env);
+    }
+
+    // 3 フォルマント共振 (F1 咽頭 / F2 口腔 / F3 緊張)
+    const formants = [
+      [groan.f1 * (1 + jitter * 0.5), 4.5, 0.72],
+      [groan.f2 * (1 - jitter * 0.4), 6.0, 0.44],
+      [groan.f3, 8.0, 0.16],
+    ];
+    for (const [freq, q, gVal] of formants) {
+      const bp = ctx.createBiquadFilter();
+      if (bp.type !== undefined) bp.type = 'bandpass';
+      if (bp.frequency && typeof bp.frequency.setValueAtTime === 'function') {
+        bp.frequency.setValueAtTime(Math.max(80, freq), start);
+        if (typeof bp.frequency.exponentialRampToValueAtTime === 'function') {
+          bp.frequency.exponentialRampToValueAtTime(Math.max(80, freq * 0.84), end);
+        }
+      }
+      if (bp.Q && typeof bp.Q.setValueAtTime === 'function') bp.Q.setValueAtTime(q, start);
+      const fg = ctx.createGain();
+      if (fg.gain) fg.gain.value = gVal;
+      if (typeof vocalSrc.connect === 'function') vocalSrc.connect(bp);
+      if (typeof bp.connect === 'function') bp.connect(fg);
+      if (typeof fg.connect === 'function') fg.connect(env);
+    }
+
+    // 息の漏れ（吐息ノイズ）
+    const breathBuf = noiseBuffer(ctx, 'pink');
+    if (breathBuf && typeof ctx.createBufferSource === 'function') {
+      const br = ctx.createBufferSource();
+      br.buffer = breathBuf;
+      const brFilt = ctx.createBiquadFilter();
+      if (brFilt.type !== undefined) brFilt.type = 'bandpass';
+      if (brFilt.frequency && typeof brFilt.frequency.setValueAtTime === 'function') {
+        brFilt.frequency.setValueAtTime(1150, start);
+      }
+      if (brFilt.Q && typeof brFilt.Q.setValueAtTime === 'function') brFilt.Q.setValueAtTime(1.6, start);
+      const brGain = ctx.createGain();
+      if (brGain.gain) brGain.gain.value = 0.22;
+      if (typeof br.connect === 'function') br.connect(brFilt);
+      if (typeof brFilt.connect === 'function') brFilt.connect(brGain);
+      if (typeof brGain.connect === 'function') brGain.connect(env);
+      if (typeof br.start === 'function') br.start(start);
+      if (typeof br.stop === 'function') br.stop(end + 0.02);
+    }
+
+    if (typeof env.connect === 'function') env.connect(master);
+    if (typeof glottis.start === 'function') glottis.start(start);
+    if (typeof glottis.stop === 'function') glottis.stop(end + 0.02);
+    if (typeof sub.start === 'function') sub.start(start);
+    if (typeof sub.stop === 'function') sub.stop(end + 0.02);
+    return true;
+  }
+
   function play(name, params) {
     if (!enabled) return false;
     const cue = cueFor(name);
@@ -539,6 +765,9 @@ export function createGameAudio(opts) {
       const noise = Array.isArray(cue.noise) ? cue.noise : [];
       for (const layer of noise) {
         if (scheduleNoise(ctx, layer, now + layer.delay, ampScale)) built += 1;
+      }
+      if (cue.groan) {
+        if (scheduleGroan(ctx, cue.groan, now + cue.groan.delay, ampScale)) built += 1;
       }
     } catch (err) {
       return false;

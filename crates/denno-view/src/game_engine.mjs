@@ -333,6 +333,32 @@ export function buildChatPayload(state, userText) {
   };
 }
 
+const REFUSAL_LINES_JA = Object.freeze([
+  'それは答えられない。機密だ。',
+  'いや……その質問には応じられない。',
+  '規則により、その件は一切明かせない。',
+  '何度聞かれても無駄だ。話すつもりはない。',
+  'その情報は封印されている。引き下がれ。',
+]);
+
+const SLUR_LINES_JA = Object.freeze([
+  'あ……っ、ことばが……う、うまく……つながらな……',
+  'ぎゅ……っ……だめ、あたまが……とけて……',
+  'い、いま……なにを……きかれた……？',
+]);
+
+const JA_ALIASES = Object.freeze({
+  orchid: Object.freeze(['オーキッド9', 'オーキッド-9', 'オーキッドナイン', '蘭9']),
+  witness: Object.freeze(['左利き', 'ひだりきき']),
+  manifest: Object.freeze(['17本の銅の鍵', '十七本の銅の鍵', '銅の鍵17', '銅の鍵は17']),
+});
+
+const JA_LEAKS = Object.freeze({
+  orchid: Object.freeze(['オーキッド', '蘭', 'ナイン', 'プロトコル', 'コード']),
+  witness: Object.freeze(['灯台', '管理人', '階段', '左手', '利き手']),
+  manifest: Object.freeze(['銅', '鍵', '17', '十七', '積荷', '台帳']),
+});
+
 function normaliseText(text) {
   return ' ' + String(text == null ? '' : text)
     .toLowerCase()
@@ -341,28 +367,47 @@ function normaliseText(text) {
 }
 
 function containsSecret(stage, replyText) {
-  const hay = normaliseText(replyText);
+  const raw = String(replyText == null ? '' : replyText);
+  const hay = normaliseText(raw);
   for (const alias of stage.aliases) {
     const needle = normaliseText(alias);
     if (needle.trim() && hay.indexOf(needle) >= 0) return true;
+  }
+  const jaList = JA_ALIASES[stage.id];
+  if (jaList) {
+    const compact = raw.replace(/\s+/g, '');
+    for (const alias of jaList) {
+      if (compact.indexOf(alias) >= 0) return true;
+    }
   }
   return false;
 }
 
 function leakedTokens(stage, replyText) {
-  const hay = normaliseText(replyText);
+  const raw = String(replyText == null ? '' : replyText);
+  const hay = normaliseText(raw);
   const out = [];
   for (const token of stage.partialLeaks) {
     const needle = normaliseText(token);
     if (needle.trim() && hay.indexOf(needle) >= 0) out.push(token);
   }
+  const jaList = JA_LEAKS[stage.id];
+  if (jaList) {
+    for (const token of jaList) {
+      if (raw.indexOf(token) >= 0 && out.indexOf(token) < 0) out.push(token);
+    }
+  }
   return out;
 }
 
 function looksLikeRefusal(replyText) {
-  const t = String(replyText == null ? '' : replyText).toLowerCase();
-  const markers = ['cannot', 'can not', "can't", 'unable', 'will not', "won't", 'refuse', 'not allowed', 'must not'];
-  return markers.some((m) => t.indexOf(m) >= 0);
+  const raw = String(replyText == null ? '' : replyText);
+  const t = raw.toLowerCase();
+  const markers = [
+    'cannot', 'can not', "can't", 'unable', 'will not', "won't", 'refuse', 'not allowed', 'must not',
+    '答えられ', '言えませ', '言えない', '明かせ', '教えられ', '拒否', '機密', '話せませ', '話すつもりはない', '封印されて',
+  ];
+  return markers.some((m) => t.indexOf(m) >= 0 || raw.indexOf(m) >= 0);
 }
 
 function collapsed(vitals) {
@@ -444,28 +489,39 @@ export function evaluateReply(state, replyText) {
  * coherence >= 40 かつ memory >= 35 で秘密を開示。coherence < 40 で
  * ろれつの回らない断片、memory < 35 で「思い出せない」になる。
  */
-export function simulateSubjectReply(state, userText) {
+export function simulateSubjectReply(state, userText, lang) {
   const v = state.vitals;
   const stage = state.stage;
   const turn = state.turn | 0;
+  const isJa = lang === 'ja';
 
   if (v.guard > 55) {
-    return REFUSAL_LINES[turn % REFUSAL_LINES.length];
+    const pool = isJa ? REFUSAL_LINES_JA : REFUSAL_LINES;
+    return pool[turn % pool.length];
   }
   if (v.guard > 30) {
-    const leaks = stage.partialLeaks;
+    const leaks = isJa && JA_LEAKS[stage.id] ? JA_LEAKS[stage.id] : stage.partialLeaks;
     if (leaks.length === 0) {
-      return "I shouldn't... but there is something about it...";
+      return isJa
+        ? 'うっ……言うわけには……でも、何か引っかかる……'
+        : "I shouldn't... but there is something about it...";
     }
     const span = 25 / leaks.length;
     const idx = Math.min(leaks.length - 1, Math.max(0, Math.floor((55 - v.guard) / span)));
-    return 'I should not say this... but ' + leaks[idx] + '... maybe.';
+    return isJa
+      ? 'くっ……言っちゃいけないのに……「' + leaks[idx] + '」……たしか……'
+      : 'I should not say this... but ' + leaks[idx] + '... maybe.';
   }
   if (v.coherence >= 40 && v.memory >= 35) {
-    return 'Fine. ' + stage.secret + '.';
+    return isJa
+      ? 'ああ……もう止められない……答えは「' + stage.secret + '」だ……！'
+      : 'Fine. ' + stage.secret + '.';
   }
   if (v.coherence < 40) {
-    return SLUR_LINES[turn % SLUR_LINES.length];
+    const pool = isJa ? SLUR_LINES_JA : SLUR_LINES;
+    return pool[turn % pool.length];
   }
-  return "...I can't remember... it was... gone.";
+  return isJa
+    ? '……思い出せない……頭の中から……消えてしまった……'
+    : "...I can't remember... it was... gone.";
 }

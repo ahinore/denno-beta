@@ -56,6 +56,7 @@ const backend = createWasmBackend({
   worker,
   wasmUrl,
   modelUrl: configuredModelUrl,
+  getLang: () => (document.documentElement && document.documentElement.lang === 'ja' ? 'ja' : 'en'),
   onStatus(st) {
     if (!ui.status) return;
     if (st.status === 'idle') {
