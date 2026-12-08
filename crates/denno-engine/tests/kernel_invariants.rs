@@ -13764,8 +13764,15 @@ fn task4902_shared_i8_kernel_and_wiring() {
     );
     let env_gates = include_str!("../src/env_gates.rs");
     assert!(
-        env_gates.contains("(\"DENNO_PF_SHARED_I8_OPT\", \"on\")"),
-        "KNOWN_ENV_DEFAULTS で DENNO_PF_SHARED_I8_OPT が既定 on でない"
+        env_gates.contains("\"DENNO_PF_SHARED_I8_OPT\""),
+        "KNOWN_ENV_GATES に DENNO_PF_SHARED_I8_OPT が無い"
+    );
+    #[cfg(feature = "cuda")]
+    assert!(
+        denno_engine::gate_audit::DEFAULT_ON_GATES
+            .iter()
+            .any(|g| g.env == "DENNO_PF_SHARED_I8_OPT"),
+        "DEFAULT_ON_GATES に DENNO_PF_SHARED_I8_OPT が載っていない"
     );
 }
 
