@@ -179,8 +179,9 @@ async fn disconnect_during_nonstream_generation_aborts_run() {
     // 非ストリームで長めの生成を開始させ、進行中に切断する
     // (200 token × 80ms ≒ 16 秒。打ち切られなければ 5 秒では完了しない)
     let stream = post_raw(addr, &request_json(200, false)).await;
-    sleep(Duration::from_millis(300)).await; // admit + prefill/decode 進行を待つ
-    assert_eq!(state.scheduler.in_flight(), 1);
+    // admit + prefill/decode 進行を待つ。固定 sleep だと 2-vCPU の負荷で受付前に
+    // 観測して flake するため、in_flight が 1 になるまで有界に待つ。
+    wait_in_flight(&state, 1, 5).await;
     drop(stream); // クライアント切断 → hyper が handler future をキャンセル
 
     // 生成完了を待たずに打ち切られる (in_flight が 0 に戻る)
@@ -217,9 +218,18 @@ async fn dropped_chat_receiver_aborts_run_without_generation() {
     drop(rx); // クライアント切断相当 (hyper による handler キャンセル → Receiver drop)
 
     // ワーカーが pull しても生成は完了しない (400 token × 80ms ≒ 32s 超) —
-    // 短時間で in_flight == 0 に戻る = pull/admit 時点で打ち切られた証拠
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(scheduler.in_flight(), 0);
+    // 短時間で in_flight == 0 に戻る = pull/admit 時点で打ち切られた証拠。
+    // 固定 sleep は 2-vCPU の負荷で pull 前に観測して flake するため、
+    // 5s (≪ 32s の生成時間) を上限に 0 復帰を有界に待つ。
+    let abort_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < abort_deadline && scheduler.in_flight() != 0 {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        scheduler.in_flight(),
+        0,
+        "打ち切られず in_flight が残る (生成が走り続けている)"
+    );
 
     // 打ち切り後もスケジューラは健常 (通常ジョブが完走する)
     let resp_rx = scheduler

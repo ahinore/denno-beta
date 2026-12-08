@@ -27,6 +27,13 @@
 //! (b) 検証が終わったら `slow_decode` を倒して D の残り decode を即座に進める、
 //! ことで固定待ちを排除した。安全側の不変条件 (切断で部分 KV を捨てる / 後続の
 //! 接頭辞再利用が壊れない) は一切弱めていない。
+//!
+//! task 5044: それでも 2-vCPU ランナーで `slot_busy_count() == 1` が `0` を
+//! 観測して落ちた。4394 の decode 窓 (18s) が有限で、極端に遅い A の受付が窓を
+//! 超えると D が先に完走し得たため。本テストの `send` は 60s でタイムアウトする
+//! ので、窓を 240s (= `DECODE_SLEEP` × `D_MAX_TOKENS`) に広げれば「A の応答が
+//! 返った時点で D はまだ decode 中」がスケジューリングに依らず成立する。加えて
+//! busy 観測を短い retry-poll にして一瞬の取りこぼしも吸収する。不変条件は不変。
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -48,12 +55,18 @@ const WAIT: Duration = Duration::from_secs(60);
 const GATE_WAIT: Duration = Duration::from_secs(20);
 const SLOTS_ENV: &str = "DENNO_BATCH_SLOTS";
 
-/// D の decode 窓を広く取るための文脈長。既定の `DUMMY_CONTEXT` (64) だと
-/// max_tokens が 60 強に切り詰められ、負荷時に A の受付が遅れると D が先に
-/// 完走してしまう (task 4394)。広い文脈で D の decode 予算を確保する。
-const D_CONTEXT: usize = 1024;
-/// D の生成上限。`D_CONTEXT` に収まる範囲で十分長く (20ms/step * 900 ≒ 18s)。
-const D_MAX_TOKENS: usize = 900;
+/// task 4394 / 5044: D の decode 窓を広く取るための文脈長。既定の
+/// `DUMMY_CONTEXT` (64) だと max_tokens が 60 強に切り詰められ、負荷時に A の
+/// 受付が遅れると D が先に完走してしまう。広い文脈で D の decode 予算を確保する。
+const D_CONTEXT: usize = 16_384;
+/// task 5044: D の生成上限。`DECODE_SLEEP` と掛けて **D の decode 窓 ≒ 240s** を
+/// 確保する (20ms × 12000)。このテストが使う `send` 自体が 60s でタイムアウト
+/// するので、A (と B) の受付・prefill・切断は最悪でも 60s 未満で必ず決着する。
+/// 窓を 60s より十分大きく取ることで「A の応答が返った時点で D はまだ decode 中」
+/// がスケジューリングの速さに依らず成立する (2-vCPU ランナーの負荷で D が先に
+/// 完走して `slot_busy_count() == 0` を観測する競合を構造的に閉じる)。
+/// 検証後は `slow_decode` を倒して残りを即座に進めるので、テスト時間は増えない。
+const D_MAX_TOKENS: usize = 12_000;
 /// D の decode 1 ステップあたりの sleep。遅い 2-vCPU でも A/B の準備が
 /// 確実に割り込めるよう、decode 中はスロットを busy に保つ。
 const DECODE_SLEEP: Duration = Duration::from_millis(20);
@@ -299,6 +312,16 @@ async fn mid_chunk_disconnect_does_not_corrupt_next_prefix_reuse() {
     // cached_prompts を残す (slot 0 は D が使用中)。
     let (sa, ba) = send(&app, anthropic_body(&a_prompt, 1)).await;
     assert_eq!(sa, StatusCode::OK, "A が 200 でない: {ba}");
+    // D の decode 窓は 240s 確保してあるので、A の応答が返った時点で D は必ず
+    // まだ decode 中。busy 計数は A 完了直後の一瞬を取りこぼさないよう
+    // 短い retry-poll で確認してから不変条件を assert する。
+    assert!(
+        wait_until(
+            || state.engine.lock().unwrap().slot_busy_count() == 1,
+            Duration::from_secs(5)
+        ),
+        "前提: A 完了時点で D だけが busy でない (D が先に完走した)"
+    );
     {
         let e = state.engine.lock().unwrap();
         assert_eq!(e.slot_busy_count(), 1, "前提: D だけが busy");

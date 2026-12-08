@@ -143,8 +143,13 @@ async fn frozen_log_consumer_does_not_wedge_the_server() {
     );
     s.write_all(req.as_bytes()).await.unwrap();
     s.flush().await.unwrap();
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(state.scheduler.in_flight(), 1);
+    // admit を待つ。固定 sleep は 2-vCPU の負荷で受付前に観測して flake する
+    // ため、in_flight が 1 になるまで有界に待つ。
+    let admit_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < admit_deadline && state.scheduler.in_flight() < 1 {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.scheduler.in_flight(), 1, "リクエストが admit されない");
     drop(s);
 
     // 生成完了を待たずに打ち切られる (logging がブロックしていても sweep は進む)
