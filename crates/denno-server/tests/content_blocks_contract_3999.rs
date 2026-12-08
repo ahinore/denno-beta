@@ -370,6 +370,11 @@ async fn openai_empty_text_part_is_transparent() {
 #[tokio::test]
 async fn openai_image_and_unknown_parts_are_ignored_by_default() {
     // 既定モードの文書化された挙動: text 以外は黙って無視して 200。
+    // task 5104: `DENNO_OPENAI_STRICT_CONTENT` はプロセス共有の env なので、
+    // 既定モードを前提とするこのテストも `ENV_LOCK` を取る。取らないと
+    // `openai_strict_mode_rejects_non_text_and_empty_parts` が並列実行中に
+    // env=1 を立てている窓で 400 になり得る (負荷時にだけ出る flake)。
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let app = test_app();
     let parts = oa_ok(
         &app,
@@ -390,6 +395,8 @@ async fn openai_image_and_unknown_parts_are_ignored_by_default() {
 
 #[tokio::test]
 async fn openai_empty_content_array_is_empty_text() {
+    // task 5104: 既定モード (strict off) を前提とするため `ENV_LOCK` を取る。
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let app = test_app();
     let empty_parts = oa_ok(&app, json!([oa_user(json!([]))])).await;
     let empty_string = oa_ok(&app, json!([oa_user(json!(""))])).await;

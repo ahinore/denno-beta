@@ -102,6 +102,21 @@ impl Lifecycle {
             draining: self.draining.load(Ordering::SeqCst),
         }
     }
+
+    /// task 5104: `/metrics` の `denno_server_ready` / `denno_server_draining`
+    /// ゲージを **1 回のスナップショット**から導出する。
+    ///
+    /// 戻り値は `(受付可能, drain 中)`。旧実装は `/metrics` で
+    /// `serves_requests()` と `is_draining()` を別々に読んでいたため、drain 遷移の
+    /// 最中に読みの間でスレッドが止まると `denno_server_ready 1` と
+    /// `denno_server_draining 1` を同時に含む矛盾した本文を作り得た (task 3709 が
+    /// `/ready` で直したのと同じ窓)。1 つの [`ReadyState`] から導出すれば
+    /// `受付可能 == !draining` (他条件が満たされるとき) が保たれ、両方が真に
+    /// なることはない。
+    pub fn metrics_gauges(&self) -> (bool, bool) {
+        let s = self.ready_state();
+        (s.serves_requests(), s.draining)
+    }
 }
 
 /// `/ready` が返す状態の不変スナップショット。
@@ -308,6 +323,41 @@ mod tests {
                             "ready と draining が同時に真: {s:?}"
                         );
                         assert_eq!(s.status() == "ready", s.serves_requests(), "{s:?}");
+                        seen += 1;
+                    }
+                    seen
+                }));
+            }
+            l.begin_drain();
+            stop.store(true, Ordering::Relaxed);
+            for r in readers {
+                r.join().expect("reader が panic");
+            }
+        }
+    }
+
+    /// task 5104: `/metrics` の ready / draining ゲージを 1 回のスナップショット
+    /// (`metrics_gauges`) から導出する契約。drain 遷移を跨いでも
+    /// 「受付可能 (ready=1)」と「drain 中 (draining=1)」が同時に真にならない。
+    /// 旧 `/metrics` は 2 つのフラグを別々に読んでいたため、この不変条件が
+    /// 遷移の窓で破れ得た (task 3709 の `/ready` と同じ種類のバグ)。
+    #[test]
+    fn metrics_gauges_never_ready_and_draining_together_under_churn() {
+        for _ in 0..200 {
+            let l = Lifecycle::new(true);
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let mut readers = Vec::new();
+            for _ in 0..3 {
+                let l = l.clone();
+                let stop = stop.clone();
+                readers.push(std::thread::spawn(move || {
+                    let mut seen = 0usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        let (ready, draining) = l.metrics_gauges();
+                        assert!(
+                            !(ready && draining),
+                            "metrics ゲージで ready=1 と draining=1 が同時"
+                        );
                         seen += 1;
                     }
                     seen
