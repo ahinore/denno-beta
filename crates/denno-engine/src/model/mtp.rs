@@ -480,7 +480,11 @@ impl Meta {
     }
 }
 
-/// shape の総要素数。桁溢れは `None` (task 3272)。
+/// safetensors ヘッダ長の上限 (safetensors crate と同じ 100 MB)。
+/// task 5109: 自前パーサで巨大ヘッダを無制限に走査しないための fail-closed 上限。
+const MAX_HEADER_BYTES: usize = 100_000_000;
+
+/// shape の総要素数。桁あふれは `None` (task 3272)。
 fn checked_numel(shape: &[usize]) -> Option<usize> {
     shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
 }
@@ -523,11 +527,13 @@ pub struct MtpFile {
 
 impl MtpFile {
     fn open(path: &Path) -> Result<Self> {
-        let f =
-            std::fs::File::open(path).with_context(|| format!("{} を開けない", path.display()))?;
-        let meta = f
-            .metadata()
+        // task 5109: FIFO / ディレクトリを open する前に弾く (FIFO は書き手が
+        // 現れるまで open がブロックする)。通常ファイルだけを受け付ける。
+        let meta = std::fs::metadata(path)
             .with_context(|| format!("{} の stat に失敗", path.display()))?;
+        if !meta.is_file() {
+            bail!("{} が通常ファイルでない", path.display());
+        }
         if meta.len() < 8 {
             bail!(
                 "{} は safetensors として短すぎる ({} バイト)",
@@ -535,12 +541,22 @@ impl MtpFile {
                 meta.len()
             );
         }
+        let f =
+            std::fs::File::open(path).with_context(|| format!("{} を開けない", path.display()))?;
         // SAFETY: 読み取り専用の mmap。ファイルは開いたまま保持する。
         let mmap = unsafe { Mmap::map(&f) }
             .with_context(|| format!("{} を mmap できない", path.display()))?;
         // task 4454: u64 をそのまま usize に切り詰めない (32bit での桁あふれ対策)。
         let hlen = usize::try_from(u64::from_le_bytes(mmap[0..8].try_into().unwrap()))
             .with_context(|| "safetensors のヘッダ長が usize に収まらない")?;
+        // task 5109: ヘッダ長の上限。safetensors crate は 100 MB で切るが、
+        // 自前パーサには上限が無く、巨大な疎ファイルのヘッダを無制限に走査できた。
+        if hlen > MAX_HEADER_BYTES {
+            bail!(
+                "{}: ヘッダ長 {hlen} が上限 {MAX_HEADER_BYTES} バイトを超える",
+                path.display()
+            );
+        }
         let base = 8usize
             .checked_add(hlen)
             .with_context(|| "safetensors のヘッダ長が桁あふれ")?;
@@ -591,12 +607,18 @@ impl MtpFile {
                 .with_context(|| format!("{name}: data_offsets が [start, end] でない"))?;
             let start = offs[0]
                 .as_u64()
-                .with_context(|| format!("{name}: data_offsets[0] が u64 でない"))?
-                as usize;
+                .with_context(|| format!("{name}: data_offsets[0] が u64 でない"))
+                .and_then(|u| {
+                    usize::try_from(u)
+                        .with_context(|| format!("{name}: data_offsets[0] が usize に収まらない"))
+                })?;
             let end = offs[1]
                 .as_u64()
-                .with_context(|| format!("{name}: data_offsets[1] が u64 でない"))?
-                as usize;
+                .with_context(|| format!("{name}: data_offsets[1] が u64 でない"))
+                .and_then(|u| {
+                    usize::try_from(u)
+                        .with_context(|| format!("{name}: data_offsets[1] が usize に収まらない"))
+                })?;
             // task 3272: 次元積は checked で求める (`product` は release で wrap し、
             // 小さい n に化けて data_offsets の検証をすり抜ける)。
             let n = checked_numel(&shape)
@@ -685,15 +707,30 @@ impl MtpFile {
     fn f32_slice(&self, name: &str, elem_off: usize, n: usize, add: f32) -> Result<Vec<f32>> {
         let m = self.meta(name)?;
         let total = m.n_elem();
-        if elem_off + n > total {
-            bail!(
-                "{name}: 要素 [{elem_off}, {}) が全 {total} 要素の外",
-                elem_off + n
-            );
+        // task 5109: 呼び出し側の積和が桁あふれしても panic しない (release の
+        // wrap で範囲検査をすり抜けないよう checked で求める)。
+        let end_elem = elem_off
+            .checked_add(n)
+            .with_context(|| format!("{name}: 要素範囲 [{elem_off}, +{n}) が桁あふれ"))?;
+        if end_elem > total {
+            bail!("{name}: 要素 [{elem_off}, {end_elem}) が全 {total} 要素の外");
         }
         let sz = m.dtype.size();
-        let start = self.base + m.off + elem_off * sz;
-        let bytes = &self.mmap[start..start + n * sz];
+        let byte_off = elem_off
+            .checked_mul(sz)
+            .with_context(|| format!("{name}: 要素位置 {elem_off} のバイト位置が桁あふれ"))?;
+        let byte_len = n
+            .checked_mul(sz)
+            .with_context(|| format!("{name}: {n} 要素のバイト長が桁あふれ"))?;
+        let start = self
+            .base
+            .checked_add(m.off)
+            .and_then(|x| x.checked_add(byte_off))
+            .with_context(|| format!("{name}: データ位置が桁あふれ"))?;
+        let end = start
+            .checked_add(byte_len)
+            .with_context(|| format!("{name}: データ終端が桁あふれ"))?;
+        let bytes = &self.mmap[start..end];
         Ok(decode_bytes(bytes, n, m.dtype, add))
     }
 }

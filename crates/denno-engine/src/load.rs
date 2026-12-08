@@ -134,6 +134,34 @@ pub(crate) fn duplicate_tensor_name_in_header(buf: &[u8]) -> Option<String> {
     serde_json::from_str::<Keys>(header).ok()?.duplicate
 }
 
+/// index.json の上限。実モデルの index は数百 KB 程度で、これを超えるものは
+/// 壊れた / 敵対的な入力とみなして読まない (task 5109)。
+const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 開く前に「通常ファイルか」を確かめる (fail-closed, task 5109)。
+///
+/// FIFO / ディレクトリ / ソケットを `File::open` すると、FIFO は書き手が
+/// 現れるまで無期限にブロックし、ディレクトリは mmap で初めて失敗する。
+/// `metadata` は open しないので、ここで弾けばハングしない。
+/// シンボリックリンクは `metadata` が辿るため、指す先が通常ファイルなら通す
+/// (steer の `check_readable_file` と同じ扱い)。
+fn check_regular_file(path: &Path, what: &str) -> Result<()> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                bail!("{}: {what}が通常ファイルでない", path.display());
+            }
+            Ok(())
+        }
+        // 存在しない場合は従来どおり `File::open` 側のエラー文に委ねる
+        // (呼び出し元のテスト・診断メッセージを変えない)。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            Err(anyhow::Error::new(e).context(format!("{}: {what}の stat に失敗", path.display())))
+        }
+    }
+}
+
 /// safetensors の重みストア。単一 `model.safetensors` と、HF 形式の分割
 /// checkpoint (`model.safetensors.index.json` の weight_map が指す shard 群)の
 /// 両方を透過的に扱う。
@@ -157,7 +185,26 @@ impl WeightStore {
     /// `model.safetensors` にフォールバックする。
     pub fn open(dir: &Path) -> Result<Self> {
         let index_path = dir.join("model.safetensors.index.json");
-        let files: Vec<String> = if index_path.exists() {
+        // task 5109: `exists()` は stat エラー (権限など) を握り潰して false を
+        // 返すため、index があるのに単一ファイルへ黙ってフォールバックし得た。
+        // `try_exists` で I/O エラーを伝播させる。
+        let has_index = index_path
+            .try_exists()
+            .with_context(|| format!("{} の存在確認に失敗", index_path.display()))?;
+        let files: Vec<String> = if has_index {
+            // task 5109: index.json も通常ファイルだけを受け付け、サイズを
+            // 上限で切る (FIFO でのハング / 巨大 JSON の無制限読み込みを防ぐ)。
+            check_regular_file(&index_path, "index.json")?;
+            let index_len = std::fs::metadata(&index_path)
+                .with_context(|| format!("{} の stat に失敗", index_path.display()))?
+                .len();
+            if index_len > MAX_INDEX_BYTES {
+                bail!(
+                    "{} が大きすぎる ({} > {MAX_INDEX_BYTES} バイト)",
+                    index_path.display(),
+                    index_len
+                );
+            }
             let index: serde_json::Value =
                 serde_json::from_reader(std::fs::File::open(&index_path)?)
                     .with_context(|| format!("{} の解析に失敗", index_path.display()))?;
@@ -201,6 +248,8 @@ impl WeightStore {
         let mut map = HashMap::new();
         for (si, fname) in files.iter().enumerate() {
             let path = dir.join(fname);
+            // task 5109: FIFO / ディレクトリを開く前に弾く (open でのハング防止)。
+            check_regular_file(&path, "重みファイル")?;
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("重みファイルを開けません: {}", path.display()))?;
             let mmap = unsafe { memmap2::Mmap::map(&file)? };
