@@ -150,6 +150,7 @@ mod task4906_host_prep_opt_is_wired;
 mod task4946_mix_i8zero_is_wired;
 mod task496_mix_dn8_lane_packed_gemv_is_wired;
 mod task4991_mix_i8zero2_is_wired;
+mod task4996_mix_elem_opt_is_wired;
 mod task520_flashdec_two_key_kernel_and_wiring;
 mod task657_gdn_pf_c64_kernel_is_wired;
 

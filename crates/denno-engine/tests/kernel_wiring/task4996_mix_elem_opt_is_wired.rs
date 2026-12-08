@@ -42,7 +42,7 @@ fn task4996_mix_elem_opt_gate_is_wired() {
 fn task4996_upmixed_kernel_exists() {
     let cu = read("kernels/kernels_mix_nongemm.cu");
     for s in [
-        "extern \"C\" __global__ void __launch_bounds__(MXU_THREADS, 2)\ndno_pf_mix_upmixed_q8(",
+        "extern \"C\" __global__ void __launch_bounds__(MXU_THREADS, 4)\ndno_pf_mix_upmixed_q8(",
         "const float *__restrict__ lo,",
         "const unsigned char *__restrict__ w,",
         "const float *__restrict__ xn,",
@@ -50,9 +50,9 @@ fn task4996_upmixed_kernel_exists() {
         "float *__restrict__ mixed,",
         "float *__restrict__ part,",
         "int nt, int e, float inv_hc)",
-        "dot = __dp4a((int)qw[j], (int)qx[j], dot);",
-        "const float sig = __fdividef(1.0f, __fadd_rn(1.0f, __expf(-acc_s)));",
-        "mixed[(size_t)t * (size_t)e + (size_t)d] = __fmul_rn(acc, inv_hc);",
+        "dot = __dp4a((int)qw[j], (int)xq8[j], dot);",
+        "const float sig = __fdividef(1.0f, __fadd_rn(1.0f, __expf(-accs)));",
+        "mixed[(size_t)t * (size_t)e + (size_t)d] = __fmul_rn(mv, inv_hc);",
         "part[((size_t)blockIdx.x * (size_t)nt + (size_t)t) * MXU_HC + (size_t)j] = ip[j];",
         "#define MXU_QSTRIDE (MXU_NIN + 4)",
         "__shared__ __align__(4) signed char sQ[MXU_HC * MXU_BN * MXU_QSTRIDE];",

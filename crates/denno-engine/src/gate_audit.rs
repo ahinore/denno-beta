@@ -1005,7 +1005,9 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 #[cfg(feature = "cuda")]
 pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
     // task 4996: prefill hc mix の up (Q8_0) + mixed + inject 部分和を 1 起動に
-    // 畳む (`dno_pf_mix_upmixed_q8`、kernels_mix_nongemm.ptx)。既定 off。
+    // 畳む (`dno_pf_mix_upmixed_q8`、kernels_mix_nongemm.ptx)。**既定 off のまま**。
+    // lab t4996b/t4996c で 1 呼び出し 670 us = 置き換える 2 段 (191 us) の 3.5 倍
+    // 遅かった (up の MAC は int8 TC の方が dp4a より 6.6 倍速い)。
     GatePtx {
         env: "DENNO_PF_MIX_ELEM_OPT",
         ptx: "kernels_mix_nongemm.ptx",
@@ -1350,6 +1352,12 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_MIX_I8BUNDLE",
         parse: crate::cuda::pf_mix_i8bundle_from_value,
+    },
+    // task 4996: prefill hc mix の up + mixed + inject 部分和の融合。lab で
+    // 3.5 倍遅かったので既定 off のまま (opt-in 台帳と対)。
+    OffGate {
+        env: "DENNO_PF_MIX_ELEM_OPT",
+        parse: crate::cuda::pf_mix_elem_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。

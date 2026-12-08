@@ -8541,10 +8541,13 @@ fn pf_mix_stage_sync_uses_an_event() {
         3,
         "steer 2 本 + `pf_stage_sync_maybe` の中の 1 本"
     );
+    // task 4996: pf_mix の中に融合 up+mixed の早期 return 経路が 1 本増えた
+    // (そちらも同じ `pf_stage_sync_maybe` を通る)。
     assert_eq!(
         cuda_rs().matches("pf_stage_sync_maybe(ctx)").count(),
-        3,
-        "pf_mix / pf_combine / pf_mix_fuse (task 3811) がゲート付きの同期を通っていない"
+        4,
+        "pf_mix / pf_mix の融合経路 / pf_combine / pf_mix_fuse (task 3811) が\
+         ゲート付きの同期を通っていない"
     );
     // 計測器 (DENNO_PF_MIX_KPROF) は段の前後にイベントを打っている。
     for k in [
