@@ -2961,6 +2961,42 @@ export async function mountGameScene(root, opts) {
   if (typeof setInterval === 'function') eegTimer = setInterval(pumpEeg, 90);
   pumpEeg();
 
+  let scrollRaf = 0;
+  let autoStickBottom = true;
+  const isNearBottom = () => {
+    if (!nodes.log) return true;
+    const ch = Number(nodes.log.clientHeight) || 0;
+    const sh = Number(nodes.log.scrollHeight) || 0;
+    const st = Number(nodes.log.scrollTop) || 0;
+    if (ch <= 0 || sh <= ch) return true;
+    return (sh - st - ch) <= 48;
+  };
+  if (nodes.log && typeof nodes.log.addEventListener === 'function') {
+    nodes.log.addEventListener('scroll', () => {
+      autoStickBottom = isNearBottom();
+    }, { passive: true });
+  }
+  const scrollLogToBottom = (force = false) => {
+    if (!nodes.log) return;
+    if (!force && !autoStickBottom) return;
+    if (force) autoStickBottom = true;
+    if (typeof requestAnimationFrame !== 'function') {
+      nodes.log.scrollTop = nodes.log.scrollHeight;
+      return;
+    }
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (!nodes.log || !autoStickBottom) return;
+      const ch = Number(nodes.log.clientHeight) || 0;
+      const sh = Number(nodes.log.scrollHeight) || 0;
+      const target = ch > 0 ? Math.max(0, sh - ch) : sh;
+      if (Math.abs((Number(nodes.log.scrollTop) || 0) - target) > 1) {
+        nodes.log.scrollTop = target;
+      }
+    });
+  };
+
   const appendLine = (role, text) => {
     if (!nodes.log) return;
     const t = tr();
@@ -2977,7 +3013,7 @@ export async function mountGameScene(root, opts) {
     bubble.textContent = text;
     row.appendChild(bubble);
     nodes.log.appendChild(row);
-    nodes.log.scrollTop = nodes.log.scrollHeight;
+    scrollLogToBottom(true);
   };
 
   const appendStreamingLine = (role) => {
@@ -3006,7 +3042,7 @@ export async function mountGameScene(root, opts) {
     bubble.appendChild(dots);
     row.appendChild(bubble);
     nodes.log.appendChild(row);
-    nodes.log.scrollTop = nodes.log.scrollHeight;
+    scrollLogToBottom(true);
     return bubble;
   };
 
@@ -3331,7 +3367,7 @@ export async function mountGameScene(root, opts) {
                   line.classList.add('streaming');
                 }
                 line.textContent = full;
-                if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
+                scrollLogToBottom(false);
               }
             },
           });
@@ -3339,7 +3375,7 @@ export async function mountGameScene(root, opts) {
             line.classList.remove('thinking');
             line.classList.remove('streaming');
             line.textContent = reply.text;
-            if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
+            scrollLogToBottom(false);
           }
           const result = evaluateReply(state, reply.text);
           state = result.state;
@@ -3360,7 +3396,7 @@ export async function mountGameScene(root, opts) {
         line.classList.remove('thinking');
         line.classList.remove('streaming');
         line.textContent = reply;
-        if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
+        scrollLogToBottom(false);
       } else {
         appendLine('subject', reply);
       }
@@ -3727,6 +3763,10 @@ export async function mountGameScene(root, opts) {
     if (sliderLogTimer) {
       clearTimeout(sliderLogTimer);
       sliderLogTimer = 0;
+    }
+    if (scrollRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
     }
   };
 

@@ -339,6 +339,36 @@ function updateLiveBadgeIfWasm(ready) {
   }
 }
 
+let lastStatsPaintMs = 0;
+let statsFlushTimer = 0;
+let pendingStatsText = '';
+
+const paintStats = (text, immediate = false) => {
+  if (!ui.stats) return;
+  const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  if (immediate || now - lastStatsPaintMs >= 250) {
+    if (statsFlushTimer) {
+      clearTimeout(statsFlushTimer);
+      statsFlushTimer = 0;
+    }
+    pendingStatsText = '';
+    lastStatsPaintMs = now;
+    if (ui.stats.textContent !== text) ui.stats.textContent = text;
+    return;
+  }
+  pendingStatsText = text;
+  if (!statsFlushTimer) {
+    statsFlushTimer = setTimeout(() => {
+      statsFlushTimer = 0;
+      lastStatsPaintMs = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+      if (ui.stats && pendingStatsText && ui.stats.textContent !== pendingStatsText) {
+        ui.stats.textContent = pendingStatsText;
+      }
+      pendingStatsText = '';
+    }, Math.max(16, 250 - (now - lastStatsPaintMs)));
+  }
+};
+
 const backend = createWasmBackend({
   worker,
   wasmUrl,
@@ -409,10 +439,9 @@ const backend = createWasmBackend({
     setProgress(true, pct, `${prefix}: ${pct}% (${fmtMB(p.loaded)} / ${fmtMB(p.total)}${speed})`);
   },
   onPrefill(p) {
-    if (ui.stats) {
-      const tag = backend.getState().backend === 'webgpu' ? 'WebGPU' : 'CPU';
-      ui.stats.textContent = `${tag} prefill ${p.done}/${p.total} tok…`;
-    }
+    if (!ui.stats) return;
+    const tag = backend.getState().backend === 'webgpu' ? 'WebGPU' : 'CPU';
+    paintStats(`${tag} prefill ${p.done}/${p.total} tok…`, p.done >= p.total);
   },
   onStats(st) {
     if (!ui.stats) return;
@@ -420,7 +449,7 @@ const backend = createWasmBackend({
     if (st.prefillTps > 0) parts.push(`pre ${st.prefillTps} tok/s`);
     if (st.decodeTps > 0) parts.push(`dec ${st.decodeTps} tok/s`);
     if (st.heapMiB > 0) parts.push(`${st.heapMiB} MiB`);
-    ui.stats.textContent = parts.join(' · ');
+    paintStats(parts.join(' · '), !(st.decodeTps > 0));
   },
 });
 
