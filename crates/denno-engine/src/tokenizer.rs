@@ -95,6 +95,61 @@ pub(crate) fn contains_special(haystack: &str, specials: &[String]) -> bool {
     specials.iter().any(|s| haystack.contains(s.as_str()))
 }
 
+/// task 5084: `hay` 中の `needle` の重なりを許した出現数。
+fn count_overlapping(hay: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let step = needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    let mut n = 0usize;
+    let mut from = 0usize;
+    while let Some(i) = hay[from..].find(needle) {
+        n += 1;
+        from += i + step;
+    }
+    n
+}
+
+/// task 5084: 本文 `content` の末尾が special 文字列の真の接頭辞 / 先頭が真の
+/// 接尾辞になっているか (= 連結で special 文字列を完成させ得るか)。`blank` 描画
+/// が得られないときの保守的な判定に使う。
+fn content_completes_special(content: &str, specials: &[String]) -> bool {
+    specials.iter().any(|sp| {
+        let n = sp.len();
+        (1..n).any(|k| {
+            sp.is_char_boundary(k)
+                && (content.ends_with(&sp[..k]) || content.starts_with(&sp[k..]))
+        })
+    })
+}
+
+/// task 5084: 描画結果 `rendered` に現れる特殊トークン文字列が、本文単体ではなく
+/// **本文と本文 / 本文とテンプレート断片の連結境界**で生成されていないかを判定する。
+///
+/// `per_content` (本文単体に特殊文字列を含む) が偽のときだけ呼ぶ。`blank` は同じ
+/// テンプレートを「各本文を特殊文字列を含み得ない 1 文字のプレースホルダに置換して」
+/// 描画した結果。描画結果の出現数が blank より多いなら、テンプレート由来でない
+/// (= 本文の連結で生成された) 出現がある。`blank` が得られない (テンプレート無し/
+/// 描画失敗) ときは、本文の末尾接頭辞 / 先頭接尾辞で保守的に判定する。
+pub(crate) fn special_formed_across_boundary(
+    rendered: &str,
+    contents: &[&str],
+    specials: &[String],
+    blank: Option<&str>,
+) -> bool {
+    if specials.is_empty() || !contains_special(rendered, specials) {
+        return false;
+    }
+    match blank {
+        Some(blank) => specials
+            .iter()
+            .any(|sp| count_overlapping(rendered, sp) > count_overlapping(blank, sp)),
+        None => contents
+            .iter()
+            .any(|c| content_completes_special(c, specials)),
+    }
+}
+
 /// tokenizer_config.json に明示された `bos_token_id` / `eos_token_id` /
 /// `pad_token_id` を語彙数の範囲で検査する。
 ///
@@ -396,6 +451,75 @@ impl DennoTokenizer {
             })
     }
 
+    /// task 5084: 描画結果に現れる特殊トークン文字列が、本文単体ではなく本文の
+    /// 連結境界で生成されていないかを判定する (詳細は
+    /// [`crate::tokenizer::special_formed_across_boundary`])。
+    fn special_formed_across_boundary(
+        &self,
+        rendered: &str,
+        system: Option<&str>,
+        messages: &[ChatMessage],
+        tools: Option<&serde_json::Value>,
+        enable_thinking: Option<bool>,
+    ) -> bool {
+        if self.special_strings.is_empty() || !contains_special(rendered, &self.special_strings) {
+            return false;
+        }
+        let blank = self.render_blank(system, messages, tools, enable_thinking);
+        let mut contents: Vec<&str> = Vec::with_capacity(messages.len() + 1);
+        if let Some(s) = system {
+            contents.push(s);
+        }
+        contents.extend(messages.iter().map(|m| m.content.as_str()));
+        crate::tokenizer::special_formed_across_boundary(
+            rendered,
+            &contents,
+            &self.special_strings,
+            blank.as_deref(),
+        )
+    }
+
+    /// task 5084: 各本文を特殊文字列を含み得ない 1 文字のプレースホルダ
+    /// (`U+E000`) に置換して描画した「テンプレート由来の特殊文字列だけ」の版。
+    /// テンプレートが無い (fallback) ときは fallback 描画を使う。描画に失敗したら
+    /// None (呼び出し側は保守的な接頭辞/接尾辞判定に落ちる)。
+    fn render_blank(
+        &self,
+        system: Option<&str>,
+        messages: &[ChatMessage],
+        tools: Option<&serde_json::Value>,
+        enable_thinking: Option<bool>,
+    ) -> Option<String> {
+        const PH: &str = "\u{E000}";
+        let blank_sys = system.map(|s| {
+            if s.is_empty() {
+                String::new()
+            } else {
+                PH.to_string()
+            }
+        });
+        let blank_msgs: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role.clone(),
+                content: PH.to_string(),
+            })
+            .collect();
+        match self.render_chat_template(
+            blank_sys.as_deref(),
+            &blank_msgs,
+            tools,
+            true,
+            enable_thinking,
+        ) {
+            Some(s) => Some(s),
+            None if self.template.is_none() => {
+                Some(fallback_template(blank_sys.as_deref(), &blank_msgs))
+            }
+            None => None,
+        }
+    }
+
     /// task 3789: chat prompt を、本文の制御トークン文字列を **通常テキストとして**
     /// トークン化する。`apply_chat_template` の文字列をそのまま [`encode`] すると、
     /// user / system / tool の content に含まれる `<|im_end|>` 等が special added
@@ -420,12 +544,24 @@ impl DennoTokenizer {
         // 通常描画 (fallback / strict の分岐も apply_chat_template と同一)。
         let rendered = self.apply_chat_template(system, messages, tools, enable_thinking)?;
         // 本文に special 文字列が無ければ従来経路とビット同一。
-        let mut needs = system.map(|s| contains_special(s, &self.special_strings)).unwrap_or(false);
-        if !needs {
-            needs = messages
+        let per_content = system
+            .map(|s| contains_special(s, &self.special_strings))
+            .unwrap_or(false)
+            || messages
                 .iter()
                 .any(|m| contains_special(&m.content, &self.special_strings));
-        }
+        // task 5084: 本文単体に特殊文字列が無くても、本文と本文 (または本文と
+        // テンプレート断片) の連結で特殊文字列が生成されることがある
+        // (例: "<|im" + "_end|>")。描画結果にテンプレート由来を超える出現があれば
+        // 保護経路に入る。
+        let needs = per_content
+            || self.special_formed_across_boundary(
+                &rendered,
+                system,
+                messages,
+                tools,
+                enable_thinking,
+            );
         if !needs {
             return self.encode(&rendered);
         }
@@ -435,8 +571,11 @@ impl DennoTokenizer {
             bail!("本文の制御トークン保護トークナイザを構築できません");
         };
 
-        // 保護対象の本文だけを一意なマーカーで囲む (マーカーは本文・テンプレートに
-        // 現れない私用領域の文字列。衝突したら nonce を進める)。
+        // 保護経路では本文を **すべて** 一意なマーカーで囲む (マーカーは本文・
+        // テンプレートに現れない私用領域の文字列。衝突したら nonce を進める)。
+        // task 5084: 特殊文字列を含む本文だけを囲む旧方式では、囲まない本文と
+        // 隣接本文/テンプレート断片の連結で特殊文字列が生成され得た。全本文を
+        // 囲めば連結境界がマーカーで分断され、境界生成が起きない。
         let n_msgs = messages.len();
         let mut nonce = 0u32;
         let (starts, ends, sys_wrapped, msg_wrapped) = loop {
@@ -451,13 +590,8 @@ impl DennoTokenizer {
                     starts.push(format!("{base}S{i}\u{E002}"));
                     ends.push(format!("{base}E{i}\u{E002}"));
                 }
-                let sys_wrapped = system
-                    .map(|s| contains_special(s, &self.special_strings))
-                    .unwrap_or(false);
-                let msg_wrapped: Vec<bool> = messages
-                    .iter()
-                    .map(|m| contains_special(&m.content, &self.special_strings))
-                    .collect();
+                let sys_wrapped = system.map(|s| !s.is_empty()).unwrap_or(false);
+                let msg_wrapped = vec![true; n_msgs];
                 break (starts, ends, sys_wrapped, msg_wrapped);
             }
             nonce += 1;
