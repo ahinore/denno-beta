@@ -455,6 +455,9 @@ impl QuantAct {
 #[inline]
 fn dot_i8_i8_16(a: &[i8], b: &[i8]) -> i32 {
     use core::arch::wasm32::*;
+    assert!(a.len() >= 16 && b.len() >= 16);
+    // SAFETY: `a` and `b` have at least 16 initialized `i8` bytes (checked above),
+    // and `v128_load` performs an unaligned 16-byte SIMD128 load on wasm32.
     unsafe {
         let va = v128_load(a.as_ptr() as *const v128);
         let vb = v128_load(b.as_ptr() as *const v128);
@@ -484,6 +487,9 @@ fn dot_i8_i8_16(a: &[i8], b: &[i8]) -> i32 {
 #[inline]
 fn dot_u8_i8_32(u: &[u8], x: &[i8]) -> i32 {
     use core::arch::wasm32::*;
+    assert!(u.len() >= 32 && x.len() >= 32);
+    // SAFETY: `u` and `x` have at least 32 initialized bytes (checked above),
+    // so both offset-0 and offset-16 unaligned `v128_load` calls stay in bounds.
     unsafe {
         let u0 = v128_load(u.as_ptr() as *const v128);
         let x0 = v128_load(x.as_ptr() as *const v128);

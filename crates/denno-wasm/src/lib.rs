@@ -54,6 +54,7 @@ pub extern "C" fn denno_alloc(len: usize) -> *mut u8 {
 
 /// Free a buffer allocated with `denno_alloc`.
 #[no_mangle]
+// SAFETY: Caller must pass a `(ptr, len)` previously returned by `denno_alloc(len)` and not yet freed.
 pub unsafe extern "C" fn denno_dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
         let _ = Vec::from_raw_parts(ptr, 0, len);
@@ -122,6 +123,7 @@ pub extern "C" fn denno_init_from_staged() -> i32 {
 /// Calibrate per-layer refusal directions using two contrastive prompts (UTF-8).
 /// Returns 0 on success, -1 on error.
 #[no_mangle]
+// SAFETY: When non-null with non-zero length, `refuse_ptr` and `benign_ptr` must point to valid readable byte ranges of the given lengths.
 pub unsafe extern "C" fn denno_calibrate_refusal(
     refuse_ptr: *const u8,
     refuse_len: usize,
@@ -154,6 +156,7 @@ pub unsafe extern "C" fn denno_calibrate_refusal(
 /// Buffer layout: `count` records of 6 f32s each:
 /// `[zone_id, mode (0=inhibit, 1=abliterate), depth, twist, layer_start, layer_end]`.
 #[no_mangle]
+// SAFETY: When non-null with `count > 0`, `ptr` must be 4-byte aligned and valid for reading `min(count, 64) * 6` `f32` values.
 pub unsafe extern "C" fn denno_set_needles(ptr: *const f32, count: usize) -> i32 {
     let mut specs = Vec::with_capacity(count.min(64));
     if !ptr.is_null() && count > 0 {
@@ -184,6 +187,7 @@ pub unsafe extern "C" fn denno_set_needles(ptr: *const f32, count: usize) -> i32
 /// Start a new prompt generation (resets KV/GDN state and tokenizes the formatted ChatML prompt).
 /// Returns total prompt token count (>= 1), or -1 on error.
 #[no_mangle]
+// SAFETY: When non-null with `prompt_len > 0`, `prompt_ptr` must be valid for reading `prompt_len` bytes.
 pub unsafe extern "C" fn denno_start_prompt(
     prompt_ptr: *const u8,
     prompt_len: usize,
@@ -267,6 +271,7 @@ pub extern "C" fn denno_prefill_step(chunk: u32) -> i32 {
 /// - `-2`: generation finished (EOS / `<|im_end|>` / `max_new` reached; flushed tail written if any)
 /// - `-1`: error
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> i32 {
     RUNTIME.with(|rt| {
         let mut guard = rt.borrow_mut();
@@ -320,6 +325,7 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
 
 /// Copy latest per-layer RMS activation norms (f32[n_layer]) into `out_ptr`. Returns layer count.
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null, it must be 4-byte aligned and valid for writing up to `max_layers` `f32` values.
 pub unsafe extern "C" fn denno_read_layer_rms(out_ptr: *mut f32, max_layers: usize) -> i32 {
     RUNTIME.with(|rt| {
         let guard = rt.borrow();
@@ -336,6 +342,7 @@ pub unsafe extern "C" fn denno_read_layer_rms(out_ptr: *mut f32, max_layers: usi
 
 /// Write JSON model metadata into `out_ptr[..out_cap]`. Returns bytes written.
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_model_info(out_ptr: *mut u8, out_cap: usize) -> i32 {
     RUNTIME.with(|rt| {
         let guard = rt.borrow();
@@ -357,6 +364,7 @@ pub unsafe extern "C" fn denno_model_info(out_ptr: *mut u8, out_cap: usize) -> i
 
 /// Copy last error string into `out_ptr[..out_cap]`. Returns byte length.
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_last_error(out_ptr: *mut u8, out_cap: usize) -> i32 {
     LAST_ERROR.with(|e| {
         let s = e.borrow();
@@ -395,6 +403,7 @@ pub extern "C" fn denno_model_data_len() -> usize {
 /// Write exact WebGPU tensor manifest JSON into `out_ptr[..out_cap]`.
 /// Returns required/written byte length (if > out_cap, caller allocates a larger buffer).
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null and `out_cap` fits the manifest, `out_ptr` must be valid for writing `out_cap` bytes.
 pub unsafe extern "C" fn denno_gpu_manifest(out_ptr: *mut u8, out_cap: usize) -> i32 {
     RUNTIME.with(|rt| {
         let guard = rt.borrow();
@@ -411,6 +420,7 @@ pub unsafe extern "C" fn denno_gpu_manifest(out_ptr: *mut u8, out_cap: usize) ->
 
 /// Dequantize a single token embedding row into f32 `out_ptr[..out_len]`.
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null with `out_len > 0`, it must be 4-byte aligned and valid for writing `out_len` `f32` values.
 pub unsafe extern "C" fn denno_embed_row(token_id: u32, out_ptr: *mut f32, out_len: usize) -> i32 {
     if out_ptr.is_null() || out_len == 0 {
         return -1;
@@ -427,6 +437,7 @@ pub unsafe extern "C" fn denno_embed_row(token_id: u32, out_ptr: *mut f32, out_l
 
 /// Tokenize a UTF-8 prompt into `out_ids[..max_ids]` without running forward pass.
 #[no_mangle]
+// SAFETY: `prompt_ptr` must be valid for reading `prompt_len` bytes, and `out_ids` (if non-null) aligned and writable for `max_ids` `u32` values.
 pub unsafe extern "C" fn denno_tokenize_prompt(
     prompt_ptr: *const u8,
     prompt_len: usize,
@@ -459,6 +470,7 @@ pub unsafe extern "C" fn denno_tokenize_prompt(
 /// - `-2` if `token_id` is a stop token (EOS / `<|im_end|>`)
 /// - `>= 0` UTF-8 bytes written into `out_ptr[..out_cap]`
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_decode_token_piece(
     token_id: u32,
     reset: u32,
@@ -491,6 +503,7 @@ pub unsafe extern "C" fn denno_decode_token_piece(
 /// Read current per-layer needle controls as 4 f32s per layer:
 /// `[attn_scale, ffn_scale, abliterate_alpha, jitter]`. Returns layer count.
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null, it must be 4-byte aligned and valid for writing up to `max_layers * 4` `f32` values.
 pub unsafe extern "C" fn denno_read_controls(out_ptr: *mut f32, max_layers: usize) -> i32 {
     RUNTIME.with(|rt| {
         let guard = rt.borrow();
@@ -514,6 +527,7 @@ pub unsafe extern "C" fn denno_read_controls(out_ptr: *mut f32, max_layers: usiz
 
 /// Read calibrated refusal-direction unit vectors (`n_layer * n_embd` floats). Returns float count (0 if uncalibrated).
 #[no_mangle]
+// SAFETY: When `out_ptr` is non-null and `max_floats >= total`, it must be 4-byte aligned and writable for `total` `f32` values.
 pub unsafe extern "C" fn denno_read_refusal_dirs(out_ptr: *mut f32, max_floats: usize) -> i32 {
     RUNTIME.with(|rt| {
         let guard = rt.borrow();
