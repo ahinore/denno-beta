@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 836 names.
+Total: 837 names.
 
-## PF (300)
+## PF (301)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -177,6 +177,7 @@ Total: 836 names.
 | `DENNO_PF_MIXKEEP` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIXKEEP_SSM` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_D2H` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_PF_MIX_ELEM_OPT` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_FAST` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_FASTSIG` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_FUSE` | `crates/denno-engine/src/cuda/mix.rs` | - |

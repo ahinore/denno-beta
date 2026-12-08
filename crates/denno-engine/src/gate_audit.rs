@@ -1004,6 +1004,15 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
 //   - `DENNO_CUDA_FAST_INIT` (起動時の構築を 1 回にするだけ)
 #[cfg(feature = "cuda")]
 pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
+    // task 4996: prefill hc mix の up (Q8_0) + mixed + inject 部分和を 1 起動に
+    // 畳む (`dno_pf_mix_upmixed_q8`、kernels_mix_nongemm.ptx)。既定 off。
+    GatePtx {
+        env: "DENNO_PF_MIX_ELEM_OPT",
+        ptx: "kernels_mix_nongemm.ptx",
+        entries: &["dno_pf_mix_upmixed_q8"],
+        path_env: "DENNO_MIX_NONGEMM_PTX",
+        on: crate::cuda::pf_mix_elem_opt_on,
+    },
     // task 4387: GDN prefill のパス 3 を v 列 1/8 版 (`dno_gdn_c64_scan_opt3`、
     // 384 ブロック / smem 25.6 KB) で撃つ。既定 off。
     GatePtx {

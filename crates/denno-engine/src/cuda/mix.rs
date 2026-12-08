@@ -3754,12 +3754,65 @@ pub(crate) fn pf_mix_nongemm_ok(kx: usize, e: usize, hc: usize, nt: usize, bf16:
 /// 融合カーネルを撃った回数 (発火の証拠)。
 pub(crate) static PF_MIX_NONGEMM_CALLS: AtomicU64 = AtomicU64::new(0);
 
+/// task 4996: `DENNO_PF_MIX_ELEM_OPT` の解釈 (純関数)。既定 off。
+pub(crate) fn pf_mix_elem_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+/// up (Q8_0) + mixed + inject 部分和の融合カーネルを使うか
+/// (`DENNO_PF_MIX_ELEM_OPT`、**既定 off**。lab の ABBA で採否を決める)。
+pub(crate) fn pf_mix_elem_opt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(
+            std::env::var("DENNO_PF_MIX_ELEM_OPT").ok().as_deref(),
+            false,
+        )
+    })
+}
+
+/// 融合カーネルのスレッド数 (kernels_mix_nongemm.cu の MXU_THREADS と一致)。
+pub(crate) const PF_MIX_ELEM_THREADS: usize = 128;
+
+/// 1 ブロックが持つトークン数 (MXU_TT と一致)。
+pub(crate) const PF_MIX_ELEM_TT: usize = 32;
+
+/// 融合カーネルが前提にする hc (MXU_HC と一致)。
+pub(crate) const PF_MIX_ELEM_HC: usize = 4;
+
+/// 融合カーネルが前提にする up の k (= lr、MXU_NIN と一致)。
+pub(crate) const PF_MIX_ELEM_K: usize = 320;
+
+/// up の重み 1 行のバイト数 (Q8_0、k = 320)。
+pub(crate) const PF_MIX_ELEM_ROW: usize = PF_MIX_ELEM_K / 32 * 34;
+
+/// 融合カーネルを撃った回数 (発火の証拠)。
+pub(crate) static PF_MIX_ELEM_OPT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// その形を融合カーネルで回してよいか (純関数)。
+///
+/// カーネルは k = 320 / hc = 4 / Q8_0 340 B 行を前提に固定してある
+/// (レジスタと smem の形をコンパイル時定数にするため)。外れたら従来の鎖へ。
+pub(crate) fn pf_mix_elem_ok(e: usize, hc: usize, lr: usize, nt: usize, kind: &PfWKind) -> bool {
+    let q8 = matches!(
+        kind,
+        PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) if *rb == PF_MIX_ELEM_ROW
+    );
+    q8 && hc == PF_MIX_ELEM_HC && lr == PF_MIX_ELEM_K && e > 0 && e % 32 == 0 && nt >= 1
+}
+
 /// `kernels_mix_nongemm.cu` の関数 (融合 1 本 + 部分和の縮約 1 本)。
 pub(crate) struct MixNonGemmKernels {
     #[allow(dead_code)]
     module: CUmodule,
     fuse: CUfunction,
     red: CUfunction,
+    /// task 4996: up + mixed + inject 部分和の融合。PTX に無ければ null
+    /// (そのときは `DENNO_PF_MIX_ELEM_OPT` だけが従来の鎖へ落ちる)。
+    upmixed: CUfunction,
 }
 
 unsafe impl Send for MixNonGemmKernels {}
@@ -3823,7 +3876,27 @@ fn mix_nongemm_kernels() -> Option<&'static MixNonGemmKernels> {
             }
             log_kernel_attr(lib, fuse, "dno_pf_mix_nongemm_fuse");
             log_kernel_attr(lib, red, "dno_pf_mix_nongemm_red");
-            Some(MixNonGemmKernels { module, fuse, red })
+            // task 4996: 融合 up+mixed は任意 (無ければ ELEM_OPT だけ落ちる)。
+            let mut upmixed: CUfunction = std::ptr::null_mut();
+            if (lib.module_get_function)(
+                &mut upmixed,
+                module,
+                b"dno_pf_mix_upmixed_q8\0".as_ptr() as *const c_char,
+            ) == CUDA_SUCCESS
+            {
+                log_kernel_attr(lib, upmixed, "dno_pf_mix_upmixed_q8");
+            } else {
+                upmixed = std::ptr::null_mut();
+                tracing::info!(
+                    "[mix-elem] PTX に dno_pf_mix_upmixed_q8 が無い → ELEM_OPT は従来の鎖へ"
+                );
+            }
+            Some(MixNonGemmKernels {
+                module,
+                fuse,
+                red,
+                upmixed,
+            })
         }
     })
     .as_ref()
@@ -4518,6 +4591,75 @@ pub fn pf_mix(
             pf_log_grid("lo", (grid, 1, 1), 256);
         }
         pf_mix_kprof::end(pf_mix_kprof::LO);
+        // task 4996: up (Q8_0) + mixed + inject の部分和を 1 起動に畳む
+        // (`DENNO_PF_MIX_ELEM_OPT`、既定 off)。up が書く gate [nt][hc][e] は
+        // mixed しか読まないので、エピローグまで畳めば往復が丸ごと消える。
+        // inject の部分和も同じカーネルで作る (置き場は down が使い終えた gate)。
+        let elem = if pf_mix_elem_opt_on()
+            && pf_mix_elem_ok(e, hc, lr, nt, &pu_k)
+            && pi_k == PfWKind::Bf16
+            && (e / 32) * nt * hc * 4 <= gate.bytes()
+        {
+            mix_nongemm_kernels().filter(|fns| !fns.upmixed.is_null())
+        } else {
+            None
+        };
+        if let Some(fns) = elem {
+            pf_mix_kprof::begin(pf_mix_kprof::UP);
+            {
+                let (mut plo2, mut pwu2) = (pl, pu);
+                let (mut pxn3, mut pwi3) = (px, pi);
+                let (mut pmix3, mut ppart3) = (pm, gate.ptr());
+                let (mut nt_c, mut e_c) = (nt as c_int, e as c_int);
+                let mut inv_c = inv_hc;
+                let mut args = [
+                    &mut plo2 as *mut _ as *mut c_void,
+                    &mut pwu2 as *mut _ as *mut c_void,
+                    &mut pxn3 as *mut _ as *mut c_void,
+                    &mut pwi3 as *mut _ as *mut c_void,
+                    &mut pmix3 as *mut _ as *mut c_void,
+                    &mut ppart3 as *mut _ as *mut c_void,
+                    &mut nt_c as *mut _ as *mut c_void,
+                    &mut e_c as *mut _ as *mut c_void,
+                    &mut inv_c as *mut _ as *mut c_void,
+                ];
+                let grid = ((e / 32) as u32, nt.div_ceil(PF_MIX_ELEM_TT) as u32, 1);
+                let threads = PF_MIX_ELEM_THREADS as u32;
+                pf_log_grid("upmixed", grid, threads);
+                unsafe {
+                    ctx.launch_async(fns.upmixed, grid, (threads, 1, 1), 0, &mut args)
+                        .map_err(|e| format!("mix upmixed launch: {e:#}"))?;
+                }
+            }
+            pf_mix_kprof::end(pf_mix_kprof::UP);
+            pf_mix_kprof::begin(pf_mix_kprof::INJ);
+            {
+                let (mut ppart4, mut pinj4) = (gate.ptr(), pj);
+                let (mut nc_c, mut total_c) = ((e / 32) as c_int, (nt * hc) as c_int);
+                let mut inv_c = inv_hc;
+                let mut args = [
+                    &mut ppart4 as *mut _ as *mut c_void,
+                    &mut pinj4 as *mut _ as *mut c_void,
+                    &mut nc_c as *mut _ as *mut c_void,
+                    &mut total_c as *mut _ as *mut c_void,
+                    &mut inv_c as *mut _ as *mut c_void,
+                ];
+                let total = nt * hc;
+                let grid = (total.div_ceil(PF_MIX_NONGEMM_THREADS) as u32, 1, 1);
+                let threads = PF_MIX_NONGEMM_THREADS as u32;
+                pf_log_grid("upmixed_red", grid, threads);
+                unsafe {
+                    ctx.launch_async(fns.red, grid, (threads, 1, 1), 0, &mut args)
+                        .map_err(|e| format!("mix upmixed red launch: {e:#}"))?;
+                }
+                PF_MIX_ELEM_OPT_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            pf_mix_kprof::end(pf_mix_kprof::INJ);
+            let t_other = pf_stage_sync_maybe(ctx).map_err(|e| format!("sync: {e:#}"))?;
+            pf_mix_kprof::add_host(pf_mix_kprof::SYNC_OTHER, t_other);
+            pf_mix_kprof::collect();
+            return Ok(());
+        }
         // 4. up GEMM (lo → gate)
         pf_mix_kprof::begin(pf_mix_kprof::UP);
         gemm(pu, pl, pg, lr, hc_dim, pu_k, "up", up.uid)?;
@@ -11188,6 +11330,51 @@ mod mix_fuse_tests {
             }
         }
         pf_mix_fuse_tt_set_for_test(0);
+    }
+}
+
+#[cfg(test)]
+mod mix_elem_opt_tests {
+    use super::*;
+
+    /// task 4996: `DENNO_PF_MIX_ELEM_OPT` の真理値表。**既定 off**。
+    #[test]
+    fn task4996_elem_opt_gate_truth_table() {
+        for on in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(pf_mix_elem_from_value(Some(on)), "{on:?} を off と読んだ");
+        }
+        for off in ["0", "off", "false", "no", ""] {
+            assert!(!pf_mix_elem_from_value(Some(off)), "{off:?} を on と読んだ");
+        }
+        assert!(!pf_mix_elem_from_value(None), "既定が on になっている");
+    }
+
+    /// task 4996: 形の門番。既定モデル (hc=4 / lr=320 / Q8_0 340 B 行) だけ通す。
+    #[test]
+    fn task4996_elem_ok_only_default_shape() {
+        let q8 = PfWKind::Quant(crate::kquant::GgmlType::Q8_0, 0, 340, 32);
+        assert!(pf_mix_elem_ok(2_560, 4, 320, 779, &q8));
+        // hc / lr / 行長 / e のどれかが外れたら従来の鎖。
+        assert!(!pf_mix_elem_ok(2_560, 8, 320, 779, &q8), "hc=8 を通した");
+        assert!(!pf_mix_elem_ok(2_560, 4, 256, 779, &q8), "lr=256 を通した");
+        assert!(!pf_mix_elem_ok(2_560, 4, 320, 0, &q8), "nt=0 を通した");
+        assert!(!pf_mix_elem_ok(2_561, 4, 320, 779, &q8), "e=32 の倍数でない");
+        let q8_bad = PfWKind::Quant(crate::kquant::GgmlType::Q8_0, 0, 36, 32);
+        assert!(!pf_mix_elem_ok(2_560, 4, 320, 779, &q8_bad), "行長違いを通した");
+        assert!(
+            !pf_mix_elem_ok(2_560, 4, 320, 779, &PfWKind::Bf16),
+            "BF16 の重みを通した"
+        );
+    }
+
+    /// task 4996: 借用の見積り (gate の置き場に part が収まる)。
+    #[test]
+    fn task4996_elem_part_fits_gate() {
+        let (nt, hc, e) = (779usize, 4usize, 2_560usize);
+        let gate_bytes = nt * hc * e * 4;
+        let part_bytes = (e / 32) * nt * hc * 4;
+        assert_eq!(part_bytes * 32, gate_bytes);
+        assert!(part_bytes <= gate_bytes);
     }
 }
 
