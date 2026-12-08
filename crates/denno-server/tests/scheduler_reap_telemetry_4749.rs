@@ -10,6 +10,11 @@
 //! 次のジョブを pull しない」状態を作る (固定 sleep で状態を作らない)。
 //!
 //! すべて CPU のみ (ダミーモデル + ダミートークナイザ)。
+//!
+//! task 4934: telemetry の受信キューはプロセス共有なので、このファイル内の
+//! テストを並列実行すると `admit_done_balanced_across_all_exits` が他テストの
+//! Admit/Done まで拾って落ちる。3 本を `TEST_LOCK` で直列化する。
+#![allow(clippy::await_holding_lock)]
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +37,9 @@ const POLL: Duration = Duration::from_millis(5);
 /// ゲート付きテストで使う待ち行列容量。4 本の active を一括で積めるよう
 /// `MAX_ACTIVE_SESSIONS` 以上にする。
 const QUEUE_CAP: usize = 4;
+
+/// telemetry の受信キュー (プロセス共有) を触るテストの直列化ゲート。
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // ゲート付きモデル: prefill は通し、decode (2 回目以降の forward) を止める。
@@ -236,6 +244,7 @@ async fn fill_four(state: &AppState, gate: &Arc<(Mutex<GateState>, Condvar)>) ->
 
 #[tokio::test]
 async fn queued_disconnect_frees_capacity_without_worker_pull() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (state, gate) = gated_state(QUEUE_CAP);
     let actives = fill_four(&state, &gate).await;
 
@@ -308,6 +317,7 @@ async fn queued_disconnect_frees_capacity_without_worker_pull() {
 
 #[tokio::test]
 async fn drain_ignores_disconnected_queued_entries() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (state, gate) = gated_state(QUEUE_CAP);
     let actives = fill_four(&state, &gate).await;
 
@@ -405,6 +415,7 @@ async fn post(app: &Router, uri: &str, body: &serde_json::Value) -> StatusCode {
 
 #[tokio::test]
 async fn admit_done_balanced_across_all_exits() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _on = TelemetryOn::enable();
     let mut all: Vec<(u32, char)> = Vec::new();
 

@@ -26,9 +26,17 @@
 //!
 //! スロット使用状況は観測専用のテレメトリ (KvUsage フレーム) から読む —
 //! 本番の数値経路・挙動には触れない。
+//!
+//! task 4934: telemetry の受信キューと ON/OFF フラグはプロセス共有なので、
+//! このファイルの 3 本を並列実行すると他テストの KvUsage を拾って busy 数を
+//! 誤観測しうる。`TEST_LOCK` で直列化する。
+#![allow(clippy::await_holding_lock)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// telemetry の受信キュー (プロセス共有) を触るテストの直列化ゲート。
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use axum::Router;
 use denno_engine::kv_cache::KvCache;
@@ -249,6 +257,7 @@ fn observe_busy_slots(state: &AppState) -> Option<usize> {
 /// (REPORT_NEXT.md に測定値を記載)。
 #[tokio::test]
 async fn failures_after_install_do_not_leak_kv_slots() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state = failing_test_app();
     let addr = serve(state.clone()).await;
     let slots = slot_count(&state);
@@ -295,6 +304,7 @@ async fn failures_after_install_do_not_leak_kv_slots() {
 /// ("no free KV cache slot" が出ない)。
 #[tokio::test]
 async fn repeated_aborts_do_not_leak_kv_slots() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state = test_app(80);
     let addr = serve(state.clone()).await;
     let slots = slot_count(&state);
@@ -347,6 +357,7 @@ async fn repeated_aborts_do_not_leak_kv_slots() {
 /// 通常ジョブが完走することを確かめる。
 #[tokio::test]
 async fn dropped_stream_receivers_do_not_leak_kv_slots() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state = test_app(80);
     let slots = slot_count(&state);
     sleep(Duration::from_millis(100)).await;
