@@ -46,6 +46,8 @@
 // PTX へのコンパイル (lab に PTX=mix_nongemm を頼む):
 //
 //   nvcc -ptx -arch=compute_75 -O3 -fmad=false kernels_mix_nongemm.cu -o kernels_mix_nongemm.ptx
+#include <cstdint>
+#include <cuda_fp16.h>
 
 // 1 ブロックのスレッド数 (cuda/mix.rs の PF_MIX_NONGEMM_THREADS と一致)。
 #define MXF_THREADS 256
@@ -210,19 +212,7 @@ dno_pf_mix_nongemm_red(
 
 __device__ __forceinline__ float mxu_f16(unsigned int h)
 {
-    const unsigned int sign = (h & 0x8000u) << 16;
-    const unsigned int exp = (h >> 10) & 0x1fu;
-    const unsigned int man = h & 0x3ffu;
-    if (exp == 31u) return __int_as_float(sign | 0x7f800000u | (man << 13));
-    if (exp == 0u) {
-        if (man == 0u) return __int_as_float(sign);
-        int e = -14;
-        unsigned int m = man;
-        while ((m & 0x400u) == 0) { m <<= 1; --e; }
-        m &= 0x3ffu;
-        return __int_as_float(sign | ((unsigned int)(e + 127) << 23) | (m << 13));
-    }
-    return __int_as_float(sign | ((exp + 112u) << 23) | (man << 13));
+    return __half2float(__ushort_as_half((unsigned short)h));
 }
 
 __device__ __forceinline__ float mxu_bf16(unsigned int b)
@@ -248,9 +238,9 @@ dno_pf_mix_upmixed_q8(
     float *__restrict__ part,              // [nc][nt][hc]
     int nt, int e, float inv_hc)
 {
-    __shared__ signed char sQ[MXU_HC * MXU_BN * MXU_QSTRIDE];
+    __shared__ __align__(4) signed char sQ[MXU_HC * MXU_BN * MXU_QSTRIDE];
     __shared__ unsigned short sD[MXU_HC * MXU_BN * MXU_NB];
-    __shared__ signed char sX[MXU_HC][MXU_NIN + 4];
+    __shared__ __align__(4) signed char sX[MXU_HC][MXU_NIN + 4];
 
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
@@ -293,6 +283,8 @@ dno_pf_mix_upmixed_q8(
         a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
         a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 16));
         const float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;
+        // 復元スケールは quant2 と同じ f16 (a * (1/127)) を経由する。
+        const float xsc = __half2float(__float2half(a * (1.0f / 127.0f)));
         signed char *xw = sX[warp];
 #pragma unroll
         for (int i = 0; i < MXU_NB; ++i) {
@@ -321,7 +313,7 @@ dno_pf_mix_upmixed_q8(
                     dot = __dp4a((int)qw[j], (int)qx[j], dot);
                 }
                 acc_s = __fadd_rn(
-                    acc_s, __fmul_rn(__fmul_rn((float)dot, mxu_f16((unsigned int)wd[b])), inv));
+                    acc_s, __fmul_rn((float)dot, __fmul_rn(mxu_f16((unsigned int)wd[b]), xsc)));
             }
             const float sig = __fdividef(1.0f, __fadd_rn(1.0f, __expf(-acc_s)));
             const float xv = xn[(size_t)t * (size_t)kx + (size_t)s * (size_t)e + (size_t)d];
