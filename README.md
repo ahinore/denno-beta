@@ -91,11 +91,13 @@ VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws \
 
 ## Brain-Probe Interrogation Game (`/game`)
 
-An interactive 3D brain-surgery interrogation game built on `denno-view`. LLM subsystems are mapped onto 6 anatomical brain regions; a hidden `system` prompt guards a secret answer and refuses ordinary questions. Insert and twist surgical probes from arbitrary 3D angles to inhibit circuits or apply live Abliteration until the subject reveals the secret. By default only the 3D brain is shown; toggle **`details / mapping · 詳細 / マッピング`** to reveal the anatomical-to-LLM mapping diagram and lobe highlights.
+> **Play directly in your browser (GitHub Pages):** **[https://ahinore.github.io/denno-beta/](https://ahinore.github.io/denno-beta/)** — runs **Qwen3.5-0.8B** (`Apache 2.0`) locally via **WebGPU / WASM SIMD128** (~533 MB first-time download from HuggingFace, cached locally in OPFS; Wi-Fi recommended) or starts immediately in zero-download **Simulation mode (0 MB)**.
 
-| Default View (3D Brain + Probes + EEG + Chat) | Details / Mapping View (6 Lobes + LLM Mapping) |
+An interactive 3D brain-surgery interrogation game built on `denno-view`. LLM subsystems are mapped onto 6 anatomical brain regions; a hidden `system` prompt guards a secret answer and refuses ordinary questions. Insert and twist surgical probes from arbitrary 3D angles to inhibit circuits or apply live Abliteration until the subject reveals the secret. Supports **Japanese / English live toggle**, **speech-bubble interrogation chat**, **procedural visceral SFX & vocal groans**, and an in-game **How to Play** guide.
+
+| English Gameplay (Speech-Bubble Chat + 3D Probes + Vitals/EEG) | Japanese Gameplay (`日本語 / EN` Toggle) |
 |---|---|
-| ![Brain-Probe default view](docs/assets/denno_game_brain.png) | ![Brain-Probe mapping view](docs/assets/denno_game_mapping.png) |
+| ![Brain-Probe English gameplay](docs/assets/denno_game_en.png) | ![Brain-Probe Japanese gameplay](docs/assets/denno_game_ja.png) |
 
 ### How to Launch
 
@@ -134,10 +136,10 @@ Open `http://localhost:8093/game`—it automatically syncs with the live server.
 
 ### Browser-Only WebAssembly Edition (GitHub Pages + Qwen3.5-0.8B)
 
-The Brain Probe game also builds as a **zero-backend static site (~3.2 MB)** for GitHub Pages (`scripts/build_github_pages.sh` + `.github/workflows/pages.yml`), powered by the zero-dependency pure-Rust SIMD128 engine in `crates/denno-wasm/` (**210 KB `.wasm`**):
+The Brain Probe game also builds as a **zero-backend static site (~3.3 MB)** for GitHub Pages (`scripts/build_github_pages.sh` + `.github/workflows/pages.yml`), live at **[https://ahinore.github.io/denno-beta/](https://ahinore.github.io/denno-beta/)** and powered by the zero-dependency pure-Rust SIMD128 engine in `crates/denno-wasm/` (**245 KB `.wasm`**):
 
-- **Instant Start:** Loads the 3D Sculta brain, soft-body physics, synthesized SFX, and Simulation mode immediately with zero downloads.
-- **In-Browser `Qwen3.5-0.8B` (Apache 2.0):** Click **`Load Qwen3.5-0.8B (508 MB)`** in the top bar to stream `Qwen3.5-0.8B-Q4_K_M.gguf` directly from HuggingFace Hub into browser OPFS cache (second visit loads locally in `<1 s`), or drop a local `.gguf` file onto the page.
+- **Startup Bandwidth Notice & Instant Start:** Displays a clear bilingual notice on launch explaining the ~533 MB (508 MiB) first-time model download (Wi-Fi recommended), letting you either download `Qwen3.5-0.8B`, start immediately in zero-download **Simulation mode (0 MB)**, or load a local `.gguf` file.
+- **In-Browser `Qwen3.5-0.8B` (Apache 2.0):** Streams `Qwen3.5-0.8B-Q4_K_M.gguf` (~533 MB / 508 MiB) directly from HuggingFace Hub into browser OPFS cache (second visit loads locally in ~1–2 s with 0 MB network traffic), or accepts a dragged-and-dropped local `.gguf` file.
 - **WebGPU GPU Acceleration + WASM SIMD128 Fallback:** Automatically runs all 24 layers (18 GDN + 6 Full Attention + quantized `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` matvec + live needle inhibition, contrastive refusal-direction abliteration, and RMS telemetry) in **WebGPU WGSL compute shaders** (~46–51 tok/s decode / ~80 tok/s prefill on desktop GPU), falling back seamlessly to single-threaded **WASM SIMD128** (~5–6 tok/s) on non-WebGPU browsers—with zero `SharedArrayBuffer` or COOP/COEP headers required.
 
 ```bash

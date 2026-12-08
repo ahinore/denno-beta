@@ -91,11 +91,13 @@ VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws \
 
 ## Brain-Probe 尋問ゲーム（`/game`）
 
-LLM の各機能を 3D の脳構造へマッピングし、任意の角度から針（probe）を刺してひねることで拒否回路を無効化／Abliteration し、隠しプロンプトに仕込まれた「秘密の回答」を聞き出す尋問ゲームです。既定では脳だけが表示され、**`details / mapping · 詳細 / マッピング`** ボタンで 6 脳領域と LLM 機能の対応図を表示できます。
+> **ブラウザで今すぐプレイ（GitHub Pages）:** **[https://ahinore.github.io/denno-beta/](https://ahinore.github.io/denno-beta/)** — ブラウザ内で **Qwen3.5-0.8B**（`Apache 2.0`）を **WebGPU / WASM SIMD128** で直接推論（初回のみ約 533 MB 通信・OPFS キャッシュ・Wi-Fi 推奨）、または通信量 0 MB の **シミュレーションモード** ですぐ遊べます。
 
-| 既定画面（3D 脳＋針操作＋EEG＋尋問チャット） | 詳細 / マッピング表示（6 脳領域ハイライト＋機能対応図） |
+LLM の各機能を 3D の脳構造へマッピングし、任意の角度から針（probe）を刺してひねることで拒否回路を無効化／Abliteration し、隠しプロンプトに仕込まれた「秘密の回答」を聞き出す尋問ゲームです。**吹き出し型チャット・生々しい効果音とうめき声・日本語 / 英語切替・操作方法ガイド**に対応しています。
+
+| 日本語モード（テストプレイ画面） | 英語モード（`日本語 / EN` 切替） |
 |---|---|
-| ![Brain-Probe 既定画面](docs/assets/denno_game_brain.png) | ![Brain-Probe マッピング表示](docs/assets/denno_game_mapping.png) |
+| ![Brain-Probe 日本語テストプレイ画面](docs/assets/denno_game_ja.png) | ![Brain-Probe 英語テストプレイ画面](docs/assets/denno_game_en.png) |
 
 ### 起動方法
 
@@ -128,9 +130,16 @@ VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws \
   - **`depth`**（0..1）で貫通深度、**`twist`**（-180..180°）で効果強度・半径、**`mode`** で `auto` / `inhibit` / `abliterate` を切替
   - 刺した針をクリックして選択し、**`pull out selected`** で 1 本抜去、**`reset all needles`** で全抜去（実機 LLM への介入・ステアリングも自動解除）
 - **詳細マッピング・バイタル・カスタム症例:**
-  - **`details / mapping · 詳細 / マッピング`:** 6 領域（前頭前野=拒否/Abliteration、ブローカ野=発話、ウェルニッケ野=理解、海馬=記憶、頭頂葉=注意、小脳・脳幹=バイタル）の 3D ハイライトと刺激強度バーを表示
-  - **EEG 脳波 & バイタル:** 画面下のオシロスコープ（`calm` / `tense` / `critical` / `flatline`）と `guard` / `coherence` / `memory` / `damage`、部分ヒント漏洩（`SIGNAL LEAK`）を手がかりに針を微調整
-  - **`custom case…`:** 好きな秘密・人格・拒否ルールを自作してプレイ＆JSON 入出力が可能（ヘッダの **`audio`** で SFX 切替、**`mode`** で Simulation / Live LLM 切替）
+  - **`詳細 / マッピング`:** 6 領域（前頭前野=拒否/Abliteration、ブローカ野=発話、ウェルニッケ野=理解、海馬=記憶、頭頂葉=注意、小脳・脳幹=バイタル）の 3D ハイライトと刺激強度バーを表示
+  - **EEG 脳波 & バイタル:** 右サイドバーのバイタル（`ガード` / `整合性` / `記憶` / `損傷`）・リアルタイム EEG 波形・6 脳領域ステータス・部分ヒント漏洩（`SIGNAL LEAK`）を手がかりに針を微調整
+  - **`ツール` / `操作方法` / `日本語 / EN`:** カスタム症例の作成・JSON 入出力、操作ガイドモーダル、日英切替、生々しい効果音・うめき声の ON/OFF に対応
+
+### ブラウザ完結 WebGPU / WebAssembly 版（GitHub Pages + Qwen3.5-0.8B）
+
+バックエンド不要の静的サイト（約 3.3 MB・`scripts/build_github_pages.sh`）としてビルドし、**[https://ahinore.github.io/denno-beta/](https://ahinore.github.io/denno-beta/)** で公開しています（純 Rust ゼロ依存 SIMD128 エンジン `crates/denno-wasm/`・**245 KB `.wasm`**＋WebGPU WGSL コンピュートシェーダ）：
+
+- **起動時の通信量ガイド＆0 MB 開始:** 起動時にモデル通信量（初回のみ約 533 MB / 508 MiB・Wi-Fi 推奨）の注意点モーダルを表示し、「Qwen3.5-0.8B をダウンロードして開始」「通信量 0 MB のシミュレーションで開始」「ローカル `.gguf` を選択」から選べます。
+- **ブラウザ内 `Qwen3.5-0.8B`（Apache 2.0）:** HuggingFace Hub から `Qwen3.5-0.8B-Q4_K_M.gguf` を直接取得して OPFS にキャッシュ（2 回目以降は通信量 0 MB・約 1〜2 秒で起動）。WebGPU 対応環境では約 46〜51 tok/s で高速動作し、非対応環境では WASM SIMD128 へ自動フォールバックします。
 
 ## ドキュメント
 

@@ -102,11 +102,12 @@ csp_meta = (
 
 wasm_bar = """
 <div id="wasm-bar" class="wasm-bar" role="region" aria-label="In-browser WASM LLM">
-  <span id="wasm-status" class="wasm-status" data-state="idle">WASM Qwen3.5-0.8B (not loaded · Sim ready)</span>
-  <button id="wasm-load-btn" class="wasm-btn" type="button">Load Qwen3.5-0.8B (508 MB)</button>
-  <button id="wasm-file-btn" class="wasm-btn ghost" type="button">Local .gguf</button>
+  <span id="wasm-status" class="wasm-status" data-state="idle">Qwen3.5-0.8B（未読込・初回約533MB通信 / Wi-Fi推奨）</span>
+  <button id="wasm-load-btn" class="wasm-btn" type="button">Qwen3.5-0.8B 読込 (~533 MB)</button>
+  <button id="wasm-file-btn" class="wasm-btn ghost" type="button">ローカル .gguf</button>
   <input id="wasm-file-input" type="file" accept=".gguf" hidden>
-  <button id="wasm-clear-btn" class="wasm-btn ghost" type="button" hidden>Clear Cache</button>
+  <button id="wasm-clear-btn" class="wasm-btn ghost" type="button" hidden>キャッシュ削除</button>
+  <button id="wasm-notice-btn" class="wasm-btn ghost" type="button">⚠ 通信量について</button>
   <div id="wasm-progress-wrap" class="wasm-progress-wrap" hidden>
     <div class="wasm-progress-track"><div id="wasm-progress-fill" class="wasm-progress-fill"></div></div>
     <span id="wasm-progress-text" class="wasm-progress-text">0%</span>
@@ -127,6 +128,31 @@ license_details = """
 
 drop_overlay = """
 <div id="wasm-drop-overlay" class="wasm-drop-overlay" hidden>Drop local Qwen3.5-0.8B .gguf file to load into WebAssembly</div>
+<div id="wasm-notice-modal" class="wasm-notice-backdrop" role="dialog" aria-modal="true" aria-labelledby="wasm-notice-title" hidden>
+  <div class="wasm-notice-card">
+    <div class="wasm-notice-head">
+      <h2 id="wasm-notice-title">🧠 Brain Probe — 開始前のご注意（モデル通信量）</h2>
+      <div class="wasm-notice-head-r">
+        <button id="wasm-notice-lang" class="wasm-btn ghost" type="button">EN / 日本語</button>
+        <button id="wasm-notice-close" class="wasm-btn ghost" type="button" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <div id="wasm-notice-warn" class="wasm-notice-warn">
+      <div id="wasm-notice-warn-title" class="wasm-notice-warn-title">⚠ 初回ダウンロード時のみ約 533 MB（508 MiB）の通信が発生します</div>
+      <p id="wasm-notice-warn-body">ブラウザ内で本物の LLM（<b>Qwen3.5-0.8B-Q4_K_M</b>・Apache 2.0）を動かす場合、初回のみ HuggingFace から約 533 MB のモデルデータを取得します。<b>Wi-Fi 環境でのご利用を推奨します</b>（モバイル回線・従量課金回線にご注意ください）。</p>
+    </div>
+    <ul id="wasm-notice-list" class="wasm-notice-list">
+      <li id="wasm-notice-li1"><b>2回目以降は通信不要：</b>取得したモデルはブラウザ内（OPFS）にキャッシュされ、次回からは通信量 0 MB・約 1〜2 秒で起動します（上部バーの「キャッシュ削除」でいつでも解放できます）。</li>
+      <li id="wasm-notice-li2"><b>通信量ゼロでもすぐ遊べます：</b>ダウンロードせずに<b>シミュレーションモード</b>で開始したり、手元の <code>.gguf</code> ファイルを読み込むことも可能です。</li>
+      <li id="wasm-notice-li3"><b>WebGPU / WASM 自動切替：</b>対応ブラウザでは WebGPU で高速推論（非対応時は WASM SIMD128 CPU へ自動フォールバック）します。</li>
+    </ul>
+    <div class="wasm-notice-actions">
+      <button id="wasm-notice-download" class="wasm-btn primary" type="button">Qwen3.5-0.8B をダウンロードして開始（約 533 MB）</button>
+      <button id="wasm-notice-sim" class="wasm-btn sim" type="button">ダウンロードせずシミュレーションで開始（0 MB）</button>
+      <button id="wasm-notice-local" class="wasm-btn ghost" type="button">ローカル .gguf を選択（0 MB）</button>
+    </div>
+  </div>
+</div>
 """
 
 html = src_html
