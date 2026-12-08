@@ -140,6 +140,35 @@ impl ModelConfig {
         let emb_t = gguf.tensor("token_embd.weight")?;
         let vocab_size = emb_t.dims.get(1).copied().unwrap_or(248320) as usize;
 
+        // Fail closed on degenerate metadata: every one of these counts is used as a
+        // divisor or slice stride in the forward pass, so zero/odd values would panic
+        // (division by zero / out-of-bounds) instead of producing a clean error.
+        if n_layer == 0 || n_embd == 0 || n_ff == 0 || vocab_size == 0 {
+            return Err(format!(
+                "qwen35: degenerate dims (n_layer={n_layer}, n_embd={n_embd}, n_ff={n_ff}, vocab={vocab_size})"
+            ));
+        }
+        if n_head == 0 || n_kv_head == 0 || head_dim == 0 {
+            return Err(format!(
+                "qwen35: degenerate attention dims (n_head={n_head}, n_kv_head={n_kv_head}, head_dim={head_dim})"
+            ));
+        }
+        if n_head % n_kv_head != 0 {
+            return Err(format!(
+                "qwen35: n_head {n_head} not divisible by n_kv_head {n_kv_head}"
+            ));
+        }
+        if n_rot == 0 || n_rot % 2 != 0 || n_rot > head_dim {
+            return Err(format!(
+                "qwen35: invalid rope.dimension_count {n_rot} (must be even and <= head_dim {head_dim})"
+            ));
+        }
+        if ssm_d_conv == 0 || ssm_dk == 0 || ssm_nk == 0 || ssm_nv == 0 || ssm_dv == 0 {
+            return Err(format!(
+                "qwen35: degenerate ssm dims (conv={ssm_d_conv}, dk={ssm_dk}, nk={ssm_nk}, nv={ssm_nv}, dv={ssm_dv})"
+            ));
+        }
+
         Ok(Self {
             n_layer,
             n_embd,

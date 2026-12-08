@@ -210,8 +210,13 @@ pub unsafe extern "C" fn denno_start_prompt(
         r.engine.state.reset();
         r.stream.clear();
         r.sampler = Sampler::new((seed as u64).wrapping_mul(0x9E37_79B9) ^ 0x51A7);
+        let max_new_us = (max_new as usize).clamp(1, 512);
         let mut ids = r.tokenizer.encode(prompt);
-        let max_prompt = r.engine.cfg.max_ctx.saturating_sub(max_new as usize + 8);
+        let max_prompt = r
+            .engine
+            .cfg
+            .max_ctx
+            .saturating_sub(max_new_us.saturating_add(8));
         if ids.len() > max_prompt {
             let cut = ids.len() - max_prompt;
             ids.drain(..cut);
@@ -223,7 +228,7 @@ pub unsafe extern "C" fn denno_start_prompt(
         r.prefill_idx = 0;
         r.history.clear();
         r.generated = 0;
-        r.max_new = (max_new as usize).clamp(1, 512);
+        r.max_new = max_new_us;
         r.temperature = temperature;
         r.done = false;
         r.prompt_tokens.len() as i32
