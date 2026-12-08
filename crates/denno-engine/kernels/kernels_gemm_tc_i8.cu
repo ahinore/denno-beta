@@ -191,6 +191,10 @@ extern "C" __global__ void dno_gemm_tc_i8_quant(
 //   同じ 16 B チャンクを 4 レーンが連続に読むので、warp は 1 行 64 B の
 //   セクタを満杯で使う (ncu t4271b の「過剰グローバルセクタ」の主因はここでは
 //   なく、下の sWd の 2 B 読みと活性の 4 B 読みだった)。
+// task 4991: cp.async の 16 B コピーは global 側も 16 B 整列している必要がある。
+// 行長 row_bytes = 34 * (n_in / 32) が 16 の倍数でない形 (mix up は k = 320 で
+// 340 B) では行の先頭が 4 B 境界にしか乗らないので、その行だけ素の 16 B
+// ロード/ストアに落とす (同期コピー。呼び出し側の commit は空グループになる)。
 __device__ __forceinline__ void dno_gi_fill(unsigned char* sW,
                                             const unsigned char* __restrict__ w,
                                             int n0, int row_bytes, int st, int stage,
@@ -198,9 +202,42 @@ __device__ __forceinline__ void dno_gi_fill(unsigned char* sW,
 {
     const unsigned char* src = w + (size_t)(n0 + wr) * row_bytes + (size_t)st * GI_LD;
     unsigned char* dst = sW + stage * (GI_BN * GI_LD) + wr * GI_LD;
+    if ((((size_t)src) & 15u) == 0) {
 #pragma unroll
-    for (int c = wc; c < 17; c += 4) {
-        dno_gi_cp16(dst + c * 16, src + c * 16);
+        for (int c = wc; c < 17; c += 4) {
+            dno_gi_cp16(dst + c * 16, src + c * 16);
+        }
+    } else {
+#pragma unroll
+        for (int c = wc; c < 17; c += 4) {
+            const unsigned char* s = src + c * 16;
+            unsigned char* d = dst + c * 16;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                d[i] = s[i];
+            }
+        }
+    }
+}
+
+// task 4991: k 端数のステップ (tail_blk 個の 32 要素ブロックだけ) を smem へ
+// 流し込む。行の残り (GI_LD - tail_blk * 34 バイト) は 0 で埋める。b ループは
+// tail_blk 本しか回さないので埋めた値は読まれないが、sfill が sW 全体を
+// なめるので未初期化を残さない。
+__device__ __forceinline__ void dno_gi_fill_tail(unsigned char* sW,
+                                                 const unsigned char* __restrict__ w,
+                                                 int n0, int row_bytes, int st, int stage,
+                                                 int tail_blk)
+{
+    const int tb = tail_blk * 34;
+    unsigned char* base = sW + stage * (GI_BN * GI_LD);
+    for (int i = (int)threadIdx.x; i < GI_BN * GI_LD; i += GI_THREADS) {
+        const int r = i / GI_LD;
+        const int off = i - r * GI_LD;
+        base[i] = (off < tb)
+                      ? w[(size_t)(n0 + r) * (size_t)row_bytes + (size_t)st * GI_LD +
+                          (size_t)off]
+                      : (unsigned char)0;
     }
 }
 
@@ -443,13 +480,20 @@ extern "C" __global__ void dno_gemm_tc_i8_quant2(
 
 // 第 3 版の本体。TPW = 1 warp が持つトークン数 (16 -> BM 128、32 -> BM 256)。
 // 活性のスケールは行で一定 (quant2) なので、b ループの中では読まない。
+//
+// task 4991: k 方向の分割 (`nsplit` / `kslice`) と k 端数 (`tail_blk`) を足した。
+// nsplit = 1 / kslice = 0 のときは従来と 1 命令も変わらない。nsplit > 1 では
+// k のステップを nsplit 個に切り、kslice 番目だけを回して `out` に部分和を書く
+// (呼び出し側が kslice ごとに別の置き場を渡し、s 昇順で足す)。端数
+// (n_in が GI_BK の倍数でない形。mix up は k = 320 で 32 要素ブロックが
+// 10 個 = 8 + 2) は最後のスライスだけが 1 ステップとして回す。
 template <int TPW>
 __device__ __forceinline__ void dno_gi_body2(
     const unsigned char* __restrict__ w,
     const signed char* __restrict__ xq,
     const __half* __restrict__ xs,
     float* __restrict__ out,
-    int nt, int n_in, int n_out, int row_bytes)
+    int nt, int n_in, int n_out, int row_bytes, int nsplit, int kslice)
 {
     constexpr int NTOK = TPW / 16;  // A 断片の本数
 
@@ -464,8 +508,20 @@ __device__ __forceinline__ void dno_gi_body2(
 
     const int n0 = (int)blockIdx.x * GI_BN;
     const int m0 = (int)blockIdx.y * (GI_BM * NTOK);
-    const int nstep = (n_in >> 5) / GI_BLOCKS;
     const int nblk = n_in >> 5;
+    const int nstep_all = nblk / GI_BLOCKS;
+    // task 4991: k の端数 (n_in が GI_BK の倍数でない形)。
+    const int tail_blk = nblk - nstep_all * GI_BLOCKS;
+    // task 4991: このブロックが回す k ステップの範囲 [st0, st1)。
+    const int per = (nstep_all + nsplit - 1) / nsplit;
+    const int st0 = (kslice < nsplit) ? kslice * per : nstep_all;
+    const int st1 = min(nstep_all, st0 + per);
+    const int tail_here = (tail_blk > 0 && kslice == nsplit - 1) ? 1 : 0;
+    // st0 が端数ステップ以降を指すスライス (nsplit が k ステップ数より深い) は
+    // 本ステップを持たない。端数は最後のスライスだけが回す。
+    const int st0c = (st0 < nstep_all) ? st0 : nstep_all;
+    const int nfull = (st0 < nstep_all) ? (st1 - st0) : 0;
+    const int nsteps = nfull + tail_here;
 
     const int wr = tid >> 2;
     const int wc = tid & 3;
@@ -488,13 +544,29 @@ __device__ __forceinline__ void dno_gi_body2(
 #pragma unroll
             for (int i = 0; i < 4; ++i) facc[j][r][i] = 0.0f;
 
-    dno_gi_fill(sW, w, n0, row_bytes, 0, 0, wr, wc);
-    dno_gi_cp_commit();
+    // task 4991: このスライスに仕事が無い (nsplit が k ステップ数より深い) ときは
+    // 先読みをしない。しないと st0 が行の外を指し、cp.async の commit と wait の
+    // 対応も崩れる (facc は 0 のままなので epilogue は 0 を書く)。
+    if (nsteps > 0) {
+        if (st0c == nstep_all) {
+            // task 4991: 端数ステップだけのスライス (同期コピー)。
+            dno_gi_fill_tail(sW, w, n0, row_bytes, st0c, st0c & 1, tail_blk);
+        } else {
+            dno_gi_fill(sW, w, n0, row_bytes, st0c, st0c & 1, wr, wc);
+        }
+        dno_gi_cp_commit();
+    }
 
-    for (int st = 0; st < nstep; ++st) {
+    for (int i = 0; i < nsteps; ++i) {
+        const int st = st0c + i;
         const int cur = st & 1;
-        if (st + 1 < nstep) {
-            dno_gi_fill(sW, w, n0, row_bytes, st + 1, (st + 1) & 1, wr, wc);
+        if (i + 1 < nsteps) {
+            const int nxt = st + 1;
+            if (nxt == nstep_all) {
+                dno_gi_fill_tail(sW, w, n0, row_bytes, nxt, nxt & 1, tail_blk);
+            } else {
+                dno_gi_fill(sW, w, n0, row_bytes, nxt, nxt & 1, wr, wc);
+            }
             dno_gi_cp_commit();
             dno_gi_cp_wait<1>();
         } else {
@@ -507,9 +579,12 @@ __device__ __forceinline__ void dno_gi_body2(
 
         const unsigned char* base = sW + cur * (GI_BN * GI_LD);
         const unsigned short* db = sWd + cur * (GI_BLOCKS * GI_BN);
+        // task 4991: 端数ステップは tail_blk 本だけ回す (残りは 0 埋めで、
+        // 積むと 0 になるが、そもそも読まない)。
+        const int nb = (st == nstep_all) ? tail_blk : GI_BLOCKS;
 
 #pragma unroll 1
-        for (int b = 0; b < GI_BLOCKS; ++b) {
+        for (int b = 0; b < nb; ++b) {
             const int k0 = st * GI_BK + b * 32;
             unsigned int a[NTOK][4];
 #pragma unroll
@@ -594,7 +669,24 @@ extern "C" __global__ void dno_gemm_tc_i8_w3(
     float* __restrict__ out,
     int nt, int n_in, int n_out, int row_bytes)
 {
-    dno_gi_body2<32>(w, xq, xs, out, nt, n_in, n_out, row_bytes);
+    dno_gi_body2<32>(w, xq, xs, out, nt, n_in, n_out, row_bytes, 1, 0);
+}
+
+// task 4991: w3 の k 分割 + k 端数版。grid.z = nsplit で k を切り、部分和を
+// out + z * nt * n_out に書く (呼び出し側が s 昇順で足す)。nsplit = 1 のときは
+// w3 と同じ置き場 (out そのもの) に書く。k 端数 (n_in % 256 != 0、32 の倍数)
+// は最後のスライスが 1 ステップとして回す。
+extern "C" __global__ void dno_gemm_tc_i8_w3k(
+    const unsigned char* __restrict__ w,
+    const signed char* __restrict__ xq,
+    const __half* __restrict__ xs,
+    float* __restrict__ out,
+    int nt, int n_in, int n_out, int row_bytes, int nsplit)
+{
+    // 部分和の置き場は [z][nt][n_out] (呼び出し側が s 昇順で足す)。
+    float* o = out + (size_t)blockIdx.z * (size_t)nt * (size_t)n_out;
+    dno_gi_body2<32>(w, xq, xs, o, nt, n_in, n_out, row_bytes, nsplit,
+                     (int)blockIdx.z);
 }
 
 // w4: 1 warp = 16 トークン (1 ブロック = 128 トークン)。レジスタは旧版と同じ。
@@ -605,7 +697,7 @@ extern "C" __global__ void dno_gemm_tc_i8_w4(
     float* __restrict__ out,
     int nt, int n_in, int n_out, int row_bytes)
 {
-    dno_gi_body2<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes);
+    dno_gi_body2<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes, 1, 0);
 }
 
 // ---------------------------------------------------------------------------

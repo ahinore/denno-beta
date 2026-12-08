@@ -13416,13 +13416,14 @@ fn task4296_q8_i8mma_row_scale_kernels_and_wiring() {
             "入口 {name} が無い"
         );
     }
-    // w3 は 32 トークン、w4 は 16 トークンの本体を呼ぶ。
+    // w3 は 32 トークン、w4 は 16 トークンの本体を呼ぶ (task 4991 で nsplit /
+    // kslice が付いた。w3 / w4 は分割なしの 1, 0)。
     assert!(
-        Q8_I8MMA_SRC.contains("dno_gi_body2<32>(w, xq, xs, out, nt, n_in, n_out, row_bytes);"),
+        Q8_I8MMA_SRC.contains("dno_gi_body2<32>(w, xq, xs, out, nt, n_in, n_out, row_bytes, 1, 0);"),
         "w3 が 32 トークン版を呼んでいない"
     );
     assert!(
-        Q8_I8MMA_SRC.contains("dno_gi_body2<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes);"),
+        Q8_I8MMA_SRC.contains("dno_gi_body2<16>(w, xq, xs, out, nt, n_in, n_out, row_bytes, 1, 0);"),
         "w4 が 16 トークン版を呼んでいない"
     );
 

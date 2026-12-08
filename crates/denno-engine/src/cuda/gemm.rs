@@ -3057,6 +3057,27 @@ pub(crate) fn pf_q8_i8mma_eligible(
         && n_out % GI_BN == 0
 }
 
+/// task 4991: k に端数 (n_in % 32 == 0 だが GI_BK の倍数でない) を持つ形を
+/// 行スケール int8 GEMM で回せるか (純関数)。
+///
+/// 端数はカーネル (`dno_gi_body2` の tail_blk) が最後のステップで 32 要素
+/// ブロック単位に切り、重みは行の外を読まない。mix up (k = 320, n = 10,240) が
+/// これで通る。端数を持つ形は w3 / w3k (nsplit = 1) だけで回す
+/// (w6 / w3o / w3p は端数を回さないので選択しない)。
+pub(crate) fn pf_q8_i8mma_eligible_ktail(
+    ty: crate::kquant::GgmlType,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+) -> bool {
+    matches!(ty, crate::kquant::GgmlType::Q8_0)
+        && nt >= 1
+        && n_in > 0
+        && n_in % 32 == 0
+        && n_out > 0
+        && n_out % GI_BN == 0
+}
+
 
 /// 量子化済み活性の置き場 (thread_local、grow-only)。層ごとに prepare で
 /// 上書きするので、層をまたいだ古い値は残らない (ready は prepare が立てる)。
@@ -3214,6 +3235,8 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                             (None, None)
                         }
                     };
+                // task 4991: k 分割 + k 端数版 (任意。無ければ分割しない)。
+                let w3k = opt(b"dno_gemm_tc_i8_w3k\0");
                 // 診断: DENNO_KERNEL_ATTR=1 のとき JIT 後のレジスタ数とスピル量を出す
                 // (task 4296 の w3 は facc を 2 倍に持つので、2 block/SM に収まるかを
                 //  ここで確かめる)。
@@ -3245,6 +3268,7 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                     w3o,
                     w3p,
                     w3s,
+                    w3k,
                 })
             }
         })
@@ -3261,7 +3285,7 @@ pub(crate) fn q8_i8mma_prepare(
     nt: usize,
     n_in: usize,
 ) -> Result<bool> {
-    if nt == 0 || n_in == 0 || n_in % GI_BK != 0 {
+    if nt == 0 || n_in == 0 || n_in % 32 != 0 {
         return Ok(false);
     }
     let Some(fns) = q8_i8mma_kernels() else {
@@ -3272,6 +3296,11 @@ pub(crate) fn q8_i8mma_prepare(
     let quant2 = fns.quant2;
     // task 4396: w6 (詰め替え版) も行スケールが前提なので、そちらが on でも quant2。
     let row_scale = pf_q8_i8mma_row_scale_on() && quant2.is_some();
+    // task 4991: 行スケール版 (w3 / w3k) だけが k 端数 (n_in % 256 != 0) を回せる。
+    // 旧 gemm は k ステップが GI_BK 単位なので 256 の倍数が要る。
+    if !row_scale && n_in % GI_BK != 0 {
+        return Ok(false);
+    }
     let quant = if row_scale { quant2.unwrap() } else { fns.quant };
     let grid_y = if row_scale { 1 } else { nblk.div_ceil(8) as u32 };
     Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
@@ -3352,9 +3381,12 @@ pub(crate) fn q8_i8mma_gemm(
         let qp = b.qp();
         let sp = b.sp();
         let grid_x = (n_out / GI_BN) as u32;
+        // task 4991: k 端数を持つ形は w3 / w3k だけが回せる (w6 / w3o / w3p は
+        // 256 要素ステップ前提で端数を落とす)。
+        let tail_shape = n_in % GI_BK != 0;
         // task 4396: 重みを 4 B/8 B 整列へ詰め替えた版 (w6)。詰め替えが用意
         // できなければ下の w3 へ落ちる (同じ行スケール経路・同じ数値)。
-        if b.row_scale && pf_q8_i8mma5_on() {
+        if b.row_scale && pf_q8_i8mma5_on() && !tail_shape {
             if let Some(f6) = fns.w6 {
                 if let Some((pqs, pdp)) =
                     q8_i8mma_pack5_ptrs(ctx, fns, wptr, uid, n_in, n_out, row_bytes)
@@ -3388,7 +3420,10 @@ pub(crate) fn q8_i8mma_gemm(
             let bm = pf_q8_i8mma_variant_bm(variant);
             // task 4656: 2 ブロック/SM 版 (出力行 32 / ブロック)。PTX に無ければ
             // w3o -> w3 へ落ちる (そのとき grid.x は 64 行タイルのまま)。
-            let (f, bn) = if variant == 2 && pf_i8w3_opt2_on() && fns.w3p.is_some() {
+            let (f, bn) = if tail_shape {
+                // task 4991: 端数を持つ形は w3 固定 (nsplit = 1 で tail を回す)。
+                (fns.w3, GI_BN)
+            } else if variant == 2 && pf_i8w3_opt2_on() && fns.w3p.is_some() {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     eprintln!("[pf-ssm-i8] 2 ブロック/SM 版 (w3p) を使う (DENNO_PF_I8W3_OPT2)");
@@ -3437,6 +3472,70 @@ pub(crate) fn q8_i8mma_gemm(
         ];
         unsafe {
             ctx.launch_async(f, (gx, grid_y, 1), (256, 1, 1), 0, &mut args)?;
+        }
+        Ok(true)
+    })
+}
+
+
+/// [`q8_i8mma_gemm`] の k 分割版 (task 4991)。`part` は `[nsplit][nt][n_out]` の
+/// 部分和の置き場。GEMM だけを撃ち、縮約 (s 昇順) は呼び出し側が行う。
+///
+/// `w3k` が PTX に無い / 直前の prepare が行スケール版でない / 形が合わない
+/// ときは false (= 呼び出し側が分割なしの経路へ落ちる)。置き場は
+/// [`q8_i8mma_prepare`] が借りた ext (`DENNO_PF_MIX_I8ZERO2`) をそのまま使う。
+pub(crate) fn q8_i8mma_gemm_split(
+    ctx: &CudaCtx,
+    wptr: CUdeviceptr,
+    part: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+    nsplit: usize,
+) -> Result<bool> {
+    if nsplit < 2 || n_out % GI_BN != 0 {
+        return Ok(false);
+    }
+    let Some(fns) = q8_i8mma_kernels() else {
+        return Ok(false);
+    };
+    let Some(f) = fns.w3k else {
+        return Ok(false);
+    };
+    Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
+        let b = cell.borrow();
+        if !b.ready || !b.row_scale || b.nt != nt || b.n_in != n_in {
+            return Ok(false);
+        }
+        let qp = b.qp();
+        let sp = b.sp();
+        let grid = (
+            (n_out / GI_BN) as u32,
+            nt.div_ceil(GI_BM * 2) as u32,
+            nsplit as u32,
+        );
+        let (mut pw, mut pq, mut ps, mut pp) = (wptr, qp, sp, part);
+        let (mut nt_c, mut ni_c, mut no_c, mut rb_c) = (
+            nt as c_int,
+            n_in as c_int,
+            n_out as c_int,
+            row_bytes as c_int,
+        );
+        let mut ns_c = nsplit as c_int;
+        let mut args = [
+            &mut pw as *mut _ as *mut c_void,
+            &mut pq as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut ni_c as *mut _ as *mut c_void,
+            &mut no_c as *mut _ as *mut c_void,
+            &mut rb_c as *mut _ as *mut c_void,
+            &mut ns_c as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(f, grid, (256, 1, 1), 0, &mut args)?;
         }
         Ok(true)
     })

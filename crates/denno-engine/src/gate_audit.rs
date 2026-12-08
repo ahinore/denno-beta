@@ -1097,6 +1097,16 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_mix_i8bundle_on,
     },
+    // task 4991: hc mix の down+up を k 分割 + k 端数対応の int8 テンソルコア
+    // GEMM (`w3k`) で撃つ。活性の置き場は down が `PF_DEV.gate`、up が
+    // `PF_DEV.mixed` から借りるので常駐は 0 MiB。既定 off。
+    GatePtx {
+        env: "DENNO_PF_MIX_I8ZERO2",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3k"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_mix_i8zero2_on,
+    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -1328,6 +1338,11 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_MIX_I8BUNDLE",
         parse: crate::cuda::pf_mix_i8bundle_from_value,
+    },
+    // task 4991: mix の down+up を w3k (k 分割 + 端数) で撃つ。既定 off。
+    OffGate {
+        env: "DENNO_PF_MIX_I8ZERO2",
+        parse: crate::cuda::pf_mix_i8zero2_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。

@@ -7970,6 +7970,9 @@ pub(crate) struct Q8I8MmaGemm {
     /// k ステップ 128 要素 = K=640 と K=2560 の両方が割り切れる)。
     /// PTX に無ければ None (従来の GEMM へ落ちる)。
     w3s: Option<CUfunction>,
+    /// task 4991: w3 の k 分割 + k 端数版 (`dno_gemm_tc_i8_w3k`)。
+    /// nsplit = 1 なら w3 と同じ。PTX に無ければ None (分割しない)。
+    w3k: Option<CUfunction>,
 }
 
 
