@@ -95,9 +95,9 @@ VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws \
 
 An interactive 3D brain-surgery interrogation game built on `denno-view`. LLM subsystems are mapped onto 6 anatomical brain regions; a hidden `system` prompt guards a secret answer and refuses ordinary questions. Insert and twist surgical probes from arbitrary 3D angles to inhibit circuits or apply live Abliteration until the subject reveals the secret. Supports **Japanese / English live toggle**, **speech-bubble interrogation chat**, **procedural visceral SFX & vocal groans**, and an in-game **How to Play** guide.
 
-| English Gameplay (Speech-Bubble Chat + 3D Probes + Vitals/EEG) | Japanese Gameplay (`日本語 / EN` Toggle) |
-|---|---|
-| ![Brain-Probe English gameplay](docs/assets/denno_game_en.png) | ![Brain-Probe Japanese gameplay](docs/assets/denno_game_ja.png) |
+| Interrogation Gameplay | Case Cleared (Rank S · Secret Extracted) | Brain Destroyed / Collapse (Game Over) |
+|---|---|---|
+| ![Brain-Probe gameplay](docs/assets/denno_game_en.png) | ![Brain-Probe case cleared](docs/assets/denno_game_clear_en.png) | ![Brain-Probe brain collapse](docs/assets/denno_game_collapse_en.png) |
 
 ### How to Launch
 

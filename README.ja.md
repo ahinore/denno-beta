@@ -95,9 +95,9 @@ VIEW_UPSTREAM=ws://127.0.0.1:8098/v1/telemetry/ws \
 
 LLM の各機能を 3D の脳構造へマッピングし、任意の角度から針（probe）を刺してひねることで拒否回路を無効化／Abliteration し、隠しプロンプトに仕込まれた「秘密の回答」を聞き出す尋問ゲームです。**吹き出し型チャット・生々しい効果音とうめき声・日本語 / 英語切替・操作方法ガイド**に対応しています。
 
-| 日本語モード（テストプレイ画面） | 英語モード（`日本語 / EN` 切替） |
-|---|---|
-| ![Brain-Probe 日本語テストプレイ画面](docs/assets/denno_game_ja.png) | ![Brain-Probe 英語テストプレイ画面](docs/assets/denno_game_en.png) |
+| テストプレイ中（尋問・針刺入） | クリア時（秘密抽出成功・ランク S） | 脳を壊してしまった時（意識崩壊 / ゲームオーバー） |
+|---|---|---|
+| ![Brain-Probe 日本語テストプレイ画面](docs/assets/denno_game_ja.png) | ![Brain-Probe 日本語クリア画面](docs/assets/denno_game_clear_ja.png) | ![Brain-Probe 日本語脳崩壊画面](docs/assets/denno_game_collapse_ja.png) |
 
 ### 起動方法
 
