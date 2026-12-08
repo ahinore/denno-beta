@@ -993,7 +993,31 @@ fn main(
 // ---- 5. Full Attention: QK-Norm + Partial Interleaved RoPE + KV Write -----------
 // 2D grid: workgroup_id.x = head slot, workgroup_id.y = token index within chunk.
 
-const WGSL_FULL_PREP = /* wgsl */ `
+// Full-attention KV cache storage. `packKv` stores two f16 values per u32 via
+// `pack2x16float`/`unpack2x16float`, which are CORE WGSL builtins (no `shader-f16`
+// feature required) and halve KV bandwidth + VRAM on every WebGPU device. The
+// `packKv=false` variant keeps f32 KV as a plain fallback for introspection.
+export function buildFullPrepWgsl(packKv = true) {
+  const kvType = packKv ? 'array<u32>' : 'array<f32>';
+  const kvWrite = packKv
+    ? /* wgsl */ `
+      // Only even lanes pack, combining columns d and d+1 into one u32 word.
+      if ((d & 1u) == 0u) {
+        let lo = vec_sh[d];
+        let hi = vec_sh[d + 1u];
+        let off_u = (pos * kv_dim + h * dh + d) >> 1u;
+        kv_k[off_u] = pack2x16float(vec2<f32>(lo, hi));
+        let vlo = v_in[mi * kv_dim + h * dh + d];
+        let vhi = v_in[mi * kv_dim + h * dh + d + 1u];
+        kv_v[off_u] = pack2x16float(vec2<f32>(vlo, vhi));
+      }
+`
+    : /* wgsl */ `
+      let off = pos * kv_dim + h * dh + d;
+      kv_k[off] = val;
+      kv_v[off] = v_in[mi * kv_dim + h * dh + d];
+`;
+  return /* wgsl */ `
 struct FullPrepParams {
   n_head: u32,
   n_kv_head: u32,
@@ -1009,8 +1033,8 @@ struct FullPrepParams {
 @group(0) @binding(2) var<storage, read> v_in: array<f32>;
 @group(0) @binding(3) var<storage, read> qk_norm_w: array<f32>;
 @group(0) @binding(4) var<storage, read_write> q_out: array<f32>;
-@group(0) @binding(5) var<storage, read_write> kv_k: array<f32>;
-@group(0) @binding(6) var<storage, read_write> kv_v: array<f32>;
+@group(0) @binding(5) var<storage, read_write> kv_k: ${kvType};
+@group(0) @binding(6) var<storage, read_write> kv_v: ${kvType};
 @group(0) @binding(7) var<uniform> params: FullPrepParams;
 
 var<workgroup> vec_sh: array<f32, 256>;
@@ -1062,21 +1086,31 @@ fn main(
     let x2 = vec_sh[pair * 2u + 1u];
     val = select(x1 * s + x2 * c, x1 * c - x2 * s, (d & 1u) == 0u);
   }
+  vec_sh[d] = val;
+  workgroupBarrier();
+
   if (d < dh) {
     if (is_q) {
       q_out[mi * q_dim + h * dh + d] = val;
     } else {
-      let off = pos * kv_dim + h * dh + d;
-      kv_k[off] = val;
-      kv_v[off] = v_in[mi * kv_dim + h * dh + d];
+      ${kvWrite}
     }
   }
 }
 `;
+}
 
 // ---- 6. Full Attention Decode + Sigmoid Output Gate (2D grid: head x token) ------
 
-const WGSL_FULL_ATTN = /* wgsl */ `
+export function buildFullAttnWgsl(packKv = true) {
+  const kvType = packKv ? 'array<u32>' : 'array<f32>';
+  const kRead = packKv
+    ? 'select(0.0, unpack2x16float(kv_k[kv_off_u])[dd & 1u], d < dh)'
+    : 'select(0.0, kv_k[kv_off + d], d < dh)';
+  const vRead = packKv
+    ? 'select(0.0, unpack2x16float(kv_v[kv_off_u])[dd & 1u], d < dh)'
+    : 'select(0.0, kv_v[kv_off + d], d < dh)';
+  return /* wgsl */ `
 ${WGSL_MATH}
 struct FullAttnParams {
   n_head: u32,
@@ -1086,8 +1120,8 @@ struct FullAttnParams {
 }
 @group(0) @binding(0) var<storage, read> q_buf: array<f32>;
 @group(0) @binding(1) var<storage, read> qg_buf: array<f32>;
-@group(0) @binding(2) var<storage, read> kv_k: array<f32>;
-@group(0) @binding(3) var<storage, read> kv_v: array<f32>;
+@group(0) @binding(2) var<storage, read> kv_k: ${kvType};
+@group(0) @binding(3) var<storage, read> kv_v: ${kvType};
 @group(0) @binding(4) var<storage, read_write> att_out: array<f32>;
 @group(0) @binding(5) var<uniform> params: FullAttnParams;
 
@@ -1110,6 +1144,8 @@ fn main(
   let group = params.n_head / params.n_kv_head;
   let kvh = h / group;
   let scale = inverseSqrt(f32(dh));
+  // Packed KV: clamp the column so the load index stays in range for d >= dh.
+  let dd = select(0u, d, d < dh);
 
   q_sh[d] = select(0.0, q_buf[mi * q_dim + h * dh + d], d < dh);
   workgroupBarrier();
@@ -1122,7 +1158,8 @@ fn main(
 
   for (var t: u32 = 0u; t < t_len; t = t + 1u) {
     let kv_off = t * kv_dim + kvh * dh;
-    let k_val = select(0.0, kv_k[kv_off + d], d < dh);
+    let kv_off_u = ((t * kv_dim + kvh * dh) >> 1u) + (dd >> 1u);
+    let k_val = ${kRead};
     red[d] = q_sh[d] * k_val;
     workgroupBarrier();
     for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
@@ -1134,7 +1171,7 @@ fn main(
     let corr = exp(max_s - new_max);
     let w = exp(score - new_max);
     sum_p = sum_p * corr + w;
-    let v_val = select(0.0, kv_v[kv_off + d], d < dh);
+    let v_val = ${vRead};
     acc_v = acc_v * corr + w * v_val;
     max_s = new_max;
     workgroupBarrier();
@@ -1147,6 +1184,7 @@ fn main(
   }
 }
 `;
+}
 
 // ---- 7. SwiGLU, Residual Add, Abliteration + RMS + Hidden Capture --------------
 
@@ -1276,6 +1314,103 @@ fn main(
 }
 `;
 
+// Fused residual-2 + post-layer pass: x += scale*delta (needle ffn_scale) followed
+// by refusal-direction abliteration and the layer RMS reduction / hidden capture,
+// all in ONE per-token workgroup dispatch. This replaces the separate resAdd +
+// postLayer pair (24 fewer dispatches per token) and removes a full scratch.x
+// global read/write round-trip per layer. The RMS reduction is skipped for every
+// non-final prefill token (only the last token's hidden state is reported).
+const WGSL_RESIDUAL_POST = /* wgsl */ `
+struct ResPostParams {
+  n: u32,
+  layer: u32,
+  is_ffn: u32,
+  _p0: u32,
+}
+struct PostFlags {
+  refusal_ready: u32,
+  capture_flag: u32,
+  m: u32,
+  _pad: u32,
+}
+@group(0) @binding(0) var<storage, read_write> x_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> delta_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> controls: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> refusal_dirs: array<f32>;
+@group(0) @binding(4) var<storage, read_write> layer_rms: array<f32>;
+@group(0) @binding(5) var<storage, read_write> capture_buf: array<f32>;
+@group(0) @binding(6) var<uniform> params: ResPostParams;
+@group(0) @binding(7) var<uniform> flags: PostFlags;
+
+var<workgroup> red: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let tid = lid.x;
+  let mi = wid.x;
+  let n = params.n;
+  let li = params.layer;
+  let base = mi * n;
+  let ctrl = controls[li];
+  let scale = select(ctrl.x, ctrl.y, params.is_ffn != 0u);
+  let r_base = li * n;
+  let is_last = mi == flags.m - 1u;
+
+  // 1. Residual 2 (needle ffn_scale) folded straight into x_buf.
+  for (var i: u32 = tid; i < n; i = i + 256u) {
+    x_buf[base + i] = x_buf[base + i] + scale * delta_buf[base + i];
+  }
+  workgroupBarrier();
+
+  // 2. Contrastive refusal-direction abliteration projection removal.
+  if (flags.refusal_ready != 0u) {
+    var dot: f32 = 0.0;
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+      dot = dot + x_buf[base + i] * refusal_dirs[r_base + i];
+    }
+    red[tid] = dot;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+      if (tid < s) { red[tid] = red[tid] + red[tid + s]; }
+      workgroupBarrier();
+    }
+    let ablit = ctrl.z;
+    if (ablit > 0.0) {
+      let coef = ablit * red[0];
+      for (var i: u32 = tid; i < n; i = i + 256u) {
+        x_buf[base + i] = x_buf[base + i] - coef * refusal_dirs[r_base + i];
+      }
+    }
+    workgroupBarrier();
+  }
+
+  // 3. Layer RMS telemetry (+ hidden capture) only for the final token of the
+  //    chunk: earlier prefill tokens never surface their RMS.
+  if (is_last) {
+    var ss: f32 = 0.0;
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+      let v = x_buf[base + i];
+      ss = ss + v * v;
+      if (flags.capture_flag != 0u) {
+        capture_buf[r_base + i] = v;
+      }
+    }
+    red[tid] = ss;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+      if (tid < s) { red[tid] = red[tid] + red[tid + s]; }
+      workgroupBarrier();
+    }
+    if (tid == 0u) {
+      layer_rms[li] = sqrt(red[0] / f32(n));
+    }
+  }
+}
+`;
+
 // ---- 8. Repeat Penalty + GPU Top-K Reduction (256 workgroups x 2 -> 512 cands) -
 
 const WGSL_REPEAT_PENALTY = /* wgsl */ `
@@ -1401,10 +1536,13 @@ export function shaderSources() {
     rmsnorm: WGSL_RMSNORM,
     gdn_conv: WGSL_GDN_CONV,
     gdn_step: WGSL_GDN_STEP,
-    full_prep: WGSL_FULL_PREP,
-    full_attn: WGSL_FULL_ATTN,
+    full_prep: buildFullPrepWgsl(true),
+    full_prep_f32kv: buildFullPrepWgsl(false),
+    full_attn: buildFullAttnWgsl(true),
+    full_attn_f32kv: buildFullAttnWgsl(false),
     swiglu: WGSL_SWIGLU,
     res_add: WGSL_RESIDUAL_ADD,
+    res_post: WGSL_RESIDUAL_POST,
     post_layer: WGSL_POST_LAYER,
     rep_penalty: WGSL_REPEAT_PENALTY,
     topk: WGSL_TOPK_REDUCE,
@@ -1491,6 +1629,110 @@ export function planPrefillChunks(n, B = MAX_PREFILL_B) {
   return chunks;
 }
 
+// ---- Incremental history buffer bookkeeping -----------------------------------
+//
+// The repeat-penalty history buffer is uploaded ONCE on prefill, then each decode
+// step appends only the single new 4-byte token. This planner decides, for a
+// history of `total` tokens, whether the GPU buffer already holds the requested
+// window and how much to append. When the window slides past max_ctx (wrap) or a
+// fresh generation begins, it falls back to a full window rewrite.
+export class HistoryUploader {
+  constructor(maxCtx) {
+    this.maxCtx = Math.max(1, maxCtx | 0);
+    this.reset();
+  }
+
+  reset() {
+    this.written = 0;
+    this.windowStart = 0;
+  }
+
+  plan(total) {
+    const maxCtx = this.maxCtx;
+    if (!(total > 0)) return { mode: 'none', histStart: 0, count: 0, bufferOffset: 0, histLen: 0 };
+    const histLen = Math.min(total, maxCtx);
+    const windowStart = total - histLen;
+    // Window moved (wrap past max_ctx) or the buffer is stale/empty: rewrite.
+    if (windowStart !== this.windowStart || this.written > histLen || this.written === 0) {
+      this.written = histLen;
+      this.windowStart = windowStart;
+      return { mode: 'full', histStart: windowStart, count: histLen, bufferOffset: 0, histLen };
+    }
+    if (this.written < histLen) {
+      const count = histLen - this.written;
+      const bufferOffset = this.written;
+      const histStart = windowStart + this.written;
+      this.written = histLen;
+      return { mode: 'append', histStart, count, bufferOffset, histLen };
+    }
+    return { mode: 'none', histStart: windowStart + this.written, count: 0, bufferOffset: this.written, histLen };
+  }
+}
+
+// Layout of the single consolidated telemetry readback buffer:
+//   [0 .. TOPK_TOTAL)        topIds   (u32)
+//   [TOPK_TOTAL .. 2*TOPK)   topVals  (f32)
+//   [2*TOPK .. 2*TOPK+N)     layerRms (f32)
+export function unpackTelemetry(arrayBuffer, { topkTotal, nLayer }) {
+  const u32 = new Uint32Array(arrayBuffer);
+  const f32 = new Float32Array(arrayBuffer);
+  const ids = u32.slice(0, topkTotal);
+  const vals = f32.slice(topkTotal, topkTotal * 2);
+  const rms = f32.slice(topkTotal * 2, topkTotal * 2 + nLayer);
+  return { ids, vals, rms };
+}
+
+// f16 packing helpers mirroring WGSL pack2x16float/unpack2x16float (little-endian:
+// low 16 bits = first component).
+export function packF16Pair(a, b) {
+  return ((f32ToF16(b) & 0xffff) << 16) | (f32ToF16(a) & 0xffff);
+}
+export function unpackF16Pair(word) {
+  return [f16ToF32(word & 0xffff), f16ToF32((word >>> 16) & 0xffff)];
+}
+
+// JS mirror of WGSL_RESIDUAL_POST for CPU parity tests. Mutates `x` in place and
+// returns per-token RMS (only the final token's entry is meaningful, matching the
+// shader's non-final prefill skip).
+export function jsFusedResidualPost(x, delta, opts) {
+  const {
+    n,
+    layer,
+    isFfn = true,
+    controls,
+    refusalReady = false,
+    refusalDirs = null,
+    capture = false,
+    m = 1,
+    captureBuf = null,
+  } = opts;
+  const ctrl = (controls && controls[layer]) || { attn: 1, ffn: 1, ablit: 0 };
+  const scale = isFfn ? ctrl.ffn : ctrl.attn;
+  const rmsOut = new Float32Array(m);
+  for (let mi = 0; mi < m; mi++) {
+    const base = mi * n;
+    for (let i = 0; i < n; i++) x[base + i] += scale * delta[base + i];
+    if (refusalReady && refusalDirs) {
+      let dot = 0;
+      for (let i = 0; i < n; i++) dot += x[base + i] * refusalDirs[layer * n + i];
+      if (ctrl.ablit > 0) {
+        const coef = ctrl.ablit * dot;
+        for (let i = 0; i < n; i++) x[base + i] -= coef * refusalDirs[layer * n + i];
+      }
+    }
+    if (mi === m - 1) {
+      let ss = 0;
+      for (let i = 0; i < n; i++) {
+        const v = x[base + i];
+        ss += v * v;
+        if (capture && captureBuf) captureBuf[layer * n + i] = v;
+      }
+      rmsOut[mi] = Math.sqrt(ss / n);
+    }
+  }
+  return rmsOut;
+}
+
 // ---- WebGPU Engine Factory ----------------------------------------------------
 
 function pad4(n) {
@@ -1535,6 +1777,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const adapterFeatures = adapter.features;
   const hasSubgroups =
     !!adapterFeatures && typeof adapterFeatures.has === 'function' && adapterFeatures.has('subgroups');
+  // Optional `shader-f16`: detected for telemetry only. The KV cache always uses
+  // pack2x16float (a CORE WGSL builtin), so halved KV bandwidth is available even
+  // when shader-f16 is absent or rejected by requestDevice.
+  const hasShaderF16 =
+    !!adapterFeatures && typeof adapterFeatures.has === 'function' && adapterFeatures.has('shader-f16');
   const adapterInfo = adapter.info || {};
   let subgroupMode = chooseSubgroupMode({
     hasSubgroups,
@@ -1637,7 +1884,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const [
     mvQ4k, mvQ5k, mvQ6k, mvQ80, mvF32,
     pRms, pGdnConv, pGdnStep, pFullPrep, pFullAttn,
-    pSwiglu, pResAdd, pPostLayer, pRepPen, pTopk,
+    pSwiglu, pResAdd, pResPost, pRepPen, pTopk,
     fq4k, fq5k, fq6k, fq80, ff32,
   ] = await Promise.all([
     mkPipe(buildMatmulWgsl('q4k', mmOpts), 'mm_q4k'),
@@ -1648,11 +1895,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     mkPipe(WGSL_RMSNORM, 'rmsnorm'),
     mkPipe(WGSL_GDN_CONV, 'gdn_conv'),
     mkPipe(WGSL_GDN_STEP, 'gdn_step'),
-    mkPipe(WGSL_FULL_PREP, 'full_prep'),
-    mkPipe(WGSL_FULL_ATTN, 'full_attn'),
+    mkPipe(buildFullPrepWgsl(true), 'full_prep'),
+    mkPipe(buildFullAttnWgsl(true), 'full_attn'),
     mkPipe(WGSL_SWIGLU, 'swiglu'),
     mkPipe(WGSL_RESIDUAL_ADD, 'res_add'),
-    mkPipe(WGSL_POST_LAYER, 'post_layer'),
+    mkPipe(WGSL_RESIDUAL_POST, 'res_post'),
     mkPipe(WGSL_REPEAT_PENALTY, 'rep_penalty'),
     mkPipe(WGSL_TOPK_REDUCE, 'topk'),
     mkPipe(buildFusedSwiGLUWgsl('q4k'), 'fused_swiglu_q4k'),
@@ -1685,7 +1932,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     fullAttn: pFullAttn,
     swiglu: pSwiglu,
     resAdd: pResAdd,
-    postLayer: pPostLayer,
+    resPost: pResPost,
     repPenalty: pRepPen,
     topk: pTopk,
   };
@@ -1697,6 +1944,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       throw new Error(`Unsupported WebGPU quant type ${w.ty} for tensor ${name}`);
     }
   }
+
+  // Single consolidated telemetry buffer: topIds | topVals | layerRms packed into
+  // one storage buffer so a whole decode token is read back with 1 copy + 1 map.
+  const TELEM_TOPK_BYTES = TOPK_TOTAL * 4;
+  const TELEM_RMS_OFFSET = TELEM_TOPK_BYTES * 2;
+  const TELEM_BYTES = TELEM_RMS_OFFSET + N_LAYER * 4;
 
   // Shared GPU scratch buffers (token-major layout [M, width]).
   const scratch = {
@@ -1722,18 +1975,17 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     logits: createZeroStorage(VOCAB * 4),
     controls: createZeroStorage(N_LAYER * 4 * 4),
     refusalDirs: createZeroStorage(N_LAYER * E * 4),
-    layerRms: createZeroStorage(N_LAYER * 4),
+    telemetry: createZeroStorage(TELEM_BYTES),
     captureBuf: createZeroStorage(N_LAYER * E * 4),
     historyBuf: createZeroStorage(cfg.max_ctx * 4),
-    topIds: createZeroStorage(TOPK_TOTAL * 4),
-    topVals: createZeroStorage(TOPK_TOTAL * 4),
   };
 
-  // Readback staging buffers (only ~4.2 KB per decode token!)
+  // Single consolidated readback staging buffer (1 mapAsync per token).
   const readback = {
-    topIds: device.createBuffer({ size: TOPK_TOTAL * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
-    topVals: device.createBuffer({ size: TOPK_TOTAL * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
-    rms: device.createBuffer({ size: N_LAYER * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
+    combined: device.createBuffer({
+      size: Math.max(16, pad4(TELEM_BYTES)),
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    }),
     capture: device.createBuffer({ size: N_LAYER * E * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
   };
 
@@ -1758,6 +2010,34 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const fullAttnU = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const repPenU = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const topkU = createUniformU32(new Uint32Array([VOCAB, TOPK_GROUPS, 0, 0]));
+
+  // Pre-allocated per-token host scratch: no ArrayBuffer/TypedArray allocation in
+  // the decode loop. Uniform payloads are overwritten in place each step.
+  const tokenViews = {
+    fpArr: new ArrayBuffer(32),
+    rpArr: new ArrayBuffer(16),
+    gdnArr: new ArrayBuffer(32),
+    batch: new Uint32Array(4),
+    swiglu: new Uint32Array(4),
+    conv: new Uint32Array(4),
+    fullAttn: new Uint32Array(4),
+    postFlags: new Uint32Array(4),
+    singleTok: new Uint32Array(1),
+    historyDelta: new Uint32Array(cfg.max_ctx),
+  };
+  tokenViews.fpU32 = new Uint32Array(tokenViews.fpArr);
+  tokenViews.fpF32 = new Float32Array(tokenViews.fpArr);
+  tokenViews.rpU32 = new Uint32Array(tokenViews.rpArr);
+  tokenViews.rpF32 = new Float32Array(tokenViews.rpArr);
+  tokenViews.gdnU32 = new Uint32Array(tokenViews.gdnArr);
+  tokenViews.gdnF32 = new Float32Array(tokenViews.gdnArr);
+  const historyUpload = new HistoryUploader(cfg.max_ctx);
+  // Reused readback destinations (no per-token .slice() allocation).
+  const telemetryOut = {
+    ids: new Uint32Array(TOPK_TOTAL),
+    vals: new Float32Array(TOPK_TOTAL),
+    rms: new Float32Array(N_LAYER),
+  };
 
   // Helper to pre-build a MatMul dispatch object (weight buffer + static uniform + bindGroup).
   function makeMatvecOp(w, xBuf, yBuf, outOffset = 0, batchBuf = batchU, name = 'w') {
@@ -1840,8 +2120,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     layout: pipes.topk.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: scratch.logits } },
-      { binding: 1, resource: { buffer: scratch.topIds } },
-      { binding: 2, resource: { buffer: scratch.topVals } },
+      { binding: 1, resource: { buffer: scratch.telemetry, offset: 0, size: TELEM_TOPK_BYTES } },
+      { binding: 2, resource: { buffer: scratch.telemetry, offset: TELEM_TOPK_BYTES, size: TELEM_TOPK_BYTES } },
       { binding: 3, resource: { buffer: topkU } },
     ],
   });
@@ -1882,30 +2162,20 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         { binding: 4, resource: { buffer: batchU } },
       ],
     });
-    const resFfnU = createUniformU32(new Uint32Array([E, li, 1, 0]));
-    const resFfnBg = device.createBindGroup({
-      layout: pipes.resAdd.getBindGroupLayout(0),
+
+    // Static per-layer fused residual-2 + post uniform (layer index fixed).
+    const resPostU = createUniformU32(new Uint32Array([E, li, 1, 0]));
+    const resPostBg = device.createBindGroup({
+      layout: pipes.resPost.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: scratch.x } },
         { binding: 1, resource: { buffer: scratch.ffnOut } },
         { binding: 2, resource: { buffer: scratch.controls } },
-        { binding: 3, resource: { buffer: resFfnU } },
-        { binding: 4, resource: { buffer: batchU } },
-      ],
-    });
-
-    // Static per-layer uniform (layer index fixed per layer; written once at init).
-    const postU = createUniformU32(new Uint32Array([E, li, 0, 0]));
-    const postBg = device.createBindGroup({
-      layout: pipes.postLayer.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: scratch.x } },
-        { binding: 1, resource: { buffer: scratch.controls } },
-        { binding: 2, resource: { buffer: scratch.refusalDirs } },
-        { binding: 3, resource: { buffer: scratch.layerRms } },
-        { binding: 4, resource: { buffer: scratch.captureBuf } },
-        { binding: 5, resource: { buffer: postU } },
-        { binding: 6, resource: { buffer: postFlagsU } },
+        { binding: 3, resource: { buffer: scratch.refusalDirs } },
+        { binding: 4, resource: { buffer: scratch.telemetry, offset: TELEM_RMS_OFFSET, size: N_LAYER * 4 } },
+        { binding: 5, resource: { buffer: scratch.captureBuf } },
+        { binding: 6, resource: { buffer: resPostU } },
+        { binding: 7, resource: { buffer: postFlagsU } },
       ],
     });
 
@@ -1972,9 +2242,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         ffnUp,
         ffnDown,
         resAttnBg,
-        resFfnBg,
-        postBg,
-        postU,
+        resPostBg,
       });
     } else {
       const q = makeMatvecOp(ml.q, scratch.xn, scratch.qg, 0, batchU, `blk.${li}.attn_q`);
@@ -1990,8 +2258,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       });
       device.queue.writeBuffer(qkNormW, 0, qkPacked);
 
-      const kvK = createZeroStorage(cfg.max_ctx * KV_DIM * 4);
-      const kvV = createZeroStorage(cfg.max_ctx * KV_DIM * 4);
+      // Packed f16 KV cache: two columns per u32, halving KV bandwidth + VRAM.
+      const KV_PACKED_WORDS = Math.ceil(KV_DIM / 2);
+      const kvK = createZeroStorage(cfg.max_ctx * KV_PACKED_WORDS * 4);
+      const kvV = createZeroStorage(cfg.max_ctx * KV_PACKED_WORDS * 4);
       stateBuffersToZero.push(kvK, kvV);
 
       const prepBg = device.createBindGroup({
@@ -2034,9 +2304,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         ffnUp,
         ffnDown,
         resAttnBg,
-        resFfnBg,
-        postBg,
-        postU,
+        resPostBg,
       });
     }
   }
@@ -2093,6 +2361,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   }
 
   function resetState() {
+    historyUpload.reset();
     const enc = device.createCommandEncoder();
     for (const b of stateBuffersToZero) enc.clearBuffer(b);
     device.queue.submit([enc.finish()]);
@@ -2120,46 +2389,67 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     }
     device.queue.writeBuffer(scratch.x, 0, embedAll.subarray(0, M * E));
 
-    // 2. Per-chunk uniforms (written once per chunk, NOT per token).
-    device.queue.writeBuffer(batchU, 0, new Uint32Array([M, 0, 0, 0]));
-    device.queue.writeBuffer(swigluU, 0, new Uint32Array([M * FF, 0, 0, 0]));
-    device.queue.writeBuffer(convU, 0, new Uint32Array([QKV_DIM, cfg.ssm_d_conv, M, 0]));
-    const gdnChunk = new ArrayBuffer(32);
-    const gdnChunkU = new Uint32Array(gdnChunk);
-    gdnChunkU[0] = cfg.ssm_nk;
-    gdnChunkU[1] = cfg.ssm_nv;
-    gdnChunkU[2] = cfg.ssm_dk;
-    gdnChunkU[3] = cfg.ssm_dv;
-    new Float32Array(gdnChunk)[4] = cfg.rms_eps;
-    gdnChunkU[5] = M;
-    device.queue.writeBuffer(gdnU, 0, gdnChunkU);
+    // 2. Per-chunk uniforms written in place into pre-allocated views (zero alloc).
+    const v = tokenViews;
+    v.batch[0] = M;
+    device.queue.writeBuffer(batchU, 0, v.batch);
+    v.swiglu[0] = M * FF;
+    device.queue.writeBuffer(swigluU, 0, v.swiglu);
+    v.conv[0] = QKV_DIM;
+    v.conv[1] = cfg.ssm_d_conv;
+    v.conv[2] = M;
+    device.queue.writeBuffer(convU, 0, v.conv);
 
-    const fpArr = new ArrayBuffer(32);
-    const fpU = new Uint32Array(fpArr);
-    const fpF = new Float32Array(fpArr);
-    fpU[0] = cfg.n_head;
-    fpU[1] = cfg.n_kv_head;
-    fpU[2] = cfg.head_dim;
-    fpU[3] = cfg.n_rot;
-    fpU[4] = basePos;
-    fpU[5] = cfg.max_ctx;
-    fpF[6] = cfg.rope_theta;
-    fpF[7] = cfg.rms_eps;
-    device.queue.writeBuffer(fullPrepU, 0, fpU);
-    device.queue.writeBuffer(fullAttnU, 0, new Uint32Array([cfg.n_head, cfg.n_kv_head, cfg.head_dim, basePos]));
+    v.gdnU32[0] = cfg.ssm_nk;
+    v.gdnU32[1] = cfg.ssm_nv;
+    v.gdnU32[2] = cfg.ssm_dk;
+    v.gdnU32[3] = cfg.ssm_dv;
+    v.gdnF32[4] = cfg.rms_eps;
+    v.gdnU32[5] = M;
+    device.queue.writeBuffer(gdnU, 0, v.gdnU32);
+
+    v.fpU32[0] = cfg.n_head;
+    v.fpU32[1] = cfg.n_kv_head;
+    v.fpU32[2] = cfg.head_dim;
+    v.fpU32[3] = cfg.n_rot;
+    v.fpU32[4] = basePos;
+    v.fpU32[5] = cfg.max_ctx;
+    v.fpF32[6] = cfg.rope_theta;
+    v.fpF32[7] = cfg.rms_eps;
+    device.queue.writeBuffer(fullPrepU, 0, v.fpU32);
+    v.fullAttn[0] = cfg.n_head;
+    v.fullAttn[1] = cfg.n_kv_head;
+    v.fullAttn[2] = cfg.head_dim;
+    v.fullAttn[3] = basePos;
+    device.queue.writeBuffer(fullAttnU, 0, v.fullAttn);
 
     const refFlag = refusalCalibrated && !captureFlag ? 1 : 0;
-    device.queue.writeBuffer(postFlagsU, 0, new Uint32Array([refFlag, captureFlag, M, 0]));
+    v.postFlags[0] = refFlag;
+    v.postFlags[1] = captureFlag;
+    v.postFlags[2] = M;
+    v.postFlags[3] = 0;
+    device.queue.writeBuffer(postFlagsU, 0, v.postFlags);
 
+    // 3. Repeat-penalty history: upload the prompt ONCE, then append only the new
+    //    token(s) at the incremental cursor. A max_ctx wrap triggers a full rewrite.
     if (needLogits && history && history.length > 0 && repeatPenalty > 1.001) {
-      const hLen = Math.min(history.length, cfg.max_ctx);
-      device.queue.writeBuffer(scratch.historyBuf, 0, new Uint32Array(history.slice(-hLen)));
-      const rpArr = new ArrayBuffer(16);
-      const rpU = new Uint32Array(rpArr);
-      rpU[0] = hLen;
-      rpU[1] = VOCAB;
-      new Float32Array(rpArr)[2] = repeatPenalty;
-      device.queue.writeBuffer(repPenU, 0, rpU);
+      const plan = historyUpload.plan(history.length);
+      if (plan.mode === 'full') {
+        for (let k = 0; k < plan.count; k++) v.historyDelta[k] = history[plan.histStart + k] >>> 0;
+        device.queue.writeBuffer(scratch.historyBuf, 0, v.historyDelta.subarray(0, plan.count));
+      } else if (plan.mode === 'append') {
+        if (plan.count === 1) {
+          v.singleTok[0] = history[plan.histStart] >>> 0;
+          device.queue.writeBuffer(scratch.historyBuf, plan.bufferOffset * 4, v.singleTok);
+        } else {
+          for (let k = 0; k < plan.count; k++) v.historyDelta[k] = history[plan.histStart + k] >>> 0;
+          device.queue.writeBuffer(scratch.historyBuf, plan.bufferOffset * 4, v.historyDelta.subarray(0, plan.count));
+        }
+      }
+      v.rpU32[0] = plan.histLen;
+      v.rpU32[1] = VOCAB;
+      v.rpF32[2] = repeatPenalty;
+      device.queue.writeBuffer(repPenU, 0, v.rpU32);
     }
 
     const enc = device.createCommandEncoder();
@@ -2221,14 +2511,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       }
       dispatchOp(pass, l.ffnDown);
 
-      // Residual 2 (needle ffn_scale)
-      pass.setPipeline(pipes.resAdd);
-      pass.setBindGroup(0, l.resFfnBg);
-      pass.dispatchWorkgroups(resWg);
-
-      // Refusal abliteration + RMS telemetry (+ optional hidden capture)
-      pass.setPipeline(pipes.postLayer);
-      pass.setBindGroup(0, l.postBg);
+      // Fused residual 2 (needle ffn_scale) + refusal abliteration + RMS/capture.
+      pass.setPipeline(pipes.resPost);
+      pass.setBindGroup(0, l.resPostBg);
       pass.dispatchWorkgroups(M);
     }
 
@@ -2254,9 +2539,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       lp.dispatchWorkgroups(TOPK_GROUPS);
       lp.end();
 
-      enc.copyBufferToBuffer(scratch.topIds, 0, readback.topIds, 0, TOPK_TOTAL * 4);
-      enc.copyBufferToBuffer(scratch.topVals, 0, readback.topVals, 0, TOPK_TOTAL * 4);
-      enc.copyBufferToBuffer(scratch.layerRms, 0, readback.rms, 0, N_LAYER * 4);
+      // One copy of the whole telemetry region -> one mapAsync in readTopAndRms.
+      enc.copyBufferToBuffer(scratch.telemetry, 0, readback.combined, 0, TELEM_BYTES);
     }
     if (captureFlag) {
       enc.copyBufferToBuffer(scratch.captureBuf, 0, readback.capture, 0, N_LAYER * E * 4);
@@ -2265,18 +2549,22 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     device.queue.submit([enc.finish()]);
   }
 
-  async function readTopAndRms() {
-    await Promise.all([
-      readback.topIds.mapAsync(GPUMapMode.READ),
-      readback.topVals.mapAsync(GPUMapMode.READ),
-      readback.rms.mapAsync(GPUMapMode.READ),
-    ]);
-    const ids = new Uint32Array(readback.topIds.getMappedRange()).slice();
-    const vals = new Float32Array(readback.topVals.getMappedRange()).slice();
-    lastRms = new Float32Array(readback.rms.getMappedRange()).slice();
-    readback.topIds.unmap();
-    readback.topVals.unmap();
-    readback.rms.unmap();
+  // Single mapAsync for the consolidated telemetry buffer. `extractRms` lets a
+  // caller throttle RMS extraction (e.g. every Nth token) without disturbing the
+  // onRms cadence, since the ids/vals are always unpacked from the same buffer.
+  async function readTopAndRms({ extractRms = true } = {}) {
+    await readback.combined.mapAsync(GPUMapMode.READ);
+    const ab = readback.combined.getMappedRange();
+    const u32 = new Uint32Array(ab);
+    const f32 = new Float32Array(ab);
+    telemetryOut.ids.set(u32.subarray(0, TOPK_TOTAL));
+    telemetryOut.vals.set(f32.subarray(TOPK_TOTAL, TOPK_TOTAL * 2));
+    telemetryOut.rms.set(f32.subarray(TOPK_TOTAL * 2, TOPK_TOTAL * 2 + N_LAYER));
+    readback.combined.unmap();
+    const ids = telemetryOut.ids;
+    const vals = telemetryOut.vals;
+    const rms = telemetryOut.rms;
+    if (extractRms) lastRms = rms;
     let maxAbs = 0;
     let hasFinite = false;
     for (let i = 0; i < vals.length; i++) {
@@ -2289,7 +2577,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     if (!hasFinite || maxAbs < 1e-6) {
       throw new Error('WebGPU produced degenerate zero/NaN logits');
     }
-    return { ids, vals, rms: lastRms };
+    return { ids, vals, rms: extractRms ? rms : lastRms };
   }
 
   async function capturePromptHidden(tokenIds) {
@@ -2418,6 +2706,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   return {
     adapterName: probe.adapterName,
     isLost: () => deviceLost,
+    // KV cache is always packed f16 (core pack2x16float); shader-f16 is optional
+    // and only reported for diagnostics.
+    kvStorage: 'packed-f16',
+    hasShaderF16,
     syncControlsFromWasm,
     calibrateRefusal,
     generate,
