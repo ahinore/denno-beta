@@ -298,10 +298,14 @@ impl GgufIndex {
             .get("general.alignment")
             .and_then(|v| v.as_u64())
             .unwrap_or(32) as usize;
-        if alignment == 0 || !alignment.is_power_of_two() {
+        if alignment == 0 || !alignment.is_power_of_two() || alignment > (1 << 30) {
             return Err(format!("gguf: invalid alignment {alignment}"));
         }
-        let data_offset = (c.pos + alignment - 1) & !(alignment - 1);
+        let data_offset = c
+            .pos
+            .checked_add(alignment - 1)
+            .map(|v| v & !(alignment - 1))
+            .ok_or_else(|| "gguf: data offset overflow".to_string())?;
         if data_offset > buf.len() {
             return Err(format!(
                 "gguf: data_offset {data_offset} exceeds file len {}",
