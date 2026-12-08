@@ -3775,7 +3775,7 @@ pub(crate) fn pf_mix_elem_opt_on() -> bool {
 }
 
 /// 融合カーネルのスレッド数 (kernels_mix_nongemm.cu の MXU_THREADS と一致)。
-pub(crate) const PF_MIX_ELEM_THREADS: usize = 128;
+pub(crate) const PF_MIX_ELEM_THREADS: usize = 256;
 
 /// 1 ブロックが持つトークン数 (MXU_TT と一致)。
 pub(crate) const PF_MIX_ELEM_TT: usize = 32;
@@ -3801,7 +3801,7 @@ pub(crate) fn pf_mix_elem_ok(e: usize, hc: usize, lr: usize, nt: usize, kind: &P
         kind,
         PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) if *rb == PF_MIX_ELEM_ROW
     );
-    q8 && hc == PF_MIX_ELEM_HC && lr == PF_MIX_ELEM_K && e > 0 && e % 32 == 0 && nt >= 1
+    q8 && hc == PF_MIX_ELEM_HC && lr == PF_MIX_ELEM_K && e > 0 && e % 8 == 0 && nt >= 1
 }
 
 /// `kernels_mix_nongemm.cu` の関数 (融合 1 本 + 部分和の縮約 1 本)。
@@ -4598,7 +4598,7 @@ pub fn pf_mix(
         let elem = if pf_mix_elem_opt_on()
             && pf_mix_elem_ok(e, hc, lr, nt, &pu_k)
             && pi_k == PfWKind::Bf16
-            && (e / 32) * nt * hc * 4 <= gate.bytes()
+            && (e / 8) * nt * hc * 4 <= gate.bytes()
         {
             mix_nongemm_kernels().filter(|fns| !fns.upmixed.is_null())
         } else {
@@ -4623,7 +4623,7 @@ pub fn pf_mix(
                     &mut e_c as *mut _ as *mut c_void,
                     &mut inv_c as *mut _ as *mut c_void,
                 ];
-                let grid = ((e / 32) as u32, nt.div_ceil(PF_MIX_ELEM_TT) as u32, 1);
+                let grid = ((e / 8) as u32, nt.div_ceil(PF_MIX_ELEM_TT) as u32, 1);
                 let threads = PF_MIX_ELEM_THREADS as u32;
                 pf_log_grid("upmixed", grid, threads);
                 unsafe {
@@ -4635,7 +4635,7 @@ pub fn pf_mix(
             pf_mix_kprof::begin(pf_mix_kprof::INJ);
             {
                 let (mut ppart4, mut pinj4) = (gate.ptr(), pj);
-                let (mut nc_c, mut total_c) = ((e / 32) as c_int, (nt * hc) as c_int);
+                let (mut nc_c, mut total_c) = ((e / 8) as c_int, (nt * hc) as c_int);
                 let mut inv_c = inv_hc;
                 let mut args = [
                     &mut ppart4 as *mut _ as *mut c_void,
@@ -11358,7 +11358,7 @@ mod mix_elem_opt_tests {
         assert!(!pf_mix_elem_ok(2_560, 8, 320, 779, &q8), "hc=8 を通した");
         assert!(!pf_mix_elem_ok(2_560, 4, 256, 779, &q8), "lr=256 を通した");
         assert!(!pf_mix_elem_ok(2_560, 4, 320, 0, &q8), "nt=0 を通した");
-        assert!(!pf_mix_elem_ok(2_561, 4, 320, 779, &q8), "e=32 の倍数でない");
+        assert!(!pf_mix_elem_ok(2_565, 4, 320, 779, &q8), "e=8 の倍数でない");
         let q8_bad = PfWKind::Quant(crate::kquant::GgmlType::Q8_0, 0, 36, 32);
         assert!(!pf_mix_elem_ok(2_560, 4, 320, 779, &q8_bad), "行長違いを通した");
         assert!(
@@ -11372,8 +11372,8 @@ mod mix_elem_opt_tests {
     fn task4996_elem_part_fits_gate() {
         let (nt, hc, e) = (779usize, 4usize, 2_560usize);
         let gate_bytes = nt * hc * e * 4;
-        let part_bytes = (e / 32) * nt * hc * 4;
-        assert_eq!(part_bytes * 32, gate_bytes);
+        let part_bytes = (e / 8) * nt * hc * 4;
+        assert_eq!(part_bytes * 8, gate_bytes);
         assert!(part_bytes <= gate_bytes);
     }
 }

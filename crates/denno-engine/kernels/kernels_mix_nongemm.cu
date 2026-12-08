@@ -161,6 +161,7 @@ dno_pf_mix_nongemm_red(
     inj[i] = __fmul_rn(acc, inv_hc);
 }
 
+
 // ===========================================================================
 // task 4996: prefill hc mix の up (Q8_0) + mixed + inject 部分和を 1 起動に畳む
 // (`DENNO_PF_MIX_ELEM_OPT`、既定 off)。
@@ -174,33 +175,38 @@ dno_pf_mix_nongemm_red(
 //   (実形 nt=779 / hc=4 / e=2,560 で 31.9 MB x 2 / 呼び出し) が丸ごと消える。
 //
 // 何をするか (`dno_pf_mix_upmixed_q8`):
-//   1 ブロック = (d の 32 列) x (トークン 32 個) / block = 128 (4 warp)。
-//   1 warp = 1 トークン。レーン = d 列 (32 本)。
-//     - 重み (hc x 32 行 = Q8_0 340 B/行) を smem へ。1 スレッド = 1 行
+//   1 ブロック = (d の 8 列) x (トークン 32 個) / block = 256 (8 warp)。
+//   1 warp = 1 トークン。レーン = (s, d) の 32 本 (lane = s*8 + d_local)。
+//     - 重み (hc x 8 行 = Q8_0 340 B/行、計 10.4 KB) を smem へ。1 スレッド = 1 行
 //       (16 bit 読み -> 32 bit 詰め。34 B ブロックの scale は別配列へ)。
+//       smem を 13.6 KB に抑えるのが肝 (41 KB だと 2 ブロック/SM しか載らず、
+//       lab t4996b で 663 us/呼び出し = 従来の 2 段の 3.5 倍だった)。
 //     - トークンごとに lo 行 (320 f32) を **行スケール**で int8 へ量子化
-//       (`dno_gemm_tc_i8_quant2` と同じ amax / 127、round-to-nearest-even、
-//        ±127 飽和)。量子化した行は warp 専用の smem に置く (同期は __syncwarp)。
-//     - hc 本の内積を `__dp4a` (Q8_0 の 32 要素ブロック = 8 語) で取り、
-//       ブロックごとの重みスケールと行スケールを掛けて f32 で足す。
-//     - sigmoid は mixed と同じ `__fdividef(1, 1+__expf(-g))`、積と hc 方向の
-//       和も `dno_pf_mixed_fs` と同じ式・同じ s 昇順。mixed へ直接書く。
-//     - inject の部分和 (wi は BF16、k = hc*e) も同じスレッドで作る
-//       (`dno_pf_mix_nongemm_fuse` と同じ k 分割。c = blockIdx.x)。
-//   第 2 段は既存の `dno_pf_mix_nongemm_red` をそのまま使う (nc = e/32)。
+//       (`dno_gemm_tc_i8_quant2` と同じ amax/127、RNE、±127 飽和、復元スケールは
+//       同じ f16 丸め)。量子化した行は warp 専用の smem に置く (同期は __syncwarp)。
+//     - 内積は `__dp4a` (Q8_0 の 32 要素ブロック = 8 語)。k ブロックごとに活性の
+//       語 8 個をレジスタへ載せてから重みと突き合わせる。
+//     - sigmoid は mixed と同じ `__fdividef(1, 1+__expf(-g))`、積は xn との
+//       `__fmul_rn`。hc 方向の和は同じ d を持つ 4 レーンの xor 8 / 16 の木
+//       (決定的。`dno_pf_mixed_fs` の s 昇順とは丸め順だけが違う)。
+//     - inject の部分和 (wi は BF16、k = hc*e) も同じスレッドで作り、warp 全体
+//       (s と d の両方) を木で縮約する (`dno_pf_mix_nongemm_fuse` と同じ k 分割。
+//       c = blockIdx.x)。
+//   第 2 段は既存の `dno_pf_mix_nongemm_red` をそのまま使う (nc = e/8)。
 //
 // 数値: gate を経由しないので `dno_gemm_tc_i8_w3` の和の順とは違う
 //   (int8 量子化の規則は quant2 と同じ)。決定論的。ホストは形が合わない /
 //   PTX が無いとき従来の 2 段へ落ちる。
 //
 // 前提 (ホストの `pf_mix_elem_ok` が同じ条件を検査する):
-//   - n_in (= lr) = 320、hc = 4、row_bytes = 340、e % 32 == 0
+//   - n_in (= lr) = 320、hc = 4、row_bytes = 340、e % 8 == 0
 //   - lo は silu 済みの f32 [nt][320]、xn は f32 [nt][4][e]
 //   - wi は [hc][hc*e] の BF16 row-major
-//   - part は (e/32) * nt * hc 個 (ホストは `gate` の置き場を借りる)
+//   - part は (e/8) * nt * hc 個 (ホストは `gate` の置き場を借りる)
 
-#define MXU_THREADS 128
-#define MXU_BN 32      // 1 ブロックが持つ d 列
+#define MXU_THREADS 256
+#define MXU_WARPS (MXU_THREADS / 32)
+#define MXU_BN 8       // 1 ブロックが持つ d 列 (= 1 warp の d 本)
 #define MXU_TT 32      // 1 ブロックが持つトークン数
 #define MXU_HC 4       // hc (ホストの門番と一致)
 #define MXU_NIN 320    // up の k
@@ -228,7 +234,7 @@ __device__ __forceinline__ int mxu_q1(float v, float inv)
     return q;
 }
 
-extern "C" __global__ void __launch_bounds__(MXU_THREADS, 2)
+extern "C" __global__ void __launch_bounds__(MXU_THREADS, 4)
 dno_pf_mix_upmixed_q8(
     const float *__restrict__ lo,          // [nt][MXU_NIN] (silu 済み)
     const unsigned char *__restrict__ w,   // [hc*e][MXU_NIN] Q8_0
@@ -240,22 +246,24 @@ dno_pf_mix_upmixed_q8(
 {
     __shared__ __align__(4) signed char sQ[MXU_HC * MXU_BN * MXU_QSTRIDE];
     __shared__ unsigned short sD[MXU_HC * MXU_BN * MXU_NB];
-    __shared__ __align__(4) signed char sX[MXU_HC][MXU_NIN + 4];
+    __shared__ __align__(4) signed char sX[MXU_WARPS][MXU_NIN + 4];
 
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int sl = lane >> 3;          // s (0..3)
+    const int dl = lane & 7;           // d の位置 (0..7)
     const int d0 = (int)blockIdx.x * MXU_BN;
 
-    // 1) 重み hc*32 行を smem へ (1 スレッド = 1 行、16 bit で詰め直す)。
-    {
-        const int s_i = warp;
+    // 1) 重み hc*8 行を smem へ (1 スレッド = 1 行、16 bit で詰め直す)。
+    if (tid < MXU_HC * MXU_BN) {
+        const int s_i = tid >> 3;
         const unsigned char *src =
-            w + (size_t)(s_i * e + d0 + lane) * (size_t)MXU_ROW;
+            w + (size_t)(s_i * e + d0 + (tid & 7)) * (size_t)MXU_ROW;
         const unsigned short *p = (const unsigned short *)src;
-        signed char *dstq = sQ + (s_i * MXU_BN + lane) * MXU_QSTRIDE;
+        signed char *dstq = sQ + tid * MXU_QSTRIDE;
         unsigned int *dq = (unsigned int *)dstq;
-        unsigned short *dsc = sD + (s_i * MXU_BN + lane) * MXU_NB;
+        unsigned short *dsc = sD + tid * MXU_NB;
 #pragma unroll
         for (int b = 0; b < MXU_NB; ++b) {
             dsc[b] = p[b * 17];
@@ -269,9 +277,12 @@ dno_pf_mix_upmixed_q8(
     __syncthreads();
 
     const int kx = MXU_HC * e;
+    const signed char *wrow = sQ + lane * MXU_QSTRIDE;
+    const unsigned short *wd = sD + lane * MXU_NB;
+    const int d = d0 + dl;
     const int t0 = (int)blockIdx.y * MXU_TT;
     const int t1 = min(nt, t0 + MXU_TT);
-    for (int t = t0 + warp; t < t1; t += MXU_HC) {
+    for (int t = t0 + warp; t < t1; t += MXU_WARPS) {
         // 2) lo 行を行スケールで int8 へ (warp 専用 smem、同期は __syncwarp)。
         const float *lr = lo + (size_t)t * MXU_NIN;
         float a = 0.0f;
@@ -292,49 +303,51 @@ dno_pf_mix_upmixed_q8(
         }
         __syncwarp();
 
-        // 3) hc 本の内積 -> sigmoid -> xn との積 -> hc 方向の和 (s 昇順)。
-        const int d = d0 + lane;
-        float acc = 0.0f;
+        // 3) 内積 (k ブロックごとに活性の語 8 個をレジスタへ)。
+        float accs = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < MXU_NB; ++b) {
+            const unsigned int *qx = (const unsigned int *)(xw + 32 * b);
+            const unsigned int *qw = (const unsigned int *)(wrow + 32 * b);
+            unsigned int xq8[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xq8[j] = qx[j];
+            int dot = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dot = __dp4a((int)qw[j], (int)xq8[j], dot);
+            }
+            accs = __fadd_rn(
+                accs,
+                __fmul_rn((float)dot, __fmul_rn(mxu_f16((unsigned int)wd[b]), xsc)));
+        }
+
+        // 4) sigmoid -> xn との積 -> hc 方向の和 (xor 8 / 16 の木) -> mixed。
+        const float sig = __fdividef(1.0f, __fadd_rn(1.0f, __expf(-accs)));
+        const float xv = xn[(size_t)t * (size_t)kx + (size_t)sl * (size_t)e + (size_t)d];
+        float mv = __fmul_rn(xv, sig);
+        mv = __fadd_rn(mv, __shfl_xor_sync(0xffffffffu, mv, 8));
+        mv = __fadd_rn(mv, __shfl_xor_sync(0xffffffffu, mv, 16));
+        if (sl == 0) {
+            mixed[(size_t)t * (size_t)e + (size_t)d] = __fmul_rn(mv, inv_hc);
+        }
+
+        // 5) inject の部分和 (wi は BF16、k = hc*e)。s と d の両方を縮約する。
         float ip[MXU_HC];
 #pragma unroll
         for (int j = 0; j < MXU_HC; ++j) ip[j] = 0.0f;
 #pragma unroll
-        for (int s = 0; s < MXU_HC; ++s) {
-            const signed char *wr = sQ + (s * MXU_BN + lane) * MXU_QSTRIDE;
-            const unsigned short *wd = sD + (s * MXU_BN + lane) * MXU_NB;
-            float acc_s = 0.0f;
-#pragma unroll
-            for (int b = 0; b < MXU_NB; ++b) {
-                const unsigned int *qw = (const unsigned int *)(wr + 32 * b);
-                const unsigned int *qx = (const unsigned int *)(xw + 32 * b);
-                int dot = 0;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    dot = __dp4a((int)qw[j], (int)qx[j], dot);
-                }
-                acc_s = __fadd_rn(
-                    acc_s, __fmul_rn((float)dot, __fmul_rn(mxu_f16((unsigned int)wd[b]), xsc)));
-            }
-            const float sig = __fdividef(1.0f, __fadd_rn(1.0f, __expf(-acc_s)));
-            const float xv = xn[(size_t)t * (size_t)kx + (size_t)s * (size_t)e + (size_t)d];
-            const float mv = __fmul_rn(xv, sig);
-            acc = (s == 0) ? mv : __fadd_rn(acc, mv);
-#pragma unroll
-            for (int j = 0; j < MXU_HC; ++j) {
-                ip[j] = __fmaf_rn(
-                    mxu_bf16((unsigned int)wi[(size_t)j * (size_t)kx + (size_t)s * (size_t)e +
-                                              (size_t)d]),
-                    xv, ip[j]);
-            }
+        for (int j = 0; j < MXU_HC; ++j) {
+            ip[j] = __fmul_rn(
+                mxu_bf16((unsigned int)wi[(size_t)j * (size_t)kx + (size_t)sl * (size_t)e +
+                                          (size_t)d]),
+                xv);
         }
-        mixed[(size_t)t * (size_t)e + (size_t)d] = __fmul_rn(acc, inv_hc);
-
-        // 4) inject の部分和 (d 方向を warp 木で縮約)。
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
 #pragma unroll
             for (int j = 0; j < MXU_HC; ++j) {
-                ip[j] = __fadd_rn(ip[j], __shfl_down_sync(0xffffffffu, ip[j], off));
+                ip[j] = __fadd_rn(ip[j], __shfl_xor_sync(0xffffffffu, ip[j], off));
             }
         }
         if (lane == 0) {
