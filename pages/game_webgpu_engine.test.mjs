@@ -15,11 +15,18 @@ import assert from 'node:assert/strict';
 import {
   MAX_PREFILL_B,
   buildMatmulWgsl,
+  buildFusedSwiGLUWgsl,
   shaderSources,
   planPrefillChunks,
   createReferenceModel,
   referencePrefill,
   createWebGpuEngine,
+  chooseSubgroupMode,
+  dequantBlockRef,
+  dequantBlockWord,
+  dotBlockWord,
+  f32ToF16,
+  QUANT_BLOCKS,
 } from './game_webgpu_engine.mjs';
 
 // ---------------------------------------------------------------------------
@@ -269,7 +276,7 @@ function makeFakeWasm() {
   };
 }
 
-function buildManifest(cfg) {
+function buildManifest(cfg, ffnTy = {}) {
   const E = cfg.n_embd;
   const FF = cfg.n_ff;
   const QKV = cfg.ssm_nk * cfg.ssm_dk * 2 + cfg.ssm_nv * cfg.ssm_dv;
@@ -277,8 +284,8 @@ function buildManifest(cfg) {
   const KV = cfg.n_kv_head * cfg.head_dim;
   const QD = cfg.n_head * cfg.head_dim;
   let off = 0;
-  const w = (rows, cols) => {
-    const o = { off, bytes: rows * cols * 4, ty: 0, rows, cols };
+  const w = (rows, cols, ty = 0) => {
+    const o = { off, bytes: rows * cols * 4, ty, rows, cols };
     off += rows * cols * 4;
     off = (off + 3) & ~3;
     return o;
@@ -292,9 +299,9 @@ function buildManifest(cfg) {
     const base = {
       attn_norm_ptr: ptrAlloc(E * 4),
       post_norm_ptr: ptrAlloc(E * 4),
-      ffn_gate: w(FF, E),
-      ffn_up: w(FF, E),
-      ffn_down: w(E, FF),
+      ffn_gate: w(FF, E, ffnTy.gate || 0),
+      ffn_up: w(FF, E, ffnTy.up || 0),
+      ffn_down: w(E, FF, ffnTy.down || 0),
       kind,
     };
     if (kind === 'gdn') {
@@ -402,4 +409,202 @@ test('mock-WebGPU: submit and writeBuffer counts collapse for a 32-token prompt'
       console.error('T6015_STATS ' + JSON.stringify({ tokens, chunks, ...stats }));
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Quant block dequant / dot-product parity (word-read lane mapping)
+// ---------------------------------------------------------------------------
+
+function lcg(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+// Build `blocks` valid quant blocks with finite d/dmin and random payload.
+function makeBlockBuf(kind, rng, blocks) {
+  const { bytes } = QUANT_BLOCKS[kind];
+  const buf = new Uint8Array(blocks * bytes);
+  for (let i = 0; i < buf.length; i++) buf[i] = (rng() * 256) | 0;
+  for (let b = 0; b < blocks; b++) {
+    const o = b * bytes;
+    const d = f32ToF16(0.03);
+    buf[o] = d & 0xff;
+    buf[o + 1] = d >> 8;
+    if (kind === 'q6k') {
+      const dd = f32ToF16(0.03);
+      buf[o + 208] = dd & 0xff;
+      buf[o + 209] = dd >> 8;
+    } else if (kind !== 'q8_0') {
+      const dmin = f32ToF16(0.011);
+      buf[o + 2] = dmin & 0xff;
+      buf[o + 3] = dmin >> 8;
+    }
+  }
+  return buf;
+}
+
+test('word-read dequant matches the naive GGML layout at every block alignment', () => {
+  const rng = lcg(0x6020);
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0']) {
+    const { bytes } = QUANT_BLOCKS[kind];
+    const blocks = 4;
+    const raw = makeBlockBuf(kind, rng, blocks);
+    for (const pad of [0, 1, 2, 3]) {
+      const buf = new Uint8Array(pad + raw.length);
+      buf.set(raw, pad);
+      for (const blockIdx of [0, 1, 3]) {
+        const base = pad + blockIdx * bytes;
+        const ref = dequantBlockRef(kind, buf, base);
+        const word = dequantBlockWord(kind, buf, base, 1);
+        assert.equal(word.length, ref.length, `${kind}: length`);
+        let maxd = 0;
+        for (let i = 0; i < ref.length; i++) maxd = Math.max(maxd, Math.abs(ref[i] - word[i]));
+        assert.ok(maxd <= 1e-4, `${kind} pad=${pad} block=${blockIdx}: max diff ${maxd}`);
+      }
+    }
+  }
+});
+
+test('word-read dot product matches naive dequant dot within 1e-4', () => {
+  const rng = lcg(0x1a2b);
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0']) {
+    const { bytes, cols } = QUANT_BLOCKS[kind];
+    const blocks = 4;
+    const raw = makeBlockBuf(kind, rng, blocks);
+    for (const pad of [0, 1, 2, 3]) {
+      const buf = new Uint8Array(pad + raw.length);
+      buf.set(raw, pad);
+      const x = new Float32Array(cols * blocks);
+      for (let i = 0; i < x.length; i++) x[i] = rng() * 2 - 1;
+      for (const blockIdx of [0, 1, 3]) {
+        const base = pad + blockIdx * bytes;
+        const deq = dequantBlockRef(kind, buf, base);
+        let ref = 0;
+        for (let i = 0; i < cols; i++) ref += deq[i] * x[i];
+        const got = dotBlockWord(kind, buf, base, x, 1);
+        assert.ok(
+          Math.abs(ref - got) <= 1e-4,
+          `${kind} pad=${pad} block=${blockIdx}: ref ${ref} vs word ${got}`,
+        );
+      }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. subgroups fast path selection + WGSL generation invariants
+// ---------------------------------------------------------------------------
+
+test('chooseSubgroupMode enables only safe 16/32-lane subgroups', () => {
+  assert.equal(chooseSubgroupMode({}), 'barrier');
+  assert.equal(
+    chooseSubgroupMode({ hasSubgroups: false, subgroupMinSize: 32, subgroupMaxSize: 32 }),
+    'barrier',
+  );
+  assert.equal(
+    chooseSubgroupMode({ hasSubgroups: true, subgroupMinSize: 16, subgroupMaxSize: 16 }),
+    'subgroup16',
+  );
+  assert.equal(
+    chooseSubgroupMode({ hasSubgroups: true, subgroupMinSize: 32, subgroupMaxSize: 32 }),
+    'subgroup32',
+  );
+  // 64-lane subgroups straddle two rows of the (32, 4) workgroup -> barrier.
+  assert.equal(
+    chooseSubgroupMode({ hasSubgroups: true, subgroupMinSize: 64, subgroupMaxSize: 64 }),
+    'barrier',
+  );
+  assert.equal(
+    chooseSubgroupMode({ hasSubgroups: true, subgroupMinSize: 16, subgroupMaxSize: 32 }),
+    'barrier',
+  );
+});
+
+test('subgroup WGSL fast path is emitted only when requested and keeps the barrier fallback', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0']) {
+    const fallback = buildMatmulWgsl(kind);
+    assert.ok(!fallback.includes('subgroupAdd('), `${kind}: fallback leaked subgroupAdd`);
+    assert.ok(!fallback.includes('enable subgroups;'), `${kind}: fallback leaked enable`);
+    assert.match(fallback, /workgroupBarrier\(\)/, `${kind}: fallback lost barrier reduction`);
+    for (const size of [16, 32]) {
+      const sg = buildMatmulWgsl(kind, { subgroups: true, subgroupSize: size });
+      assert.ok(sg.startsWith('enable subgroups;'), `${kind}/${size}: enable must lead`);
+      assert.match(sg, /subgroupAdd\(acc\[mi\]\)/, `${kind}/${size}: missing subgroupAdd`);
+      assert.match(sg, /@builtin\(subgroup_size\) sg_size: u32/, `${kind}/${size}: no subgroup_size`);
+      assert.match(
+        sg,
+        /@builtin\(subgroup_invocation_id\) sg_id: u32/,
+        `${kind}/${size}: no subgroup id`,
+      );
+      assert.match(sg, /32u \/ sg_size/, `${kind}/${size}: not subgroup-size aware`);
+    }
+  }
+  const wide = buildMatmulWgsl('q4k', { subgroups: true, subgroupSize: 64 });
+  assert.ok(!wide.includes('subgroupAdd('), '64-lane request must fall back to barriers');
+  assert.match(wide, /workgroupBarrier\(\)/);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Fused SwiGLU shader + dispatch-count reduction
+// ---------------------------------------------------------------------------
+
+test('fused SwiGLU shader binds dual weights and writes silu(gate)*up', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    const src = buildFusedSwiGLUWgsl(kind);
+    const idx = parseBindings(src).sort((a, b) => a - b);
+    assert.deepEqual(idx, [0, 1, 2, 3, 4, 5], `${kind}: fused bindings`);
+    assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}: one entry point`);
+    assert.match(src, /var<storage, read> w_gate: array<u32>/);
+    assert.match(src, /var<storage, read> w_up: array<u32>/);
+    assert.match(src, /var accG: array<f32, 16>/);
+    assert.match(src, /var accU: array<f32, 16>/);
+    assert.match(
+      src,
+      /silu\(smem\[idx\] \+ smem\[idx \+ 1u\]\) \* \(smem2\[idx\] \+ smem2\[idx \+ 1u\]\)/,
+      `${kind}: missing fused silu*up write`,
+    );
+    const storage = (src.match(/var<storage/g) || []).length;
+    assert.equal(storage, 4, `${kind}: fused storage binding count`);
+  }
+});
+
+async function countDispatches(ffnTy) {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg, ffnTy);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  let dispatches = 0;
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    stats.dispatches = 0;
+    await engine.generate({
+      promptIds: Array.from({ length: 32 }, (_, i) => i % cfg.vocab_size),
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    dispatches = stats.dispatches;
+  });
+  return dispatches;
+}
+
+test('fused SwiGLU removes 2 dispatches per layer and falls back on mixed quant types', async () => {
+  const fused = await countDispatches({ gate: 0, up: 0 });
+  const mixed = await countDispatches({ gate: 0, up: 8 });
+  const chunks = Math.ceil(32 / MAX_PREFILL_B);
+  const layers = smallCfg().n_layer;
+  assert.ok(fused > 0, 'no dispatches recorded');
+  assert.ok(mixed > fused, `mixed (${mixed}) should exceed fused (${fused})`);
+  assert.equal(
+    mixed - fused,
+    2 * layers * chunks,
+    `expected ${2 * layers * chunks} extra dispatches for the 3-pass fallback`,
+  );
 });
