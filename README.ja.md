@@ -4,12 +4,13 @@
 
 [English](README.md) | 日本語
 
-Rust で書いた Anthropic Messages API 互換の LLM サーバー。**LLM の動作原理（トークン化 → forward pass → サンプリング → デコードループ）をコードで理解するための学習用プロジェクト**として作り始めたもので、CPU・CUDA・Intel Xe2 の推論カーネルを candle などの既存ライブラリを使わずすべて自前実装しています。構成の参考: [ashhart/TensorFold](https://github.com/ashhart/TensorFold)。
+Rust で書いた Anthropic Messages API 互換の LLM サーバー。**LLM の動作原理（トークン化 → forward pass → サンプリング → デコードループ）をコードで理解するための学習用プロジェクト**として作り始めたもので、CPU・CUDA・Intel Xe2・WebAssembly SIMD128・WebGPU の推論カーネルを candle などの既存ライブラリを使わずすべて自前実装しています。構成の参考: [ashhart/TensorFold](https://github.com/ashhart/TensorFold)。
 
+- **WebAssembly / WebGPU 移植＆GitHub Pages お試し実行:** ゼロ依存の純 Rust WebAssembly 推論エンジン（`crates/denno-wasm`, 245 KB `.wasm`）＋WebGPU WGSL シェーダへ移植し、**[https://ahinore.github.io/denno-beta/](https://ahinore.github.io/denno-beta/)** でインストール・サーバー不要のままブラウザ完結でお試し実行できます。軽量 LLM（**Qwen3.5-0.8B**・Apache 2.0）を WebGPU（約 46〜51 tok/s）または WASM SIMD128 CPU（約 5〜6 tok/s）で動作させられます（初回のみ約 533 MB を HuggingFace から取得しブラウザ OPFS へキャッシュ・通信量 0 MB のシミュレーションモードも選択可）
 - **3 階層 expert キャッシュ（VRAM → RAM → SSD）:** router が選んだ expert だけを引き上げることで、**Qwen3.8-Flash-Next**（`UD-IQ3_XXS`、512 expert、重み 83.6 GB）のような大規模 MoE モデルを VRAM 32 GB・RAM 64 GB の環境で動作
 - **決定論的デコード:** `temperature: 0` なら同じ入力に対して毎回同じ出力を返す設計（CI で検証）
 - **リアルタイム可視化・介入・尋問ゲーム:** ブラウザビューア [denno-view](docs/VIEWER.ja.md) で推論中の活性・MoE ルーティングを眺めながら、expert の ON/OFF 介入や Abliteration（ステアリング）、3D 脳に針を刺して秘密を聞き出す **Brain-Probe 尋問ゲーム（`/game`）** を実行可能
-- **マルチ GPU 対応:** `main` の CUDA 版（RTX 5090 等）に加え、ブランチ `arc-port` で Intel Arc Pro B60（Xe2 / Level Zero / OpenCL）ネイティブ版も同じ `UD-IQ3_XXS` で動作
+- **マルチ GPU＆ブラウザ対応:** `main` の CUDA 版（RTX 5090 等）に加え、`arc-port` の Intel Arc Pro B60（Xe2 / Level Zero / OpenCL）ネイティブ版、さらにブラウザ完結の **WebGPU + WebAssembly SIMD128** 版（`crates/denno-wasm`）が動作
 
 ## 性能実測
 
@@ -21,6 +22,7 @@ Rust で書いた Anthropic Messages API 互換の LLM サーバー。**LLM の�
 | **Intel Arc Pro B60 24 GB** (`arc-port`) | Qwen3.8-Flash-Next `UD-IQ3_XXS` | **29.4 tok/s**（34.0 ms/tok） | **979 tok/s** GPU（3.91 s） | **1,232 tok/s** GPU（11.38 s、`DEVICE_LOST = 0`） | — |
 
 - RTX 5090 環境: Ryzen 7 9800X3D、DDR5 64 GB、PCIe Gen5 x16。ほかに **Qwen4-35B-A3B**、Qwen3.5 / Qwen3 / Qwen2.5、GPT-2 にも対応しています。
+- **ブラウザ完結 WebGPU / WASM（`Qwen3.5-0.8B-Q4_K_M`・ゼロ依存 `crates/denno-wasm`）:** WebGPU WGSL で **decode 46〜51 tok/s・prefill 約 80 tok/s**（デスクトップ GPU）、非対応環境でもシングルスレッド WASM SIMD128 で **decode 4.4〜4.8 tok/s・prefill 約 6 tok/s** — **[https://ahinore.github.io/denno-beta/](https://ahinore.github.io/denno-beta/)** でお試し実行可能。
 - 段ごとの内訳・過去の実測値・他 GPU や他量子化での設定は [docs/DETAILS.ja.md](docs/DETAILS.ja.md) および [開発史](docs/history/README.md) を参照してください。
 
 ## クイックスタート
