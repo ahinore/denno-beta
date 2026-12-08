@@ -86,6 +86,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
     // まで先読みする。数値は w3 とビット一致。lab t4656b で 14k の
     // ssm+full busy が -5.5% / -4.9% (2 対) だったので既定 on。
     // `DENNO_PF_I8W3_OPT=0` で w3 へ戻る。
+    // task 4902: shared expert (gate/up K=2560、down K=640) 用の small-tile
+    // int8 GEMM (`dno_gemm_tc_i8_w3s`)。k ステップ 128 要素 / 128 トークン x
+    // 64 行。活性は行スケール版 (quant2) を共有する。lab t4902d で採択
+    // (sn3 98.33 -> w3s 50.45 + quant2 +10.91 = 61.36 ms)。
+    GatePtx {
+        env: "DENNO_PF_SHARED_I8_OPT",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3s"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_shared_i8_opt_on,
+    },
     GatePtx {
         env: "DENNO_PF_I8W3_OPT",
         ptx: "kernels_gemm_tc_i8.ptx",

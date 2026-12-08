@@ -2759,6 +2759,74 @@ pub(crate) const fn pf_i8w3_opt2_bn() -> usize {
     32
 }
 
+// ---------------------------------------------------------------------------
+// task 4902: shared expert の Q8_0 射影を small-tile int8 GEMM (`w3s`) で回す。
+//
+// shared の形は gate/up が (N=640, K=2560)、down が (N=2560, K=640)。
+// w3o / w3p は k ステップが Q8_0 ブロック 8 個 = 256 要素なので K=640 が
+// 割り切れない。w3s は k ステップを 128 要素 (= ブロック 4 個) にした版で、
+// 128 トークン x 64 出力行のタイル。活性は行スケール版 (quant2) を共有する。
+// ---------------------------------------------------------------------------
+
+/// w3s の k ステップ (要素数)。K=640 / K=2560 の両方が割り切れる。
+pub(crate) const PF_SHARED_I8_BK: usize = 128;
+/// w3s の 1 ブロックあたりの出力行数。
+pub(crate) const PF_SHARED_I8_BN: usize = 64;
+/// w3s の 1 ブロックあたりのトークン数 (1 warp = 16 トークン x 8 warp)。
+pub(crate) const PF_SHARED_I8_BM: usize = 128;
+
+/// `DENNO_PF_SHARED_I8_OPT` の値の解釈 (純関数)。**明示的な偽値だけ off** = 既定 on。
+///
+/// task 4902: lab t4902d (nsys、depth8kaux) で採択。shared expert の
+/// Q8_0 射影 (gate/up K=2560、down K=640) を w3s で回すと
+/// `dno_gemm_sn3_q8_0_w` 98.33 ms / 1,296 起動 -> `dno_gemm_tc_i8_w3s`
+/// 50.45 ms / 288 起動 + 追加の quant2 10.91 ms = 61.36 ms (-37.0 ms / -37.6%)。
+/// errors 0、テキスト sane、decode は非 nsys の A/B (t4902c) で -0.8%/+1.3%
+/// (ノイズ内)、VRAM 追加 0。`=0` で sn3 へ戻る。
+pub(crate) fn pf_shared_i8_opt_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, true)
+}
+
+#[cfg(test)]
+pub(crate) static PF_SHARED_I8_OPT_FORCE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `DENNO_PF_SHARED_I8_OPT` が on か (**既定 on**。`=0` で sn3 へ戻す)。
+pub(crate) fn pf_shared_i8_opt_on() -> bool {
+    #[cfg(test)]
+    {
+        match PF_SHARED_I8_OPT_FORCE.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        denno_telemetry::env_parse::bool_or(
+            std::env::var("DENNO_PF_SHARED_I8_OPT").ok().as_deref(),
+            true,
+        )
+    })
+}
+
+/// この形を w3s で回せるか (純関数。カーネルの前提と同じ)。
+///
+/// Q8_0 / `n_in % 128 == 0` (k ステップ) / `n_out % 64 == 0` (出力行タイル)。
+pub(crate) fn pf_shared_i8_eligible(
+    ty: crate::kquant::GgmlType,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+) -> bool {
+    matches!(ty, crate::kquant::GgmlType::Q8_0)
+        && nt >= 1
+        && n_in > 0
+        && n_in % PF_SHARED_I8_BK == 0
+        && n_out > 0
+        && n_out % PF_SHARED_I8_BN == 0
+}
+
 /// `DENNO_PF_Q8_I8MMA5` の値の解釈 (純関数)。**明示的な真値だけ on** = 既定 off。
 ///
 /// task 4396: 行スケール版 (w3) の重みを 4 B/8 B 整列へ 1 回だけ詰め替え、
@@ -3074,6 +3142,8 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                 let w3o = opt(b"dno_gemm_tc_i8_w3o\0");
                 // task 4656: 2 ブロック/SM 版 (出力行 32 / ブロック) も任意。
                 let w3p = opt(b"dno_gemm_tc_i8_w3p\0");
+                // task 4902: shared expert 用の small-tile 版 (k ステップ 128) も任意。
+                let w3s = opt(b"dno_gemm_tc_i8_w3s\0");
                 // task 4396: 詰め替え版 (pack5 + w6) も任意。古い PTX では w3 のまま。
                 let (pack5, w6) =
                     match (opt(b"dno_gemm_tc_i8_pack5\0"), opt(b"dno_gemm_tc_i8_w6\0")) {
@@ -3113,6 +3183,7 @@ pub(crate) fn q8_i8mma_kernels() -> Option<&'static Q8I8MmaGemm> {
                     w6,
                     w3o,
                     w3p,
+                    w3s,
                 })
             }
         })
@@ -3302,7 +3373,116 @@ pub(crate) fn q8_i8mma_gemm(
 }
 
 
-/// `DENNO_PF_TC_SMALLN` の値の解釈 (純関数)。明示的な偽値だけが off。
+/// task 4902: shared expert 用に活性を行スケール版 (quant2) で量子化する。
+///
+/// [`q8_i8mma_prepare`] と同じ置き場 ([`Q8_I8MMA_BUF`]) を使うが、K=640 を
+/// 扱えるように `n_in % 128 == 0` だけを要求する (通常版は `n_in % 256 == 0`)。
+/// 既存の ssm/full が同じ大きさのバッファを既に持っているので、追加の VRAM は
+/// 増えない (grow-only、層ごとに上書き)。
+pub(crate) fn q8_i8mma_prepare_shared(
+    ctx: &CudaCtx,
+    xptr: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+) -> Result<bool> {
+    if nt == 0 || n_in == 0 || n_in % PF_SHARED_I8_BK != 0 {
+        return Ok(false);
+    }
+    let Some(fns) = q8_i8mma_kernels() else {
+        return Ok(false);
+    };
+    let Some(quant2) = fns.quant2 else {
+        return Ok(false);
+    };
+    let nblk = n_in / 32;
+    Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
+        let mut b = cell.borrow_mut();
+        b.ready = false;
+        let need_q = nt * n_in;
+        let need_s = nt * nblk * 2; // f16
+        if b.xq.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_q {
+            b.xq = Some(DevBuffer::alloc(need_q.max(1))?);
+        }
+        if b.xs.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_s {
+            b.xs = Some(DevBuffer::alloc(need_s.max(1))?);
+        }
+        b.nt = nt;
+        b.n_in = n_in;
+        let qp = b.xq.as_ref().expect("ensure 済み").ptr();
+        let sp = b.xs.as_ref().expect("ensure 済み").ptr();
+        let (mut px, mut pq, mut ps) = (xptr, qp, sp);
+        let (mut nt_c, mut ni_c) = (nt as c_int, n_in as c_int);
+        let mut args = [
+            &mut px as *mut _ as *mut c_void,
+            &mut pq as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut ni_c as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(quant2, (nt as u32, 1, 1), (256, 1, 1), 0, &mut args)?;
+        }
+        b.row_scale = true;
+        b.ready = true;
+        Ok(true)
+    })
+}
+
+
+/// task 4902: [`q8_i8mma_prepare_shared`] が量子化した活性で shared の Q8_0 射影を
+/// `w3s` で撃つ。撃てなければ false (= 呼び出し側が従来の GEMM へ)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q8_i8mma_gemm_shared(
+    ctx: &CudaCtx,
+    wptr: CUdeviceptr,
+    optr: CUdeviceptr,
+    nt: usize,
+    n_in: usize,
+    n_out: usize,
+    row_bytes: usize,
+) -> Result<bool> {
+    let Some(fns) = q8_i8mma_kernels() else {
+        return Ok(false);
+    };
+    let Some(f) = fns.w3s else {
+        return Ok(false);
+    };
+    Q8_I8MMA_BUF.with(|cell| -> Result<bool> {
+        let b = cell.borrow();
+        if !b.ready || b.nt != nt || b.n_in != n_in || !b.row_scale {
+            return Ok(false);
+        }
+        let qp = b.xq.as_ref().expect("ready なら確保済み").ptr();
+        let sp = b.xs.as_ref().expect("ready なら確保済み").ptr();
+        let gx = (n_out / PF_SHARED_I8_BN) as u32;
+        let gy = nt.div_ceil(PF_SHARED_I8_BM) as u32;
+        let (mut pw, mut pq, mut ps, mut po) = (wptr, qp, sp, optr);
+        let (mut nt_c, mut ni_c, mut no_c, mut rb_c) = (
+            nt as c_int,
+            n_in as c_int,
+            n_out as c_int,
+            row_bytes as c_int,
+        );
+        let mut args = [
+            &mut pw as *mut _ as *mut c_void,
+            &mut pq as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut po as *mut _ as *mut c_void,
+            &mut nt_c as *mut _ as *mut c_void,
+            &mut ni_c as *mut _ as *mut c_void,
+            &mut no_c as *mut _ as *mut c_void,
+            &mut rb_c as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch_async(f, (gx, gy, 1), (256, 1, 1), 0, &mut args)?;
+        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!("[pf-shared-i8] small-tile int8 GEMM (w3s) を使う (DENNO_PF_SHARED_I8_OPT)");
+        });
+        Ok(true)
+    })
+}
 ///
 /// **既定 on** (lab t181b で採用): 単独で cold prefill 3,826 tok 17.80 → 17.20 s
 /// (-3.4%)、14,018 tok 59.08 → 57.36 s (-2.9%)。shared expert の gpu が
@@ -3704,6 +3884,16 @@ pub(crate) fn pf2_gemm_shared(
             && super::pf_small_splitk2_gemm(ctx, w, x, y, nt, n_in, n_out)?
         {
             return Ok(());
+        }
+        // task 4902: shared の Q8_0 射影 (gate/up N=640 K=2560、down N=2560 K=640)
+        // を small-tile int8 GEMM (w3s) で回す (`DENNO_PF_SHARED_I8_OPT`、既定 off)。
+        // 活性は行スケール版で量子化し、撃てなければ従来経路へ落ちる。
+        if pf_shared_i8_opt_on() && pf_shared_i8_eligible(ty, nt, n_in, n_out) {
+            if q8_i8mma_prepare_shared(ctx, x, nt, n_in)? {
+                if q8_i8mma_gemm_shared(ctx, w, y, nt, n_in, n_out, rb)? {
+                    return Ok(());
+                }
+            }
         }
         // task 222: N が大きい側 (shared の down 2560) は tc2 の BM=128 タイルへ。
         // gate/up の 640 は 5 行タイルしか出ないので sn2 / sn3 のまま。
@@ -5312,6 +5502,125 @@ mod pf_tc_tests {
         assert_eq!(pf_i8w3_opt2_bn(), GI_BN / 2);
         // トークン側のタイルは w3o と同じ (BM 256) のまま。
         assert_eq!(pf_q8_i8mma_variant_bm(2), GI_BM * 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // task 4902: shared expert 用 small-tile int8 GEMM (`w3s`)
+    // -----------------------------------------------------------------------
+
+    /// ゲートの真理値表 (**明示的な偽値だけ off** = 既定 on。lab t4902d で採択)。
+    #[test]
+    fn task4902_shared_i8_gate_truth_table() {
+        assert!(pf_shared_i8_opt_from_value(None), "未設定は既定 on");
+        for v in ["0", "off", "false", "no"] {
+            assert!(!pf_shared_i8_opt_from_value(Some(v)), "{v}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_shared_i8_opt_from_value(Some(v)), "{v}");
+        }
+    }
+
+    /// タイル定数と実形状の eligibility。gate/up (N=640,K=2560) と
+    /// down (N=2560,K=640) の両方が入り、K が 128 の倍数でない形は外れる。
+    #[test]
+    fn task4902_shared_i8_eligibility_real_shapes() {
+        use crate::kquant::GgmlType as T;
+        assert_eq!(PF_SHARED_I8_BK, 128);
+        assert_eq!(PF_SHARED_I8_BN, 64);
+        assert_eq!(PF_SHARED_I8_BM, 128);
+        // k ステップ 128 は K=640 (5 ステップ) と K=2560 (20 ステップ) を割る。
+        assert_eq!(640 % PF_SHARED_I8_BK, 0);
+        assert_eq!(2560 % PF_SHARED_I8_BK, 0);
+        for (k, n) in [(2560usize, 640usize), (640, 2560)] {
+            assert!(pf_shared_i8_eligible(T::Q8_0, 14018, k, n), "k={k} n={n}");
+            assert!(pf_shared_i8_eligible(T::Q8_0, 1, k, n), "M=1 k={k} n={n}");
+        }
+        // K が 128 の倍数でない / n_out が 64 の倍数でない / 型違い / nt=0。
+        assert!(!pf_shared_i8_eligible(T::Q8_0, 64, 704, 640));
+        assert!(!pf_shared_i8_eligible(T::Q8_0, 64, 2560, 640 + 32));
+        assert!(!pf_shared_i8_eligible(T::Q4K, 64, 2560, 640));
+        assert!(!pf_shared_i8_eligible(T::Q8_0, 0, 2560, 640));
+    }
+
+    /// 数値のミラー: k ステップを 128 要素 (32 要素ブロック 4 個) に区切っても、
+    /// ブロック昇順の積算は量子化後の真値 (f64) と一致する。K=640 と K=2560 の
+    /// 両方で、ステップ分割が 32 要素ブロックを重複・欠落なく覆うことを確かめる。
+    #[test]
+    fn task4902_shared_i8_bk128_matches_int8_reference() {
+        let nblk = |n_in: usize| n_in / 32;
+        // 分割が全ブロックを 1 回ずつ覆う (ステップ = 4 ブロック)。
+        for n_in in [640usize, 2560] {
+            let nb = nblk(n_in);
+            assert_eq!(nb % 4, 0, "n_in={n_in} のブロック数が 4 の倍数でない");
+            let mut seen = vec![0u32; nb];
+            let mut step = 0usize;
+            while step * PF_SHARED_I8_BK < n_in {
+                for b in 0..4 {
+                    seen[step * 4 + b] += 1;
+                }
+                step += 1;
+            }
+            assert!(seen.iter().all(|&c| c == 1), "n_in={n_in} の分割が全単射でない");
+        }
+        // 積算順のミラー (小さい形で)。block 昇順 -> dW*dX -> f64。
+        let (nt, n_out) = (2usize, 4usize);
+        for n_in in [640usize, 2560] {
+            let nb = nblk(n_in);
+            let mut s = 12345u64;
+            let mut next = || {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+            };
+            let x: Vec<f32> = (0..nt * n_in).map(|_| next() * 4.0).collect();
+            let wq: Vec<i8> = (0..n_out * n_in).map(|_| (next() * 100.0) as i8).collect();
+            let wd: Vec<f32> = (0..n_out * nb).map(|_| (next().abs() + 0.05) * 0.02).collect();
+            let mut xq = vec![0i8; nt * n_in];
+            let mut xd = vec![0f32; nt * nb];
+            for t in 0..nt {
+                for b in 0..nb {
+                    let base = t * n_in + b * 32;
+                    let amax = (0..32).fold(0f32, |a, j| a.max(x[base + j].abs()));
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    xd[t * nb + b] = amax / 127.0;
+                    for j in 0..32 {
+                        xq[base + j] = ((x[base + j] * inv).round_ties_even().clamp(-127.0, 127.0))
+                            as i32 as i8;
+                    }
+                }
+            }
+            for t in 0..nt {
+                for o in 0..n_out {
+                    let mut acc = 0f64;
+                    let mut step = 0usize;
+                    while step * PF_SHARED_I8_BK < n_in {
+                        for b in 0..4 {
+                            let bb = step * 4 + b;
+                            let mut isum = 0i64;
+                            for j in 0..32 {
+                                isum += xq[t * n_in + bb * 32 + j] as i64
+                                    * wq[o * n_in + bb * 32 + j] as i64;
+                            }
+                            acc += isum as f64 * wd[o * nb + bb] as f64 * xd[t * nb + bb] as f64;
+                        }
+                        step += 1;
+                    }
+                    let mut deq = 0f64;
+                    for k in 0..n_in {
+                        deq += (xq[t * n_in + k] as f64)
+                            * (xd[t * nb + k / 32] as f64)
+                            * (wq[o * n_in + k] as f64)
+                            * (wd[o * nb + k / 32] as f64);
+                    }
+                    let scale = deq.abs().max(1.0);
+                    assert!(
+                        (acc - deq).abs() / scale < 1e-9,
+                        "n_in={n_in} t={t} o={o} acc={acc} deq={deq}"
+                    );
+                }
+            }
+        }
     }
 
     /// ssm の実形状 (qkv / z / out) は eligible、境界と型違いは外れる。
