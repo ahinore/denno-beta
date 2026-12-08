@@ -36,9 +36,9 @@ also verifies that the `Total:` line equals the number of table rows, that each
 section's prefix, and that sections are ordered by descending row count (ties
 alphabetically by prefix).
 
-Total: 832 names.
+Total: 836 names.
 
-## PF (296)
+## PF (300)
 
 | Variable | Read in | Default |
 | --- | --- | --- |
@@ -184,6 +184,10 @@ Total: 832 names.
 | `DENNO_PF_MIX_FUSE_ROWS` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_FUSE_TT` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_GAMMA_CACHE` | `crates/denno-engine/src/model/exp_pf.rs` | - |
+| `DENNO_PF_MIX_I8BUNDLE` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_PF_MIX_I8ZERO` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_PF_MIX_I8ZERO2` | `crates/denno-engine/src/cuda/mix.rs` | - |
+| `DENNO_PF_MIX_I8ZERO_BUNDLE` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_INJ` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_INJ2` | `crates/denno-engine/src/cuda/mix.rs` | - |
 | `DENNO_PF_MIX_KPROF` | `crates/denno-engine/src/cuda/mix.rs` | - |

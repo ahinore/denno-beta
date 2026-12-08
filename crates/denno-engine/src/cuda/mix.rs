@@ -1872,6 +1872,23 @@ pub mod pf_mix_kprof {
         if tcsk > 0 {
             s.push_str(&format!(" | tcsk_calls={tcsk}"));
         }
+        // task 4946: down を int8 テンソルコア版で撃った回数と、そのうち置き場を
+        // 既存の作業域から借りた回数 (常駐 0 MiB の証拠)。
+        let i8b = PF_MIX_I8BUNDLE_CALLS.load(Ordering::Relaxed);
+        if i8b > 0 {
+            s.push_str(&format!(
+                " | i8bundle_calls={i8b} i8zero_calls={}",
+                PF_MIX_I8ZERO_CALLS.load(Ordering::Relaxed)
+            ));
+        }
+        // task 4991: down+up を w3k (k 分割 + 端数) で撃った回数 (発火の証拠)。
+        let z2 = PF_MIX_I8ZERO2_CALLS.load(Ordering::Relaxed);
+        if z2 > 0 {
+            s.push_str(&format!(
+                " | i8zero2_calls={z2} i8zero2_split={}",
+                PF_MIX_I8ZERO2_SPLIT_CALLS.load(Ordering::Relaxed)
+            ));
+        }
         // task 4131: combine をトークン単位 + float4 の版で撃った回数 (発火の証拠)。
         let cb2 = crate::cuda::pf_combine2_calls();
         if cb2 > 0 {
@@ -2680,6 +2697,245 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
         }
     })
     .as_ref()
+}
+
+// ---------------------------------------------------------------------------
+// task 4991: hc mix の down (k = hc_dim = 10,240) と up (k = lr = 320) を、
+// k 分割 + k 端数対応の int8 テンソルコア GEMM (`dno_gemm_tc_i8_w3k`) で撃つ
+// (`DENNO_PF_MIX_I8ZERO2`、既定 off)。
+// ---------------------------------------------------------------------------
+//
+// 経緯: P4462 は mix down+up を int8 で撃って mix の GPU busy を -12..-16% に
+// したが、活性と部分和に 21 MiB の新しい VRAM を確保して expert の常駐枠を
+// 削った。P4946 は活性の置き場を `PF_DEV.gate` から借りて常駐 0 MiB にしたが、
+// k 端数を回すカーネルが無いので down だけだった (lab t4946a は総合 -0.02%)。
+//
+// このタスクは w3k (k 分割 + 端数) を足し、down は k 分割 (grid.z)、up は
+// 端数 2 ブロックを 1 パスで回す。置き場は down が `PF_DEV.gate`
+// (down のあいだ誰も書かない)、up が `PF_DEV.mixed` (step 5 まで書かれない。
+// up の出力は gate そのものなので gate は貸せない)。どちらも既存の prefill
+// 作業域なので常駐の増分は 0 MiB。
+
+/// `DENNO_PF_MIX_I8ZERO2` の解釈 (純関数)。**既定 on**、明示的な偽値だけ off。
+///
+/// lab t4991a / t4991b (depth8kaux、ABBA) で 14k の mix busy が
+/// 511.9 -> 368.6 ms / 334.5 -> 290.5 ms、合計 gpu_busy が
+/// -146.8 ms (-6.6%) / -46.7 ms (-2.4%) で、expert の busy と VRAM 台帳は
+/// 横ばい (常駐 +0 MiB) だったので既定 on。
+pub(crate) fn pf_mix_i8zero2_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
+    }
+}
+
+static PF_MIX_I8ZERO2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用の上書き (0 = env を見る、1 = off、2 = on)。
+pub(crate) fn pf_mix_i8zero2_set_for_test(v: u8) {
+    PF_MIX_I8ZERO2_FORCE.store(v, Ordering::Relaxed);
+}
+
+/// mix の down / up を k 分割 int8 テンソルコア GEMM で撃つか。
+pub(crate) fn pf_mix_i8zero2_on() -> bool {
+    match PF_MIX_I8ZERO2_FORCE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_mix_i8zero2_from_value(std::env::var("DENNO_PF_MIX_I8ZERO2").ok().as_deref())
+    })
+}
+
+/// 撃った回数 (発火の証拠)。
+pub(crate) static PF_MIX_I8ZERO2_CALLS: AtomicU64 = AtomicU64::new(0);
+/// そのうち k 分割した回数。
+pub(crate) static PF_MIX_I8ZERO2_SPLIT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// k 分割の目標ブロック数 (tcsk と同じ 680)。
+pub(crate) const PF_MIX_I8ZERO2_TARGET_BLOCKS: usize = PF_TCSK_TARGET_BLOCKS;
+/// k 分割の上限。
+pub(crate) const PF_MIX_I8ZERO2_MAX_SPLIT: usize = 8;
+
+/// k 分割の数 (純関数)。1 = 分割しない。
+///
+/// w3k の 1 ブロックは 256 トークン x 64 列なので、down (n = lr = 320) は
+/// grid が (n/64) x ceil(nt/256) 本しか出ない。k を割って総ブロック数を
+/// [`PF_MIX_I8ZERO2_TARGET_BLOCKS`] に近づける。端数を持つ形 (up の k = 320) は
+/// 分割しない (端数は最後のスライスだけが回すので、割る意味が無い)。
+pub(crate) fn pf_mix_i8zero2_plan(nt: usize, k: usize, n: usize) -> usize {
+    if nt == 0 || n < 64 || n % 64 != 0 || k < 512 || k % 256 != 0 {
+        return 1;
+    }
+    let blocks = (n / 64) * nt.div_ceil(256);
+    if blocks == 0 {
+        return 1;
+    }
+    let nb = k / 256; // 1 分割が持つ k ステップ数の上限
+    let s = PF_MIX_I8ZERO2_TARGET_BLOCKS.div_ceil(blocks);
+    let s = s.min(PF_MIX_I8ZERO2_MAX_SPLIT).min(nb.max(1));
+    if s < 2 {
+        1
+    } else {
+        s
+    }
+}
+
+/// 1 トークンあたりに要る作業域 (xq + xs + 部分和 ns 本)。
+/// 分割しない (ns = 1) ときは部分和を置かない (y へ直接書く)。
+pub(crate) fn pf_mix_i8zero2_bytes_per_tok(k: usize, n: usize, ns: usize) -> usize {
+    let parts = if ns >= 2 {
+        n.saturating_mul(ns).saturating_mul(4)
+    } else {
+        0
+    };
+    k.saturating_add((k / 32).saturating_mul(2)).saturating_add(parts)
+}
+
+/// 借りた区画 `cap` バイトに収まる窓 (トークン数)。0 なら借りられない。
+pub(crate) fn pf_mix_i8zero2_win(
+    nt: usize,
+    k: usize,
+    n: usize,
+    ns: usize,
+    cap: usize,
+) -> usize {
+    let per = pf_mix_i8zero2_bytes_per_tok(k, n, ns);
+    if per == 0 {
+        return 0;
+    }
+    nt.min(cap / per)
+}
+
+// ---------------------------------------------------------------------------
+// task 4946: hc mix の down を int8 テンソルコア GEMM (ssm と同じ
+// `dno_gemm_tc_i8_quant2` + `w3`) で撃つ (`DENNO_PF_MIX_I8BUNDLE`) とき、
+// 量子化した活性とスケールの置き場を**既存の prefill 作業域から借りる**
+// (`DENNO_PF_MIX_I8ZERO`、既定 on)。
+// ---------------------------------------------------------------------------
+//
+// 経緯 (task 4462 / 4517 / 4597 の lab):
+//   - 4462 は mix down+up を int8 で撃って mix の GPU busy を -12% にしたが、
+//     活性と部分和に 21 MiB の**新しい** VRAM を確保したため、expert の常駐枠が
+//     わずかに削られて CPU 側の expert 取りこぼしが +10..+27 ms 増えた。
+//   - 4517 はその 21 MiB を既存バッファへ相乗りさせた (常駐 0 MiB)。
+//   - 4946 はその相乗りだけを取り出す。借りる先は `PF_DEV.gate`
+//     ([nt][hc][e] f32)。down のあいだ (step 1-3) は誰も書かず、step 4 (up) で
+//     初めて書かれるので、down の量子化活性 (xq|xs) と寿命が重ならない。
+//
+// 形の条件: 既存の int8 GEMM は k が 256 の倍数の形しか正しく回さない
+// (`dno_gi_body2` の k ループは 256 要素ステップで端数を落とす)。mix の
+// down (k = hc_dim = 10,240) は満たすが up (k = lr = 320) は満たさないので、
+// この経路が撃つのは down だけ。up を int8 にするには k 端数を回すカーネルが
+// 要る (PTX 再生成が要るので、このタスクでは入れていない)。
+//
+// # lab t4946a の実測 (2026-12-08、depth8kaux、14k = 14,018 トークン)
+//
+// ABBA (base / on / base2 / on2、round 1)。数字は `[q4ledger-pf]` の busy_ms。
+//   total gpu_busy  2,157.6 / 2,102.5 / 2,014.8 / 2,068.9 ms
+//                   -> 対ごとに -55.1 / +54.1 ms で打ち消し (平均 -0.5 ms、-0.02%)
+//   mix busy          391.8 /   409.5 /   340.6 /   395.2 ms
+//                   -> 2 対とも増 (+17.7 / +54.6、平均 +9.9%)
+//   experts busy      820.8 /   810.0 /   815.2 /   813.9 ms (-0.7%、横ばい)
+//   errors 0 / OOM 0 / 本文は健全 (md5 は int8 の丸めで変わる)
+// 置き場は設計どおり `gate` から借りた (窓 1,913 = チャンク全体、常駐 +0 MiB、
+// expert の取りこぼしは増えていない)。
+//
+// **採らなかった理由**: down の int8 GEMM は k 分割を持たないので grid が
+// (5, nt/256) = 40 ブロックしか出ず (SM 170)、既定の `DENNO_PF_MIX_TCSK`
+// (k 分割で 1,000 ブロック超) に負ける。task 4462 の -49.1 ms は k 分割版
+// (`dno_gemm_tc_i8_w3k`、grid.z = nsplit) で取った値で、そのカーネルは
+// このツリーの PTX に無い (再生成が要る)。よって既定 off のまま残す。
+// 採るなら w3k を PTX へ入れてから測り直すこと。
+
+/// `DENNO_PF_MIX_I8BUNDLE` の解釈 (純関数)。明示的な真値だけ on = **既定 off**。
+pub(crate) fn pf_mix_i8bundle_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+/// task 4597: 親ゲート `DENNO_PF_MIX_I8ZERO_BUNDLE` の解釈 (純関数、既定 off)。
+pub(crate) fn pf_mix_i8zero_bundle_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
+        None => false,
+    }
+}
+
+/// 子 (`DENNO_PF_MIX_I8BUNDLE`) と親 (`DENNO_PF_MIX_I8ZERO_BUNDLE`) の合成
+/// (純関数)。子が明示されれば子が勝つ。
+pub(crate) fn pf_mix_i8bundle_from_values(child: Option<&str>, parent: Option<&str>) -> bool {
+    match child {
+        Some(_) => pf_mix_i8bundle_from_value(child),
+        None => pf_mix_i8zero_bundle_from_value(parent),
+    }
+}
+
+/// `DENNO_PF_MIX_I8ZERO` の解釈 (純関数)。未設定は既定 on、明示的な偽値だけ off。
+pub(crate) fn pf_mix_i8zero_from_value(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
+    }
+}
+
+static PF_MIX_I8BUNDLE_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// テスト用の上書き (0 = env を見る、1 = off、2 = on)。
+pub(crate) fn pf_mix_i8bundle_set_for_test(v: u8) {
+    PF_MIX_I8BUNDLE_FORCE.store(v, Ordering::Relaxed);
+}
+
+/// mix down を int8 テンソルコア GEMM で撃つか (プロセスで 1 回だけ読む)。
+pub(crate) fn pf_mix_i8bundle_on() -> bool {
+    match PF_MIX_I8BUNDLE_FORCE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_mix_i8bundle_from_values(
+            std::env::var("DENNO_PF_MIX_I8BUNDLE").ok().as_deref(),
+            std::env::var("DENNO_PF_MIX_I8ZERO_BUNDLE").ok().as_deref(),
+        )
+    })
+}
+
+/// 置き場を既存の作業域から借りるか (`DENNO_PF_MIX_I8ZERO`、**既定 on**)。
+pub(crate) fn pf_mix_i8zero_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pf_mix_i8zero_from_value(std::env::var("DENNO_PF_MIX_I8ZERO").ok().as_deref())
+    })
+}
+
+/// int8 経路を撃った回数 (発火の証拠)。
+pub(crate) static PF_MIX_I8BUNDLE_CALLS: AtomicU64 = AtomicU64::new(0);
+/// そのうち置き場を借りた回数。
+pub(crate) static PF_MIX_I8ZERO_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// 量子化した活性の置き場の上限 (これ以下に収まる窓へ切る)。
+/// 10 MiB は task 4357 が 14k の VRAM 端で expert ステージングが落ちた実測から。
+pub(crate) const PF_MIX_I8BUNDLE_XQ_BYTES: usize = 10 * 1024 * 1024;
+
+/// 窓 (1 回に撃つトークン数)。量子化した活性が
+/// [`PF_MIX_I8BUNDLE_XQ_BYTES`] 以下になるように切る。
+pub(crate) fn pf_mix_i8bundle_win(nt: usize, k: usize) -> usize {
+    if k == 0 {
+        return nt.max(1);
+    }
+    nt.min((PF_MIX_I8BUNDLE_XQ_BYTES / k).max(1))
+}
+
+/// 量子化した活性 (int8) とブロック別スケール (f16) が占めるバイト数。
+pub(crate) fn pf_mix_i8zero_bytes(nt: usize, k: usize) -> usize {
+    nt.saturating_mul(k)
+        .saturating_add(nt.saturating_mul(k / 32).saturating_mul(2))
 }
 
 // ---------------------------------------------------------------------------
@@ -3751,7 +4007,8 @@ pub fn pf_mix(
                     kk: usize,
                     nn: usize,
                     kind: PfWKind,
-                    tag: &'static str|
+                    tag: &'static str,
+                    uid: u64|
          -> Result<(), String> {
             // task 195: inject (n <= 8) を k 方向のレーン分割で回す
             // (`DENNO_PF_MIX_INJ2`。丸め順は変わるが決定論的)。
@@ -3784,6 +4041,188 @@ pub fn pf_mix(
                         .map_err(|e| format!("mix_inj2 gemv launch: {e:#}"))?;
                     }
                     return Ok(());
+                }
+            }
+            // task 4991: down (k = hc_dim) と up (k = lr) を、k 分割 + k 端数対応の
+            // int8 テンソルコア GEMM (`dno_gemm_tc_i8_w3k`) で撃つ
+            // (`DENNO_PF_MIX_I8ZERO2`)。量子化した活性は down が `gate`、up が
+            // `mixed` から借りる (どちらも既存の prefill 作業域 = 常駐 +0 MiB)。
+            // 部分和 (down の k 分割) も同じ借りた区画の後ろに置く。
+            if pf_mix_i8zero2_on() && (tag == "down" || tag == "up") {
+                if let PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) = kind {
+                    if crate::cuda::gemm::pf_q8_i8mma_eligible_ktail(
+                        crate::kquant::GgmlType::Q8_0,
+                        nt,
+                        kk,
+                        nn,
+                    ) {
+                        let down = tag == "down";
+                        let ns = if down { pf_mix_i8zero2_plan(nt, kk, nn) } else { 1 };
+                        // up の出力は gate そのものなので、up は mixed から借りる。
+                        let (sbase, scap) = if down {
+                            (gate.ptr(), gate.bytes())
+                        } else {
+                            (mixed.ptr(), mixed.bytes())
+                        };
+                        let win = pf_mix_i8zero2_win(nt, kk, nn, ns, scap);
+                        if win > 0 {
+                            // xq | xs | part[ns] の順に置く。
+                            let part_off = win * kk + (win * (kk / 32)) * 2;
+                            let _ext = {
+                                crate::cuda::gemm::q8_i8mma_set_ext_scratch(
+                                    sbase,
+                                    sbase + (win * kk) as CUdeviceptr,
+                                    scap,
+                                );
+                                crate::cuda::gemm::Q8I8MmaExtGuard::new()
+                            };
+                            let mut ok_all = true;
+                            let mut used_split = false;
+                            let mut t0 = 0usize;
+                            while t0 < nt {
+                                let m = (nt - t0).min(win);
+                                let xo = x + (t0 * kk * 4) as CUdeviceptr;
+                                let yo = y + (t0 * nn * 4) as CUdeviceptr;
+                                if !crate::cuda::gemm::q8_i8mma_prepare(ctx, xo, m, kk)
+                                    .unwrap_or(false)
+                                {
+                                    ok_all = false;
+                                    break;
+                                }
+                                let mut done = false;
+                                if down && ns >= 2 {
+                                    let part = sbase + part_off as CUdeviceptr;
+                                    if crate::cuda::gemm::q8_i8mma_gemm_split(
+                                        ctx, w, part, m, kk, nn, rb, ns,
+                                    )
+                                    .unwrap_or(false)
+                                    {
+                                        if let Some(fns) = mix_sk_kernels() {
+                                            let total = m * nn;
+                                            let (mut pp, mut py2) = (part, yo);
+                                            let (mut tot_c, mut nt2_c, mut nn_c) =
+                                                (total as c_int, m as c_int, nn as c_int);
+                                            let mut ns_c = ns as c_int;
+                                            let mut args2 = [
+                                                &mut pp as *mut _ as *mut c_void,
+                                                &mut py2 as *mut _ as *mut c_void,
+                                                &mut tot_c as *mut _ as *mut c_void,
+                                                &mut nt2_c as *mut _ as *mut c_void,
+                                                &mut nn_c as *mut _ as *mut c_void,
+                                                &mut ns_c as *mut _ as *mut c_void,
+                                            ];
+                                            let rgrid = (total.div_ceil(256) as u32, 1, 1);
+                                            pf_log_grid("reduce", rgrid, 256);
+                                            unsafe {
+                                                ctx.launch_async(
+                                                    fns.reduce,
+                                                    rgrid,
+                                                    (256, 1, 1),
+                                                    0,
+                                                    &mut args2,
+                                                )
+                                                .map_err(|e| {
+                                                    format!("mix_i8zero2 reduce launch: {e:#}")
+                                                })?;
+                                            }
+                                            used_split = true;
+                                            done = true;
+                                        }
+                                    }
+                                }
+                                if !done
+                                    && !crate::cuda::gemm::q8_i8mma_gemm(
+                                        ctx, w, yo, m, kk, nn, rb, uid,
+                                    )
+                                    .unwrap_or(false)
+                                {
+                                    ok_all = false;
+                                    break;
+                                }
+                                t0 += m;
+                            }
+                            if ok_all {
+                                PF_MIX_I8ZERO2_CALLS.fetch_add(1, Ordering::Relaxed);
+                                if used_split {
+                                    PF_MIX_I8ZERO2_SPLIT_CALLS.fetch_add(1, Ordering::Relaxed);
+                                }
+                                static SAID: std::sync::Once = std::sync::Once::new();
+                                SAID.call_once(|| {
+                                    eprintln!(
+                                        "[pf-mix-i8] down+up を int8 w3k で撃つ (窓 {win} / 置き場 {})",
+                                        if down { "gate" } else { "mixed" }
+                                    );
+                                });
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            // task 4946: down (k = hc_dim, n = lr) を ssm と同じ行スケール int8
+            // テンソルコア GEMM で撃つ (`DENNO_PF_MIX_I8BUNDLE`)。量子化した活性
+            // (xq|xs) は既定で `gate` から借りる (`DENNO_PF_MIX_I8ZERO`) ので
+            // 新しい VRAM は 0 MiB。`gate` は step 4 (up) まで書かれない。
+            // 形が合わない / 借り先が足りない / PTX が無いときは下の経路へ落ちる。
+            if pf_mix_i8bundle_on() && kk == hc_dim && nn == lr {
+                if let PfWKind::Quant(crate::kquant::GgmlType::Q8_0, _, rb, _) = kind {
+                    if crate::cuda::gemm::pf_q8_i8mma_eligible(
+                        crate::kquant::GgmlType::Q8_0,
+                        nt,
+                        kk,
+                        nn,
+                    ) {
+                        // 窓は活性の置き場の上限で決める。借りられたら窓は nt 全体。
+                        let mut win = pf_mix_i8bundle_win(nt, kk);
+                        let mut ext: Option<(CUdeviceptr, usize)> = None;
+                        if pf_mix_i8zero_on() {
+                            let need = pf_mix_i8zero_bytes(nt, kk);
+                            if need <= gate.bytes() {
+                                win = nt;
+                                ext = Some((gate.ptr(), gate.bytes()));
+                            }
+                        }
+                        let _ext = ext.map(|(base, cap)| {
+                            crate::cuda::gemm::q8_i8mma_set_ext_scratch(
+                                base,
+                                base + (win * kk) as CUdeviceptr,
+                                cap,
+                            );
+                            crate::cuda::gemm::Q8I8MmaExtGuard::new()
+                        });
+                        let mut ok_all = true;
+                        let mut t0 = 0usize;
+                        while t0 < nt {
+                            let m = (nt - t0).min(win);
+                            let xo = x + (t0 * kk * 4) as CUdeviceptr;
+                            let yo = y + (t0 * nn * 4) as CUdeviceptr;
+                            if !crate::cuda::gemm::q8_i8mma_prepare(ctx, xo, m, kk)
+                                .unwrap_or(false)
+                                || !crate::cuda::gemm::q8_i8mma_gemm(
+                                    ctx, w, yo, m, kk, nn, rb, uid,
+                                )
+                                .unwrap_or(false)
+                            {
+                                ok_all = false;
+                                break;
+                            }
+                            t0 += m;
+                        }
+                        if ok_all {
+                            PF_MIX_I8BUNDLE_CALLS.fetch_add(1, Ordering::Relaxed);
+                            if ext.is_some() {
+                                PF_MIX_I8ZERO_CALLS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            SAID.call_once(|| {
+                                eprintln!(
+                                    "[pf-mix-i8] mix down を int8 w3 で撃つ (窓 {win} / 置き場 {})",
+                                    if ext.is_some() { "gate から借用" } else { "自前" }
+                                );
+                            });
+                            return Ok(());
+                        }
+                    }
                 }
             }
             // task 4056: mix の down (k = hc_dim, n = lr) と up (k = lr,
@@ -4059,7 +4498,7 @@ pub fn pf_mix(
             Ok(())
         };
         pf_mix_kprof::begin(pf_mix_kprof::DOWN);
-        gemm(pd, px, pl, hc_dim, lr, pd_k, "down")?;
+        gemm(pd, px, pl, hc_dim, lr, pd_k, "down", down.uid)?;
         pf_mix_kprof::end(pf_mix_kprof::DOWN);
         // 3. lo apply (in-place, nt*low_rank 要素)
         pf_mix_kprof::begin(pf_mix_kprof::LO);
@@ -4081,7 +4520,7 @@ pub fn pf_mix(
         pf_mix_kprof::end(pf_mix_kprof::LO);
         // 4. up GEMM (lo → gate)
         pf_mix_kprof::begin(pf_mix_kprof::UP);
-        gemm(pu, pl, pg, lr, hc_dim, pu_k, "up")?;
+        gemm(pu, pl, pg, lr, hc_dim, pu_k, "up", up.uid)?;
         pf_mix_kprof::end(pf_mix_kprof::UP);
         // task 4722: mixed と inject は同じ xn を読むだけで互いに依存しない
         // (gate は mixed だけ、wi は inject だけ)。mixed の grid をそのまま使い、
@@ -4218,7 +4657,7 @@ pub fn pf_mix(
             pf_mix_kprof::end(pf_mix_kprof::MIXED);
             // 6. inject GEMM (xn → inj) + 1/hc
             pf_mix_kprof::begin(pf_mix_kprof::INJ);
-            gemm(pi, px, pj, hc_dim, hc, pi_k, "inject")?;
+            gemm(pi, px, pj, hc_dim, hc, pi_k, "inject", inject.uid)?;
             {
                 let mut n_c = (nt * hc) as i32;
                 let mut inv_c = inv_hc;
@@ -10817,5 +11256,143 @@ mod mix_nongemm_fuse_tests {
         assert!(!pf_mix_nongemm_ok(10_240, 2_560, 4, 584, false));
         assert!(!pf_mix_nongemm_ok(10_240, 2_560, 4, 0, true));
         assert!(!pf_mix_nongemm_ok(10_240 + 32, 2_560, 4, 584, true));
+    }
+}
+
+#[cfg(test)]
+mod mix_i8zero2_tests {
+    use super::*;
+
+    /// task 4991: `DENNO_PF_MIX_I8ZERO2` は既定 on、明示的な偽値だけ off。
+    #[test]
+    fn mix_i8zero2_gate_is_on_by_default() {
+        assert!(pf_mix_i8zero2_from_value(None), "none");
+        for v in ["0", "off", "false", "no", ""] {
+            assert!(!pf_mix_i8zero2_from_value(Some(v)), "{v:?}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_mix_i8zero2_from_value(Some(v)), "{v:?}");
+        }
+    }
+
+    /// task 4991: テスト用の上書きは env より優先する。
+    #[test]
+    fn mix_i8zero2_force_overrides_env() {
+        pf_mix_i8zero2_set_for_test(2);
+        assert!(pf_mix_i8zero2_on(), "force on が効かない");
+        pf_mix_i8zero2_set_for_test(1);
+        assert!(!pf_mix_i8zero2_on(), "force off が効かない");
+        pf_mix_i8zero2_set_for_test(0);
+    }
+
+    /// task 4991: k 分割の数。down (k = 10,240 / n = 320) は grid が小さいので
+    /// 割る。端数を持つ up (k = 320) は割らない。
+    #[test]
+    fn mix_i8zero2_plan_splits_only_wide_k() {
+        // 14,018 トークン: blocks = 5 x 55 = 275 -> ceil(680/275) = 3。
+        assert_eq!(pf_mix_i8zero2_plan(14_018, 10_240, 320), 3);
+        // 3,826 トークン: blocks = 5 x 15 = 75 -> ceil(680/75) = 10 -> 上限 8。
+        assert_eq!(pf_mix_i8zero2_plan(3_826, 10_240, 320), 8);
+        // 小さい nt は blocks が減るので上限まで割る (blocks = 5 -> 8)。
+        assert_eq!(pf_mix_i8zero2_plan(256, 10_240, 320), 8);
+        // up は端数 (k = 320) なので分割しない。
+        assert_eq!(pf_mix_i8zero2_plan(14_018, 320, 10_240), 1);
+        // 形が合わないもの。
+        assert_eq!(pf_mix_i8zero2_plan(0, 10_240, 320), 1);
+        assert_eq!(pf_mix_i8zero2_plan(512, 10_240, 4), 1);
+    }
+
+    /// task 4991: 借りた区画に収まる窓。gate (nt*hc*e*4 = 14,018 で 574 MiB) には
+    /// down が 1 窓で入り、mixed ([nt][e] f32 = 143 MiB) には up が 1 窓で入る。
+    #[test]
+    fn mix_i8zero2_window_fits_the_borrowed_scratch() {
+        let gate_bytes = 14_018 * 4 * 2_560 * 4;
+        let mixed_bytes = 14_018 * 2_560 * 4;
+        let ns = pf_mix_i8zero2_plan(14_018, 10_240, 320);
+        // down: 1 トークン = 10,240 + 640 + ns*320*4。
+        assert_eq!(
+            pf_mix_i8zero2_bytes_per_tok(10_240, 320, ns),
+            10_240 + 640 + ns * 1_280
+        );
+        assert_eq!(pf_mix_i8zero2_win(14_018, 10_240, 320, ns, gate_bytes), 14_018);
+        // up: 1 トークン = 320 + 20。
+        assert_eq!(pf_mix_i8zero2_bytes_per_tok(320, 10_240, 1), 340);
+        assert_eq!(pf_mix_i8zero2_win(14_018, 320, 10_240, 1, mixed_bytes), 14_018);
+        // 区画が小さいときは窓が切られる (0 なら借りない)。
+        assert_eq!(pf_mix_i8zero2_win(14_018, 320, 10_240, 1, 340 * 100), 100);
+        assert_eq!(pf_mix_i8zero2_win(14_018, 320, 10_240, 1, 100), 0);
+    }
+}
+
+#[cfg(test)]
+mod mix_i8zero_tests {
+    use super::*;
+
+    /// task 4946: `DENNO_PF_MIX_I8BUNDLE` は明示的な真値だけ on (既定 off)。
+    #[test]
+    fn mix_i8bundle_gate_is_off_by_default() {
+        assert!(!pf_mix_i8bundle_from_value(None), "none");
+        for v in ["0", "off", "false", "no", ""] {
+            assert!(!pf_mix_i8bundle_from_value(Some(v)), "{v:?}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_mix_i8bundle_from_value(Some(v)), "{v:?}");
+        }
+    }
+
+    /// task 4946: 親 `DENNO_PF_MIX_I8ZERO_BUNDLE` も既定 off。子が明示されれば
+    /// 子が勝つ (親 on でも `=0` で従来へ戻れる)。
+    #[test]
+    fn mix_i8bundle_parent_bundles_both_children() {
+        assert!(!pf_mix_i8zero_bundle_from_value(None), "none");
+        assert!(pf_mix_i8zero_bundle_from_value(Some("1")), "1");
+        // 子も親も未設定 -> off。
+        assert!(!pf_mix_i8bundle_from_values(None, None), "none/none");
+        // 親だけ on -> on。
+        assert!(pf_mix_i8bundle_from_values(None, Some("1")), "none/1");
+        // 親 on でも子 `=0` が勝つ。
+        assert!(!pf_mix_i8bundle_from_values(Some("0"), Some("1")), "0/1");
+        // 親 off でも子 `=1` が勝つ。
+        assert!(pf_mix_i8bundle_from_values(Some("1"), Some("0")), "1/0");
+    }
+
+    /// task 4946: テスト用の上書きは env より優先する (発火の数え上げを回すため)。
+    #[test]
+    fn mix_i8bundle_force_overrides_env() {
+        pf_mix_i8bundle_set_for_test(2);
+        assert!(pf_mix_i8bundle_on(), "force on が効かない");
+        pf_mix_i8bundle_set_for_test(1);
+        assert!(!pf_mix_i8bundle_on(), "force off が効かない");
+        pf_mix_i8bundle_set_for_test(0);
+    }
+
+    /// task 4946: `DENNO_PF_MIX_I8ZERO` は既定 on、明示的な偽値だけ off。
+    #[test]
+    fn mix_i8zero_gate_is_on_by_default() {
+        assert!(pf_mix_i8zero_from_value(None), "none");
+        for v in ["0", "off", "false", "no", ""] {
+            assert!(!pf_mix_i8zero_from_value(Some(v)), "{v:?}");
+        }
+        for v in ["1", "on", "true", "yes", " ON "] {
+            assert!(pf_mix_i8zero_from_value(Some(v)), "{v:?}");
+        }
+    }
+
+    /// task 4946: 窓とバイト数の見積り。既定モデルの mix down
+    /// (k = hc_dim = 10,240) で窓が 1,024 トークンになり、活性 + スケールが
+    /// 10 MiB + 0.6 MiB に収まる。
+    #[test]
+    fn mix_i8zero_window_and_bytes() {
+        assert_eq!(pf_mix_i8bundle_win(14_018, 10_240), 1_024);
+        assert_eq!(pf_mix_i8bundle_win(512, 10_240), 512);
+        assert_eq!(pf_mix_i8bundle_win(0, 10_240), 0);
+        assert_eq!(pf_mix_i8bundle_win(8, 0), 8);
+        // 1,024 トークン x 10,240: xq 10,485,760 B + xs 655,360 B。
+        assert_eq!(pf_mix_i8zero_bytes(1_024, 10_240), 10_485_760 + 655_360);
+        assert!(pf_mix_i8zero_bytes(1_024, 10_240) > PF_MIX_I8BUNDLE_XQ_BYTES);
+        // 14k 全体を 1 窓で撃つと 152 MiB。`gate` (nt*hc*e*4 = 574 MiB) には
+        // 収まるので、借りられたときだけ窓を nt 全体へ広げる。
+        assert_eq!(pf_mix_i8zero_bytes(14_018, 10_240), 143_544_320 + 8_971_520);
+        assert!(pf_mix_i8zero_bytes(14_018, 10_240) < 14_018 * 4 * 2_560 * 4);
     }
 }

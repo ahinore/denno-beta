@@ -104,6 +104,19 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_i8w3_opt_on,
     },
+    // task 4991: hc mix の down (k = 10,240) と up (k = 320) を k 分割 + k 端数
+    // 対応の int8 テンソルコア GEMM (`dno_gemm_tc_i8_w3k`) で撃つ。活性の置き場は
+    // down が `PF_DEV.gate`、up が `PF_DEV.mixed` から借りるので常駐は 0 MiB。
+    // lab t4991a / t4991b (depth8kaux) の 14k で mix busy -13..-28%、
+    // 合計 gpu_busy -47 / -147 ms (-2.4 / -6.6%)、expert busy と VRAM 台帳は
+    // 横ばいだったので既定 on。`DENNO_PF_MIX_I8ZERO2=0` で従来へ戻る。
+    GatePtx {
+        env: "DENNO_PF_MIX_I8ZERO2",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3k"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_mix_i8zero2_on,
+    },
     // task 4292: prefill の gu (IQ2_S / IQ3_XXS) の重みを cp.async で smem へ
     // 1 スーパーブロック先読みしてから smem 上でデコードする版
     // (`kernels_exp_iq_tc8q3.cu`、task 4261 の gu-only 版を lab t4292 で採択)。
@@ -1086,6 +1099,17 @@ pub const OPT_IN_PTX_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_Q8_I8MMA_PTX",
         on: crate::cuda::pf_i8w3_opt2_on,
     },
+    // task 4946: hc mix の down (Q8_0, k = 10,240) を ssm と同じ行スケール int8
+    // テンソルコア GEMM で撃つ。PTX は ssm / full と共通 (`quant2` + `w3`)、
+    // 量子化した活性の置き場は既存の作業域から借りるので常駐は 0 MiB。
+    // 既定 off (採否は lab で決める)。
+    GatePtx {
+        env: "DENNO_PF_MIX_I8BUNDLE",
+        ptx: "kernels_gemm_tc_i8.ptx",
+        entries: &["dno_gemm_tc_i8_quant2", "dno_gemm_tc_i8_w3"],
+        path_env: "DENNO_PF_Q8_I8MMA_PTX",
+        on: crate::cuda::pf_mix_i8bundle_on,
+    },
 ];
 
 /// `DENNO_CUDA_DEC_MT_EXP` の実行時ゲート (既定 off)。
@@ -1310,6 +1334,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
     OffGate {
         env: "DENNO_PF_I8W3_OPT2",
         parse: crate::cuda::pf_i8w3_opt2_from_value,
+    },
+    // task 4946: hc mix の down を ssm と同じ int8 テンソルコア GEMM で撃つ。
+    // 量子化した活性の置き場は既存の prefill 作業域から借りるので常駐 0 MiB。
+    // 採否は lab の A/B で決める (既定 off)。
+    OffGate {
+        env: "DENNO_PF_MIX_I8BUNDLE",
+        parse: crate::cuda::pf_mix_i8bundle_from_value,
     },
     // task 4411: expert の前倒し転送 (写し + 非同期 H2D) を専用の背景ワーカー
     // スレッドで行い、窓の広さに関係なく全層で動かす。**既定 off**。
