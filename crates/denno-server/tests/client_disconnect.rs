@@ -256,9 +256,18 @@ async fn dropped_receiver_aborts_run_without_generation() {
     drop(rx); // クライアント切断相当 (応答ボディ drop → チャネル閉鎖)
 
     // ワーカーが pull しても生成は完了しない (400 token × 80ms ≒ 30s 超) —
-    // 短時間で in_flight == 0 に戻る = pull/admit 時点で打ち切られた証拠
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(scheduler.in_flight(), 0);
+    // 短時間で in_flight == 0 に戻る = pull/admit 時点で打ち切られた証拠。
+    // 固定 sleep は 2-vCPU の負荷で pull 前に観測して flake するため、
+    // 5s (≪ 30s の生成時間) を上限に 0 復帰を有界に待つ。
+    let abort_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < abort_deadline && scheduler.in_flight() != 0 {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        scheduler.in_flight(),
+        0,
+        "打ち切られず in_flight が残る (生成が走り続けている)"
+    );
 
     // 打ち切り後もスケジューラは健常 (通常ジョブが完走する)
     let resp_rx = scheduler
