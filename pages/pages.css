@@ -384,3 +384,42 @@
   padding-top: 8px;
   border-top: 1px solid rgba(27, 75, 96, .45);
 }
+
+@media (max-width: 1040px) {
+  .wasm-bar {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+  .wasm-status,
+  .wasm-stats,
+  .wasm-progress-text {
+    white-space: normal;
+    word-break: break-word;
+  }
+  .wasm-progress-wrap {
+    flex: 1 1 100%;
+    max-width: none;
+    min-width: 0;
+  }
+  .wasm-stats {
+    margin-left: 0;
+    flex: 1 1 100%;
+    font-size: 9.5px;
+  }
+}
+
+@media (max-width: 640px) {
+  .lb-row {
+    grid-template-columns: 32px minmax(0, 1fr) 32px 62px;
+    gap: 4px 6px;
+    padding: 6px 8px;
+  }
+  .lb-row .lb-model-badge {
+    grid-column: 2 / 4;
+    justify-self: start;
+  }
+  .lb-row .lb-stat {
+    grid-column: 1 / -1;
+    text-align: left;
+  }
+}

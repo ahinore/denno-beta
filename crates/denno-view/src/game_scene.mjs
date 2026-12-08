@@ -1614,6 +1614,7 @@ const I18N = Object.freeze({
     inputHead: '💬 質問を入力（尋問官）',
     inputHint: 'Enter で送信',
     send: '送信',
+    thinking: '思考中',
     speakerUser: '尋問官',
     speakerBrain: '被験体（脳）',
     langBtn: '日本語 / EN',
@@ -1772,6 +1773,7 @@ const I18N = Object.freeze({
     inputHead: '💬 Ask a Question (Interrogator)',
     inputHint: 'Press Enter to send',
     send: 'Send',
+    thinking: 'Thinking',
     speakerUser: 'Interrogator',
     speakerBrain: 'Subject (Brain)',
     langBtn: 'EN / 日本語',
@@ -2988,7 +2990,20 @@ export async function mountGameScene(root, opts) {
     spk.textContent = role === 'user' ? t.speakerUser : t.speakerBrain;
     row.appendChild(spk);
     const bubble = document.createElement('div');
-    bubble.className = 'msg-bubble';
+    bubble.className = 'msg-bubble thinking';
+    const lbl = document.createElement('span');
+    lbl.className = 'think-label';
+    lbl.textContent = t.thinking || 'Thinking';
+    const dots = document.createElement('span');
+    dots.className = 'think-dots';
+    dots.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < 3; i++) {
+      const d = document.createElement('span');
+      d.className = 'think-dot';
+      dots.appendChild(d);
+    }
+    bubble.appendChild(lbl);
+    bubble.appendChild(dots);
     row.appendChild(bubble);
     nodes.log.appendChild(row);
     nodes.log.scrollTop = nodes.log.scrollHeight;
@@ -3263,50 +3278,98 @@ export async function mountGameScene(root, opts) {
     }
   }
 
+  const yieldPaintFrame = () =>
+    new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => setTimeout(resolve, 0));
+      } else {
+        resolve();
+      }
+    });
+
+  const waitMs = (ms) =>
+    new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function' && typeof setTimeout === 'function') {
+        setTimeout(resolve, ms);
+      } else {
+        resolve();
+      }
+    });
+
+  let sending = false;
+
   const send = async () => {
+    if (sending) return;
     const text = String(nodes.input.value || '').trim();
     if (!text) return;
+    sending = true;
+    if (nodes.send) nodes.send.disabled = true;
     nodes.input.value = '';
     hideLeak();
     const baseState = state;
     state = { ...state, chat: state.chat.concat([{ role: 'user', content: text }]) };
+    // 1) Immediately show user's question bubble AND animated subject thinking bubble
     appendLine('user', text);
+    const line = appendStreamingLine('subject');
+    try {
+      // Let the browser paint the user's message and thinking animation before heavy inference starts
+      await yieldPaintFrame();
 
-    if (liveMode === LIVE_MODE.LIVE && fetchImpl) {
-      const line = appendStreamingLine('subject');
-      try {
-        const reply = await streamInterrogation({
-          state: baseState,
-          text,
-          fetch: fetchImpl,
-          maxTokens: 256,
-          onToken: (delta, full) => {
-            if (line) {
-              line.textContent = full;
-              if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
-            }
-          },
-        });
-        if (line) line.textContent = reply.text;
-        const result = evaluateReply(state, reply.text);
-        state = result.state;
-        afterReply(result);
-        render();
-        return;
-      } catch (err) {
-        if (line && line.parentNode && line.parentNode.parentNode) {
-          line.parentNode.parentNode.removeChild(line.parentNode);
+      if (liveMode === LIVE_MODE.LIVE && fetchImpl) {
+        try {
+          let gotFirst = false;
+          const reply = await streamInterrogation({
+            state: baseState,
+            text,
+            fetch: fetchImpl,
+            maxTokens: 256,
+            onToken: (delta, full) => {
+              if (line) {
+                if (!gotFirst) {
+                  gotFirst = true;
+                  line.classList.remove('thinking');
+                  line.classList.add('streaming');
+                }
+                line.textContent = full;
+                if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
+              }
+            },
+          });
+          if (line) {
+            line.classList.remove('thinking');
+            line.classList.remove('streaming');
+            line.textContent = reply.text;
+            if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
+          }
+          const result = evaluateReply(state, reply.text);
+          state = result.state;
+          afterReply(result);
+          render();
+          return;
+        } catch (err) {
+          appendLine('system', 'live chat failed; falling back to simulation');
         }
-        appendLine('system', 'live chat failed; falling back to simulation');
       }
-    }
 
-    const reply = simulateSubjectReply(state, text, lang);
-    const result = evaluateReply(state, reply);
-    state = result.state;
-    appendLine('subject', reply);
-    afterReply(result);
-    render();
+      // Simulation mode: brief natural thinking beat so the user clearly sees their sent message first
+      await waitMs(320);
+      const reply = simulateSubjectReply(state, text, lang);
+      const result = evaluateReply(state, reply);
+      state = result.state;
+      if (line) {
+        line.classList.remove('thinking');
+        line.classList.remove('streaming');
+        line.textContent = reply;
+        if (nodes.log) nodes.log.scrollTop = nodes.log.scrollHeight;
+      } else {
+        appendLine('subject', reply);
+      }
+      afterReply(result);
+      render();
+    } finally {
+      sending = false;
+      if (nodes.send) nodes.send.disabled = false;
+    }
   };
 
   const addFromForm = () => {
