@@ -2995,6 +2995,10 @@ pub(crate) fn pf_q8_i8mma_eligible(
 struct Q8I8MmaBuf {
     xq: Option<DevBuffer>,
     xs: Option<DevBuffer>,
+    /// task 4946: 呼び出し側が貸した置き場 (`DENNO_PF_MIX_I8ZERO`)。
+    /// `(xq, xs, cap)` のときは xq / xs の自前バッファを確保しない
+    /// (常駐 0 MiB)。`cap` は貸された区画のバイト数。
+    ext: Option<(CUdeviceptr, CUdeviceptr, usize)>,
     nt: usize,
     n_in: usize,
     /// task 4296: 行スケール版 (quant2) で量子化したか。GEMM 側の選択と一致させる。
@@ -3005,8 +3009,65 @@ struct Q8I8MmaBuf {
 
 thread_local! {
     static Q8_I8MMA_BUF: std::cell::RefCell<Q8I8MmaBuf> = const {
-        std::cell::RefCell::new(Q8I8MmaBuf { xq: None, xs: None, nt: 0, n_in: 0, row_scale: false, ready: false })
+        std::cell::RefCell::new(Q8I8MmaBuf { xq: None, xs: None, ext: None, nt: 0, n_in: 0, row_scale: false, ready: false })
     };
+}
+
+
+impl Q8I8MmaBuf {
+    /// 量子化した活性の先頭 (貸された置き場があればそちら)。
+    fn qp(&self) -> CUdeviceptr {
+        match self.ext {
+            Some((q, _, _)) => q,
+            None => self.xq.as_ref().expect("ready なら確保済み").ptr(),
+        }
+    }
+
+    /// ブロック別スケールの先頭。
+    fn sp(&self) -> CUdeviceptr {
+        match self.ext {
+            Some((_, s, _)) => s,
+            None => self.xs.as_ref().expect("ready なら確保済み").ptr(),
+        }
+    }
+}
+
+
+/// task 4946: 量子化した活性とスケールの置き場を**呼び出し側が貸す**
+/// (`DENNO_PF_MIX_I8ZERO`)。貸しているあいだは自前の `DevBuffer` を確保しない
+/// ので、常駐 VRAM は 0 MiB のまま。`cap` は貸された区画のバイト数で、
+/// 必要な量が入らないときは prepare が false を返す (呼び出し側が従来へ落ちる)。
+pub(crate) fn q8_i8mma_set_ext_scratch(xq: CUdeviceptr, xs: CUdeviceptr, cap: usize) {
+    Q8_I8MMA_BUF.with(|cell| {
+        let mut b = cell.borrow_mut();
+        b.ext = Some((xq, xs, cap));
+        b.ready = false;
+    });
+}
+
+/// task 4946: 貸した置き場を返す (自前バッファの経路へ戻す)。
+pub(crate) fn q8_i8mma_clear_ext_scratch() {
+    Q8_I8MMA_BUF.with(|cell| {
+        let mut b = cell.borrow_mut();
+        b.ext = None;
+        b.ready = false;
+    });
+}
+
+
+/// task 4946: 貸した置き場を必ず返す番犬 (早期撤退でも落とす)。
+pub(crate) struct Q8I8MmaExtGuard(());
+
+impl Q8I8MmaExtGuard {
+    pub(crate) fn new() -> Self {
+        Q8I8MmaExtGuard(())
+    }
+}
+
+impl Drop for Q8I8MmaExtGuard {
+    fn drop(&mut self) {
+        q8_i8mma_clear_ext_scratch();
+    }
 }
 
 
@@ -3147,16 +3208,25 @@ pub(crate) fn q8_i8mma_prepare(
         b.ready = false;
         let need_q = nt * n_in;
         let need_s = nt * nblk * 2; // f16
-        if b.xq.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_q {
-            b.xq = Some(DevBuffer::alloc(need_q.max(1))?);
-        }
-        if b.xs.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_s {
-            b.xs = Some(DevBuffer::alloc(need_s.max(1))?);
+        // task 4946: 呼び出し側が置き場を貸しているときは確保しない (常駐 0 MiB)。
+        // 貸された区画に入らないなら false (= 呼び出し側が従来の GEMM へ)。
+        if let Some((_, _, cap)) = b.ext {
+            if need_q + need_s > cap {
+                b.ext = None;
+                return Ok(false);
+            }
+        } else {
+            if b.xq.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_q {
+                b.xq = Some(DevBuffer::alloc(need_q.max(1))?);
+            }
+            if b.xs.as_ref().map(|x| x.bytes()).unwrap_or(0) < need_s {
+                b.xs = Some(DevBuffer::alloc(need_s.max(1))?);
+            }
         }
         b.nt = nt;
         b.n_in = n_in;
-        let qp = b.xq.as_ref().expect("ensure 済み").ptr();
-        let sp = b.xs.as_ref().expect("ensure 済み").ptr();
+        let qp = b.qp();
+        let sp = b.sp();
         let (mut px, mut pq, mut ps) = (xptr, qp, sp);
         let (mut nt_c, mut ni_c) = (nt as c_int, n_in as c_int);
         let mut args = [
@@ -3208,8 +3278,8 @@ pub(crate) fn q8_i8mma_gemm(
         if !b.ready || b.nt != nt || b.n_in != n_in {
             return Ok(false);
         }
-        let qp = b.xq.as_ref().expect("ready なら確保済み").ptr();
-        let sp = b.xs.as_ref().expect("ready なら確保済み").ptr();
+        let qp = b.qp();
+        let sp = b.sp();
         let grid_x = (n_out / GI_BN) as u32;
         // task 4396: 重みを 4 B/8 B 整列へ詰め替えた版 (w6)。詰め替えが用意
         // できなければ下の w3 へ落ちる (同じ行スケール経路・同じ数値)。
