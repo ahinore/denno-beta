@@ -643,8 +643,19 @@ impl Engine {
     }
 
     fn install_session_inner(&mut self, sess: &mut ChatSession) -> Result<()> {
-        if sess.slot.is_some() {
-            return Ok(()); // 既に常駐済み
+        if let Some(slot) = sess.slot {
+            // 既に常駐済みと言えるのは、エンジン側のリース ID がまだこの
+            // セッションのものと一致しているときだけ。step 失敗などで
+            // スロットが解放済みなのに `sess.slot` だけ残っている場合は
+            // 常駐扱いにすると予約なしで同じスロットを別セッションと共有し、
+            // KV のエイリアス (取り違え) を起こす。stale な印は捨てて
+            // 通常の再取得に進む (fail-closed)。
+            if slot < self.slot_lease.len() && sess.lease != 0 && self.slot_lease[slot] == sess.lease
+            {
+                return Ok(()); // 既に常駐済み
+            }
+            sess.slot = None;
+            sess.lease = 0;
         }
         // --- s124: プロンプト長の上限 (作業領域の n 比例分を守る) ---
         let plen = sess.prompt_ids.len();
@@ -1214,6 +1225,13 @@ impl Engine {
         let lease = sess.slot.map(|s| (s, sess.lease));
         let r = self.step_chat_inner(sess, chunk, on_delta);
         self.release_slot_on_err(lease, "prefill/decode step failed", r.is_err());
+        if r.is_err() {
+            // エンジン側でスロットを解放済み。セッションの印も落として
+            // 「常駐しているのに予約が無い」stale 状態を残さない
+            // (再 install は通常の取得からやり直す = fail-closed)。
+            sess.slot = None;
+            sess.lease = 0;
+        }
         crate::prof::step_end(st);
         if matches!(&r, Ok(true)) {
             Self::log_weights_after_first_request();
@@ -1253,7 +1271,9 @@ impl Engine {
             // 末尾) で KV+GDN スナップショットを退避でき、次ターン以降の
             // best_full_match → ペア復元が成立する。境界不明 (fallback テンプレート
             // 等) や非 recurrent は従来どおり単一 forward。
-            let slot = sess.slot.expect("install_session 済みのセッション");
+            let slot = sess
+                .slot
+                .ok_or_else(|| anyhow::anyhow!("session is not installed (install_session を先に呼ぶ)"))?;
             let t0 = telem::enabled().then(std::time::Instant::now);
             let split_base = match sess.gen_prompt_start {
                 Some(b)
@@ -1433,7 +1453,9 @@ impl Engine {
         }
 
         if sess.generated.len() < sess.max_tokens {
-            let slot = sess.slot.expect("install_session 済みのセッション");
+            let slot = sess
+                .slot
+                .ok_or_else(|| anyhow::anyhow!("session is not installed (install_session を先に呼ぶ)"))?;
             let logits = self.model.forward(&[next], &mut self.caches[slot])?;
             if telem::enabled() {
                 telem::emit(self.kv_usage_frame());
@@ -1642,9 +1664,14 @@ impl Engine {
             // P58-4: バッチ全体が失敗したら、参加している全セッションのスロットを
             // 解放する (どれが書けたか分からないので全員 KV 破棄)。
             // ホットパス (成功時) はここを通らないので割り当てを増やさない。
-            for s in batch.iter() {
-                if let Some(slot) = s.slot {
-                    self.release_slot_on_err(Some((slot, s.lease)), "batch step failed", true);
+            // セッション側の slot / lease も落とす: 解放済みなのに「常駐」の印が
+            // 残ると、再 install が予約なしで Ok を返し、同じスロットを別セッションと
+            // 共有して KV を壊す (fail-closed に再取得させる)。
+            for s in batch.iter_mut() {
+                let slot = s.slot.take();
+                let lease = std::mem::replace(&mut s.lease, 0);
+                if let Some(slot) = slot {
+                    self.release_slot_on_err(Some((slot, lease)), "batch step failed", true);
                 }
             }
         }
@@ -1770,9 +1797,29 @@ impl Engine {
         //    スロット昇順に並べ替えて caches から非重複の &mut を取り出す
         //    (結果は行位置 → 元のセッション順に戻して代入)。
         if !need_fwd.is_empty() {
-            let slots: Vec<usize> = need_fwd.iter().map(|&i| {
-                batch[i].slot.expect("install_session 済みのセッション")
-            }).collect();
+            let mut slots: Vec<usize> = Vec::with_capacity(need_fwd.len());
+            for &i in &need_fwd {
+                let slot = batch[i].slot.ok_or_else(|| {
+                    anyhow::anyhow!("session is not installed (install_session を先に呼ぶ)")
+                })?;
+                slots.push(slot);
+            }
+            // 多重スロット不変条件: 範囲内かつ重複なし。重複したまま
+            // `pick_caches` に渡すと同じ KV への &mut が 2 本になり、
+            // エイリアス (未定義動作) か添字のアンダーフロー panic になる。
+            let mut seen = vec![false; self.caches.len()];
+            for &s in &slots {
+                if s >= self.caches.len() {
+                    anyhow::bail!(
+                        "slot {s} が範囲外 (slot_count={}): セッションの状態が壊れている",
+                        self.caches.len()
+                    );
+                }
+                if seen[s] {
+                    anyhow::bail!("batch に同じスロット {s} が複数ある (二重 install / 状態の取り違え)");
+                }
+                seen[s] = true;
+            }
             let mut order: Vec<usize> = (0..need_fwd.len()).collect();
             order.sort_by_key(|&k| slots[k]);
             let sorted_toks: Vec<u32> = order.iter().map(|&k| toks[k]).collect();
