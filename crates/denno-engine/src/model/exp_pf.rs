@@ -1731,6 +1731,74 @@ pub fn exp_copymt_on() -> bool {
     *ON.get_or_init(|| exp_copymt_from_value(std::env::var(EXP_COPYMT_ENV).ok().as_deref()))
 }
 
+// ---------------------------------------------------------------------------
+// task 5096: 非 pread の上げ依頼を複数の上げスレッドへ振る (DENNO_PF_EXP_COPY_OPT2)
+// ---------------------------------------------------------------------------
+//
+// 監査 (P5041 t5041c、14k c8000_cold) で、prefill の残る露出の最大は
+// **experts の写し待ち 1,539.3 ms** (`up_MB=20,026` / `copy_s=1.85 s` /
+// `ready_s=1.81 s`、GPU busy 780.6 ms) だった。`PfUp::submit` は
+// **pread を使わない依頼 (= 既定モデルの page cache / mmap の写し) を全部
+// ワーカー 0 に送る**ので、グループ g の写しが終わるまで g+1 の写しは始まらない。
+// ここでは非 pread の依頼もグループ番号の剰余でワーカーへ振り、
+// 写し(g) と 写し(g+1) を重ねられるようにする。
+//
+// 同時に、**分割 DMA の輪の合計バイトをワーカー数で割る**
+// ([`up_ring_budget_for`])。輪はスレッドローカルなので、3 本に増やすと
+// 生きているバウンスが 3 倍になり、task 637 が確かめた「同時 48-64 MiB なら
+// DMA が直前の書き込みを L3 から読む」の前提が壊れる。1 本のときは
+// [`UP_RING_BUDGET`] のままで、既定 (ゲート off) の経路は 1 バイトも変わらない。
+
+/// `DENNO_PF_EXP_COPY_OPT2`: 非 pread の上げ依頼をワーカー 0 以外へも振り、
+/// 分割 DMA の輪をワーカー数で割るゲート (task 5096、既定 off)。
+///
+/// `0` で切り戻す (従来どおり非 pread はワーカー 0 だけ、輪は 1 本ぶんの予算)。
+pub const EXP_COPY_OPT2_ENV: &str = "DENNO_PF_EXP_COPY_OPT2";
+
+/// [`EXP_COPY_OPT2_ENV`] の既定値 (off)。lab の ABBA で採るまで production の
+/// 経路は不変 (非 pread はワーカー 0 だけ)。
+pub const DEFAULT_EXP_COPY_OPT2: bool = false;
+
+/// ゲートの解釈 (明示的な真値だけ on)。
+pub fn exp_copy_opt2_from_value(v: Option<&str>) -> bool {
+    denno_telemetry::env_parse::bool_or(v, DEFAULT_EXP_COPY_OPT2)
+}
+
+/// ゲートが on か (プロセスで 1 回だけ env を読む)。
+pub fn exp_copy_opt2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| exp_copy_opt2_from_value(std::env::var(EXP_COPY_OPT2_ENV).ok().as_deref()))
+}
+
+/// 分割 DMA の輪に使ってよい合計バイト (同時に生きるバウンスの上限)。
+///
+/// 既定 ([`UP_RING_BUDGET`] = 64 MiB) を、同時に写すワーカー数で割る。
+/// 輪はワーカーのスレッドローカルなので、割らないとワーカーを増やしたぶんだけ
+/// L3 (96 MB) を食い、task 481/637 の利得 (DMA が直前の書き込みを L3 から読む)
+/// が消える。
+pub fn up_ring_budget_for(workers: usize) -> usize {
+    UP_RING_BUDGET / workers.max(1)
+}
+
+/// [`ring_chunk`] の予算指定版 (純関数)。`depth * chunk <= budget` に縮める。
+pub fn ring_chunk_in(depth: usize, chunk: usize, budget: usize) -> usize {
+    let d = depth.clamp(1, MAX_UP_RING);
+    chunk.min((budget / d).max(1))
+}
+
+/// 非 pread の依頼をワーカー 0 以外へ回した回数 (発火の証拠)。
+static UP_MULTIW: AtomicU64 = AtomicU64::new(0);
+
+/// 1 回積む (ゲート on で非 pread の依頼がワーカー 0 以外へ行ったとき)。
+pub fn note_up_multiw() {
+    UP_MULTIW.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 積んだ回数 (リクエスト境界で 0 に戻す)。
+pub fn up_multiw_calls() -> u64 {
+    UP_MULTIW.load(Ordering::Relaxed)
+}
+
 /// `DENNO_PF_EXP_COPYMT_THREADS`: 写し専用 rayon プールの本数 (既定 0 =
 /// 共有プール)。スレッド数の天井を lab で読むためのゲート (1..=32)。
 pub const EXP_COPYMT_THREADS_ENV: &str = "DENNO_PF_EXP_COPYMT_THREADS";
@@ -2966,8 +3034,7 @@ pub fn up_ring_bytes(depth: usize, chunk: usize) -> usize {
 
 /// 輪に入る 1 枚の大きさ (塊が大きすぎるときは縮める)。
 pub fn ring_chunk(depth: usize, chunk: usize) -> usize {
-    let d = depth.clamp(1, MAX_UP_RING);
-    chunk.min((UP_RING_BUDGET / d).max(1))
+    ring_chunk_in(depth, chunk, UP_RING_BUDGET)
 }
 
 /// 分割 DMA を積んだ回数 (診断。0 ならゲートが発火していない)。
@@ -6854,6 +6921,11 @@ pub fn stats_line() -> Option<String> {
             up_ring_depth(),
             UP_BOUNCE_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e9,
         ));
+        // task 5096: 非 pread の依頼をワーカー 0 以外へ回した回数 (発火の証拠)。
+        let mw = up_multiw_calls();
+        if mw > 0 {
+            out.push_str(&format!(" up_mw={mw}"));
+        }
         // task 254: 表の非同期 H2D が発火したか (gate on の証拠)。
         #[cfg(feature = "cuda")]
         {
@@ -6934,6 +7006,7 @@ pub fn stats_reset() {
         &UP_SPLIT_CHUNKS,
         &UP_SPLIT_WIDE_CHUNKS,
         &UP_BOUNCE_WAIT_NS,
+        &UP_MULTIW,
     ] {
         c.store(0, Ordering::Relaxed);
     }
@@ -9428,6 +9501,34 @@ mod copymt_tests {
         assert_eq!(exp_copymt_threads_from_value(Some(" 8 ")), 8);
         assert_eq!(exp_copymt_threads_from_value(Some("999")), 32, "上限 32");
         assert_eq!(exp_copymt_threads_from_value(Some("x")), 0, "解析不能は既定");
+    }
+
+    /// task 5096: OPT2 の解釈と、輪の予算をワーカー数で割る契約。
+    #[test]
+    fn task5096_exp_copy_opt2_and_ring_budget() {
+        assert_eq!(EXP_COPY_OPT2_ENV, "DENNO_PF_EXP_COPY_OPT2");
+        assert!(!DEFAULT_EXP_COPY_OPT2, "既定は off");
+        assert!(!exp_copy_opt2_from_value(None));
+        assert!(!exp_copy_opt2_from_value(Some("")));
+        assert!(!exp_copy_opt2_from_value(Some("x")), "明示の真値だけ on");
+        assert!(exp_copy_opt2_from_value(Some("1")));
+        assert!(exp_copy_opt2_from_value(Some("on")));
+        // 予算はワーカー数で割る (合計が UP_RING_BUDGET を超えない)。
+        assert_eq!(up_ring_budget_for(1), UP_RING_BUDGET);
+        assert_eq!(up_ring_budget_for(2), UP_RING_BUDGET / 2);
+        assert_eq!(up_ring_budget_for(3), UP_RING_BUDGET / 3);
+        assert_eq!(up_ring_budget_for(0), UP_RING_BUDGET, "0 本でも割らない");
+        // 1 本なら従来の ring_chunk と同じ (既定の経路は不変)。
+        assert_eq!(ring_chunk_in(3, 16 << 20, UP_RING_BUDGET), ring_chunk(3, 16 << 20));
+        // 3 本なら 1 枚は 64/3/3 MiB に縮む (16 MiB のままにはならない)。
+        let b3 = up_ring_budget_for(3);
+        assert_eq!(ring_chunk_in(3, 16 << 20, b3), b3 / 3);
+        assert!(ring_chunk_in(3, 16 << 20, b3) < (16 << 20));
+        // 発火の計器は積める (リクエスト境界で stats_reset が 0 に戻す)。
+        let before = up_multiw_calls();
+        note_up_multiw();
+        note_up_multiw();
+        assert_eq!(up_multiw_calls(), before + 2);
     }
 
     /// ブロック割りは隙間も重なりも無く、合計が元の長さに戻ること。

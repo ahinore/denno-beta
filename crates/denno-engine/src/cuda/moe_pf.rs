@@ -3337,6 +3337,23 @@ impl Drop for PfUploader {
 }
 
 
+/// task 5096: 依頼 `g` をどの上げスレッドへ送るか (純関数)。
+///
+/// - `pread` の依頼は常にグループ番号の剰余で振る (task 554、ディスク I/O を
+///   重ねるため)。
+/// - 非 pread (= page cache / mmap の写し) は既定でワーカー 0 だけ
+///   (task 554/570)。`opt2` (task 5096 の `DENNO_PF_EXP_COPY_OPT2`) が on なら
+///   こちらも剰余で振り、写し(g) と写し(g+1) を重ねる。
+pub(crate) fn pf_up_route(g: u64, n: usize, pread: bool, opt2: bool) -> usize {
+    let n = n.max(1);
+    if pread || opt2 {
+        (g as usize) % n
+    } else {
+        0
+    }
+}
+
+
 /// task 554: 上げ専用スレッドの束 (`DENNO_PF_UP_WORKERS` 本)。
 ///
 /// 依頼はグループ番号の剰余でワーカーへ振り分ける。進捗の置き場は 1 組だけ
@@ -3365,12 +3382,16 @@ impl PfUp {
     /// モデル) は **ワーカー 0 だけ**に送る。2 本で写すと DRAM 帯域を 2 本で
     /// 食い合うだけで、既定モデルの prefill は GPU 律速 (写しはカーネルの裏)。
     /// ここを分けないと、既定モデルで「何も変わらない」が保証できない。
+    ///
+    /// task 5096: `DENNO_PF_EXP_COPY_OPT2` が on なら非 pread も振り分ける
+    /// ([`pf_up_route`])。発火は `exp_pf::note_up_multiw` で数える。
     pub(crate) fn submit(&self, job: PfUpJob) -> Result<()> {
-        let i = if job.pread {
-            (job.g as usize) % self.ups.len().max(1)
-        } else {
-            0
-        };
+        let n = self.ups.len().max(1);
+        let opt2 = exp_pf::exp_copy_opt2_on();
+        let i = pf_up_route(job.g, n, job.pread, opt2);
+        if i != 0 && !job.pread {
+            exp_pf::note_up_multiw();
+        }
         match self.ups.get(i) {
             Some(u) => u.submit(job),
             None => bail!("上げスレッドが居ない"),
@@ -3654,7 +3675,14 @@ fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result
     // task 3941: 輪の深さ (`DENNO_PF_UP_RING`、既定 2 = task 481 と同じ)。
     // 合計バイトは 64 MiB で頭打ちにするので、深くするときは塊を縮める。
     let depth = exp_pf::up_ring_depth().max(1);
-    let chunk = exp_pf::ring_chunk(depth, chunk);
+    // task 5096: 非 pread もワーカーへ振るとき (OPT2) は、同時に生きるバウンスの
+    // 合計が UP_RING_BUDGET を超えないよう 1 本あたりの予算を割る。
+    let budget = if exp_pf::exp_copy_opt2_on() {
+        exp_pf::up_ring_budget_for(crate::model::exp_pf::up_workers())
+    } else {
+        exp_pf::UP_RING_BUDGET
+    };
+    let chunk = exp_pf::ring_chunk_in(depth, chunk, budget);
     if chunk == 0 {
         bail!("分割の大きさが 0 (分割 DMA)");
     }
@@ -7277,6 +7305,44 @@ mod pf_stream_tests {
         assert_eq!(up_workers_from_value(Some("0")), 1, "0 は 1 本へ");
         assert_eq!(up_workers_from_value(Some("9")), 3, "スロット 3 枚が上限");
         assert_eq!(up_workers_from_value(Some("x")), 3, "壊れた値は既定");
+    }
+
+    /// task 5096: 非 pread の依頼は既定でワーカー 0 だけ、OPT2 で剰余に振る。
+    ///
+    /// 発火を数える: OPT2 on でワーカー 0 以外へ回した回数が増えること
+    /// (`[exp-pf-stream] up_mw=` と同じ計器)。
+    #[test]
+    fn t5096_non_pread_routing_and_fire_counter() {
+        use crate::model::exp_pf::{exp_copy_opt2_from_value, up_multiw_calls};
+        // 既定 off: 非 pread は全部 0 番。
+        for g in [0u64, 1, 2, 7, 13] {
+            assert_eq!(pf_up_route(g, 3, false, false), 0, "g={g}");
+        }
+        assert!(!exp_copy_opt2_from_value(None), "既定 off");
+        // pread はゲートに依らず剰余 (task 554 の従来どおり)。
+        for g in [0u64, 1, 2, 7] {
+            assert_eq!(pf_up_route(g, 3, true, false), (g as usize) % 3);
+            assert_eq!(pf_up_route(g, 3, true, true), (g as usize) % 3);
+        }
+        // OPT2 on: 非 pread も剰余。n=1 なら 0 のまま (壊れない)。
+        assert_eq!(pf_up_route(0, 3, false, true), 0);
+        assert_eq!(pf_up_route(1, 3, false, true), 1);
+        assert_eq!(pf_up_route(2, 3, false, true), 2);
+        assert_eq!(pf_up_route(3, 3, false, true), 0);
+        assert_eq!(pf_up_route(9, 1, false, true), 0);
+        assert_eq!(pf_up_route(9, 0, false, true), 0, "0 本でも割らない");
+        // 発火の証拠: 0 以外へ回したときだけ数える (submit と同じ判定)。
+        let before = up_multiw_calls();
+        for g in [0u64, 1, 2, 3, 4, 5] {
+            if pf_up_route(g, 3, false, true) != 0 {
+                crate::model::exp_pf::note_up_multiw();
+            }
+        }
+        assert_eq!(
+            up_multiw_calls() - before,
+            4,
+            "0 以外へ回した 4 回だけ数える"
+        );
     }
 
     /// task 570: `DENNO_PF_STREAM_LOOKAHEAD_PREAD` の解釈と、実効の深さ。

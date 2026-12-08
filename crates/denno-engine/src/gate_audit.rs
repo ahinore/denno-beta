@@ -1395,6 +1395,13 @@ pub const DEFAULT_OFF_GATES: &[OffGate] = &[
         env: "DENNO_PF_EXP_COPYMT",
         parse: crate::model::exp_pf::exp_copymt_from_value,
     },
+    // task 5096: 非 pread (page cache / mmap) の上げ依頼も上げスレッドへ
+    // 振り分け、分割 DMA の輪の予算をワーカー数で割る版。**既定 off**
+    // (lab の ABBA 待ち)。`0` で切り戻す。
+    OffGate {
+        env: "DENNO_PF_EXP_COPY_OPT2",
+        parse: crate::model::exp_pf::exp_copy_opt2_from_value,
+    },
     // task 4451: prefill の expert 糊 (gather した行の int8 量子化) を
     // **トークン単位の 1 回**へ畳む版。BYTOK 版の gu が `rows` でトークン番号を
     // 引く。量子化の集合と丸めは同じなので値はビット一致。**既定 off** (lab の A/B 待ち)。

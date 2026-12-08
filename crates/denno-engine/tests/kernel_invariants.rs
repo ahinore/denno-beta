@@ -9910,7 +9910,8 @@ fn t3941_up_ring_is_depth_driven_and_bounded() {
     let body = fn_body(src, "fn pf_up_run_split(");
     for k in [
         "exp_pf::up_ring_depth()",
-        "exp_pf::ring_chunk(depth, chunk)",
+        // task 5096: 予算 (同時に生きるバウンス) をワーカー数で割れる形。
+        "exp_pf::ring_chunk_in(depth, chunk, budget)",
         "exp_pf::ring_index(i, s.depth)",
         "exp_pf::note_up_bounce_wait(",
     ] {
@@ -9987,6 +9988,47 @@ fn t637_wide_split_fits_three_up_workers() {
         32768
     );
 }
+
+/// task 5096: 非 pread の依頼も `DENNO_PF_EXP_COPY_OPT2` で上げスレッドへ
+/// 振ること (静的検査)。ゲート off では従来どおりワーカー 0 だけ。
+#[test]
+fn t5096_exp_copy_opt2_is_wired() {
+    assert!(
+        cuda_rs().contains("pub(crate) fn pf_up_route("),
+        "依頼の振り分け関数が無い"
+    );
+    assert!(
+        cuda_rs().contains("let i = pf_up_route(job.g, n, job.pread, opt2);"),
+        "PfUp::submit が pf_up_route を通っていない"
+    );
+    assert!(
+        cuda_rs().contains("exp_pf::exp_copy_opt2_on()"),
+        "ゲートを読んでいない"
+    );
+    assert!(
+        cuda_rs().contains("exp_pf::note_up_multiw()"),
+        "発火を数えていない"
+    );
+    let split = fn_body(
+        cuda_rs(),
+        "fn pf_up_run_split(job: &PfUpJob, copy_ns: &mut u64, enq_ns: &mut u64) -> Result<()> {",
+    );
+    assert!(
+        split.contains("up_ring_budget_for("),
+        "輪の予算をワーカー数で割っていない"
+    );
+    assert!(
+        split.contains("ring_chunk_in("),
+        "予算つきの塊の計算が無い"
+    );
+    assert!(
+        EXP_PF_SRC.contains("pub const EXP_COPY_OPT2_ENV: &str = \"DENNO_PF_EXP_COPY_OPT2\";"),
+        "ゲートの名前が違う"
+    );
+    assert!(EXP_PF_SRC.contains("pub fn exp_copy_opt2_on()"));
+    assert!(EXP_PF_SRC.contains("up_mw={mw}"), "台帳に発火の欄が無い");
+}
+
 
 
 // ---------------------------------------------------------------------------
