@@ -221,6 +221,10 @@ async fn replay_bin() -> axum::response::Response {
         Ok(bytes) => axum::response::Response::builder()
             .status(200)
             .header("content-type", "application/octet-stream")
+            // task 5069: 200 の記録本体も生テレメトリなので、`/capture.bin` と
+            // 同様に共有キャッシュ / ブラウザに残さない (旧実装は 200 だけ
+            // Cache-Control を落としていた)。404 / 413 も no-store。
+            .header("cache-control", "no-store")
             .body(axum::body::Body::from(bytes))
             .unwrap(),
         Err((status, msg)) => axum::response::Response::builder()
