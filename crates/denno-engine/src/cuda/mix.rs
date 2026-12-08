@@ -2712,6 +2712,25 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
 // down (k = hc_dim = 10,240) は満たすが up (k = lr = 320) は満たさないので、
 // この経路が撃つのは down だけ。up を int8 にするには k 端数を回すカーネルが
 // 要る (PTX 再生成が要るので、このタスクでは入れていない)。
+//
+// # lab t4946a の実測 (2026-12-08、depth8kaux、14k = 14,018 トークン)
+//
+// ABBA (base / on / base2 / on2、round 1)。数字は `[q4ledger-pf]` の busy_ms。
+//   total gpu_busy  2,157.6 / 2,102.5 / 2,014.8 / 2,068.9 ms
+//                   -> 対ごとに -55.1 / +54.1 ms で打ち消し (平均 -0.5 ms、-0.02%)
+//   mix busy          391.8 /   409.5 /   340.6 /   395.2 ms
+//                   -> 2 対とも増 (+17.7 / +54.6、平均 +9.9%)
+//   experts busy      820.8 /   810.0 /   815.2 /   813.9 ms (-0.7%、横ばい)
+//   errors 0 / OOM 0 / 本文は健全 (md5 は int8 の丸めで変わる)
+// 置き場は設計どおり `gate` から借りた (窓 1,913 = チャンク全体、常駐 +0 MiB、
+// expert の取りこぼしは増えていない)。
+//
+// **採らなかった理由**: down の int8 GEMM は k 分割を持たないので grid が
+// (5, nt/256) = 40 ブロックしか出ず (SM 170)、既定の `DENNO_PF_MIX_TCSK`
+// (k 分割で 1,000 ブロック超) に負ける。task 4462 の -49.1 ms は k 分割版
+// (`dno_gemm_tc_i8_w3k`、grid.z = nsplit) で取った値で、そのカーネルは
+// このツリーの PTX に無い (再生成が要る)。よって既定 off のまま残す。
+// 採るなら w3k を PTX へ入れてから測り直すこと。
 
 /// `DENNO_PF_MIX_I8BUNDLE` の解釈 (純関数)。明示的な真値だけ on = **既定 off**。
 pub(crate) fn pf_mix_i8bundle_from_value(v: Option<&str>) -> bool {
