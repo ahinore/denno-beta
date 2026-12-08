@@ -101,6 +101,16 @@ fn valid_keys_hint() -> String {
     KEYS.join(", ")
 }
 
+/// env の値の前後から落とすのは ASCII 空白だけにする。
+///
+/// task 4989: `denno_telemetry::env_parse` の規則 (task 4464) と同じく、NBSP
+/// (`\u{00A0}`) や全角空白 (`\u{3000}`) は値の一部として扱う。以前は
+/// `str::trim` (Unicode 空白) を使っていたため、`DENNO_FLASH_PORT="\u{00A0}9002"`
+/// が 9002 として黙って通り、env_parse 側の解釈と食い違っていた。
+fn trim_env(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_ascii() && c.is_whitespace())
+}
+
 /// 設定ファイルの 1 値。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -473,6 +483,14 @@ impl Slot {
     }
 }
 
+/// 数値として読むときの前処理。env 由来だけ ASCII 空白を落とす (task 4989)。
+fn slot_raw(slot: &Slot) -> &str {
+    match slot.source {
+        Source::Env => trim_env(&slot.value),
+        _ => slot.value.trim(),
+    }
+}
+
 /// 全キーの解決結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
@@ -508,7 +526,7 @@ impl Resolved {
         else {
             return Err(format!("`{key}` は整数ではない"));
         };
-        let raw = slot.value.trim();
+        let raw = slot_raw(slot);
         // task 3769: CLI 由来の範囲 / 型エラーは設定キーだけでなくフラグ名も出す
         // (`--max-ctx` を直せばよいと分かるようにする)。env / 設定ファイルは
         // 出所 (変数名 / パス) が既にメッセージに入っている。
@@ -535,7 +553,11 @@ impl Resolved {
     #[allow(dead_code)] // bin と config 系テストだけが使う
     pub fn u16(&self, key: &str) -> Result<Option<u16>, String> {
         match self.number(key)? {
-            Some(n) => Ok(Some(n as u16)),
+            // task 4989: `n as u16` は黙って下位 16 ビットへ切り詰める
+            // (例: max_ctx=65536 が 0 になる)。範囲外は Err にする。
+            Some(n) => u16::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("`{key}`: 値 {n} は u16 の範囲外 (0..=65535)")),
             None => Ok(None),
         }
     }
@@ -543,7 +565,10 @@ impl Resolved {
     #[allow(dead_code)] // bin と config 系テストだけが使う
     pub fn usize(&self, key: &str) -> Result<Option<usize>, String> {
         match self.number(key)? {
-            Some(n) => Ok(Some(n as usize)),
+            // task 4989: 32 ビット環境で `as usize` が切り詰めないようにする。
+            Some(n) => usize::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("`{key}`: 値 {n} は usize の範囲外")),
             None => Ok(None),
         }
     }
@@ -561,7 +586,7 @@ impl Resolved {
                     };
                     // kv_slots = 0 は実行時「未指定 (= 既定 2)」に正規化される。
                     // print-config ではその旨を併記する (値と実効値の食い違い防止)。
-                    let note = if key == "kv_slots" && slot.value.trim() == "0" {
+                    let note = if key == "kv_slots" && slot_raw(slot) == "0" {
                         " (0 = 未指定 -> 既定 2)"
                     } else {
                         ""
@@ -593,7 +618,7 @@ impl Resolved {
                 Some(slot) => {
                     let kind = kind_of(key).unwrap_or(Kind::Str);
                     let value = match kind {
-                        Kind::Int { .. } => match slot.value.trim().parse::<u64>() {
+                        Kind::Int { .. } => match slot_raw(slot).parse::<u64>() {
                             Ok(n) => serde_json::Value::from(n),
                             Err(_) => serde_json::Value::from(slot.value.clone()),
                         },
@@ -713,8 +738,9 @@ pub fn resolve(
         }
         if let Some(env_name) = env_var(key) {
             if let Some(v) = env.get(env_name) {
-                // 空 / 空白だけの env は未設定とみなす (export DENNO_FLASH_HOST= の事故)
-                if !v.trim().is_empty() {
+                // 空 / 空白だけの env は未設定とみなす (export DENNO_FLASH_HOST= の事故)。
+                // 空白は ASCII だけ (env_parse と同じ規則。NBSP は値の一部)。
+                if !trim_env(v).is_empty() {
                     slots.insert(
                         key,
                         Slot {
@@ -968,7 +994,7 @@ pub mod diag {
     /// それ以外は黙って「無効」になるので、ここで列挙して警告する。)
     fn auto_config_spelling_ok(v: &str) -> bool {
         matches!(
-            v.trim().to_ascii_lowercase().as_str(),
+            trim_env(v).to_ascii_lowercase().as_str(),
             "1" | "true" | "on" | "yes" | "auto" | "0" | "false" | "off" | "no"
         )
     }
@@ -1063,7 +1089,7 @@ pub mod diag {
             }
 
             // ここから既知の名前
-            if value.trim().is_empty() {
+            if trim_env(value).is_empty() {
                 out.push(Diag::new(
                     Level::Warn,
                     "env_empty",
@@ -1081,7 +1107,7 @@ pub mod diag {
                 .unwrap_or("");
 
             if let Some(Kind::Int { min, max }) = kind_of(key) {
-                let raw = value.trim();
+                let raw = trim_env(value);
                 match raw.parse::<u64>() {
                     Ok(n) if n >= min && n <= max => {}
                     Ok(n) => out.push(Diag::new(
@@ -1102,7 +1128,7 @@ pub mod diag {
                 }
             }
 
-            if name == "DENNO_KV_SLOTS" && value.trim() == "0" {
+            if name == "DENNO_KV_SLOTS" && trim_env(value) == "0" {
                 out.push(Diag::new(
                     Level::Warn,
                     "kv_slots_legacy_zero",
@@ -1155,7 +1181,7 @@ pub mod diag {
             let cli_val = cli.iter().find(|(k, _)| *k == key).map(|(_, v)| v.trim());
             let env_name = env_var(key);
             let env_val = env_name
-                .and_then(|n| env.get(n).map(|v| (n, v.trim())))
+                .and_then(|n| env.get(n).map(|v| (n, trim_env(v))))
                 .filter(|(_, v)| !v.is_empty());
             let file_val = file
                 .and_then(|f| f.get(key))
