@@ -1157,3 +1157,107 @@ fn prefill_batch_with_full_attention_matches_sequential() {
         "logits が全要素同値 (計算が効いていない)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// task 5139: 一括 prefill vs 逐次 decode を境界長で監査する
+// ---------------------------------------------------------------------------
+
+/// task 5139 の監査長 (64 はエンジンのチャンク幅)。
+const T5139_NTS: [usize; 7] = [1, 2, 7, 63, 64, 65, 128];
+/// task 5139 の f32 許容差。
+const T5139_TOL: f32 = 1e-4;
+
+fn max_abs_diff_5139(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "比較する logits 長が違う");
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn assert_logits_tol_5139(got: &[f32], want: &[f32], ctx: &str) {
+    let d = max_abs_diff_5139(got, want);
+    assert!(d <= T5139_TOL, "{ctx}: 最大差 {d:e} が許容超過");
+}
+
+#[test]
+fn prefill_decode_parity_across_boundary_lengths_5139() {
+    exact_math();
+    let dir = TempDir::new("parity5139");
+    let f = open_synth(&dir, "model.gguf", false);
+    let p = validate(&f).expect("validate");
+    let max_ctx = 256usize;
+    let build = |f: &GgufFile| -> Qwen4Exp {
+        let full = FullAttn::from_gguf_with(f, &p, max_ctx, false).expect("FullAttn");
+        let attn = SsmAttn::with_full(f, &p, Box::new(full)).expect("SsmAttn");
+        Qwen4Exp::with_attn(f, Box::new(attn)).expect("model")
+    };
+    use denno_engine::model::qwen4exp_decode::{DecoderConfig, Qwen4ExpDecoder};
+    let dec = |f: &GgufFile| Qwen4ExpDecoder::new(build(f), DecoderConfig::new(max_ctx));
+
+    let all: Vec<u32> = (0..130u32).map(|i| i % (N_VOCAB as u32)).collect();
+
+    for &nt in &T5139_NTS {
+        let seq = &all[..nt];
+        let ctx = format!("qwen4exp nt={nt}");
+
+        // 基準: 一括バッチ prefill。
+        let mut m = build(&f);
+        let want = m
+            .forward_prefill_with(seq, true)
+            .expect("一括バッチ prefill 失敗");
+
+        // 1) 逐次 prefill (層優先バッチとの一致)。
+        let mut m_seq = build(&f);
+        let got_seq = m_seq
+            .forward_prefill_with(seq, false)
+            .expect("逐次 prefill 失敗");
+        assert_logits_tol_5139(&got_seq, &want, &format!("{ctx} 逐次"));
+
+        // 2) 一括 prefill vs 逐次 decode (decoder.step の連続)。
+        let mut d_bulk = dec(&f);
+        let got_bulk = d_bulk.prefill_batched(seq, true).expect("decoder bulk");
+        let mut d_step = dec(&f);
+        let got_step = d_step.prefill(seq).expect("decoder step");
+        assert_logits_tol_5139(&got_bulk, &want, &format!("{ctx} decoder bulk"));
+        assert_logits_tol_5139(&got_step, &want, &format!("{ctx} decoder step"));
+
+        // 3) 外部チャンク分割: prefix を食った decoder に残りを prefill する
+        //    (PLE の n-gram 窓が境界を跨ぐ経路)。
+        for &k in &[1usize, 2, 7, 63, 64] {
+            if k >= nt {
+                continue;
+            }
+            let mut dc = dec(&f);
+            let _ = dc
+                .prefill_batched(&seq[..k], true)
+                .expect("先頭チャンク prefill 失敗");
+            let got = dc
+                .prefill_batched(&seq[k..], true)
+                .expect("残りチャンク prefill 失敗");
+            assert_logits_tol_5139(&got, &want, &format!("{ctx} 分割 K={k}"));
+        }
+
+        // 4) reset の残留ゼロ: 別系列を食わせてから reset して食い直す。
+        let mut dr = dec(&f);
+        let _ = dr
+            .prefill_batched(&[1u32, 2, 3, 4, 5], true)
+            .expect("残骸 prefill 失敗");
+        dr.reset();
+        let got_r = dr.prefill_batched(seq, true).expect("reset 後の prefill 失敗");
+        assert_logits_tol_5139(&got_r, &want, &format!("{ctx} reset 後"));
+    }
+
+    // 5) セッション再利用: A -> reset -> B -> reset -> A で A が初回と一致。
+    let a = &all[..70];
+    let b: Vec<u32> = (0..70u32)
+        .map(|i| (i.wrapping_mul(7).wrapping_add(11)) % N_VOCAB as u32)
+        .collect();
+    let mut dr = dec(&f);
+    let want_a = dr.prefill_batched(a, true).expect("A prefill 失敗");
+    dr.reset();
+    let _ = dr.prefill_batched(&b, true).expect("B prefill 失敗");
+    dr.reset();
+    let got_a = dr.prefill_batched(a, true).expect("A 再 prefill 失敗");
+    assert_logits_tol_5139(&got_a, &want_a, "qwen4exp セッション再利用 A");
+}

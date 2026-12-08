@@ -5341,7 +5341,48 @@ impl Qwen4Exp {
     ///
     /// `batch == false` は既存の逐次経路そのもの (1 ビットも変えない)。
     pub fn forward_prefill_with(&mut self, ctx: &[u32], batch: bool) -> Result<Vec<f32>> {
-        self.forward_prefill_inner(ctx, batch, TapTokens::Last, None, None)
+        self.forward_prefill_inner(ctx, batch, TapTokens::Last, None, None, &[])
+    }
+
+    /// task 5139: PLE の n-gram 窓を手前の文脈から引き継いで prefill する。
+    ///
+    /// `hist` は **PLE の窓を作るためだけ**に使い、KV / GDN 状態は進めない
+    /// (食うのは `ctx` のトークンだけ)。`hist` は `ple_window - 1` 個あれば
+    /// 先頭トークンの窓が埋まる。`hist` が空なら
+    /// [`Self::forward_prefill_with`] と同一。
+    ///
+    /// 動機: 系列状態を復元した decoder に「残りのプロンプト」を
+    /// `forward_prefill_with` で食わせると、先頭 `ple_window - 1` 個の
+    /// PLE 窓が手前の文脈を失い、一括 prefill と一致しなくなる
+    /// (合成モデルで最大 1.8e-4 のずれ)。ここでは履歴を窓にだけ混ぜる。
+    pub fn forward_prefill_with_hist(
+        &mut self,
+        hist: &[u32],
+        ctx: &[u32],
+        batch: bool,
+    ) -> Result<Vec<f32>> {
+        self.forward_prefill_inner(ctx, batch, TapTokens::Last, None, None, hist)
+    }
+
+    /// [`Self::forward_prefill_with_hist`] の観測フック付き版 (P53/P54)。
+    /// `hist` の扱いは同じ (窓にだけ混ぜ、KV は進めない)。
+    pub fn forward_prefill_with_hist_tapped_roles<F>(
+        &mut self,
+        hist: &[u32],
+        ctx: &[u32],
+        batch: bool,
+        tokens: TapTokens,
+        mut on_layer: F,
+        roles: Option<&mut RoleRms>,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(&LayerOut<'_>),
+    {
+        let mut hook = |o: &LayerOut<'_>| -> Result<()> {
+            on_layer(o);
+            Ok(())
+        };
+        self.forward_prefill_inner(ctx, batch, tokens, Some(&mut hook), roles, hist)
     }
 
     /// P53: 層の出口観測フック付きの prefill。
@@ -5383,7 +5424,7 @@ impl Qwen4Exp {
             on_layer(o);
             Ok(())
         };
-        self.forward_prefill_inner(ctx, batch, tokens, Some(&mut hook), roles)
+        self.forward_prefill_inner(ctx, batch, tokens, Some(&mut hook), roles, &[])
     }
 
     pub(crate) fn forward_prefill_inner(
@@ -5393,6 +5434,7 @@ impl Qwen4Exp {
         tokens: TapTokens,
         on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
         roles: Option<&mut RoleRms>,
+        hist: &[u32],
     ) -> Result<Vec<f32>> {
         // P78: 層の外の区間計測の分母 (prefill 回数とトークン数)。
         prekprof::note_prefill(ctx.len());
@@ -5427,10 +5469,30 @@ impl Qwen4Exp {
         #[cfg(feature = "cuda")]
         let _pf_hot2_guard = crate::model::expert_vram::prefill_phase_guard();
         let layer_major = batch && self.attn.layer_major_safe();
-        let logits = if layer_major {
-            self.forward_prefill_batch_tapped(ctx, prefill_chunk_for(ctx.len()), tokens, on_layer, roles)?
+        // task 5139: `hist` は PLE の窓にだけ混ぜる (KV は進めない)。バッチ経路は
+        // `forward_prefill_batch_core` の hist 引数で「食わない先頭」を伝える。
+        let n_hist = hist.len();
+        let combined: Vec<u32>;
+        let ctx_all: &[u32] = if n_hist == 0 {
+            ctx
         } else {
-            self.prefill_seq(ctx, tokens, on_layer, roles)?
+            let mut v = Vec::with_capacity(n_hist + ctx.len());
+            v.extend_from_slice(hist);
+            v.extend_from_slice(ctx);
+            combined = v;
+            &combined
+        };
+        let logits = if layer_major {
+            self.forward_prefill_batch_tapped(
+                ctx_all,
+                prefill_chunk_for(ctx.len()),
+                tokens,
+                on_layer,
+                roles,
+                n_hist,
+            )?
+        } else {
+            self.prefill_seq(ctx_all, ctx.len(), tokens, on_layer, roles)?
         };
         // task 154: prefill の GPU スキャンが持つ層状態のバッファ (約 385 MB) を
         // VRAM へ返す。ホスト状態は毎回書き戻してあるので、次はホストから seed する。
@@ -5493,17 +5555,22 @@ impl Qwen4Exp {
 
     /// 逐次 prefill (= decoder と同じ経路)。既存の [`Qwen4Exp::forward_token_at`] を
     /// トークン数だけ呼ぶだけで、数値経路には触らない。
+    ///
+    /// task 5139: `ctx` の先頭 `ctx.len() - n_consume` 個は PLE の窓を作るためだけの
+    /// 履歴で、食わない (KV / GDN は進めない)。
     pub(crate) fn prefill_seq(
         &mut self,
         ctx: &[u32],
+        n_consume: usize,
         tokens: TapTokens,
         mut on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
         mut roles: Option<&mut RoleRms>,
     ) -> Result<Vec<f32>> {
-        if ctx.is_empty() {
+        if n_consume == 0 || ctx.len() < n_consume {
             return Err(one("ctx が空 (現在のトークンが無い)"));
         }
-        let nt = ctx.len();
+        let n_hist = ctx.len() - n_consume;
+        let nt = n_consume;
         let mut logits = Vec::new();
         // P78: このループの間だけ `forward_token_at` の層の外の区間を積む
         // (decode の `forward_token_at` は同じ関数なので、ガードで切り分ける)。
@@ -5523,7 +5590,7 @@ impl Qwen4Exp {
                 Some(r) if want => Some(&mut **r),
                 _ => None,
             };
-            logits = self.forward_token_at(&ctx[..=i], i, nt, true, hook, rr)?;
+            logits = self.forward_token_at(&ctx[..=n_hist + i], i, nt, true, hook, rr)?;
         }
         Ok(logits)
     }
@@ -5531,7 +5598,7 @@ impl Qwen4Exp {
     /// [`Qwen4Exp::forward_prefill_batch_tapped`] のフック無し版 (テスト用)。
     #[allow(dead_code)]
     pub(crate) fn forward_prefill_batch(&mut self, ctx: &[u32], chunk: usize) -> Result<Vec<f32>> {
-        self.forward_prefill_batch_tapped(ctx, chunk, TapTokens::Last, None, None)
+        self.forward_prefill_batch_tapped(ctx, chunk, TapTokens::Last, None, None, 0)
     }
 
     /// 層優先のバッチ prefill。`ctx` を `chunk` トークンずつに切り、チャンク内では
@@ -5551,11 +5618,12 @@ impl Qwen4Exp {
         tokens: TapTokens,
         on_layer: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>>,
         roles: Option<&mut RoleRms>,
+        hist: usize,
     ) -> Result<Vec<f32>> {
         // P109: 従来経路は「最後の 1 位置だけ」。本体 (`forward_prefill_batch_core`)
         // に collect_all=false で渡すだけで、呼び出し規約も数値も不変。
         let mut all =
-            self.forward_prefill_batch_core(ctx, chunk, tokens, on_layer, roles, false, 0)?;
+            self.forward_prefill_batch_core(ctx, chunk, tokens, on_layer, roles, false, hist)?;
         Ok(all
             .pop()
             .expect("collect_all=false は最後の位置の logits を返す"))
@@ -7935,7 +8003,7 @@ pub(crate) fn pf_lin_ok(w: &GgufLinear, k: usize, n: usize) -> bool {
         // task 217: 常駐連鎖 (mix / combine / attn / PLE をデバイスで閉じる) は、
         //   そのどれかを切る設定のときだけ使わない。expert / shared の無効化は
         //   ホスト側の MoE で処理できるので連鎖のまま回す (prefill の速度を保つ)。
-        if pf_mix_dev_on() && pf_hook_ok && !collect_all && iv.resident_safe() {
+        if pf_mix_dev_on() && pf_hook_ok && !collect_all && hist == 0 && iv.resident_safe() {
             // `as_deref_mut` だと外側の寿命に固定されて 2 回目で E0499 になる
             // (`prefill_seq` と同じく短い寿命で借り直す)。
             let hook: Option<&mut dyn FnMut(&LayerOut<'_>) -> Result<()>> = match &mut on_layer {

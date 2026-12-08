@@ -283,9 +283,13 @@ impl Qwen4ExpDecoder {
 
     /// 層優先のバッチ経路で prefill する (`batch == false` なら [`Self::prefill`] と同じ)。
     ///
-    /// `Qwen4Exp::forward_prefill_with` にそのまま渡し、`tokens` を同期させる。
+    /// `Qwen4Exp::forward_prefill_with_hist` に渡し、`tokens` を同期させる。
     /// 数値は逐次版と一致する (テスト `real_model_prefill_timings` が logits の
     /// `to_bits()` で突き合わせている)。速さは層優先 + 行並列ぶんだけ違う。
+    ///
+    /// task 5139: 既に系列状態を持っている (prefix cache 復元・前チャンク) 場合、
+    /// 先頭 `ple_window - 1` 個の PLE 窓に直前の文脈を混ぜる。これが無いと
+    /// 一括 prefill と最大 1.8e-4 ずれる (合成モデルで確認)。
     pub fn prefill_batched(&mut self, prompt: &[u32], batch: bool) -> Result<Vec<f32>> {
         if prompt.is_empty() {
             return Err(one("prefill_batched: プロンプトが空"));
@@ -298,9 +302,17 @@ impl Qwen4ExpDecoder {
             self.tokens.len().saturating_add(prompt.len()),
             self.model.p.kv_bytes_per_token(),
         );
-        let logits = self.model.forward_prefill_with(prompt, true)?;
+        let hist = self.ple_hist();
+        let logits = self.model.forward_prefill_with_hist(&hist, prompt, true)?;
         self.tokens.extend_from_slice(prompt);
         Ok(logits)
+    }
+
+    /// task 5139: PLE の n-gram 窓に必要な直前トークン (`ple_window - 1` 個)。
+    fn ple_hist(&self) -> Vec<u32> {
+        let keep = self.cfg.ple_window.saturating_sub(1);
+        let start = self.tokens.len().saturating_sub(keep);
+        self.tokens[start..].to_vec()
     }
 
     /// [`Self::prefill_batched`] の層の出口フック付き版 (P53)。
@@ -369,7 +381,10 @@ impl Qwen4ExpDecoder {
             self.tokens.len().saturating_add(prompt.len()),
             self.model.p.kv_bytes_per_token(),
         );
-        let logits = self.model.forward_prefill_tapped_roles(prompt, true, tokens, on_layer, roles)?;
+        let hist = self.ple_hist();
+        let logits = self.model.forward_prefill_with_hist_tapped_roles(
+            &hist, prompt, true, tokens, on_layer, roles,
+        )?;
         self.tokens.extend_from_slice(prompt);
         Ok(logits)
     }
