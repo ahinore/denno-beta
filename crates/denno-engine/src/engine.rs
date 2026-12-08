@@ -1146,11 +1146,22 @@ impl Engine {
             }
         }
         let log_z = max as f64 + sum.ln();
+        // P5089: 有限な logits が 1 つも無い (全 NaN / 全 ±inf) と log_z が
+        // 非有限になり、`l - log_z` が `inf - inf = NaN` や `+inf` になって
+        // JSON の logprobs に漏れる。有効な質量が無いときは全 logprob を
+        // -inf に倒す (fail-closed)。有限 logits の値は不変。
+        // 個々の +inf logit (確率 1) は logprob 0 に写す。
         let lp_of = |id: u32| -> f32 {
-            match logits.get(id as usize) {
-                Some(&l) if !l.is_nan() => (l as f64 - log_z) as f32,
-                _ => f32::NEG_INFINITY,
+            let Some(&l) = logits.get(id as usize) else {
+                return f32::NEG_INFINITY;
+            };
+            if l.is_nan() || !log_z.is_finite() {
+                return f32::NEG_INFINITY;
             }
+            if l == f32::INFINITY {
+                return 0.0;
+            }
+            (l as f64 - log_z) as f32
         };
         let bytes = self.tok.piece_bytes(token).unwrap_or_default();
         let mut top = Vec::new();
@@ -2229,6 +2240,44 @@ mod tests {
         assert_eq!(out_a1.text, out_a2.text);
         assert_eq!(out_a1.text, out_b.text);
         assert_eq!(out_a1.output_tokens, out_b.output_tokens);
+    }
+
+    #[test]
+    fn logprobs_of_degenerate_logits_never_leak_nan_or_pos_inf() {
+        // P5089: 全 NaN / 全 ±inf の logits では log_z が非有限になり、
+        // `l - log_z` が NaN や +inf になって API の logprobs に漏れていた。
+        // 修正後は -inf (有効な質量なし) / +inf logit は 0 に写す。
+        let _g = crate::prof::counters_guard();
+        let e = dummy_engine("m", None).unwrap();
+        for logits in [
+            vec![f32::NEG_INFINITY; 8],
+            vec![f32::NAN; 8],
+            vec![f32::INFINITY; 8],
+        ] {
+            let lp = e.capture_token_logprob(&logits, 0, 3);
+            assert!(!lp.logprob.is_nan(), "token logprob が NaN: {logits:?}");
+            assert_eq!(lp.logprob, f32::NEG_INFINITY, "退化 logits は -inf");
+            for t in &lp.top {
+                assert!(!t.logprob.is_nan(), "top logprob が NaN: id={}", t.token);
+                assert!(
+                    t.logprob == f32::NEG_INFINITY,
+                    "top logprob が -inf でない: id={} v={}",
+                    t.token,
+                    t.logprob
+                );
+            }
+        }
+        // 個々の +inf logit (確率 1) は logprob 0。
+        let mixed = [0.0f32, f32::INFINITY, 0.0];
+        assert_eq!(e.capture_token_logprob(&mixed, 1, 3).logprob, 0.0);
+        // 有限 logits の値は不変: 一様 4 語彙なら ln(1/4)。
+        let lp = e.capture_token_logprob(&[0.0f32; 4], 1, 4);
+        let want = (0.25f64).ln() as f32;
+        assert!(
+            (lp.logprob - want).abs() < 1e-6,
+            "lp={} want={want}",
+            lp.logprob
+        );
     }
 
     #[test]
