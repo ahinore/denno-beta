@@ -28,11 +28,19 @@
 //!
 //! 決定論のため固定 sleep で状態を作らず、Condvar ゲートと条件待ちだけを使う。
 //! すべて CPU のみ (ダミーモデル + ダミートークナイザ)。
+//!
+//! task 4934: telemetry の受信キューはプロセス共有なので、このファイル内の
+//! テストを並列実行すると Admit/Done の突き合わせが他テストの分まで拾って
+//! 落ちる。3 本を `TEST_LOCK` で直列化する。
+#![allow(clippy::await_holding_lock)]
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// telemetry の受信キュー (プロセス共有) を触るテストの直列化ゲート。
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use axum::response::sse::Event;
 use axum::Router;
@@ -452,6 +460,7 @@ fn start_collector() -> (Arc<AtomicBool>, std::thread::JoinHandle<Vec<(u32, char
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burst_of_36_mixed_endpoints_exceeding_capacity_leaks_nothing() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const BURST: usize = 36;
     const QUEUE_CAP: usize = 4;
 
@@ -592,6 +601,7 @@ async fn burst_of_36_mixed_endpoints_exceeding_capacity_leaks_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mid_prefill_and_mid_decode_aborts_keep_telemetry_balanced() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _on = TelemetryOn::enable();
     let dropped_before = denno_telemetry::dropped();
     let (collector_stop, collector) = start_collector();
@@ -770,6 +780,7 @@ async fn mid_prefill_and_mid_decode_aborts_keep_telemetry_balanced() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drain_with_active_and_disconnected_queued_jobs_completes_promptly() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gate = Gate::new();
     let state = make_state(gate.clone(), 4);
     let addr = serve(state.clone()).await;

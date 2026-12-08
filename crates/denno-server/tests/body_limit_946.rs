@@ -24,6 +24,12 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+/// `DENNO_MAX_BODY_MB` はプロセス共有の env なので、env を読む / 書くテストは
+/// このゲートで直列化する。task 4934: `default_limit_is_16_mib` も env を読む
+/// 経路 (`resolve_max_body_mb(None)`) を通るため、同じゲートを取らないと
+/// `env_sets_the_limit_and_cli_wins` の set_var と競合して負荷時に落ちる。
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 fn state() -> Arc<AppState> {
     let tok = dummy_tokenizer().unwrap();
     let engine = Engine::from_parts(Box::new(DummyModel), tok, "denno-test", None);
@@ -242,6 +248,7 @@ fn cli_value_wins_over_env_and_default() {
 fn default_limit_is_16_mib() {
     // env が無い状態での既定 (このテストは env を読む経路を通るので、
     // 他のテストと env を共有しないよう単独で評価する)
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(DEFAULT_MAX_BODY_MB, 16);
     assert_eq!(denno_server::DEFAULT_MAX_BODY_MB, 16);
     if std::env::var(denno_server::MAX_BODY_MB_ENV).is_err() {
@@ -253,7 +260,6 @@ fn default_limit_is_16_mib() {
 /// なので、このファイル内で env を触るテストを直列化する。
 #[tokio::test]
 async fn env_sets_the_limit_and_cli_wins() {
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(MAX_BODY_MB_ENV, "1");
     assert_eq!(resolve_max_body_mb(None), 1);
