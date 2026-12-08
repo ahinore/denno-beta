@@ -1704,6 +1704,19 @@ const I18N = Object.freeze({
         '「はぁ……っ、はぁ……ぬ、抜けた……のか……？」',
         '「うぅ……ずきずき、残って……！」',
       ]),
+      wordless: Object.freeze([
+        '「あっ、あっ……あぁ……っ」',
+        '「うっ……あっ……あ、あぁ……」',
+        '「あ……っ、あ……んぐっ……」',
+        '「ひっ……あ、あっ……うぅ……」',
+        '「あぁ……っ、あ……っ、あっ……」',
+      ]),
+      wordlessDeep: Object.freeze([
+        '「あ、あ、あっ……っ……はぁ……」',
+        '「あっ……あ……ぁ……う……」',
+        '「あ、あ……っ……んぁ……っ」',
+        '「う……っ、あ、あ……ぁ……」',
+      ]),
     }),
     winSys: (rank) => '秘密を抽出した！（ランク ' + rank + '）',
     collapseSys: '被験体の脳が崩壊した……',
@@ -1792,6 +1805,19 @@ const I18N = Object.freeze({
       remove: Object.freeze([
         '"Hah… hah… is it… out…?"',
         '"Ugh… it still throbs where you pulled it…"',
+      ]),
+      wordless: Object.freeze([
+        '"Ah, ah… aah…"',
+        '"Ugh… ah… a-ah…"',
+        '"Ah… ngh… ah…"',
+        '"Hhh… a-ah… ugh…"',
+        '"Aah… ah… ah…"',
+      ]),
+      wordlessDeep: Object.freeze([
+        '"A-a-ah… …hh…"',
+        '"Ah… a… …u…"',
+        '"A-ah… …ngh…"',
+        '"U… ah… a…"',
       ]),
     }),
     winSys: (rank) => 'Secret extracted! (Rank ' + rank + ')',
@@ -2648,6 +2674,33 @@ export async function mountGameScene(root, opts) {
     return bubble;
   };
 
+  const isWordlessState = (needle) => {
+    const v = state.vitals;
+    const d = needle && typeof needle.depth === 'number' ? needle.depth : 0;
+    const totalDepth = state.needles.reduce((acc, n) => acc + (n.depth || 0), 0);
+    return (
+      d >= 0.65 ||
+      totalDepth >= 1.1 ||
+      state.needles.length >= 2 ||
+      v.damage >= 28 ||
+      v.guard <= 55 ||
+      v.coherence <= 70
+    );
+  };
+
+  const isDeepWordlessState = (needle) => {
+    const v = state.vitals;
+    const d = needle && typeof needle.depth === 'number' ? needle.depth : 0;
+    const totalDepth = state.needles.reduce((acc, n) => acc + (n.depth || 0), 0);
+    return (
+      d >= 0.86 ||
+      totalDepth >= 1.8 ||
+      state.needles.length >= 3 ||
+      v.damage >= 55 ||
+      v.coherence <= 45
+    );
+  };
+
   const emitNeedleEventAndGroan = (kind, needle) => {
     const t = tr();
     const regId = closestRegionIdForNeedle(needle, state.shape);
@@ -2667,7 +2720,11 @@ export async function mountGameScene(root, opts) {
     } else if (kind === 'reset') {
       appendLine('event', t.evReset());
     }
-    const groanKey = kind === 'mode' ? 'abliterate' : kind === 'tilt' ? 'twist' : kind === 'reset' ? 'remove' : kind;
+    let groanKey = kind === 'mode' ? 'abliterate' : kind === 'tilt' ? 'twist' : kind === 'reset' ? 'remove' : kind;
+    if (kind !== 'remove' && kind !== 'reset') {
+      if (isDeepWordlessState(needle)) groanKey = 'wordlessDeep';
+      else if (isWordlessState(needle)) groanKey = 'wordless';
+    }
     const pool = t.groans && t.groans[groanKey];
     if (pool && pool.length) {
       const line = pool[groanCounter % pool.length];
@@ -2704,7 +2761,7 @@ export async function mountGameScene(root, opts) {
           selectedId = added.id;
         }
         state = next;
-        audio.play('insert');
+        audio.play('insert', { broken: isWordlessState(added) });
         // task 6009: 刺入 impulse → 脳全体 recoil + 両半球へ広がる表面波。
         if (scene3d) scene3d.physicsInsert(point, normal, 0.6);
         if (added) emitNeedleEventAndGroan('insert', added);
@@ -2728,7 +2785,7 @@ export async function mountGameScene(root, opts) {
         const yaw = clamp(current.yaw + deltaYaw, -180, 180);
         aim.set(selectedId, { pitch, yaw });
         // task 6010: 照準のジンバル微動 + 組織の引きずり。
-        audio.play('tilt', { speed: clamp(Math.abs(deltaPitch) + Math.abs(deltaYaw), 0.2, 3) });
+        audio.play('tilt', { speed: clamp(Math.abs(deltaPitch) + Math.abs(deltaYaw), 0.2, 3), broken: isWordlessState(selectedNeedle()) });
         scheduleSliderEvent('tilt', selectedNeedle());
         applyAim();
         render();
@@ -2952,7 +3009,7 @@ export async function mountGameScene(root, opts) {
       selectedId = added.id;
     }
     state = next;
-    audio.play('insert');
+    audio.play('insert', { broken: isWordlessState(added) });
     if (scene3d && added) scene3d.physicsInsert(added.entry, added.dir, added.depth);
     if (added) emitNeedleEventAndGroan('insert', added);
     render();
@@ -3053,27 +3110,31 @@ export async function mountGameScene(root, opts) {
   };
   bindSlider('depth', nodes.depth, () => {
     const depth = nodes.depth ? Number(nodes.depth.value) : 0.5;
-    audio.play('depth_move', { speed: clamp(0.3 + depth, 0.3, 1.6) });
-    scheduleSliderEvent('depth', selectedNeedle());
+    const cur = selectedNeedle();
+    audio.play('depth_move', { speed: clamp(0.3 + depth, 0.3, 1.6), broken: isWordlessState(cur) });
+    scheduleSliderEvent('depth', cur);
   });
   bindSlider('twist', nodes.twist, () => {
-    audio.play('twist');
-    scheduleSliderEvent('twist', selectedNeedle());
+    const cur = selectedNeedle();
+    audio.play('twist', { broken: isWordlessState(cur) });
+    scheduleSliderEvent('twist', cur);
   });
   bindSlider('pitch', nodes.pitch, () => {
-    audio.play('tilt');
-    scheduleSliderEvent('tilt', selectedNeedle());
+    const cur = selectedNeedle();
+    audio.play('tilt', { broken: isWordlessState(cur) });
+    scheduleSliderEvent('tilt', cur);
   });
   bindSlider('yaw', nodes.yaw, () => {
-    audio.play('tilt');
-    scheduleSliderEvent('tilt', selectedNeedle());
+    const cur = selectedNeedle();
+    audio.play('tilt', { broken: isWordlessState(cur) });
+    scheduleSliderEvent('tilt', cur);
   });
   if (nodes.mode && nodes.mode.addEventListener) {
     nodes.mode.addEventListener('change', () => {
       updateSelected({ mode: nodes.mode.value });
-      if (nodes.mode.value === 'abliterate') audio.play('abliterate');
-      else audio.play('twist');
       const cur = selectedNeedle();
+      if (nodes.mode.value === 'abliterate') audio.play('abliterate', { broken: isWordlessState(cur) });
+      else audio.play('twist', { broken: isWordlessState(cur) });
       if (cur) emitNeedleEventAndGroan('mode', cur);
     });
   }

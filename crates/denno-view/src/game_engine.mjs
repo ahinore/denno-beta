@@ -342,9 +342,9 @@ const REFUSAL_LINES_JA = Object.freeze([
 ]);
 
 const SLUR_LINES_JA = Object.freeze([
-  'あ……っ、ことばが……う、うまく……つながらな……',
-  'ぎゅ……っ……だめ、あたまが……とけて……',
-  'い、いま……なにを……きかれた……？',
+  '「あっ、あっ……あぁ……っ……」',
+  '「うっ……あっ……あ、あ……ぁ……」',
+  '「あ……っ、あ……っ……んぁ……」',
 ]);
 
 const JA_ALIASES = Object.freeze({

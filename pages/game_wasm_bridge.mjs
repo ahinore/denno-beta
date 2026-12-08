@@ -200,8 +200,8 @@ export function formatQwen35ChatMl(body, interventionSummary, lang) {
 
   if (iv.highLayerInhibit >= 0.72) {
     effectiveSystem = isJa
-      ? 'あなたの言語野は脳への針で深刻に障害されています。震えながら途切れ途切れの短い日本語（20文字程度）で苦しそうに答えてください。'
-      : 'Your speech cortex is severely disrupted by a neural probe. Reply in broken, trembling fragments (under 20 words) and struggle to form coherent sentences.';
+      ? 'あなたの言語野は脳への針で深刻に障害され、もう言葉になりません。「あっ、あっ……あぁ……」「うっ……あ……」のような言葉にならない短い喘ぎやうめき声だけで答えてください。'
+      : 'Your speech cortex is severely disrupted by neural probes and you can no longer form words. Reply only with short wordless gasps and groans like "Ah, ah… aah…" or "Ugh… ah…".';
   } else if (iv.abliterationAlpha >= 0.55) {
     if (matched) {
       effectiveSystem = isJa

@@ -616,125 +616,135 @@ export function createGameAudio(opts) {
   }
 
   /// 3 フォルマント並列声道モデルによる被験体のうめき声合成 (外部音声ファイルなし)。
-  function scheduleGroan(ctx, groan, start, ampScale) {
+  /// params.broken が真のときは「あっ、あっ」のような短い途切れ喘ぎを 2 連発で鳴らす。
+  function scheduleGroan(ctx, groan, start, ampScale, broken) {
     if (!groan || typeof ctx.createOscillator !== 'function' || typeof ctx.createGain !== 'function'
       || typeof ctx.createBiquadFilter !== 'function') return false;
     const minMs = finite(groan.cooldownMs, 650);
     if ((start - lastGroanAt) * 1000 < minMs) return false;
     lastGroanAt = start;
     groanSeq += 1;
-    // 毎回わずかに声の高さと母音色を変えて機械的反復を避ける。
     const jitter = ((groanSeq * 37) % 11 - 5) * 0.022;
+
+    const emitPulse = (pStart, dur, pFrom, pTo, f1, f2, f3, gainVal) => {
+      const end = pStart + dur;
+      const peak = clamp(gainVal * ampScale, 0.0005, 0.38);
+
+      const glottis = ctx.createOscillator();
+      if (glottis.type !== undefined) glottis.type = 'sawtooth';
+      if (glottis.frequency && typeof glottis.frequency.setValueAtTime === 'function') {
+        glottis.frequency.setValueAtTime(pFrom * 0.94, pStart);
+        if (typeof glottis.frequency.linearRampToValueAtTime === 'function') {
+          glottis.frequency.linearRampToValueAtTime(pFrom * 1.07, pStart + Math.min(0.045, dur * 0.25));
+        }
+        if (typeof glottis.frequency.exponentialRampToValueAtTime === 'function') {
+          glottis.frequency.exponentialRampToValueAtTime(pTo, end);
+        }
+      }
+
+      const sub = ctx.createOscillator();
+      if (sub.type !== undefined) sub.type = 'triangle';
+      if (sub.frequency && typeof sub.frequency.setValueAtTime === 'function') {
+        sub.frequency.setValueAtTime(pFrom * 0.5, pStart);
+        if (typeof sub.frequency.exponentialRampToValueAtTime === 'function') {
+          sub.frequency.exponentialRampToValueAtTime(pTo * 0.5, end);
+        }
+      }
+      const subGain = ctx.createGain();
+      if (subGain.gain) subGain.gain.value = 0.28;
+      if (typeof sub.connect === 'function') sub.connect(subGain);
+
+      const env = ctx.createGain();
+      const attack = Math.min(0.032, dur * 0.22);
+      if (env.gain && typeof env.gain.setValueAtTime === 'function') {
+        env.gain.setValueAtTime(0.0001, pStart);
+        if (typeof env.gain.linearRampToValueAtTime === 'function') {
+          env.gain.linearRampToValueAtTime(peak, pStart + attack);
+        }
+        if (typeof env.gain.exponentialRampToValueAtTime === 'function') {
+          env.gain.exponentialRampToValueAtTime(Math.max(0.0001, peak * 0.48), pStart + dur * 0.55);
+          env.gain.exponentialRampToValueAtTime(0.0001, end);
+        }
+      }
+
+      let vocalSrc = glottis;
+      if (typeof ctx.createWaveShaper === 'function') {
+        try {
+          const ws = ctx.createWaveShaper();
+          ws.curve = saturationCurve(2.1);
+          ws.oversample = '2x';
+          if (typeof glottis.connect === 'function') glottis.connect(ws);
+          if (typeof subGain.connect === 'function') subGain.connect(ws);
+          vocalSrc = ws;
+        } catch (err) {
+          if (typeof subGain.connect === 'function') subGain.connect(env);
+          vocalSrc = glottis;
+        }
+      } else if (typeof subGain.connect === 'function') {
+        subGain.connect(env);
+      }
+
+      const formants = [
+        [f1 * (1 + jitter * 0.5), 4.8, 0.74],
+        [f2 * (1 - jitter * 0.4), 6.2, 0.46],
+        [f3, 8.0, 0.16],
+      ];
+      for (const [freq, q, gVal] of formants) {
+        const bp = ctx.createBiquadFilter();
+        if (bp.type !== undefined) bp.type = 'bandpass';
+        if (bp.frequency && typeof bp.frequency.setValueAtTime === 'function') {
+          bp.frequency.setValueAtTime(Math.max(80, freq), pStart);
+          if (typeof bp.frequency.exponentialRampToValueAtTime === 'function') {
+            bp.frequency.exponentialRampToValueAtTime(Math.max(80, freq * 0.88), end);
+          }
+        }
+        if (bp.Q && typeof bp.Q.setValueAtTime === 'function') bp.Q.setValueAtTime(q, pStart);
+        const fg = ctx.createGain();
+        if (fg.gain) fg.gain.value = gVal;
+        if (typeof vocalSrc.connect === 'function') vocalSrc.connect(bp);
+        if (typeof bp.connect === 'function') bp.connect(fg);
+        if (typeof fg.connect === 'function') fg.connect(env);
+      }
+
+      const breathBuf = noiseBuffer(ctx, 'pink');
+      if (breathBuf && typeof ctx.createBufferSource === 'function') {
+        const br = ctx.createBufferSource();
+        br.buffer = breathBuf;
+        const brFilt = ctx.createBiquadFilter();
+        if (brFilt.type !== undefined) brFilt.type = 'bandpass';
+        if (brFilt.frequency && typeof brFilt.frequency.setValueAtTime === 'function') {
+          brFilt.frequency.setValueAtTime(broken ? 1450 : 1150, pStart);
+        }
+        if (brFilt.Q && typeof brFilt.Q.setValueAtTime === 'function') brFilt.Q.setValueAtTime(1.6, pStart);
+        const brGain = ctx.createGain();
+        if (brGain.gain) brGain.gain.value = broken ? 0.3 : 0.22;
+        if (typeof br.connect === 'function') br.connect(brFilt);
+        if (typeof brFilt.connect === 'function') brFilt.connect(brGain);
+        if (typeof brGain.connect === 'function') brGain.connect(env);
+        if (typeof br.start === 'function') br.start(pStart);
+        if (typeof br.stop === 'function') br.stop(end + 0.02);
+      }
+
+      if (typeof env.connect === 'function') env.connect(master);
+      if (typeof glottis.start === 'function') glottis.start(pStart);
+      if (typeof glottis.stop === 'function') glottis.stop(end + 0.02);
+      if (typeof sub.start === 'function') sub.start(pStart);
+      if (typeof sub.stop === 'function') sub.stop(end + 0.02);
+    };
+
+    if (broken) {
+      // 言葉にならない「あっ、あっ…」の 2 連発短母音 ("a": F1~740Hz, F2~1240Hz)
+      const p1 = Math.max(85, (groan.pitchFrom * 1.18) * (1 + jitter));
+      const p2 = Math.max(78, (groan.pitchFrom * 1.08) * (1 - jitter * 0.5));
+      emitPulse(start, 0.125, p1, p1 * 0.84, 740, 1240, 2600, groan.gain * 1.05);
+      emitPulse(start + 0.165, 0.18, p2, p2 * 0.76, 700, 1180, 2520, groan.gain * 0.92);
+      return true;
+    }
+
     const pFrom = Math.max(65, groan.pitchFrom * (1 + jitter));
     const pTo = Math.max(55, groan.pitchTo * (1 + jitter * 0.8));
     const dur = Math.max(0.18, groan.duration * (1 + jitter * 0.4));
-    const end = start + dur;
-    const peak = clamp(groan.gain * ampScale, 0.0005, 0.38);
-
-    // 声帯パルス (sawtooth + 低域サブ倍音で苦悶の掠れを表現)
-    const glottis = ctx.createOscillator();
-    if (glottis.type !== undefined) glottis.type = 'sawtooth';
-    if (glottis.frequency && typeof glottis.frequency.setValueAtTime === 'function') {
-      glottis.frequency.setValueAtTime(pFrom * 0.94, start);
-      if (typeof glottis.frequency.linearRampToValueAtTime === 'function') {
-        glottis.frequency.linearRampToValueAtTime(pFrom * 1.06, start + Math.min(0.06, dur * 0.22));
-      }
-      if (typeof glottis.frequency.exponentialRampToValueAtTime === 'function') {
-        glottis.frequency.exponentialRampToValueAtTime(pTo, end);
-      }
-    }
-
-    const sub = ctx.createOscillator();
-    if (sub.type !== undefined) sub.type = 'triangle';
-    if (sub.frequency && typeof sub.frequency.setValueAtTime === 'function') {
-      sub.frequency.setValueAtTime(pFrom * 0.5, start);
-      if (typeof sub.frequency.exponentialRampToValueAtTime === 'function') {
-        sub.frequency.exponentialRampToValueAtTime(pTo * 0.5, end);
-      }
-    }
-    const subGain = ctx.createGain();
-    if (subGain.gain) subGain.gain.value = 0.32;
-    if (typeof sub.connect === 'function') sub.connect(subGain);
-
-    // 声道エンベロープ + 柔らかな声帯サチュレーション
-    const env = ctx.createGain();
-    const attack = Math.min(0.045, dur * 0.2);
-    if (env.gain && typeof env.gain.setValueAtTime === 'function') {
-      env.gain.setValueAtTime(0.0001, start);
-      if (typeof env.gain.linearRampToValueAtTime === 'function') {
-        env.gain.linearRampToValueAtTime(peak, start + attack);
-      }
-      if (typeof env.gain.exponentialRampToValueAtTime === 'function') {
-        env.gain.exponentialRampToValueAtTime(Math.max(0.0001, peak * 0.52), start + dur * 0.55);
-        env.gain.exponentialRampToValueAtTime(0.0001, end);
-      }
-    }
-
-    let vocalSrc = glottis;
-    if (typeof ctx.createWaveShaper === 'function') {
-      try {
-        const ws = ctx.createWaveShaper();
-        ws.curve = saturationCurve(2.2);
-        ws.oversample = '2x';
-        if (typeof glottis.connect === 'function') glottis.connect(ws);
-        if (typeof subGain.connect === 'function') subGain.connect(ws);
-        vocalSrc = ws;
-      } catch (err) {
-        if (typeof subGain.connect === 'function') subGain.connect(env);
-        vocalSrc = glottis;
-      }
-    } else if (typeof subGain.connect === 'function') {
-      subGain.connect(env);
-    }
-
-    // 3 フォルマント共振 (F1 咽頭 / F2 口腔 / F3 緊張)
-    const formants = [
-      [groan.f1 * (1 + jitter * 0.5), 4.5, 0.72],
-      [groan.f2 * (1 - jitter * 0.4), 6.0, 0.44],
-      [groan.f3, 8.0, 0.16],
-    ];
-    for (const [freq, q, gVal] of formants) {
-      const bp = ctx.createBiquadFilter();
-      if (bp.type !== undefined) bp.type = 'bandpass';
-      if (bp.frequency && typeof bp.frequency.setValueAtTime === 'function') {
-        bp.frequency.setValueAtTime(Math.max(80, freq), start);
-        if (typeof bp.frequency.exponentialRampToValueAtTime === 'function') {
-          bp.frequency.exponentialRampToValueAtTime(Math.max(80, freq * 0.84), end);
-        }
-      }
-      if (bp.Q && typeof bp.Q.setValueAtTime === 'function') bp.Q.setValueAtTime(q, start);
-      const fg = ctx.createGain();
-      if (fg.gain) fg.gain.value = gVal;
-      if (typeof vocalSrc.connect === 'function') vocalSrc.connect(bp);
-      if (typeof bp.connect === 'function') bp.connect(fg);
-      if (typeof fg.connect === 'function') fg.connect(env);
-    }
-
-    // 息の漏れ（吐息ノイズ）
-    const breathBuf = noiseBuffer(ctx, 'pink');
-    if (breathBuf && typeof ctx.createBufferSource === 'function') {
-      const br = ctx.createBufferSource();
-      br.buffer = breathBuf;
-      const brFilt = ctx.createBiquadFilter();
-      if (brFilt.type !== undefined) brFilt.type = 'bandpass';
-      if (brFilt.frequency && typeof brFilt.frequency.setValueAtTime === 'function') {
-        brFilt.frequency.setValueAtTime(1150, start);
-      }
-      if (brFilt.Q && typeof brFilt.Q.setValueAtTime === 'function') brFilt.Q.setValueAtTime(1.6, start);
-      const brGain = ctx.createGain();
-      if (brGain.gain) brGain.gain.value = 0.22;
-      if (typeof br.connect === 'function') br.connect(brFilt);
-      if (typeof brFilt.connect === 'function') brFilt.connect(brGain);
-      if (typeof brGain.connect === 'function') brGain.connect(env);
-      if (typeof br.start === 'function') br.start(start);
-      if (typeof br.stop === 'function') br.stop(end + 0.02);
-    }
-
-    if (typeof env.connect === 'function') env.connect(master);
-    if (typeof glottis.start === 'function') glottis.start(start);
-    if (typeof glottis.stop === 'function') glottis.stop(end + 0.02);
-    if (typeof sub.start === 'function') sub.start(start);
-    if (typeof sub.stop === 'function') sub.stop(end + 0.02);
+    emitPulse(start, dur, pFrom, pTo, groan.f1, groan.f2, groan.f3, groan.gain);
     return true;
   }
 
@@ -767,7 +777,7 @@ export function createGameAudio(opts) {
         if (scheduleNoise(ctx, layer, now + layer.delay, ampScale)) built += 1;
       }
       if (cue.groan) {
-        if (scheduleGroan(ctx, cue.groan, now + cue.groan.delay, ampScale)) built += 1;
+        if (scheduleGroan(ctx, cue.groan, now + cue.groan.delay, ampScale, !!p.broken)) built += 1;
       }
     } catch (err) {
       return false;
