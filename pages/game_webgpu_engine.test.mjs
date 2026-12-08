@@ -16,6 +16,8 @@ import {
   MAX_PREFILL_B,
   buildMatmulWgsl,
   buildFusedSwiGLUWgsl,
+  buildFullPrepWgsl,
+  buildFullAttnWgsl,
   shaderSources,
   planPrefillChunks,
   createReferenceModel,
@@ -27,6 +29,11 @@ import {
   dotBlockWord,
   f32ToF16,
   QUANT_BLOCKS,
+  HistoryUploader,
+  unpackTelemetry,
+  packF16Pair,
+  unpackF16Pair,
+  jsFusedResidualPost,
 } from './game_webgpu_engine.mjs';
 
 // ---------------------------------------------------------------------------
@@ -212,7 +219,7 @@ globalThis.GPUBufferUsage = {
 globalThis.GPUMapMode = { READ: 1 };
 
 function makeMockDevice() {
-  const stats = { submits: 0, writes: 0, dispatches: 0 };
+  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, pipeDispatches: {} };
   const makeBuffer = (desc) => {
     const size = Math.max(16, desc.size | 0);
     const ab = new ArrayBuffer(size);
@@ -220,16 +227,20 @@ function makeMockDevice() {
     return {
       size,
       usage: desc.usage,
-      mapAsync: async () => {},
+      mapAsync: async () => { stats.maps += 1; },
       unmap() {},
       getMappedRange() { return ab; },
       destroy() {},
     };
   };
+  let curLabel = null;
   const pass = {
-    setPipeline() {},
+    setPipeline(p) { curLabel = p && p.label ? p.label : null; },
     setBindGroup() {},
-    dispatchWorkgroups() { stats.dispatches += 1; },
+    dispatchWorkgroups() {
+      stats.dispatches += 1;
+      if (curLabel) stats.pipeDispatches[curLabel] = (stats.pipeDispatches[curLabel] || 0) + 1;
+    },
     end() {},
   };
   const encoder = {
@@ -607,4 +618,266 @@ test('fused SwiGLU removes 2 dispatches per layer and falls back on mixed quant 
     2 * layers * chunks,
     `expected ${2 * layers * chunks} extra dispatches for the 3-pass fallback`,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 7. Incremental history buffer upload (prompt once, then 1 token / step)
+// ---------------------------------------------------------------------------
+
+test('HistoryUploader uploads the prompt once and appends single tokens', () => {
+  const up = new HistoryUploader(64);
+  const first = up.plan(32);
+  assert.deepEqual(first, { mode: 'full', histStart: 0, count: 32, bufferOffset: 0, histLen: 32 });
+  const second = up.plan(33);
+  assert.deepEqual(second, { mode: 'append', histStart: 32, count: 1, bufferOffset: 32, histLen: 33 });
+  const third = up.plan(34);
+  assert.deepEqual(third, { mode: 'append', histStart: 33, count: 1, bufferOffset: 33, histLen: 34 });
+  // Re-planning the same length is a no-op.
+  assert.equal(up.plan(34).mode, 'none');
+});
+
+test('HistoryUploader rewrites on max_ctx wrap and after reset', () => {
+  const maxCtx = 8;
+  const up = new HistoryUploader(maxCtx);
+  assert.equal(up.plan(6).mode, 'full');
+  assert.deepEqual(up.plan(7), { mode: 'append', histStart: 6, count: 1, bufferOffset: 6, histLen: 7 });
+  assert.deepEqual(up.plan(8), { mode: 'append', histStart: 7, count: 1, bufferOffset: 7, histLen: 8 });
+  // 9 tokens > max_ctx: window slides to [1..8], full rewrite.
+  const wrap = up.plan(9);
+  assert.deepEqual(wrap, { mode: 'full', histStart: 1, count: 8, bufferOffset: 0, histLen: 8 });
+  // Every further step keeps sliding -> full rewrite each time.
+  const next = up.plan(10);
+  assert.equal(next.mode, 'full');
+  assert.equal(next.histStart, 2);
+  // reset forces a fresh full upload.
+  up.reset();
+  assert.deepEqual(up.plan(3), { mode: 'full', histStart: 0, count: 3, bufferOffset: 0, histLen: 3 });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Single consolidated telemetry readback layout
+// ---------------------------------------------------------------------------
+
+test('unpackTelemetry reads ids, vals and rms from one packed buffer', () => {
+  const topkTotal = 8;
+  const nLayer = 3;
+  const bytes = topkTotal * 4 * 2 + nLayer * 4;
+  const ab = new ArrayBuffer(bytes);
+  const u32 = new Uint32Array(ab);
+  const f32 = new Float32Array(ab);
+  for (let i = 0; i < topkTotal; i++) u32[i] = 1000 + i;
+  for (let i = 0; i < topkTotal; i++) f32[topkTotal + i] = 0.5 * i - 1;
+  for (let i = 0; i < nLayer; i++) f32[topkTotal * 2 + i] = 2 + i * 0.25;
+  const { ids, vals, rms } = unpackTelemetry(ab, { topkTotal, nLayer });
+  assert.deepEqual(Array.from(ids), Array.from({ length: topkTotal }, (_, i) => 1000 + i));
+  assert.ok(Math.abs(vals[3] - (0.5 * 3 - 1)) < 1e-6);
+  assert.ok(Math.abs(rms[2] - 2.5) < 1e-6);
+});
+
+test('decode uses exactly one mapAsync per readback (not three)', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  // Keep decoding instead of breaking on the fake piece decoder.
+  wasm.denno_decode_token_piece = () => 0;
+  const { device, stats } = makeMockDevice();
+
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    stats.maps = 0;
+    await engine.generate({
+      promptIds: Array.from({ length: 8 }, (_, i) => i % cfg.vocab_size),
+      maxNew: 4,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    // 1 prefill read + 3 decode reads (last step breaks before re-encoding).
+    assert.equal(stats.maps, 4, `expected 4 mapAsync, got ${stats.maps}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Fused residual-2 + post-layer parity
+// ---------------------------------------------------------------------------
+
+test('fused residual+post applies needle scale, abliteration, RMS and capture', () => {
+  const n = 8;
+  const layer = 1;
+  const x = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const delta = new Float32Array([0.5, -0.5, 1, -1, 2, -2, 0.25, -0.25]);
+  const controls = [{ attn: 1, ffn: 1, ablit: 0 }, { attn: 0.5, ffn: 2.0, ablit: 0.25 }];
+  const dirs = new Float32Array(2 * n);
+  for (let i = 0; i < n; i++) dirs[layer * n + i] = Math.sin(i + 1);
+  // Normalize the direction as calibration would.
+  let nrm = 0;
+  for (let i = 0; i < n; i++) nrm += dirs[layer * n + i] ** 2;
+  nrm = Math.sqrt(nrm);
+  for (let i = 0; i < n; i++) dirs[layer * n + i] /= nrm;
+
+  // Reference: separate residual add then post-layer.
+  const ref = Float32Array.from(x);
+  for (let i = 0; i < n; i++) ref[i] += controls[layer].ffn * delta[i];
+  let dot = 0;
+  for (let i = 0; i < n; i++) dot += ref[i] * dirs[layer * n + i];
+  const coef = controls[layer].ablit * dot;
+  for (let i = 0; i < n; i++) ref[i] -= coef * dirs[layer * n + i];
+  let ss = 0;
+  for (let i = 0; i < n; i++) ss += ref[i] * ref[i];
+  const refRms = Math.sqrt(ss / n);
+
+  const got = Float32Array.from(x);
+  const captureBuf = new Float32Array(2 * n);
+  const rms = jsFusedResidualPost(got, delta, {
+    n,
+    layer,
+    isFfn: true,
+    controls,
+    refusalReady: true,
+    refusalDirs: dirs,
+    capture: true,
+    captureBuf,
+    m: 1,
+  });
+  assert.ok(maxAbsDiff(got, ref) < 1e-6, 'fused residual/abliteration mismatch');
+  assert.ok(Math.abs(rms[0] - refRms) < 1e-6, 'fused RMS mismatch');
+  assert.ok(maxAbsDiff(captureBuf.subarray(layer * n, layer * n + n), ref) < 1e-6, 'capture mismatch');
+
+  // isFfn=false must use the attn needle scale instead.
+  const gotAttn = Float32Array.from(x);
+  jsFusedResidualPost(gotAttn, delta, { n, layer, isFfn: false, controls, m: 1 });
+  const refAttn = Float32Array.from(x);
+  for (let i = 0; i < n; i++) refAttn[i] += controls[layer].attn * delta[i];
+  assert.ok(maxAbsDiff(gotAttn, refAttn) < 1e-6, 'attn needle scale mismatch');
+});
+
+test('fused residual+post skips RMS for non-final prefill tokens', () => {
+  const n = 4;
+  const m = 3;
+  const x = new Float32Array(m * n).fill(1);
+  const delta = new Float32Array(m * n).fill(0.5);
+  const rms = jsFusedResidualPost(x, delta, { n, layer: 0, controls: [{ attn: 1, ffn: 1, ablit: 0 }], m });
+  assert.equal(rms[0], 0);
+  assert.equal(rms[1], 0);
+  // Only the final token's RMS is computed; x[0..] all became 1.5.
+  assert.ok(Math.abs(rms[2] - 1.5) < 1e-6);
+});
+
+// ---------------------------------------------------------------------------
+// 10. Packed f16 KV cache precision
+// ---------------------------------------------------------------------------
+
+test('packF16Pair round-trips and keeps attention within 1e-3', () => {
+  for (const v of [0, 0.1, -0.1, 1, -1, 3.14159, 100, -1000]) {
+    const [a] = unpackF16Pair(packF16Pair(v, 0));
+    assert.ok(Math.abs(a - v) <= Math.max(1e-3, Math.abs(v) * 1e-3), `pair f16 ${v} -> ${a}`);
+  }
+  const T = 12;
+  const dh = 8;
+  const scale = 1 / Math.sqrt(dh);
+  const q = Array.from({ length: dh }, (_, i) => Math.sin(i * 0.7));
+  const K = [];
+  const V = [];
+  for (let t = 0; t < T; t++) {
+    K.push(Array.from({ length: dh }, (_, i) => Math.cos(t * 0.3 + i * 0.5)));
+    V.push(Array.from({ length: dh }, (_, i) => Math.sin(t * 0.11 - i * 0.2)));
+  }
+  // Packed copy.
+  const Kp = K.map((row) => {
+    const out = [];
+    for (let i = 0; i < dh; i += 2) out.push(packF16Pair(row[i], row[i + 1]));
+    return out;
+  });
+  const Vp = V.map((row) => {
+    const out = [];
+    for (let i = 0; i < dh; i += 2) out.push(packF16Pair(row[i], row[i + 1]));
+    return out;
+  });
+  function attend(getK, getV) {
+    const scores = [];
+    for (let t = 0; t < T; t++) {
+      const k = getK(t);
+      let s = 0;
+      for (let i = 0; i < dh; i++) s += q[i] * k[i];
+      scores.push(s * scale);
+    }
+    const mx = Math.max(...scores);
+    let sum = 0;
+    const w = scores.map((s) => { const e = Math.exp(s - mx); sum += e; return e; });
+    const out = new Array(dh).fill(0);
+    for (let t = 0; t < T; t++) {
+      const v = getV(t);
+      for (let i = 0; i < dh; i++) out[i] += (w[t] / sum) * v[i];
+    }
+    return out;
+  }
+  function unpackRow(words, len) {
+    const out = [];
+    for (const w of words) {
+      const [a, b] = unpackF16Pair(w);
+      out.push(a, b);
+    }
+    return out.slice(0, len);
+  }
+  const refOut = attend((t) => K[t], (t) => V[t]);
+  const packedOut = attend(
+    (t) => unpackRow(Kp[t], dh),
+    (t) => unpackRow(Vp[t], dh),
+  );
+  let maxd = 0;
+  for (let i = 0; i < dh; i++) maxd = Math.max(maxd, Math.abs(refOut[i] - packedOut[i]));
+  assert.ok(maxd <= 1e-3, `packed KV attention diff ${maxd} > 1e-3`);
+});
+
+test('packed KV shaders emit pack2x16float and halve the u32 word count', () => {
+  const prep = buildFullPrepWgsl(true);
+  const attn = buildFullAttnWgsl(true);
+  assert.match(prep, /var<storage, read_write> kv_k: array<u32>/);
+  assert.match(prep, /pack2x16float/);
+  assert.match(attn, /var<storage, read> kv_k: array<u32>/);
+  assert.match(attn, /unpack2x16float/);
+  const prepF32 = buildFullPrepWgsl(false);
+  const attnF32 = buildFullAttnWgsl(false);
+  assert.match(prepF32, /kv_k: array<f32>/);
+  assert.ok(!prepF32.includes('pack2x16float'));
+  assert.match(attnF32, /kv_k: array<f32>/);
+  assert.ok(!attnF32.includes('unpack2x16float'));
+  // Both variants keep a single compute entry point.
+  for (const src of [prep, attn, prepF32, attnF32]) {
+    assert.equal((src.match(/@compute\b/g) || []).length, 1);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. Dispatch-count reduction from the fused residual-2 + post pass
+// ---------------------------------------------------------------------------
+
+test('fused residual-2 + post emits one dispatch per layer and drops post_layer', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    stats.pipeDispatches = {};
+    await engine.generate({
+      promptIds: Array.from({ length: 32 }, (_, i) => i % cfg.vocab_size),
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    const chunks = Math.ceil(32 / MAX_PREFILL_B);
+    const layers = cfg.n_layer;
+    // Only residual-1 (attn) still uses res_add; residual-2 folded into res_post.
+    assert.equal(stats.pipeDispatches.res_add, layers * chunks, 'res_add count');
+    assert.equal(stats.pipeDispatches.res_post, layers * chunks, 'res_post count');
+    assert.equal(stats.pipeDispatches.post_layer, undefined, 'post_layer must not run');
+  });
 });
