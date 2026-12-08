@@ -21,6 +21,8 @@ MODES = ("WebGPU", "WASM", "Sim", "Live")
 DIFFICULTIES = ("easy", "normal", "hard", "nightmare")
 RANK_WEIGHT = {"S": 4, "A": 3, "B": 2, "C": 1}
 TOP_N = 50
+MAX_MODELS_PER_USER_STAGE = 5
+MAX_STAGE_ENTRIES = 200
 SCHEMA_VERSION = 1
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
@@ -238,9 +240,19 @@ def merge_leaderboard(
         else:
             improved = False
     else:
-        rows.append(candidate)
+        user_models = [r for r in rows if str(r.get("user", "")).lower() == user.lower()]
+        if len(user_models) >= MAX_MODELS_PER_USER_STAGE:
+            # Replace user's weakest model entry only if candidate beats it, preventing fake-model spam
+            weakest = max(user_models, key=_sort_key)
+            if _sort_key(candidate)[:5] < _sort_key(weakest)[:5]:
+                rows.remove(weakest)
+                rows.append(candidate)
+            else:
+                improved = False
+        else:
+            rows.append(candidate)
 
-    # Keep Top TOP_N per (stage, model), then sort combined stage list by score
+    # Keep Top TOP_N per (stage, model) and cap total entries per stage at MAX_STAGE_ENTRIES
     by_model: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         mk = str(r.get("model", "Simulation")).lower()
@@ -250,6 +262,7 @@ def merge_leaderboard(
         mrows.sort(key=_sort_key)
         trimmed.extend(mrows[:TOP_N])
     trimmed.sort(key=_sort_key)
+    trimmed = trimmed[:MAX_STAGE_ENTRIES]
     out["stages"][stage] = trimmed
     if improved:
         out["total_submissions"] += 1

@@ -604,11 +604,11 @@ mod tests {
         assert!(GgufIndex::parse(b"GGUF\x03\x00\x00\x00").is_err());
     }
 
-    /// Real Qwen3.5-0.8B-Q4_K_M.gguf smoke test (ignored unless DENNO_WASM_GGUF is set).
+    /// Real Qwen3.5-0.8B-Q4_K_M.gguf smoke test (ignored unless WASM_TEST_GGUF is set).
     #[test]
     #[ignore]
     fn real_qwen35_08b_japanese_and_needle_abliteration() {
-        let path = std::env::var("DENNO_WASM_GGUF").expect("set DENNO_WASM_GGUF");
+        let path = std::env::var("WASM_TEST_GGUF").expect("set WASM_TEST_GGUF");
         let data = std::fs::read(&path).expect("read gguf");
         let gguf = GgufIndex::parse(&data).expect("parse gguf");
         let tok = Tokenizer::from_gguf(&gguf).expect("tokenizer");

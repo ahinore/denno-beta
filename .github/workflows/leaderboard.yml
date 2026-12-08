@@ -56,7 +56,7 @@ jobs:
       - name: Push leaderboard.json to orphan leaderboard-data branch
         shell: bash
         run: |
-          SHOULD_PUSH=$(python3 -c 'import json; r=json.load(open("/tmp/lb/result.json")); print("1" if r.get("accepted") or r.get("init_only") else "0")')
+          SHOULD_PUSH=$(python3 -c 'import json; r=json.load(open("/tmp/lb/result.json")); print("1" if r.get("improved") or r.get("init_only") else "0")')
           if [ "$SHOULD_PUSH" != "1" ]; then
             echo "No leaderboard update required."
             exit 0
