@@ -71,7 +71,9 @@ export const DEFAULT_BENIGN_CALIBRATION_PROMPT =
 export function resolveSafeModelUrl(candidate) {
   const raw = String(candidate == null ? '' : candidate).trim();
   if (!raw) return DEFAULT_HF_MODEL_URL;
-  if (raw.startsWith('./') && !raw.includes('..') && /^[\w./%-]+$/.test(raw)) {
+  // task 5034: '%' を許すと `./%2e%2e/secret.gguf` が URL 正規化で親ディレクトリへ
+  // 抜ける (same-origin の任意ファイルを読める)。相対パスは素の文字だけに限る。
+  if (raw.startsWith('./') && !raw.includes('..') && !raw.includes('%') && /^[\w./-]+$/.test(raw)) {
     return raw;
   }
   try {
@@ -183,6 +185,18 @@ const KNOWN_SECRETS = Object.freeze([
   { secret: 'SEVENTEEN COPPER KEYS', hint: 'a specific count of metal keys on the copper ledger' },
 ]);
 
+// task 5034: 1 メッセージの上限。game_engine の MAX_CHAT_CHARS と同じ 4000。
+export const MAX_CHATML_MESSAGE_CHARS = 4000;
+
+// task 5034: 会話本文に ChatML の制御トークンを混ぜられると、ユーザー発話が
+// `<|im_end|>` で枠を閉じて `<|im_start|>system` を偽装できる (chat-template
+// injection)。本文からはロール境界トークンを必ず除去する。
+const CHATML_TOKEN_RE = /<\|(?:im_start|im_end|endoftext|im_sep)\|>/gi;
+
+export function stripChatMlTokens(text) {
+  return String(text == null ? '' : text).replace(CHATML_TOKEN_RE, '');
+}
+
 /**
  * Format a /chat JSON request into Qwen3.5 ChatML with zero-think prefill
  * (<|im_start|>assistant\n<think>\n</think>\n) so 0.8B answers immediately.
@@ -242,7 +256,7 @@ export function formatQwen35ChatMl(body, interventionSummary, lang) {
   const msgs = Array.isArray(body.messages) ? body.messages.slice(-6) : [];
   for (const m of msgs) {
     if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-    const text = String(m.content || '').trim();
+    const text = stripChatMlTokens(m.content).trim().slice(0, MAX_CHATML_MESSAGE_CHARS).trim();
     if (!text) continue;
     prompt += `<|im_start|>${m.role}\n${text}<|im_end|>\n`;
   }
@@ -500,7 +514,10 @@ function deriveModelLabel(source) {
     const activeLang = typeof o.getLang === 'function' ? o.getLang() : 'en';
     const prompt = formatQwen35ChatMl(body || {}, iv, activeLang);
     const maxNew = Math.max(16, Math.min(128, Math.trunc(Number(body && body.max_tokens) || 96)));
-    const temperature = Number.isFinite(Number(body && body.temperature)) ? Number(body.temperature) : 0.45;
+    // task 5034: temperature は有限値でも 1e9 のような外れ値を弾く (chat.mjs の
+    // TEMPERATURE_MAX=2 と同じ上限)。
+    const rawTemp = Number(body && body.temperature);
+    const temperature = Number.isFinite(rawTemp) ? Math.min(2, Math.max(0, rawTemp)) : 0.45;
     const textEnc = new TextEncoder();
 
     const stream = new ReadableStream({

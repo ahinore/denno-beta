@@ -103,3 +103,91 @@ test('listBoardModels and filterBoardEntries support per-model rankings', () => 
   assert.equal(filterBoardEntries(board, 'orchid', 'Simulation')[0].user, 'bob');
   assert.equal(filterBoardEntries(board, 'orchid', 'Qwen3.8-Flash-Next')[0].user, 'carol');
 });
+
+// task 5034: 改竄された leaderboard.json / localStorage の敵対的検証。
+test('5034 leaderboard: Infinity / NaN / 桁外れの数値は有限の整数へ丸める', () => {
+  const board = parseLeaderboardJson({
+    updated_at: '2026-12-08T06:00:00Z',
+    total_submissions: Infinity,
+    stages: {
+      orchid: [
+        { user: 'a', rank: 'S', score: Infinity, needles: Infinity, turns: NaN, damage: -Infinity },
+        { user: 'b', rank: 'A', score: 1e999, needles: -3, turns: 1e12, damage: 1e9 },
+        { user: 'c', rank: 'B', score: 'NaN', needles: 'x', turns: {}, damage: null },
+      ],
+    },
+  });
+  assert.ok(Number.isFinite(board.totalSubmissions) && board.totalSubmissions >= 0);
+  assert.equal(board.stages.orchid.length, 3);
+  for (const row of board.stages.orchid) {
+    for (const key of ['score', 'needles', 'turns', 'damage']) {
+      assert.ok(Number.isFinite(row[key]), `${key} が有限でない: ${row[key]}`);
+      assert.equal(row[key], Math.round(row[key]));
+    }
+    assert.ok(row.needles >= 0 && row.needles <= 5, `needles が範囲外: ${row.needles}`);
+    assert.ok(row.damage >= 0 && row.damage <= 100, `damage が範囲外: ${row.damage}`);
+    assert.ok(row.score >= -1000 && row.score <= 1000, `score が範囲外: ${row.score}`);
+  }
+  // 壊れた型 / 配列でない stages でも落ちない。
+  const weird = parseLeaderboardJson({ stages: { orchid: 'nope', witness: [null, 1, 'x'] } });
+  assert.deepEqual(weird.stages.orchid, []);
+  assert.deepEqual(weird.stages.witness, []);
+});
+
+test('5034 leaderboard: __proto__ / constructor の stage キーで prototype を辿らない', () => {
+  const board = parseLeaderboardJson({
+    stages: { orchid: [{ user: 'a', rank: 'S', score: 290 }] },
+  });
+  for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    assert.doesNotThrow(() => {
+      assert.deepEqual(filterBoardEntries(board, key), []);
+      assert.doesNotThrow(() => listBoardModels(board, key));
+    }, `stage=${key}`);
+  }
+  assert.equal({}.polluted, undefined);
+  assert.equal(Object.prototype.polluted, undefined);
+  // stages に __proto__ 行を混ぜても Object.prototype は汚れない。
+  const polluted = parseLeaderboardJson(
+    JSON.parse('{"stages":{"orchid":[{"user":"x","rank":"S","score":1,"__proto__":{"polluted":"yes"}}]}}'),
+  );
+  assert.equal({}.polluted, undefined);
+  assert.equal(polluted.stages.orchid.length, 1);
+});
+
+test('5034 leaderboard: 範囲外 / 崩壊状態の entry は投稿 URL を作らない', () => {
+  const valid = {
+    stageId: 'orchid',
+    coherence: 100,
+    memory: 100,
+    damage: 0,
+    needles: 1,
+    turns: 2,
+    mode: 'Sim',
+  };
+  assert.ok(buildScoreIssueUrl(valid));
+  const hostile = [
+    { ...valid, needles: -100 },
+    { ...valid, needles: 6 },
+    { ...valid, needles: 1.5 },
+    { ...valid, turns: 0 },
+    { ...valid, turns: 201 },
+    { ...valid, coherence: -1 },
+    { ...valid, coherence: 101 },
+    { ...valid, damage: 200 },
+    { ...valid, memory: Infinity },
+    { ...valid, coherence: NaN },
+    { ...valid, damage: 95 },
+    { ...valid, coherence: 15 },
+    { ...valid, memory: 10 },
+    { ...valid, turns: undefined },
+    { ...valid, needles: 'many' },
+  ];
+  for (const entry of hostile) {
+    assert.equal(buildScoreIssueUrl(entry), null, `通ってはいけない: ${JSON.stringify(entry)}`);
+  }
+  // 有効な entry は従来どおりスコア式と一致する。
+  const url = new URL(buildScoreIssueUrl(valid));
+  assert.ok(url.searchParams.get('title').includes('Rank S'));
+  assert.ok(url.searchParams.get('title').includes('290 pts'));
+});
+
