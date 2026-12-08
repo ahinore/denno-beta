@@ -609,6 +609,9 @@ impl Qwen4ExpDecoder {
     ///
     /// - EOS は照合で到達した時点で打ち切り。受理せず食わない
     ///   (`confirmed` に含まれず、`logits` は空。serve 契約どおり)。
+    /// - `q0` が EOS のときも同様に食わず、`confirmed` 空 / `eos = true` /
+    ///   `logits` 空を返す (fail-closed。呼び出し側が EOS を渡し忘れても
+    ///   EOS を KV に残さない)。
     /// - `draft` が `max_ctx` を超えるぶんだけ長いときは切り詰める
     ///   (通常 decode の到達点と同じ上限)。
     pub fn spec_verify(&mut self, q0: u32, draft: &[u32], eos: Option<u32>) -> Result<SpecStep> {
@@ -619,6 +622,18 @@ impl Qwen4ExpDecoder {
         let win = self.cfg.ple_window;
         if win == 0 {
             return Err(one("ple_window が 0 (PLE 索引の窓が無い)"));
+        }
+        // task 5119: q0 が EOS なら食わずに停止する。旧実装は feed_one(q0) を
+        // 先に呼んでいたので、EOS が `tokens` / KV と `confirmed` に入った
+        // (post-EOS leak)。max_ctx が埋まっていてもエラーにせず EOS 停止にする。
+        if Some(q0) == eos {
+            return Ok(SpecStep {
+                confirmed: Vec::new(),
+                eos: true,
+                logits: Vec::new(),
+                n_accepted: 0,
+                n_offered: 0,
+            });
         }
         // max_ctx に収まるぶんだけ draft を使う (通常 decode の到達点と同じ上限)。
         let room = max.saturating_sub(self.tokens.len() + 1);
