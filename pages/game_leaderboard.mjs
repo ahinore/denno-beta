@@ -5,6 +5,7 @@ export const LEADERBOARD_REPO = 'ahinore/denno-beta';
 export const LEADERBOARD_URL =
   'https://raw.githubusercontent.com/ahinore/denno-beta/leaderboard-data/leaderboard.json';
 export const RANKED_STAGES = Object.freeze(['orchid', 'witness', 'manifest']);
+export const DEFAULT_MODEL_FILTERS = Object.freeze(['Qwen3.5-0.8B-Q4_K_M', 'Simulation']);
 const VALID_RANKS = new Set(['S', 'A', 'B', 'C']);
 
 function cleanStr(val, maxLen = 64) {
@@ -13,6 +14,17 @@ function cleanStr(val, maxLen = 64) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLen);
+}
+
+function defaultModelForMode(mode) {
+  if (mode === 'Sim') return 'Simulation';
+  if (mode === 'WebGPU' || mode === 'WASM') return 'Qwen3.5-0.8B-Q4_K_M';
+  return 'Live LLM';
+}
+
+function cleanModelName(raw, mode) {
+  const s = cleanStr(raw, 48).replace(/[^A-Za-z0-9._/: -]+/g, '-').replace(/^-+|-+$/g, '');
+  return s || defaultModelForMode(mode);
 }
 
 /**
@@ -36,6 +48,7 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
   const score = vitality - needles * 6 - turns * 2;
   const rank = score >= 240 ? 'S' : score >= 190 ? 'A' : score >= 140 ? 'B' : 'C';
   const mode = ['WebGPU', 'WASM', 'Sim', 'Live'].includes(entry.mode) ? entry.mode : 'Sim';
+  const model = cleanModelName(entry.model, mode);
   const difficulty = ['easy', 'normal', 'hard', 'nightmare'].includes(entry.difficulty)
     ? entry.difficulty
     : 'normal';
@@ -51,10 +64,11 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
     needles,
     turns,
     mode,
+    model,
     difficulty,
   };
 
-  const title = `[SCORE] ${stage} · Rank ${rank} · ${score} pts (${mode})`;
+  const title = `[SCORE] ${stage} · ${model} · Rank ${rank} · ${score} pts (${mode})`;
   const body = [
     'Brain Probe Leaderboard Score Submission (auto-validated & auto-closed by GitHub Actions).',
     'Please click **Create / Submit new issue** without editing the JSON block below:',
@@ -81,24 +95,57 @@ export function parseLeaderboardJson(data) {
     const arr = Array.isArray(rawStages[s]) ? rawStages[s] : [];
     stages[s] = arr
       .filter((r) => r && typeof r === 'object' && VALID_RANKS.has(String(r.rank || '')))
-      .map((r) => ({
-        user: cleanStr(r.user || 'anonymous', 40) || 'anonymous',
-        rank: String(r.rank),
-        score: Math.round(Number(r.score) || 0),
-        needles: Math.max(0, Math.round(Number(r.needles) || 0)),
-        turns: Math.max(0, Math.round(Number(r.turns) || 0)),
-        damage: Math.max(0, Math.round(Number(r.damage) || 0)),
-        mode: cleanStr(r.mode || 'Sim', 16) || 'Sim',
-        difficulty: cleanStr(r.difficulty || 'normal', 16) || 'normal',
-        submittedAt: cleanStr(r.submitted_at || '', 32),
-      }))
-      .slice(0, 50);
+      .map((r) => {
+        const mode = cleanStr(r.mode || 'Sim', 16) || 'Sim';
+        return {
+          user: cleanStr(r.user || 'anonymous', 40) || 'anonymous',
+          rank: String(r.rank),
+          score: Math.round(Number(r.score) || 0),
+          needles: Math.max(0, Math.round(Number(r.needles) || 0)),
+          turns: Math.max(0, Math.round(Number(r.turns) || 0)),
+          damage: Math.max(0, Math.round(Number(r.damage) || 0)),
+          mode,
+          model: cleanModelName(r.model, mode),
+          difficulty: cleanStr(r.difficulty || 'normal', 16) || 'normal',
+          submittedAt: cleanStr(r.submitted_at || '', 32),
+        };
+      })
+      .slice(0, 200);
   }
   return {
     updatedAt: cleanStr(src.updated_at || '', 32),
     totalSubmissions: Math.max(0, Math.round(Number(src.total_submissions) || 0)),
     stages,
   };
+}
+
+/** Collect all model names for a stage (preserving default featured models first). */
+export function listBoardModels(board, stage) {
+  const rows = (board && board.stages && board.stages[stage]) || [];
+  const seen = new Set();
+  const out = [];
+  for (const m of DEFAULT_MODEL_FILTERS) {
+    seen.add(m.toLowerCase());
+    out.push(m);
+  }
+  for (const r of rows) {
+    const m = cleanStr(r && r.model, 48);
+    if (!m) continue;
+    const key = m.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+/** Filter and return ranked rows for a stage (modelFilter='all' returns all models). */
+export function filterBoardEntries(board, stage, modelFilter = 'all') {
+  const rows = (board && board.stages && board.stages[stage]) || [];
+  if (!modelFilter || modelFilter === 'all') return rows.slice(0, 50);
+  const key = String(modelFilter).toLowerCase();
+  return rows.filter((r) => String(r.model || '').toLowerCase() === key).slice(0, 50);
 }
 
 /** Fetch live leaderboard.json from raw.githubusercontent.com (no API rate limit). */

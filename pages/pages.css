@@ -254,7 +254,58 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
+}
+.lb-models {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 9px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(6, 16, 26, .78);
+  border: 1px solid rgba(27, 75, 96, .45);
+}
+.lb-models-lbl {
+  font-size: 10px;
+  color: #79abc0;
+  margin-right: 4px;
+  font-weight: 600;
+}
+.lb-model-pill {
+  cursor: pointer;
+  padding: 2px 9px;
+  font-size: 10.5px;
+  border-radius: 999px;
+  border: 1px solid rgba(47, 138, 168, .48);
+  background: rgba(10, 28, 40, .82);
+  color: #a9d9ea;
+}
+.lb-model-pill.active {
+  border-color: #4ff5c6;
+  background: rgba(0, 217, 160, .20);
+  color: #e6fff8;
+  font-weight: 700;
+}
+.lb-model-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  background: rgba(0, 217, 160, .14);
+  color: #6df7cf;
+  border: 1px solid rgba(0, 217, 160, .38);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lb-model-badge.sim {
+  background: rgba(120, 168, 192, .14);
+  color: #a5cbdc;
+  border-color: rgba(120, 168, 192, .34);
 }
 .lb-tab {
   cursor: pointer;
@@ -283,9 +334,9 @@
 }
 .lb-row {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1.2fr) 36px 70px auto;
+  grid-template-columns: 36px minmax(0, 1fr) auto 34px 66px auto;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   padding: 6px 10px;
   border-radius: 6px;
   background: rgba(7, 16, 24, .86);

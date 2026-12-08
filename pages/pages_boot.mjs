@@ -4,7 +4,13 @@
 // both instant Simulation mode and real in-browser Qwen3.5-0.8B WASM inference.
 
 import { createWasmBackend, resolveSafeModelUrl } from './game_wasm_bridge.mjs';
-import { buildScoreIssueUrl, fetchLeaderboard, parseLeaderboardJson } from './game_leaderboard.mjs';
+import {
+  buildScoreIssueUrl,
+  fetchLeaderboard,
+  parseLeaderboardJson,
+  listBoardModels,
+  filterBoardEntries,
+} from './game_leaderboard.mjs';
 
 const nativeFetch = window.fetch.bind(window);
 const NativeWebSocket = window.WebSocket;
@@ -33,6 +39,7 @@ const ui = {
   lbRefreshBtn: document.getElementById('wasm-lb-refresh'),
   lbCloseBtn: document.getElementById('wasm-lb-close'),
   lbTabs: document.getElementById('wasm-lb-tabs'),
+  lbModels: document.getElementById('wasm-lb-models'),
   lbMeta: document.getElementById('wasm-lb-meta'),
   lbList: document.getElementById('wasm-lb-list'),
   lbNote: document.getElementById('wasm-lb-note'),
@@ -59,6 +66,7 @@ const ui = {
 let cacheInfo = { cached: false, bytes: 0, webgpuAvailable: false, gpuAdapter: '' };
 let lastClearDetail = null;
 let lbActiveStage = 'orchid';
+let lbActiveModel = 'all';
 let lbCache = parseLeaderboardJson(null);
 let lbLoaded = false;
 let lbLastErr = '';
@@ -101,8 +109,8 @@ function renderLocalizedUi() {
   if (ui.lbRefreshBtn) ui.lbRefreshBtn.textContent = ja ? '更新' : 'Refresh';
   if (ui.lbNote) {
     ui.lbNote.textContent = ja
-      ? 'クリア画面の「🌐 ランキングに登録 (GitHub)」からスコアを送信すると、GitHub Actions が数式検証のうえ自動集計します（投稿には GitHub アカウントが必要・1 ユーザー各事件 1 件の自己ベストのみ掲載・閲覧はログイン不要）。'
-      : 'Click "🌐 Submit to Ranking (GitHub)" on the clear screen to post your score. GitHub Actions validates the score formula automatically and keeps each GitHub user’s single best score per case (GitHub sign-in required to submit; viewing is open to everyone).';
+      ? 'クリア画面の「🌐 ランキングに登録 (GitHub)」からスコアを送信すると、使用モデル別に GitHub Actions が数式検証のうえ自動集計します（投稿には GitHub アカウントが必要・1 ユーザー各事件・各モデル 1 件の自己ベストを保持・閲覧はログイン不要）。'
+      : 'Click "🌐 Submit to Ranking (GitHub)" on the clear screen to post your score. GitHub Actions validates the score formula automatically and keeps each user’s single best score per case and model (GitHub sign-in required to submit; viewing is open to everyone).';
   }
   if (ui.lbTabs) {
     const names = ja
@@ -199,10 +207,36 @@ function setNoticeOpen(open) {
   if (open) renderLocalizedUi();
 }
 
+function renderLeaderboardModelBar() {
+  if (!ui.lbModels) return;
+  const ja = currentLang() === 'ja';
+  const models = listBoardModels(lbCache, lbActiveStage);
+  if (lbActiveModel !== 'all' && !models.some((m) => m.toLowerCase() === lbActiveModel.toLowerCase())) {
+    lbActiveModel = 'all';
+  }
+  while (ui.lbModels.firstChild) ui.lbModels.removeChild(ui.lbModels.firstChild);
+  const lbl = document.createElement('span');
+  lbl.className = 'lb-models-lbl';
+  lbl.textContent = ja ? 'モデル絞込:' : 'Model:';
+  ui.lbModels.appendChild(lbl);
+
+  const items = [{ key: 'all', label: ja ? 'すべて' : 'All' }, ...models.map((m) => ({ key: m, label: m }))];
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className =
+      lbActiveModel.toLowerCase() === item.key.toLowerCase() ? 'lb-model-pill active' : 'lb-model-pill';
+    btn.dataset.model = item.key;
+    btn.textContent = item.label;
+    ui.lbModels.appendChild(btn);
+  }
+}
+
 function renderLeaderboardView() {
   if (!ui.lbList) return;
   const ja = currentLang() === 'ja';
-  const rows = (lbCache.stages && lbCache.stages[lbActiveStage]) || [];
+  renderLeaderboardModelBar();
+  const rows = filterBoardEntries(lbCache, lbActiveStage, lbActiveModel);
   if (ui.lbMeta) {
     if (lbLastErr) {
       ui.lbMeta.textContent = ja
@@ -212,9 +246,10 @@ function renderLeaderboardView() {
       ui.lbMeta.textContent = ja ? '読込中…' : 'Loading…';
     } else {
       const upd = lbCache.updatedAt ? lbCache.updatedAt.replace('T', ' ').replace('Z', ' UTC') : '—';
+      const scope = lbActiveModel === 'all' ? (ja ? '全モデル' : 'All models') : lbActiveModel;
       ui.lbMeta.textContent = ja
-        ? `登録件数: ${rows.length} 件（上位 50 位まで表示） · 最終更新: ${upd}`
-        : `Entries: ${rows.length} (Top 50) · Updated: ${upd}`;
+        ? `表示対象: ${scope} · ${rows.length} 件（上位 50 位まで） · 最終更新: ${upd}`
+        : `Filter: ${scope} · ${rows.length} entries (Top 50) · Updated: ${upd}`;
     }
   }
   while (ui.lbList.firstChild) ui.lbList.removeChild(ui.lbList.firstChild);
@@ -222,8 +257,8 @@ function renderLeaderboardView() {
     const empty = document.createElement('div');
     empty.className = 'lb-empty';
     empty.textContent = ja
-      ? 'この事件のランキング登録はまだありません。クリアして最初の記録を登録しましょう！'
-      : 'No rankings submitted for this case yet. Clear the case and be the first on the board!';
+      ? 'この条件でのランキング登録はまだありません。クリアして最初の記録を登録しましょう！'
+      : 'No rankings for this case/model yet. Clear the case and be the first on the board!';
     ui.lbList.appendChild(empty);
     return;
   }
@@ -242,6 +277,12 @@ function renderLeaderboardView() {
     user.className = 'lb-user';
     user.textContent = '@' + r.user;
     row.appendChild(user);
+
+    const modelBadge = document.createElement('span');
+    modelBadge.className = r.model === 'Simulation' ? 'lb-model-badge sim' : 'lb-model-badge';
+    modelBadge.textContent = r.model;
+    modelBadge.title = `${r.model} (${r.mode})`;
+    row.appendChild(modelBadge);
 
     const pill = document.createElement('span');
     pill.className = 'rank-pill rank-' + r.rank;
@@ -463,6 +504,14 @@ if (ui.lbTabs) {
     for (const b of ui.lbTabs.querySelectorAll('.lb-tab')) {
       b.classList.toggle('active', b === btn);
     }
+    renderLeaderboardView();
+  });
+}
+if (ui.lbModels) {
+  ui.lbModels.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('.lb-model-pill') : null;
+    if (!btn || !btn.dataset.model) return;
+    lbActiveModel = btn.dataset.model;
     renderLeaderboardView();
   });
 }

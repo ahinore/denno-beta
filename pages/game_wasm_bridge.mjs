@@ -297,10 +297,18 @@ export function createWasmBackend(opts) {
   const activeGens = new Map();
   const wsClients = new Set();
 
+function deriveModelLabel(source) {
+  const raw = String(source == null ? '' : source).split('?')[0].split('#')[0];
+  const base = raw.split('/').pop() || '';
+  const stripped = base.replace(/\.gguf$/i, '').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '');
+  return (stripped || 'Qwen3.5-0.8B-Q4_K_M').slice(0, 48);
+}
+
   let state = {
     status: 'idle', // idle | loading | ready | error
     ready: false,
     backend: 'cpu', // 'webgpu' | 'cpu'
+    modelName: 'Qwen3.5-0.8B-Q4_K_M',
     gpuAdapter: null,
     gpuFallbackReason: null,
     fromCache: false,
@@ -421,6 +429,7 @@ export function createWasmBackend(opts) {
       state.status = 'ready';
       state.ready = true;
       state.backend = res.backend || 'cpu';
+      state.modelName = deriveModelLabel(targetUrl);
       state.gpuAdapter = res.gpuAdapter || null;
       state.gpuFallbackReason = res.gpuFallbackReason || null;
       state.fromCache = !!res.fromCache;
@@ -452,6 +461,7 @@ export function createWasmBackend(opts) {
       state.status = 'ready';
       state.ready = true;
       state.backend = res.backend || 'cpu';
+      state.modelName = deriveModelLabel(file && file.name);
       state.gpuAdapter = res.gpuAdapter || null;
       state.gpuFallbackReason = res.gpuFallbackReason || null;
       state.fromCache = false;

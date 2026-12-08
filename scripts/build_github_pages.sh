@@ -169,6 +169,7 @@ drop_overlay = """
       <button type="button" class="wasm-btn lb-tab" data-stage="witness">灯台の目撃者</button>
       <button type="button" class="wasm-btn lb-tab" data-stage="manifest">銅の積荷目録</button>
     </div>
+    <div id="wasm-lb-models" class="lb-models" role="tablist" aria-label="Model filter"></div>
     <div id="wasm-lb-meta" class="lb-meta">読込中…</div>
     <div id="wasm-lb-list" class="lb-list"></div>
     <p id="wasm-lb-note" class="lb-note">クリア画面の「🌐 ランキングに登録 (GitHub)」からスコアを送信すると、GitHub Actions が数式検証のうえ自動集計します（投稿には GitHub アカウントが必要・1 ユーザー各事件 1 件の自己ベストのみ掲載・閲覧はログイン不要）。</p>

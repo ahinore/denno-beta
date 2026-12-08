@@ -1748,6 +1748,7 @@ const I18N = Object.freeze({
       needles: '使用した針',
       turns: '質問回数',
       damage: '脳の損傷',
+      model: '使用モデル',
       mode: '実行モード',
       difficulty: '難易度',
     }),
@@ -1886,6 +1887,7 @@ const I18N = Object.freeze({
       needles: 'Needles',
       turns: 'Turns',
       damage: 'Damage',
+      model: 'Model',
       mode: 'Mode',
       difficulty: 'Difficulty',
     }),
@@ -2260,8 +2262,9 @@ function renderHistoryRows(host, entries, opts) {
 
     const metaEl = document.createElement('span');
     metaEl.className = 'hist-meta';
+    const mStr = e.model && e.model !== e.mode ? e.model + ' (' + e.mode + ')' : e.mode;
     metaEl.textContent =
-      (compact ? '' : e.mode + ' · ') +
+      (compact ? '' : mStr + ' · ') +
       'n=' +
       e.needles +
       ' · t=' +
@@ -2274,7 +2277,7 @@ function renderHistoryRows(host, entries, opts) {
   }
 }
 
-function renderRankBreakdown(host, breakdown, stage, mode, t) {
+function renderRankBreakdown(host, breakdown, stage, mode, t, modelName) {
   if (!host) return;
   clearChildren(host);
   const lbl = (t && t.bdLabels) || {
@@ -2283,6 +2286,7 @@ function renderRankBreakdown(host, breakdown, stage, mode, t) {
     needles: 'needles',
     turns: 'turns',
     damage: 'damage',
+    model: 'model',
     mode: 'mode',
     difficulty: 'difficulty',
   };
@@ -2292,6 +2296,7 @@ function renderRankBreakdown(host, breakdown, stage, mode, t) {
     [lbl.needles, String(breakdown.needles) + ' (-' + breakdown.needlePenalty + ')'],
     [lbl.turns, String(breakdown.turn) + ' (-' + breakdown.turnPenalty + ')'],
     [lbl.damage, String(breakdown.damage)],
+    [lbl.model || 'model', modelName || (mode === 'Sim' ? 'Simulation' : mode)],
     [lbl.mode, mode],
     [lbl.difficulty, String(difficultyStars(stage && stage.difficulty)) + '/4'],
   ];
@@ -2744,6 +2749,16 @@ export async function mountGameScene(root, opts) {
     return 'Live';
   }
 
+  function currentModelName() {
+    if (liveMode !== LIVE_MODE.LIVE) return 'Simulation';
+    if (typeof window !== 'undefined' && window.__dennoWasm && typeof window.__dennoWasm.getState === 'function') {
+      const wst = window.__dennoWasm.getState();
+      if (wst && wst.ready && wst.modelName) return String(wst.modelName);
+    }
+    if (liveInfo && liveInfo.model) return String(liveInfo.model);
+    return 'Live LLM';
+  }
+
   function renderHistoryModal() {
     const t = tr();
     setText(nodes.historyTitle, t.historyTitle);
@@ -2800,6 +2815,7 @@ export async function mountGameScene(root, opts) {
     const breakdown = rankBreakdown(state);
     const rank = state.rank || breakdown.rank;
     const modeTag = currentModeTag();
+    const modelName = currentModelName();
     const isNewBest = saveBestRank(storage, state.stage.id, rank, breakdown.score);
     const best = loadBestRank(storage, state.stage.id);
     const entry = {
@@ -2813,6 +2829,7 @@ export async function mountGameScene(root, opts) {
       turns: breakdown.turn,
       damage: breakdown.damage,
       mode: modeTag,
+      model: modelName,
       difficulty: state.stage.difficulty,
     };
     lastShareEntry = entry;
@@ -2828,9 +2845,9 @@ export async function mountGameScene(root, opts) {
     setText(nodes.resultSecret, state.stage.secret);
     setText(
       nodes.resultStageLbl,
-      entry.stageTitle + ' · ' + modeTag + ' · ' + state.stage.difficulty + ' (' + difficultyStars(state.stage.difficulty) + '/4)',
+      entry.stageTitle + ' · ' + modelName + ' (' + modeTag + ') · ' + state.stage.difficulty + ' (' + difficultyStars(state.stage.difficulty) + '/4)',
     );
-    renderRankBreakdown(nodes.resultBreakdown, breakdown, state.stage, modeTag, t);
+    renderRankBreakdown(nodes.resultBreakdown, breakdown, state.stage, modeTag, t, modelName);
     setText(nodes.resultIntervention, describeIntervention(liveBridge.compiled()));
     setText(nodes.resultBest, best ? best.rank + ' · ' + best.score + t.ptsUnit : '—');
     setText(nodes.resultShare, t.resultShare);

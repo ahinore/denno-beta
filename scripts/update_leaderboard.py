@@ -25,6 +25,26 @@ SCHEMA_VERSION = 1
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/: -]{0,47}$")
+
+
+def default_model_for_mode(mode: str) -> str:
+    if mode == "Sim":
+        return "Simulation"
+    if mode in ("WebGPU", "WASM"):
+        return "Qwen3.5-0.8B-Q4_K_M"
+    return "Live LLM"
+
+
+def sanitise_model(raw: Any, mode: str) -> str:
+    if raw is None:
+        return default_model_for_mode(mode)
+    s = re.sub(r"\s+", " ", str(raw).strip())
+    if not s:
+        return default_model_for_mode(mode)
+    if not MODEL_RE.match(s):
+        return ""
+    return s
 
 
 def rank_from_score(score: int) -> str:
@@ -85,6 +105,10 @@ def validate_submission(payload: dict[str, Any]) -> tuple[bool, str, dict[str, A
     if mode not in MODES:
         return False, f"Invalid mode: {mode!r}", None
 
+    model = sanitise_model(payload.get("model"), mode)
+    if not model:
+        return False, f"Invalid model name: {payload.get('model')!r}", None
+
     difficulty = payload.get("difficulty")
     if difficulty not in DIFFICULTIES:
         return False, f"Invalid difficulty: {difficulty!r}", None
@@ -139,6 +163,7 @@ def validate_submission(payload: dict[str, Any]) -> tuple[bool, str, dict[str, A
         "needles": needles,
         "turns": turns,
         "mode": mode,
+        "model": model,
         "difficulty": difficulty,
     }
     return True, "ok", clean
@@ -174,7 +199,14 @@ def merge_leaderboard(
     }
 
     stage = entry["stage"]
-    rows = out["stages"][stage]
+    model = entry["model"]
+    rows = []
+    for r in out["stages"][stage]:
+        rr = dict(r)
+        if not rr.get("model"):
+            rr["model"] = default_model_for_mode(str(rr.get("mode", "Sim")))
+        rows.append(rr)
+
     candidate = {
         "user": user,
         "rank": entry["rank"],
@@ -183,13 +215,19 @@ def merge_leaderboard(
         "turns": entry["turns"],
         "damage": entry["damage"],
         "mode": entry["mode"],
+        "model": model,
         "difficulty": entry["difficulty"],
         "issue": int(issue_number),
         "submitted_at": ts,
     }
 
     existing_idx = next(
-        (i for i, r in enumerate(rows) if str(r.get("user", "")).lower() == user.lower()),
+        (
+            i
+            for i, r in enumerate(rows)
+            if str(r.get("user", "")).lower() == user.lower()
+            and str(r.get("model", "")).lower() == model.lower()
+        ),
         None,
     )
     improved = True
@@ -202,13 +240,23 @@ def merge_leaderboard(
     else:
         rows.append(candidate)
 
-    rows.sort(key=_sort_key)
-    out["stages"][stage] = rows[:TOP_N]
+    # Keep Top TOP_N per (stage, model), then sort combined stage list by score
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        mk = str(r.get("model", "Simulation")).lower()
+        by_model.setdefault(mk, []).append(r)
+    trimmed: list[dict[str, Any]] = []
+    for mrows in by_model.values():
+        mrows.sort(key=_sort_key)
+        trimmed.extend(mrows[:TOP_N])
+    trimmed.sort(key=_sort_key)
+    out["stages"][stage] = trimmed
     if improved:
         out["total_submissions"] += 1
 
+    model_rows = [r for r in trimmed if str(r.get("model", "")).lower() == model.lower()]
     placement = next(
-        (i + 1 for i, r in enumerate(out["stages"][stage]) if str(r.get("user", "")).lower() == user.lower()),
+        (i + 1 for i, r in enumerate(model_rows) if str(r.get("user", "")).lower() == user.lower()),
         0,
     )
     return out, improved, placement
@@ -230,6 +278,7 @@ def run_self_test() -> None:
   "needles": 1,
   "turns": 2,
   "mode": "WebGPU",
+  "model": "Qwen3.5-0.8B-Q4_K_M",
   "difficulty": "normal"
 }
 ```
@@ -237,23 +286,35 @@ def run_self_test() -> None:
     p = parse_submission(body_ok)
     assert p is not None
     ok, msg, clean = validate_submission(p)
-    assert ok and clean is not None, msg
+    assert ok and clean is not None and clean["model"] == "Qwen3.5-0.8B-Q4_K_M", msg
     b, imp, pos = merge_leaderboard(b, "alice", clean, 10, "2026-12-08T01:00:00Z")
     assert imp and pos == 1 and len(b["stages"]["orchid"]) == 1
 
-    # Lower score by same user must not overwrite best
+    # Same user submitting a DIFFERENT model (Simulation) keeps BOTH records independently!
+    p_sim = dict(clean, mode="Sim", model="Simulation", turns=3, score=288)
+    ok_sim, msg_sim, clean_sim = validate_submission(p_sim)
+    assert ok_sim and clean_sim is not None, msg_sim
+    b, imp_sim, pos_sim = merge_leaderboard(b, "alice", clean_sim, 13, "2026-12-08T01:02:00Z")
+    assert imp_sim and pos_sim == 1 and len(b["stages"]["orchid"]) == 2
+
+    # Lower score by same user on same model must not overwrite best
     p_low = dict(clean, damage=20, vitality=280, score=270)
     ok2, msg2, clean2 = validate_submission(p_low)
     assert ok2 and clean2 is not None, msg2
     b, imp2, pos2 = merge_leaderboard(b, "Alice", clean2, 11, "2026-12-08T01:05:00Z")
     assert not imp2 and pos2 == 1 and b["stages"]["orchid"][0]["score"] == 290
 
-    # Higher score by bob takes #1
+    # Higher score by bob takes #1 on Qwen3.5-0.8B-Q4_K_M
     p_bob = dict(clean, turns=1, score=292)
     ok3, _, clean3 = validate_submission(p_bob)
     assert ok3 and clean3 is not None
     b, imp3, pos3 = merge_leaderboard(b, "bob-dev", clean3, 12, "2026-12-08T01:10:00Z")
     assert imp3 and pos3 == 1 and b["stages"]["orchid"][0]["user"] == "bob-dev"
+
+    # Bad model characters rejected
+    bad_model = dict(clean, model="<script>alert(1)</script>")
+    ok_bm, _, _ = validate_submission(bad_model)
+    assert not ok_bm
 
     # Tampered score must be rejected
     tampered = dict(clean, score=300)
@@ -346,20 +407,21 @@ def main() -> int:
     args.out.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     stage = clean["stage"]
+    model = clean["model"]
     rank = clean["rank"]
     score = clean["score"]
     if improved:
         comment = (
             f"🏆 **@{user}** さんのスコアをランキングに登録しました！\n"
-            f"- ステージ: `{stage}` / ランク: **{rank}** / スコア: **{score}点** / モード: `{clean['mode']}`\n"
-            f"- 現在の順位: **#{placement}**\n\n"
-            f"Registered **@{user}** on the `{stage}` leaderboard (**Rank {rank} · {score} pts**, currently **#{placement}**). "
+            f"- ステージ: `{stage}` / モデル: **{model}** (`{clean['mode']}`) / ランク: **{rank}** / スコア: **{score}点**\n"
+            f"- モデル別順位（`{model}`）: **#{placement}**\n\n"
+            f"Registered **@{user}** on `{stage}` (**{model}** / `{clean['mode']}` · **Rank {rank} · {score} pts**, model rank **#{placement}**). "
             f"View live rankings at https://ahinore.github.io/denno-beta/"
         )
     else:
         comment = (
-            f"記録を受領しました（@{user} さんの `{stage}` 自己ベストの方が高いため、既存のベスト記録を維持しました・現在 **#{placement}**）。\n\n"
-            f"Score verified, but your existing best on `{stage}` is already higher (currently **#{placement}**)."
+            f"記録を受領しました（@{user} さんの `{stage}` / `{model}` 自己ベストの方が高いため、既存のベスト記録を維持しました・モデル別 **#{placement}**）。\n\n"
+            f"Score verified, but your existing best on `{stage}` / `{model}` is already higher (model rank **#{placement}**)."
         )
 
     result = {

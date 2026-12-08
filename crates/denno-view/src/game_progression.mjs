@@ -497,6 +497,8 @@ function normaliseHistoryEntry(raw) {
   const score = Number(raw.score);
   if (!rank || !Number.isFinite(score)) return null;
   const tsNum = Number(raw.ts);
+  const mode = sanitiseText(raw.mode || 'Sim', 24) || 'Sim';
+  const defaultModel = mode === 'Sim' ? 'Simulation' : mode;
   return {
     ts: Number.isFinite(tsNum) && tsNum > 0 ? Math.floor(tsNum) : 0,
     stageId: sanitiseText(raw.stageId || 'stage', 64) || 'stage',
@@ -507,7 +509,8 @@ function normaliseHistoryEntry(raw) {
     needles: Math.max(0, Math.round(clampNum(raw.needles, 0, 99))),
     turns: Math.max(0, Math.round(clampNum(raw.turns, 0, 999))),
     damage: Math.max(0, Math.round(clampNum(raw.damage, 0, 100))),
-    mode: sanitiseText(raw.mode || 'Sim', 24) || 'Sim',
+    mode,
+    model: sanitiseText(raw.model || defaultModel, 48) || defaultModel,
     difficulty: DIFFICULTIES.indexOf(raw.difficulty) >= 0 ? raw.difficulty : 'normal',
   };
 }
@@ -570,6 +573,7 @@ export function clearScoreHistory(storage) {
 export function formatShareText(entry, lang) {
   const e = normaliseHistoryEntry(entry);
   if (!e) return '';
+  const modelTag = e.model && e.model !== e.mode ? e.model + ' (' + e.mode + ')' : e.mode;
   if (lang === 'ja') {
     return (
       '🧠 Brain Probe クリア！ [' +
@@ -585,7 +589,7 @@ export function formatShareText(entry, lang) {
       'ターン / 損傷 ' +
       e.damage +
       ' / ' +
-      e.mode +
+      modelTag +
       '） #BrainProbe'
     );
   }
@@ -605,7 +609,7 @@ export function formatShareText(entry, lang) {
     ' turns, dmg ' +
     e.damage +
     ', ' +
-    e.mode +
+    modelTag +
     ') #BrainProbe'
   );
 }
