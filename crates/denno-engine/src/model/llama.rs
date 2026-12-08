@@ -93,6 +93,10 @@ impl LlamaQwen2 {
         let kv_dim = kv_heads * dh;
         let eps = cfg["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let theta = cfg["rope_theta"].as_f64().unwrap_or(1_000_000.0) as f32;
+        // eps / theta は正の有限値でなければならない (0 除算・NaN の角度計算を
+        // 静かに通さない)。重みを開く前に拒否する。
+        crate::model::validate_rms_eps(eps, "rms_norm_eps")?;
+        crate::model::validate_rope_theta(theta, "rope_theta")?;
         let tied = cfg["tie_word_embeddings"].as_bool().unwrap_or(false);
 
         // eos_token_id は単一 or 配列の両方があり得る。明示値は語彙数の範囲を
