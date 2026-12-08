@@ -669,7 +669,9 @@ impl Engine {
             );
         }
         // --- P17e: 予約トークン数 (prompt + max_tokens) のハード保証 ---
-        let need = sess.prompt_ids.len() + sess.max_tokens;
+        // task 5079: 加算は飽和 (build_session で max_tokens は context 以下に
+        // クランプ済みだが、公開 API の防御としてここでもラップさせない)。
+        let need = sess.prompt_ids.len().saturating_add(sess.max_tokens);
         let budget = self
             .caches
             .first()
@@ -685,7 +687,7 @@ impl Engine {
         }
         let reserved_total: usize = self.slot_reserved.iter().sum();
         let budget_bytes = self.kv_budget();
-        if (reserved_total + need).saturating_mul(budget.1) > budget_bytes {
+        if reserved_total.saturating_add(need).saturating_mul(budget.1) > budget_bytes {
             anyhow::bail!(
                 "invalid_request_error: KV 予算超過 (予約 {} + {} tokens × {} B/token > {} MB)。同時リクエストを減らすか {} を上げてください",
                 reserved_total,
@@ -1061,7 +1063,10 @@ impl Engine {
         // Hermes 等のクライアントは context_length から大きな max_tokens (例: 65535) を
         // 送ってくることがある。Anthropic API なら 400 を返す場面だが、このサーバーは
         // 学習用ツールなので「コンテキストに収まる範囲へクランプ」して続行する。
-        let max_tokens = if prompt_ids.len() + max_tokens > self.model.context() {
+        // task 5079: `prompt + max_tokens` は飽和加算で判定する。素の `+` だと
+        // `max_tokens = usize::MAX` 前後でラップし、上限判定をすり抜けて
+        // クランプされない (KV 予約も同じくラップして予算保証が崩れる)。
+        let max_tokens = if prompt_ids.len().saturating_add(max_tokens) > self.model.context() {
             let clamped = self.model.context().saturating_sub(prompt_ids.len());
             tracing::warn!(
                 "max_tokens {} clamped to {} to fit context {} (prompt {} tokens)",
@@ -1074,7 +1079,7 @@ impl Engine {
         } else {
             max_tokens
         };
-        if prompt_ids.len() + max_tokens > self.model.context() {
+        if prompt_ids.len().saturating_add(max_tokens) > self.model.context() {
             bail!(
                 "invalid_request_error: prompt ({} tokens) + max_tokens ({}) がモデルのコンテキスト長 {} を超えます",
                 prompt_ids.len(),
