@@ -2716,11 +2716,16 @@ fn mix_sk_kernels() -> Option<&'static MixSkKernels> {
 // up の出力は gate そのものなので gate は貸せない)。どちらも既存の prefill
 // 作業域なので常駐の増分は 0 MiB。
 
-/// `DENNO_PF_MIX_I8ZERO2` の解釈 (純関数)。明示的な真値だけ on = **既定 off**。
+/// `DENNO_PF_MIX_I8ZERO2` の解釈 (純関数)。**既定 on**、明示的な偽値だけ off。
+///
+/// lab t4991a / t4991b (depth8kaux、ABBA) で 14k の mix busy が
+/// 511.9 -> 368.6 ms / 334.5 -> 290.5 ms、合計 gpu_busy が
+/// -146.8 ms (-6.6%) / -46.7 ms (-2.4%) で、expert の busy と VRAM 台帳は
+/// 横ばい (常駐 +0 MiB) だったので既定 on。
 pub(crate) fn pf_mix_i8zero2_from_value(v: Option<&str>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) => matches!(s.as_str(), "1" | "on" | "true" | "yes"),
-        None => false,
+        Some(s) => !matches!(s.as_str(), "0" | "off" | "false" | "no" | ""),
+        None => true,
     }
 }
 
@@ -11258,10 +11263,10 @@ mod mix_nongemm_fuse_tests {
 mod mix_i8zero2_tests {
     use super::*;
 
-    /// task 4991: `DENNO_PF_MIX_I8ZERO2` は明示的な真値だけ on (既定 off)。
+    /// task 4991: `DENNO_PF_MIX_I8ZERO2` は既定 on、明示的な偽値だけ off。
     #[test]
-    fn mix_i8zero2_gate_is_off_by_default() {
-        assert!(!pf_mix_i8zero2_from_value(None), "none");
+    fn mix_i8zero2_gate_is_on_by_default() {
+        assert!(pf_mix_i8zero2_from_value(None), "none");
         for v in ["0", "off", "false", "no", ""] {
             assert!(!pf_mix_i8zero2_from_value(Some(v)), "{v:?}");
         }

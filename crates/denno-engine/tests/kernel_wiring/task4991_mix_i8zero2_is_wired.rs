@@ -142,6 +142,17 @@ fn task4991_is_in_the_ledgers() {
         gate.contains("entries: &[\"dno_gemm_tc_i8_quant2\", \"dno_gemm_tc_i8_w3k\"],"),
         "gate_audit.rs が w3k のエントリを見ていない"
     );
+    // task 4991: lab の 2 対で採択したので既定 on の台帳に載る。
+    let on_at = gate.find("pub const DEFAULT_ON_GATES").expect("DEFAULT_ON_GATES が無い");
+    let off_at = gate.find("pub const DEFAULT_OFF_GATES").expect("DEFAULT_OFF_GATES が無い");
+    let opt_in_at = gate.find("pub const OPT_IN_PTX_GATES").expect("OPT_IN_PTX_GATES が無い");
+    let entry_at = gate
+        .find("env: \"DENNO_PF_MIX_I8ZERO2\",")
+        .expect("I8ZERO2 の台帳行が無い");
+    assert!(
+        entry_at > on_at && entry_at < off_at.min(opt_in_at),
+        "I8ZERO2 が DEFAULT_ON_GATES に無い (既定 on になっていない)"
+    );
     let docs = read("../../docs/ENV_GATES.md");
     assert!(
         docs.contains("| `DENNO_PF_MIX_I8ZERO2` |"),
