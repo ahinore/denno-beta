@@ -191,3 +191,43 @@ test('5034 leaderboard: 範囲外 / 崩壊状態の entry は投稿 URL を作�
   assert.ok(url.searchParams.get('title').includes('290 pts'));
 });
 
+
+// task 5114: bidi 制御 / zero-width / BOM によるユーザー名・モデル名の表示 spoofing。
+test('5114 leaderboard: bidi / zero-width 制御文字をユーザー名とモデル名から除去する', () => {
+  const bidi = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
+  const board = parseLeaderboardJson({
+    stages: {
+      orchid: [
+        { user: 'ali\u202ece', rank: 'S', score: 290, model: 'Qwen3.5\u202e-Evil' },
+        { user: 'bo\u200bb', rank: 'A', score: 200, mode: 'Sim\u2066' },
+      ],
+    },
+  });
+  assert.equal(board.stages.orchid.length, 2);
+  assert.equal(board.stages.orchid[0].user, 'ali ce');
+  for (const r of board.stages.orchid) {
+    assert.ok(!bidi.test(r.user), `user に bidi 制御が残存: ${JSON.stringify(r.user)}`);
+    assert.ok(!bidi.test(r.model), `model に bidi 制御が残存: ${JSON.stringify(r.model)}`);
+    assert.ok(!bidi.test(r.mode), `mode に bidi 制御が残存: ${JSON.stringify(r.mode)}`);
+  }
+  // モデル一覧にも制御文字が漏れない。
+  for (const m of listBoardModels(board, 'orchid')) {
+    assert.ok(!bidi.test(m), `model 一覧に bidi 制御: ${JSON.stringify(m)}`);
+  }
+});
+
+test('5114 leaderboard: RTL override 入りモデル名は投稿 URL に素で入らない', () => {
+  const url = buildScoreIssueUrl({
+    stageId: 'orchid',
+    coherence: 100,
+    memory: 100,
+    damage: 0,
+    needles: 1,
+    turns: 2,
+    mode: 'Sim',
+    model: 'evil\u202eX',
+  });
+  assert.ok(url);
+  // U+202E は UTF-8 で E2 80 AE。cleanModelName が落とすので URL に現れない。
+  assert.ok(!url.includes('%E2%80%AE'), 'RTL override が URL に残存');
+});

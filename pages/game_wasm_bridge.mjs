@@ -201,8 +201,15 @@ export function stripChatMlTokens(text) {
  * Format a /chat JSON request into Qwen3.5 ChatML with zero-think prefill
  * (<|im_start|>assistant\n<think>\n</think>\n) so 0.8B answers immediately.
  */
+// task 5114: system プロンプトは内部生成だが、/chat 呼び出し側が制御できるため
+// 本文と同じくロール境界トークンを除去し長さも上限で切る (chat-template injection 対策)。
+export const MAX_SYSTEM_CHARS = 4000;
+
 export function formatQwen35ChatMl(body, interventionSummary, lang) {
-  const rawSystem = typeof body.system === 'string' ? body.system : '';
+  const rawSystem = stripChatMlTokens(typeof body.system === 'string' ? body.system : '').slice(
+    0,
+    MAX_SYSTEM_CHARS,
+  );
   const iv = interventionSummary || { abliterationAlpha: 0, maxInhibit: 0, highLayerInhibit: 0 };
   const isJa = lang === 'ja';
   const langDir = isJa
@@ -411,7 +418,12 @@ function deriveModelLabel(source) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
       if (msg.ok) p.resolve(msg);
-      else p.reject(new Error(msg.error || 'worker error'));
+      else {
+        const err = new Error(msg.error || 'worker error');
+        // task 5114: worker が壊れた OPFS キャッシュを検出した場合は cacheError を立てる。
+        err.cacheError = !!msg.cacheError;
+        p.reject(err);
+      }
     }
   });
 
@@ -439,7 +451,20 @@ function deriveModelLabel(source) {
     emitStatus();
     try {
       const targetUrl = customUrl ? resolveSafeModelUrl(customUrl) : modelUrl;
-      const res = await rpc('load_url', { url: targetUrl, wasmUrl, bypassCache, preferCpu });
+      let res;
+      try {
+        res = await rpc('load_url', { url: targetUrl, wasmUrl, bypassCache, preferCpu });
+      } catch (err) {
+        // task 5114: OPFS キャッシュが破損/切り詰められていて init に失敗した場合、
+        // worker は壊れたエントリを削除済み。ここで一度だけキャッシュを迂回して
+        // 再ダウンロードし、壊れたキャッシュが恒久的にロードを塞がないようにする。
+        if (!bypassCache && err && err.cacheError) {
+          state.savedToOpfs = false;
+          res = await rpc('load_url', { url: targetUrl, wasmUrl, bypassCache: true, preferCpu });
+        } else {
+          throw err;
+        }
+      }
       state.status = 'ready';
       state.ready = true;
       state.backend = res.backend || 'cpu';

@@ -8,9 +8,15 @@ export const RANKED_STAGES = Object.freeze(['orchid', 'witness', 'manifest']);
 export const DEFAULT_MODEL_FILTERS = Object.freeze(['Qwen3.5-0.8B-Q4_K_M', 'Simulation']);
 const VALID_RANKS = new Set(['S', 'A', 'B', 'C']);
 
+// task 5114: 制御文字だけでなく bidi 制御 (RTL override/isolate, LTR mark,
+// zero-width/BOM) も空白化する。これらは textContent でも視覚的にユーザー名や
+// モデル名の表示順を反転させ spoofing できるため、表示前に必ず落とす。
+const CONTROL_CHARS_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff<>]/g;
+
 function cleanStr(val, maxLen = 64) {
   return String(val == null ? '' : val)
-    .replace(/[\u0000-\u001f\u007f<>]/g, ' ')
+    .replace(CONTROL_CHARS_RE, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLen);

@@ -26,8 +26,10 @@ MAX_STAGE_ENTRIES = 200
 SCHEMA_VERSION = 1
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
-LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
-MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/: -]{0,47}$")
+# task 5114: `$` は末尾改行の直前にもマッチするため `\Z` で真の終端を要求する。
+# これがないと "alice\n" のような改行付きログイン/モデル名が検証を通過し得る。
+LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/: -]{0,47}\Z")
 
 
 def default_model_for_mode(mode: str) -> str:
@@ -391,6 +393,13 @@ def run_self_test() -> None:
     custom = dict(clean, stage="custom-1")
     ok_cust, _, _ = validate_submission(custom)
     assert not ok_cust
+
+    # task 5114: `$` の末尾改行バイパス。改行付きログイン/モデル名は拒否する。
+    assert LOGIN_RE.match("alice") and not LOGIN_RE.match("alice\n")
+    assert MODEL_RE.match("Qwen3.5-0.8B-Q4_K_M") and not MODEL_RE.match("Qwen3.5\n")
+    # モデル名は sanitise_model の strip 後に再検証され、制御文字/RTL は通らない。
+    assert sanitise_model("evil\u202ename", "Sim") == ""
+    assert sanitise_model("<script>", "Sim") == ""
 
     # Corrupted board (bad rows, wrong types) must be coerced, not crash the merge
     corrupted = {

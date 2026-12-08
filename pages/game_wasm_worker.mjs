@@ -561,23 +561,39 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           await ensureWasm(msg.wasmUrl);
           let fromCache = false;
           let savedToOpfs = false;
+          let ready = null;
           if (!msg.bypassCache) {
             const cache = await checkOpfsCache();
             if (cache.cached) {
-              const root = await opfsRoot();
-              const fh = await root.getFileHandle(OPFS_FILENAME, { create: false });
-              const file = await fh.getFile();
-              await loadFromFileObject(file, 'cache', postProgress);
-              fromCache = true;
-              savedToOpfs = true;
+              try {
+                const root = await opfsRoot();
+                const fh = await root.getFileHandle(OPFS_FILENAME, { create: false });
+                const file = await fh.getFile();
+                await loadFromFileObject(file, 'cache', postProgress);
+                postProgress('init', 1, 1, 0);
+                ready = await finalizeStagedModel(!!msg.preferCpu, postProgress);
+                fromCache = true;
+                savedToOpfs = true;
+              } catch (err) {
+                // task 5114: サイズは十分でも中身が破損/切り詰められている OPFS
+                // エントリは init に失敗する。壊れたエントリを削除し cacheError を
+                // 立てて返し、bridge 側が一度だけキャッシュを迂回して再取得する。
+                ready = null;
+                fromCache = false;
+                savedToOpfs = false;
+                await clearOpfsCache();
+                const e = new Error(err && err.message ? err.message : String(err));
+                e.cacheError = true;
+                throw e;
+              }
             }
           }
-          if (!fromCache) {
+          if (!ready) {
             const dl = await downloadAndStageUrl(url, postProgress);
             savedToOpfs = dl.savedToOpfs;
+            postProgress('init', 1, 1, 0);
+            ready = await finalizeStagedModel(!!msg.preferCpu, postProgress);
           }
-          postProgress('init', 1, 1, 0);
-          const ready = await finalizeStagedModel(!!msg.preferCpu, postProgress);
           reply({ ok: true, fromCache, savedToOpfs, ...ready });
           break;
         }
@@ -629,7 +645,12 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           reply({ ok: false, error: 'unknown command: ' + msg.type });
       }
     } catch (err) {
-      reply({ ok: false, error: err && err.message ? err.message : String(err) });
+      reply({
+        ok: false,
+        error: err && err.message ? err.message : String(err),
+        // task 5114: 壊れた OPFS キャッシュ由来の失敗を bridge に伝える。
+        ...(err && err.cacheError ? { cacheError: true } : {}),
+      });
     }
   });
 }
