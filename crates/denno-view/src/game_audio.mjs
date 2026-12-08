@@ -432,8 +432,8 @@ export function createGameAudio(opts) {
   function applyMaster(immediate) {
     if (!master || !master.gain) return;
     const target = masterTarget();
-    const now = finite(context && context.currentTime, 0);
     try {
+      const now = finite(context && context.currentTime, 0);
       if (immediate && typeof master.gain.setValueAtTime === 'function') {
         master.gain.setValueAtTime(target, now);
       } else if (typeof master.gain.setTargetAtTime === 'function') {
@@ -755,7 +755,13 @@ export function createGameAudio(opts) {
     const ctx = ensureContext();
     if (!ctx) return false;
     const p = params && typeof params === 'object' ? params : {};
-    const now = finite(ctx.currentTime, 0);
+    let now;
+    try {
+      now = finite(ctx.currentTime, 0);
+    } catch (err) {
+      // currentTime が投げる異常な AudioContext でも無音で継続する。
+      return false;
+    }
 
     // レート制限 (連続スライダー / ドラッグの連打を抑える)。
     const minMs = RATE_LIMITS[name];
