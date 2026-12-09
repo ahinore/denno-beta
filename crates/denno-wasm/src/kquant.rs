@@ -487,29 +487,28 @@ use core::arch::wasm32::v128;
 /// intrinsics so the call sites stay readable).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-// SAFETY: SIMD128 intrinsics are available because this item is only compiled
-// for wasm32 + simd128; an immediate shift touches no memory.
+// SAFETY: pure wasm32 simd128 register intrinsic guarded by target_feature = "simd128"; no memory access.
 unsafe fn shr2(v: v128) -> v128 {
     core::arch::wasm32::u8x16_shr(v, 2)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-// SAFETY: see `shr2`; cfg-gated to wasm32 + simd128 and memory-free.
+// SAFETY: pure wasm32 simd128 register intrinsic guarded by target_feature = "simd128"; no memory access.
 unsafe fn shr4(v: v128) -> v128 {
     core::arch::wasm32::u8x16_shr(v, 4)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-// SAFETY: see `shr2`; cfg-gated to wasm32 + simd128 and memory-free.
+// SAFETY: pure wasm32 simd128 register intrinsic guarded by target_feature = "simd128"; no memory access.
 unsafe fn shr6(v: v128) -> v128 {
     core::arch::wasm32::u8x16_shr(v, 6)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-// SAFETY: see `shr2`; cfg-gated to wasm32 + simd128 and memory-free.
+// SAFETY: pure wasm32 simd128 register intrinsic guarded by target_feature = "simd128"; no memory access.
 unsafe fn shl4(v: v128) -> v128 {
     core::arch::wasm32::i8x16_shl(v, 4)
 }
@@ -517,8 +516,7 @@ unsafe fn shl4(v: v128) -> v128 {
 /// Horizontal sum of an `i32x4`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-// SAFETY: `i32x4_extract_lane` operates on a register value, not memory; the
-// cfg gate guarantees the intrinsic exists.
+// SAFETY: pure wasm32 simd128 register intrinsic guarded by target_feature = "simd128"; no memory access.
 unsafe fn hsum_i32x4(v: v128) -> i32 {
     use core::arch::wasm32::*;
     i32x4_extract_lane::<0>(v)
@@ -530,7 +528,7 @@ unsafe fn hsum_i32x4(v: v128) -> i32 {
 /// `sum(u[l] * x[l])` over 16 lanes, as a 4-lane partial accumulator.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-// SAFETY: register-only SIMD128 dot product; cfg-gated to wasm32 + simd128.
+// SAFETY: pure wasm32 simd128 register intrinsic guarded by target_feature = "simd128"; no memory access.
 unsafe fn dot_u8x16_i8x16(u: v128, x: v128) -> v128 {
     use core::arch::wasm32::*;
     i32x4_add(
@@ -542,7 +540,7 @@ unsafe fn dot_u8x16_i8x16(u: v128, x: v128) -> v128 {
 /// `sum(a[l] * x[l])` over 16 lanes, as a 4-lane partial accumulator.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-// SAFETY: register-only SIMD128 dot product; cfg-gated to wasm32 + simd128.
+// SAFETY: pure wasm32 simd128 register intrinsic guarded by target_feature = "simd128"; no memory access.
 unsafe fn dot_i8x16_i8x16(a: v128, x: v128) -> v128 {
     use core::arch::wasm32::*;
     i32x4_add(

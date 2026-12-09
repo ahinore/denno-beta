@@ -554,64 +554,42 @@ fn model_config_rejects_unknown_architecture() {
 }
 
 #[test]
-fn model_config_accepts_standard_transformer_architectures() {
-    // qwen2/llama/qwen3 are plain full-attention Transformers with NeoX RoPE;
-    // qwen3 additionally carries per-head QK-norm. None have the qwen35 gate.
-    for (arch, expect_qk_norm) in [("qwen2", false), ("llama", false), ("qwen3", true)] {
-        let mut kv: HashMap<String, GgufVal> = HashMap::new();
-        kv.insert(
-            "general.architecture".to_string(),
-            GgufVal::Str(arch.to_string()),
-        );
-        let mut tensors = HashMap::new();
-        tensors.insert(
-            "token_embd.weight".to_string(),
-            TensorInfo {
-                name: "token_embd.weight".to_string(),
-                dims: vec![1024, 248320],
-                ty: GgmlType::F32,
-                byte_offset: 0,
-                byte_len: 0,
-            },
-        );
-        let gguf = GgufIndex {
-            kv,
-            tensors,
-            data_offset: 0,
-        };
-        let cfg = ModelConfig::from_gguf(&gguf).unwrap_or_else(|e| panic!("{arch}: {e}"));
-        assert_eq!(cfg.arch, arch);
-        assert!(!cfg.has_attn_gate, "{arch} must not have an attn output gate");
-        assert_eq!(cfg.has_qk_norm, expect_qk_norm, "{arch} qk_norm flag");
-        assert!(cfg.rope_neox, "{arch} must use NeoX split-half RoPE");
-        // n_rot defaults to head_dim for NeoX families.
-        assert_eq!(cfg.n_rot, cfg.head_dim, "{arch} n_rot default");
-    }
-}
-
-#[test]
-fn model_config_qwen35_keeps_gate_qknorm_and_interleaved_rope() {
-    let cfg = ModelConfig::from_gguf(&config_gguf(&[])).expect("qwen35 default config");
-    assert_eq!(cfg.arch, "qwen35");
-    assert!(cfg.has_attn_gate);
-    assert!(cfg.has_qk_norm);
-    assert!(!cfg.rope_neox);
-    assert_eq!(cfg.n_rot, 64);
+fn model_config_accepts_qwen2_tinyswallow_shape() {
+    let mut kv: HashMap<String, GgufVal> = HashMap::new();
+    kv.insert("general.architecture".to_string(), GgufVal::Str("qwen2".to_string()));
+    kv.insert("qwen2.block_count".to_string(), GgufVal::U32(28));
+    kv.insert("qwen2.embedding_length".to_string(), GgufVal::U32(1536));
+    kv.insert("qwen2.feed_forward_length".to_string(), GgufVal::U32(8960));
+    kv.insert("qwen2.attention.head_count".to_string(), GgufVal::U32(12));
+    kv.insert("qwen2.attention.head_count_kv".to_string(), GgufVal::U32(2));
+    kv.insert("qwen2.rope.freq_base".to_string(), GgufVal::F32(1_000_000.0));
+    let mut tensors = HashMap::new();
+    tensors.insert(
+        "token_embd.weight".to_string(),
+        TensorInfo {
+            name: "token_embd.weight".to_string(),
+            dims: vec![1536, 151936],
+            ty: GgmlType::Q6K,
+            byte_offset: 0,
+            byte_len: 0,
+        },
+    );
+    let gguf = GgufIndex { kv, tensors, data_offset: 0 };
+    let cfg = ModelConfig::from_gguf(&gguf).expect("qwen2 config valid");
+    assert_eq!(cfg.arch, "qwen2");
+    assert!(!cfg.has_attn_gate);
+    assert!(!cfg.has_qk_norm);
+    assert!(cfg.rope_neox);
+    assert_eq!(cfg.n_layer, 28);
+    assert_eq!(cfg.n_embd, 1536);
+    assert_eq!(cfg.head_dim, 128);
+    assert_eq!(cfg.n_rot, 128);
+    assert_eq!(cfg.vocab_size, 151936);
 }
 
 // ---------------------------------------------------------------------------
 // C-ABI: null pointers / uninitialised runtime must fail closed
 // ---------------------------------------------------------------------------
-
-#[test]
-fn cabi_destroy_clears_runtime_and_staging() {
-    // After dropping the runtime there is no model data and no engine state.
-    denno_wasm::denno_destroy();
-    assert_eq!(denno_wasm::denno_model_data_len(), 0);
-    assert!(denno_wasm::denno_model_data_ptr().is_null());
-    // Idempotent: a second destroy with nothing loaded must not panic.
-    denno_wasm::denno_destroy();
-}
 
 #[test]
 fn cabi_alloc_dealloc_roundtrip() {
@@ -706,18 +684,3 @@ fn cabi_model_buf_grow_preserves_prefix_across_reallocation() {
     let p2 = denno_wasm::denno_model_buf_grow(64);
     assert_eq!(p2, p1);
 }
-
-#[test]
-fn cabi_release_weights_for_gpu_without_runtime_frees_nothing() {
-    // No runtime loaded: the release export must be a safe no-op (never panic),
-    // and the CPU entry points must still fail closed with "not initialized".
-    denno_wasm::denno_destroy();
-    assert_eq!(denno_wasm::denno_release_weights_for_gpu(), 0);
-    // SAFETY: null pointers with zero lengths are guarded by every export.
-    unsafe {
-        assert_eq!(denno_wasm::denno_start_prompt(std::ptr::null(), 0, 16, 0.5, 1), -1);
-    }
-    assert_eq!(denno_wasm::denno_prefill_step(1), -1);
-    assert_eq!(denno_wasm::denno_model_data_len(), 0);
-}
-

@@ -3,7 +3,7 @@
 // dynamically importing ./game_scene.mjs so the unmodified game UI seamlessly runs
 // both instant Simulation mode and real in-browser Qwen3.5-0.8B WASM inference.
 
-import { createWasmBackend, resolveSafeModelUrl, MODEL_PRESET_LIST as MODEL_PRESETS } from './game_wasm_bridge.mjs';
+import { createWasmBackend, resolveSafeModelUrl, MODEL_PRESETS } from './game_wasm_bridge.mjs';
 import {
   buildScoreIssueUrl,
   fetchLeaderboard,
@@ -22,7 +22,7 @@ const autoLoad = params.get('autoload') === '1';
 const skipNotice = params.get('skipnotice') === '1';
 const preferCpu = params.get('backend') === 'cpu';
 
-const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209g', import.meta.url), { type: 'module' });
+const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209f', import.meta.url), { type: 'module' });
 const wasmUrl = new URL('./denno_wasm.wasm', import.meta.url).href;
 
 const ui = {
@@ -494,8 +494,7 @@ const backend = createWasmBackend({
         ui.stats.textContent = `${tag} · init ${st.lastStats.initMs} ms · ${st.lastStats.heapMiB} MiB`;
         const caps = st.gpuCapabilities;
         if (st.backend === 'webgpu' && caps) {
-          const freedNote = st.lastStats.weightsFreedMiB > 0 ? ` · WASM freed ${st.lastStats.weightsFreedMiB} MiB` : '';
-          ui.stats.title = `WebGPU (${tag}) · ${shortName}${freedNote} · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209g`;
+          ui.stats.title = `WebGPU (${tag}) · ${shortName} · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209e`;
         } else {
           ui.stats.removeAttribute('title');
         }
@@ -591,7 +590,7 @@ if (ui.noticeModelSelect) {
 if (ui.loadBtn) {
   ui.loadBtn.addEventListener('click', () => {
     setNoticeOpen(false);
-    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu, selectedPresetId).catch(() => {});
+    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
   });
 }
 
@@ -688,7 +687,7 @@ if (ui.noticeSimBtn) {
 if (ui.noticeDownloadBtn) {
   ui.noticeDownloadBtn.addEventListener('click', () => {
     setNoticeOpen(false);
-    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu, selectedPresetId).catch(() => {});
+    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
   });
 }
 if (ui.noticeLocalBtn && ui.fileInput) {
@@ -785,7 +784,7 @@ backend
       renderLocalizedUi();
     }
     if (autoLoad) {
-      void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu, selectedPresetId).catch(() => {});
+      void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
     }
   })
   .catch(() => {});

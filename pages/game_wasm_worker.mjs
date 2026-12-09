@@ -3,30 +3,26 @@
 // Automatically accelerates inference via WebGPU WGSL compute shaders when available,
 // with seamless fallback to pure WebAssembly SIMD128 CPU execution.
 
-// Cache-busting version: bump whenever the engine's WGSL changes so a stale
-// service-worker/module cache can never serve an old shader.
-export const ENGINE_VERSION = '20261209g';
-
-import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209g';
-import {
-  MODEL_PRESETS,
-  resolveModelPreset,
-  opfsFilenameForModel,
-  shouldReleaseWeightsForGpu,
-  describeWeightsRelease,
-  cpuWeightsReleasedError,
-} from './game_wasm_bridge.mjs';
+import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209f';
 
 export const DEFAULT_MODEL_URL =
   'https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf';
 export const OPFS_FILENAME = 'denno-qwen35-0.8b-q4km.gguf';
+export const KNOWN_OPFS_FILES = Object.freeze({
+  [DEFAULT_MODEL_URL]: OPFS_FILENAME,
+  'https://huggingface.co/SakanaAI/TinySwallow-1.5B-Instruct-GGUF/resolve/main/tinyswallow-1.5b-instruct-q5_k_m.gguf':
+    'denno-tinyswallow-1.5b-q5km.gguf',
+  'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf':
+    'denno-qwen35-2b-q4km.gguf',
+});
 
-// Model presets + per-model OPFS naming live in the bridge (single source of
-// truth) and are re-exported here for callers that import the worker directly.
-export { MODEL_PRESETS, resolveModelPreset, opfsFilenameForModel };
-
-// Active OPFS cache filename for the currently selected model (module state).
-let activeOpfsName = OPFS_FILENAME;
+export function opfsFilenameForUrl(url) {
+  const u = String(url || DEFAULT_MODEL_URL).split('?')[0].split('#')[0];
+  if (KNOWN_OPFS_FILES[u]) return KNOWN_OPFS_FILES[u];
+  const base = (u.split('/').pop() || '').replace(/\.gguf$/i, '').toLowerCase();
+  const slug = base.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  return slug ? `denno-${slug}.gguf` : OPFS_FILENAME;
+}
 // Deterministic, self-contained prompt for the opt-in `bench` RPC. The engine
 // pads/truncates the tokenized ids to the requested turn-1 length, so this only
 // needs to be stable, not exactly 64 tokens.
@@ -38,30 +34,16 @@ const MIN_GGUF_BYTES = 16 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 
 let wasm = null;
-let wasmModule = null;
-let lastWasmUrl = null;
 let modelReady = false;
 let modelInfo = null;
 let gpuEngine = null;
 let activeBackend = 'cpu'; // 'webgpu' | 'cpu'
 let gpuFallbackReason = null;
 let activeAbortReqId = null;
-// reqId of the generation currently in flight (null when idle). A WebGPU
-// generate() awaits GPU work, so a model-switch message can interleave with it;
-// this lets the load/destroy handlers abort it before the engine is released.
-let activeGenReqId = null;
-// Bumped whenever the model is released. An in-flight generate() captures the
-// epoch and fails closed (no CPU fallback onto a released model) if it changed.
-let modelEpoch = 0;
 // Reused WASM-heap scratch for per-layer RMS telemetry: allocated once per model
 // instead of once per emitted token (see `readLayerRms`).
 let rmsScratchPtr = 0;
 let rmsScratchCap = 0;
-// Set once the raw GGUF weight buffer has been dropped from WASM linear memory
-// after the WebGPU upload (task 6160). While true the CPU forward path is gone:
-// callers must re-stage from OPFS (or reload) before requesting CPU inference.
-let weightsReleasedForGpu = false;
-let weightsFreedBytes = 0;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -113,43 +95,30 @@ function readGpuManifest() {
 }
 
 async function ensureWasm(wasmUrl) {
-  if (wasmUrl) lastWasmUrl = wasmUrl;
   if (wasm) return wasm;
-  if (!wasmModule) {
-    const url = wasmUrl || lastWasmUrl || './denno_wasm.wasm';
-    const resp = await fetch(url, { cache: 'no-cache' });
-    if (!resp.ok) throw new Error(`Failed to fetch WASM (${resp.status}): ${url}`);
-    if (typeof WebAssembly.compileStreaming === 'function') {
-      try {
-        wasmModule = await WebAssembly.compileStreaming(resp.clone());
-      } catch (_) {
-        const buf = await resp.arrayBuffer();
-        wasmModule = await WebAssembly.compile(buf);
-      }
-    } else {
+  const url = wasmUrl || './denno_wasm.wasm';
+  const resp = await fetch(url, { cache: 'no-cache' });
+  if (!resp.ok) throw new Error(`Failed to fetch WASM (${resp.status}): ${url}`);
+  let instance;
+  if (typeof WebAssembly.instantiateStreaming === 'function') {
+    try {
+      const res = await WebAssembly.instantiateStreaming(resp.clone(), {});
+      instance = res.instance;
+    } catch (_) {
       const buf = await resp.arrayBuffer();
-      wasmModule = await WebAssembly.compile(buf);
+      const res = await WebAssembly.instantiate(buf, {});
+      instance = res.instance;
     }
+  } else {
+    const buf = await resp.arrayBuffer();
+    const res = await WebAssembly.instantiate(buf, {});
+    instance = res.instance;
   }
-  const instance = await WebAssembly.instantiate(wasmModule, {});
   wasm = instance.exports;
   // A fresh instance invalidates every pointer handed out by the old one.
   rmsScratchPtr = 0;
   rmsScratchCap = 0;
   return wasm;
-}
-
-async function copyFileSliceToWasm(file, srcOff, byteLen, basePtr, dstOff) {
-  let copied = 0;
-  while (copied < byteLen) {
-    const len = Math.min(STREAM_CHUNK_BYTES, byteLen - copied);
-    const buf = new Uint8Array(await file.slice(srcOff + copied, srcOff + copied + len).arrayBuffer());
-    if (buf.byteLength !== len) {
-      throw new Error(`Short slice read: got ${buf.byteLength}, expected ${len}`);
-    }
-    writeModelChunk(basePtr, dstOff + copied, buf);
-    copied += len;
-  }
 }
 
 async function opfsRoot() {
@@ -163,7 +132,7 @@ async function opfsRoot() {
   }
 }
 
-async function checkOpfsCache(filename = activeOpfsName) {
+async function checkOpfsCache(filename = OPFS_FILENAME) {
   const root = await opfsRoot();
   if (!root) return { supported: false, cached: false, bytes: 0 };
   try {
@@ -178,18 +147,15 @@ async function checkOpfsCache(filename = activeOpfsName) {
   }
 }
 
-async function checkAllPresetCaches() {
+async function checkAllKnownCaches() {
   const caches = {};
-  const entries = Object.values(MODEL_PRESETS);
-  await Promise.all(
-    entries.map(async (p) => {
-      caches[p.url] = await checkOpfsCache(p.opfs);
-    }),
-  );
+  for (const [url, fname] of Object.entries(KNOWN_OPFS_FILES)) {
+    caches[url] = await checkOpfsCache(fname);
+  }
   return caches;
 }
 
-async function clearOpfsCache(filename = activeOpfsName) {
+async function clearOpfsCache(filename = OPFS_FILENAME) {
   const root = await opfsRoot();
   if (!root) return false;
   try {
@@ -198,6 +164,17 @@ async function clearOpfsCache(filename = activeOpfsName) {
   } catch (_) {
     return false;
   }
+}
+
+function releaseActiveGpuEngine() {
+  if (gpuEngine) {
+    try {
+      if (typeof gpuEngine.destroy === 'function') gpuEngine.destroy();
+    } catch (_) {}
+    gpuEngine = null;
+  }
+  activeBackend = 'cpu';
+  modelReady = false;
 }
 
 function writeModelChunk(basePtr, offset, chunk) {
@@ -307,7 +284,7 @@ async function streamUnknownLengthIntoStaging(resp, postProgress) {
   return { total: offset, savedToOpfs: false };
 }
 
-async function downloadAndStageUrl(url, postProgress) {
+async function downloadAndStageUrl(url, opfsFilename, postProgress) {
   const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
   if (!resp.ok) {
     throw new Error(`Model download failed (HTTP ${resp.status})`);
@@ -329,7 +306,7 @@ async function downloadAndStageUrl(url, postProgress) {
 
   let opfsSync = null;
   let opfsWritable = null;
-  let opfsTmpName = activeOpfsName + '.part';
+  let opfsTmpName = opfsFilename + '.part';
   const root = await opfsRoot();
   if (root) {
     try {
@@ -404,10 +381,10 @@ async function downloadAndStageUrl(url, postProgress) {
       }
       const tmpFh = await root.getFileHandle(opfsTmpName);
       if (typeof tmpFh.move === 'function') {
-        await tmpFh.move(activeOpfsName);
+        await tmpFh.move(opfsFilename);
         savedToOpfs = true;
       } else {
-        const dstFh = await root.getFileHandle(activeOpfsName, { create: true });
+        const dstFh = await root.getFileHandle(opfsFilename, { create: true });
         if (typeof dstFh.createWritable === 'function') {
           const w = await dstFh.createWritable();
           for (let pos = 0; pos < total; pos += STREAM_CHUNK_BYTES) {
@@ -430,43 +407,38 @@ async function downloadAndStageUrl(url, postProgress) {
   return { total, savedToOpfs };
 }
 
-function readModelInfoJson() {
-  const cap = 2048;
-  const ptr = wasm.denno_alloc(cap);
-  const n = wasm.denno_model_info(ptr, cap);
-  const json = n > 0 ? readStr(ptr, n) : '{}';
-  wasm.denno_dealloc(ptr, cap);
-  return JSON.parse(json);
-}
-
-async function finalizeStagedModel(preferCpu, postProgress, stagedFile = null) {
+async function finalizeStagedModel(preferCpu, postProgress) {
   const t0 = performance.now();
   const rc = wasm.denno_init_from_staged();
   if (rc !== 0) {
     throw new Error('GGUF init failed: ' + getLastError());
   }
-  modelInfo = readModelInfoJson();
+  const cap = 2048;
+  const ptr = wasm.denno_alloc(cap);
+  const n = wasm.denno_model_info(ptr, cap);
+  const json = n > 0 ? readStr(ptr, n) : '{}';
+  wasm.denno_dealloc(ptr, cap);
+  modelInfo = JSON.parse(json);
   modelReady = true;
 
   // Try to initialize WebGPU acceleration unless caller explicitly forced CPU mode
   gpuEngine = null;
   activeBackend = 'cpu';
   gpuFallbackReason = null;
-  let manifest = null;
 
   if (!preferCpu) {
     try {
-      manifest = readGpuManifest();
+      const manifest = readGpuManifest();
+      // Keep production browsers on the portable barrier + f32 staging path:
+      // WGSL 2D workgroups (@workgroup_size(32,4)/(32,8)) do not guarantee
+      // row-aligned subgroup packing across D3D12/Vulkan/Metal drivers, and
+      // barrier+f32 already hits ~45 tok/s reliably across GPUs.
       gpuEngine = await createWebGpuEngine(
         wasm,
         manifest,
         (phase, loaded, total) => {
           postProgress(phase, loaded, total, 0);
         },
-        // Portable-browser defaults: Task 6105 refactored MatVec / lm_head to 1D
-        // workgroups with a runtime sg_size guard, but the worker still disables
-        // subgroups / shader-f16 until that is verified on real Chrome 159 /
-        // D3D12 / Vulkan / Metal hardware (AMD GPUs previously garbled tokens).
         { disableSubgroups: true, disableShaderF16: true },
       );
       activeBackend = 'webgpu';
@@ -474,205 +446,24 @@ async function finalizeStagedModel(preferCpu, postProgress, stagedFile = null) {
       gpuEngine = null;
       activeBackend = 'cpu';
       gpuFallbackReason = err && err.message ? err.message : String(err);
-      console.warn('[game_wasm_worker] WebGPU init failed, falling back to WASM SIMD128:', gpuFallbackReason);
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[denno-webgpu] fallback to CPU:', gpuFallbackReason);
+      }
     }
   } else {
     gpuFallbackReason = 'forced CPU mode';
   }
 
-  // Once WebGPU owns every tensor, reclaim the raw GGUF RAM from WASM!
-  // Because `WebAssembly.Memory` can only grow and never shrink in-place,
-  // re-instantiating a fresh slim WASM instance (holding only the GGUF header
-  // tokenizer + compact `token_embd.weight` slice) lets the browser / iOS Safari
-  // actually return ~0.4–1.0 GiB of physical linear memory back to the OS.
-  weightsReleasedForGpu = false;
-  weightsFreedBytes = 0;
-  let reinstantiated = false;
-  if (
-    activeBackend === 'webgpu' &&
-    gpuEngine &&
-    wasmModule &&
-    manifest &&
-    manifest.header_len > 0 &&
-    manifest.embed &&
-    manifest.embed.bytes > 0 &&
-    typeof wasm.denno_init_gpu_slim === 'function' &&
-    typeof gpuEngine.rebindWasm === 'function'
-  ) {
-    const oldHeapBytes = wasm.memory.buffer.byteLength;
-    const hdrLen = manifest.header_len;
-    const embOff = manifest.embed.off;
-    const embLen = manifest.embed.bytes;
-    const totalSlim = hdrLen + embLen;
-    try {
-      let sourceFile = stagedFile;
-      if (!sourceFile) {
-        const root = await opfsRoot();
-        if (root) {
-          try {
-            const fh = await root.getFileHandle(activeOpfsName, { create: false });
-            const f = await fh.getFile();
-            if (f && f.size >= embOff + embLen) sourceFile = f;
-          } catch (_) {}
-        }
-      }
-      if (sourceFile && sourceFile.size >= embOff + embLen) {
-        // Zero-spike path (OPFS or local File): release the full 0.5–1.3 GB WASM
-        // instance FIRST, then instantiate a fresh slim instance and stream only
-        // header + embed from disk in 4 MiB chunks.
-        try { wasm.denno_destroy(); } catch (_) {}
-        gpuEngine.rebindWasm(null);
-        wasm = null;
-        rmsScratchPtr = 0;
-        rmsScratchCap = 0;
-
-        const slimInst = await WebAssembly.instantiate(wasmModule, {});
-        wasm = slimInst.exports;
-        const basePtr = wasm.denno_model_buf_alloc(totalSlim);
-        if (!basePtr) throw new Error('slim WASM OOM: ' + getLastError());
-        await copyFileSliceToWasm(sourceFile, 0, hdrLen, basePtr, 0);
-        await copyFileSliceToWasm(sourceFile, embOff, embLen, basePtr, hdrLen);
-        const slimRc = wasm.denno_init_gpu_slim(hdrLen);
-        if (slimRc !== 0) throw new Error('denno_init_gpu_slim failed: ' + getLastError());
-        gpuEngine.rebindWasm(wasm);
-        modelInfo = readModelInfoJson();
-        weightsReleasedForGpu = true;
-        weightsFreedBytes = Math.max(0, oldHeapBytes - wasm.memory.buffer.byteLength);
-        reinstantiated = true;
-      } else if (totalSlim < oldHeapBytes * 0.65) {
-        // No OPFS file available: snapshot only header + embed, drop old WASM,
-        // then instantiate slim WASM so OS still reclaims the full weight delta.
-        const dataPtr = wasm.denno_model_data_ptr();
-        let hdrCopy = new Uint8Array(wasm.memory.buffer, dataPtr, hdrLen).slice();
-        let embCopy = new Uint8Array(wasm.memory.buffer, dataPtr + embOff, embLen).slice();
-        try { wasm.denno_destroy(); } catch (_) {}
-        gpuEngine.rebindWasm(null);
-        wasm = null;
-        rmsScratchPtr = 0;
-        rmsScratchCap = 0;
-
-        const slimInst = await WebAssembly.instantiate(wasmModule, {});
-        wasm = slimInst.exports;
-        const basePtr = wasm.denno_model_buf_alloc(totalSlim);
-        if (!basePtr) throw new Error('slim WASM OOM: ' + getLastError());
-        writeModelChunk(basePtr, 0, hdrCopy);
-        writeModelChunk(basePtr, hdrLen, embCopy);
-        hdrCopy = null;
-        embCopy = null;
-        const slimRc = wasm.denno_init_gpu_slim(hdrLen);
-        if (slimRc !== 0) throw new Error('denno_init_gpu_slim failed: ' + getLastError());
-        gpuEngine.rebindWasm(wasm);
-        modelInfo = readModelInfoJson();
-        weightsReleasedForGpu = true;
-        weightsFreedBytes = Math.max(0, oldHeapBytes - wasm.memory.buffer.byteLength);
-        reinstantiated = true;
-      }
-    } catch (err) {
-      console.warn('[game_wasm_worker] slim WASM re-instantiation failed:', err);
-      // If we already dropped `wasm` during a failed re-instantiation, fail cleanly
-      // instead of continuing with a null WASM instance.
-      if (!wasm) throw err;
-    }
-  }
-
-  // Fallback when re-instantiation is unavailable (e.g. unit-test mock WASM):
-  // task 6160 in-place Rust drop still releases the weight buffer inside dlmalloc.
-  const hasReleaseExport = !!wasm && typeof wasm.denno_release_weights_for_gpu === 'function';
-  if (!reinstantiated && shouldReleaseWeightsForGpu({ backend: activeBackend, hasReleaseExport })) {
-    try {
-      const freed = Number(wasm.denno_release_weights_for_gpu()) || 0;
-      if (freed > 0) {
-        weightsReleasedForGpu = true;
-        weightsFreedBytes = freed;
-      }
-    } catch (err) {
-      console.warn('[game_wasm_worker] release_weights_for_gpu failed:', err);
-    }
-  }
-
   const initMs = Math.round(performance.now() - t0);
-  const heapBytes = wasm.memory.buffer.byteLength;
-  const release = describeWeightsRelease(weightsFreedBytes, heapBytes);
   return {
     info: modelInfo,
     initMs,
-    heapMiB: release.heapMiB,
-    weightsReleasedForGpu: release.weightsReleasedForGpu,
-    weightsFreedMiB: release.weightsFreedMiB,
-    effectiveHeapMiB: reinstantiated ? release.heapMiB : release.effectiveHeapMiB,
+    heapMiB: Math.round(wasm.memory.buffer.byteLength / 1048576),
     backend: activeBackend,
     gpuAdapter: gpuEngine ? gpuEngine.adapterName : null,
     gpuCapabilities: gpuEngine ? gpuEngine.capabilities : null,
     gpuFallbackReason,
   };
-}
-
-// Abort any generation still in flight before the model is released. WebGPU
-// generate() is async, so a load_url/load_file/destroy message can arrive while
-// it is awaiting GPU work. We tell the loop to stop, notify the bridge right away
-// (so its SSE stream closes even if the pending GPU await never settles after the
-// engine is destroyed), and bump the model epoch so the loop's own completion
-// path fails closed instead of touching released buffers or falling back to CPU.
-function abortInFlightGeneration() {
-  if (activeGenReqId == null) return;
-  const reqId = activeGenReqId;
-  activeAbortReqId = reqId;
-  activeGenReqId = null;
-  try {
-    self.postMessage({ type: 'gen_done', reqId, aborted: true, outputTokens: 0, backend: activeBackend });
-  } catch (_) {}
-}
-
-// Release the active model's GPU engine and WASM runtime on model switch so the
-// next load starts from a clean memory budget (no stale KV/GDN state or weights).
-function releaseModel() {
-  try {
-    if (gpuEngine && typeof gpuEngine.destroy === 'function') gpuEngine.destroy();
-  } catch (_) {}
-  gpuEngine = null;
-  if (wasm && typeof wasm.denno_destroy === 'function') {
-    try { wasm.denno_destroy(); } catch (_) {}
-  }
-  // Drop the previous WebAssembly.Instance so its linear memory can be GC'd
-  // before the next model is staged (cached `wasmModule` makes re-instantiation ~2ms).
-  if (wasmModule) {
-    wasm = null;
-  }
-  modelReady = false;
-  modelInfo = null;
-  activeBackend = 'cpu';
-  gpuFallbackReason = null;
-  weightsReleasedForGpu = false;
-  weightsFreedBytes = 0;
-  rmsScratchPtr = 0;
-  rmsScratchCap = 0;
-  // Invalidate any generate() that was still awaiting the old engine.
-  modelEpoch += 1;
-}
-
-// Re-stage the GGUF from the OPFS cache into WASM linear memory and re-init the
-// CPU engine. Used when the raw weights were released for WebGPU but the caller
-// later needs the CPU backend (manual switch or WebGPU loss). Returns true on
-// success; false when no OPFS copy is available or re-staging failed.
-async function restageCpuFromOpfs(postProgress) {
-  const progress = typeof postProgress === 'function' ? postProgress : () => {};
-  try {
-    const cache = await checkOpfsCache();
-    if (!cache || !cache.cached) return false;
-    const root = await opfsRoot();
-    const fh = await root.getFileHandle(activeOpfsName, { create: false });
-    const file = await fh.getFile();
-    abortInFlightGeneration();
-    releaseModel();
-    await ensureWasm(lastWasmUrl);
-    await loadFromFileObject(file, 'cache', progress);
-    progress('init', 1, 1, 0);
-    await finalizeStagedModel(true, progress);
-    return activeBackend === 'cpu' && !weightsReleasedForGpu;
-  } catch (err) {
-    console.warn('[game_wasm_worker] CPU re-stage from OPFS failed:', err);
-    return false;
-  }
 }
 
 function setNeedlesInWasm(needles) {
@@ -743,12 +534,6 @@ function readLayerRms() {
 
 function runGenerateCpu(msg) {
   const reqId = msg.reqId;
-  if (weightsReleasedForGpu) {
-    // Defensive: callers should have re-staged first; never run a CPU forward
-    // against a dropped weight buffer.
-    self.postMessage({ type: 'gen_error', reqId, error: cpuWeightsReleasedError(weightsFreedBytes) });
-    return;
-  }
   const promptBytes = enc.encode(String(msg.prompt || ''));
   const pPtr = wasm.denno_alloc(promptBytes.length);
   if (!pPtr) {
@@ -842,77 +627,48 @@ async function runGenerate(msg) {
   }
   activeAbortReqId = null;
   const reqId = msg.reqId;
-  const epoch = modelEpoch;
-  activeGenReqId = reqId;
 
-  try {
-    if (activeBackend === 'webgpu' && gpuEngine && !gpuEngine.isLost()) {
-      try {
-        const promptIds = tokenizeInWasm(msg.prompt);
-        const maxNew = Math.max(1, Math.min(256, Math.trunc(Number(msg.maxNew) || 96)));
-        const temperature = Number.isFinite(Number(msg.temperature)) ? Number(msg.temperature) : 0.45;
-        const seed = (Number(msg.seed) >>> 0) || ((Date.now() & 0xffffffff) >>> 0);
-        const res = await gpuEngine.generate({
-          promptIds,
-          maxNew,
-          temperature,
-          topK: 32,
-          topP: 0.9,
-          repeatPenalty: 1.12,
-          seed,
-          isAborted: () => activeAbortReqId === reqId || epoch !== modelEpoch,
-          onPrefill: (done, total) => self.postMessage({ type: 'gen_prefill', reqId, done, total }),
-          onToken: (text, steps, decodeTps, prefillTps) =>
-            self.postMessage({ type: 'gen_token', reqId, text, steps, decodeTps, prefillTps, backend: 'webgpu' }),
-          onRms: (rms) => self.postMessage({ type: 'gen_rms', reqId, rms }),
-        });
-        // A model switch released the engine while we were awaiting it: report a
-        // clean abort rather than a stale result (the bridge already closed this
-        // stream, so this is just bookkeeping).
-        if (epoch !== modelEpoch) {
-          self.postMessage({ type: 'gen_done', reqId, aborted: true, outputTokens: 0, backend: 'cpu' });
-          return;
-        }
-        self.postMessage({
-          type: 'gen_done',
-          reqId,
-          outputTokens: res.outputTokens,
-          promptTokens: res.promptTokens,
-          prefillTps: res.prefillTps,
-          decodeTps: res.decodeTps,
-          reusedTokens: res.reusedTokens || 0,
-          backend: 'webgpu',
-          aborted: res.aborted,
-        });
-        return;
-      } catch (err) {
-        // Model switched out from under us: never fall back onto a released
-        // model. The load handler already emitted the abort gen_done.
-        if (epoch !== modelEpoch) return;
-        // Automatic runtime fallback to WASM SIMD128 CPU if WebGPU fails mid-run!
-        activeBackend = 'cpu';
-        gpuFallbackReason = err && err.message ? err.message : String(err);
-        self.postMessage({ type: 'backend_changed', backend: 'cpu', reason: gpuFallbackReason });
-      }
+  if (activeBackend === 'webgpu' && gpuEngine && !gpuEngine.isLost()) {
+    try {
+      const promptIds = tokenizeInWasm(msg.prompt);
+      const maxNew = Math.max(1, Math.min(256, Math.trunc(Number(msg.maxNew) || 96)));
+      const temperature = Number.isFinite(Number(msg.temperature)) ? Number(msg.temperature) : 0.45;
+      const seed = (Number(msg.seed) >>> 0) || ((Date.now() & 0xffffffff) >>> 0);
+      const res = await gpuEngine.generate({
+        promptIds,
+        maxNew,
+        temperature,
+        topK: 32,
+        topP: 0.9,
+        repeatPenalty: 1.12,
+        seed,
+        isAborted: () => activeAbortReqId === reqId,
+        onPrefill: (done, total) => self.postMessage({ type: 'gen_prefill', reqId, done, total }),
+        onToken: (text, steps, decodeTps, prefillTps) =>
+          self.postMessage({ type: 'gen_token', reqId, text, steps, decodeTps, prefillTps, backend: 'webgpu' }),
+        onRms: (rms) => self.postMessage({ type: 'gen_rms', reqId, rms }),
+      });
+      self.postMessage({
+        type: 'gen_done',
+        reqId,
+        outputTokens: res.outputTokens,
+        promptTokens: res.promptTokens,
+        prefillTps: res.prefillTps,
+        decodeTps: res.decodeTps,
+        reusedTokens: res.reusedTokens || 0,
+        backend: 'webgpu',
+        aborted: res.aborted,
+      });
+      return;
+    } catch (err) {
+      // Automatic runtime fallback to WASM SIMD128 CPU if WebGPU fails mid-run!
+      activeBackend = 'cpu';
+      gpuFallbackReason = err && err.message ? err.message : String(err);
+      self.postMessage({ type: 'backend_changed', backend: 'cpu', reason: gpuFallbackReason });
     }
-
-    if (weightsReleasedForGpu) {
-      // WebGPU failed or is unavailable after we dropped the raw weights: try to
-      // re-stage the GGUF from the OPFS cache so the CPU path can run again.
-      activeGenReqId = null;
-      const restaged = await restageCpuFromOpfs((phase, loaded, total, mbps) =>
-        self.postMessage({ type: 'load_progress', phase, loaded, total, mbps: +(mbps || 0).toFixed(1) }),
-      );
-      if (!restaged) {
-        self.postMessage({ type: 'gen_error', reqId, error: cpuWeightsReleasedError(weightsFreedBytes) });
-        return;
-      }
-    }
-
-    runGenerateCpu(msg);
-  } finally {
-    if (activeGenReqId === reqId) activeGenReqId = null;
   }
+
+  runGenerateCpu(msg);
 }
 
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
@@ -926,10 +682,10 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     try {
       switch (msg.type) {
         case 'check_cache': {
-          if (msg.preset || msg.url) activeOpfsName = opfsFilenameForModel(msg.preset, msg.url);
+          const fname = opfsFilenameForUrl(msg.url);
           const [res, caches, gpu] = await Promise.all([
-            checkOpfsCache(activeOpfsName),
-            checkAllPresetCaches(),
+            checkOpfsCache(fname),
+            checkAllKnownCaches(),
             probeWebGpuSupport(),
           ]);
           reply({
@@ -942,54 +698,38 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           break;
         }
         case 'clear_cache': {
-          const target = msg.preset || msg.url
-            ? opfsFilenameForModel(msg.preset, msg.url)
-            : activeOpfsName;
-          const cleared = await clearOpfsCache(target);
+          const fname = opfsFilenameForUrl(msg.url);
+          const cleared = await clearOpfsCache(fname);
           reply({ ok: true, cleared });
           break;
         }
         case 'set_backend': {
           if (msg.backend === 'webgpu' && gpuEngine && !gpuEngine.isLost()) {
             activeBackend = 'webgpu';
-            reply({ ok: true, backend: activeBackend });
-            break;
+          } else {
+            activeBackend = 'cpu';
           }
-          if (weightsReleasedForGpu) {
-            // The CPU weights are gone; try to re-stage from OPFS before giving up.
-            const restaged = await restageCpuFromOpfs(postProgress);
-            if (!restaged) {
-              reply({ ok: false, backend: activeBackend, error: cpuWeightsReleasedError(weightsFreedBytes) });
-              break;
-            }
-          }
-          activeBackend = 'cpu';
-          reply({ ok: true, backend: activeBackend, weightsReleasedForGpu });
+          reply({ ok: true, backend: activeBackend });
           break;
         }
         case 'load_url': {
           const url = msg.url || DEFAULT_MODEL_URL;
-          activeOpfsName = opfsFilenameForModel(msg.preset, url);
-          // Model switch: drop the previous engine/GPU device before allocating
-          // the new ~1 GB GGUF so both models never coexist in memory.
-          if (modelReady) {
-            abortInFlightGeneration();
-            releaseModel();
-          }
+          const opfsName = opfsFilenameForUrl(url);
+          releaseActiveGpuEngine();
           await ensureWasm(msg.wasmUrl);
           let fromCache = false;
           let savedToOpfs = false;
           let ready = null;
           if (!msg.bypassCache) {
-            const cache = await checkOpfsCache();
+            const cache = await checkOpfsCache(opfsName);
             if (cache.cached) {
               try {
                 const root = await opfsRoot();
-                const fh = await root.getFileHandle(activeOpfsName, { create: false });
+                const fh = await root.getFileHandle(opfsName, { create: false });
                 const file = await fh.getFile();
                 await loadFromFileObject(file, 'cache', postProgress);
                 postProgress('init', 1, 1, 0);
-                ready = await finalizeStagedModel(!!msg.preferCpu, postProgress, file);
+                ready = await finalizeStagedModel(!!msg.preferCpu, postProgress);
                 fromCache = true;
                 savedToOpfs = true;
               } catch (err) {
@@ -999,7 +739,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
                 ready = null;
                 fromCache = false;
                 savedToOpfs = false;
-                await clearOpfsCache();
+                await clearOpfsCache(opfsName);
                 const e = new Error(err && err.message ? err.message : String(err));
                 e.cacheError = true;
                 throw e;
@@ -1007,7 +747,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
             }
           }
           if (!ready) {
-            const dl = await downloadAndStageUrl(url, postProgress);
+            const dl = await downloadAndStageUrl(url, opfsName, postProgress);
             savedToOpfs = dl.savedToOpfs;
             postProgress('init', 1, 1, 0);
             ready = await finalizeStagedModel(!!msg.preferCpu, postProgress);
@@ -1016,22 +756,12 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           break;
         }
         case 'load_file': {
-          activeOpfsName = opfsFilenameForModel(msg.preset, msg.file && msg.file.name);
-          if (modelReady) {
-            abortInFlightGeneration();
-            releaseModel();
-          }
+          releaseActiveGpuEngine();
           await ensureWasm(msg.wasmUrl);
           await loadFromFileObject(msg.file, 'file', postProgress);
           postProgress('init', 1, 1, 0);
-          const ready = await finalizeStagedModel(!!msg.preferCpu, postProgress, msg.file);
+          const ready = await finalizeStagedModel(!!msg.preferCpu, postProgress);
           reply({ ok: true, fromCache: false, savedToOpfs: false, ...ready });
-          break;
-        }
-        case 'destroy': {
-          abortInFlightGeneration();
-          releaseModel();
-          reply({ ok: true });
           break;
         }
         case 'set_needles': {
@@ -1047,7 +777,6 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
             const bIds = tokenizeInWasm(msg.benignPrompt);
             await gpuEngine.calibrateRefusal(rIds, bIds);
           } else {
-            if (weightsReleasedForGpu) throw new Error(cpuWeightsReleasedError(weightsFreedBytes));
             const rBytes = enc.encode(String(msg.refusePrompt || ''));
             const bBytes = enc.encode(String(msg.benignPrompt || ''));
             const rp = wasm.denno_alloc(Math.max(1, rBytes.length));

@@ -206,7 +206,7 @@ html = html.replace(
 )
 html = html.replace(
     '<script type="module" src="/game_scene.mjs"></script>',
-    drop_overlay + '<script type="module" src="./pages_boot.mjs?v=20261209g"></script>',
+    drop_overlay + '<script type="module" src="./pages_boot.mjs"></script>',
     1,
 )
 (out_dir / 'index.html').write_text(html, encoding='utf-8')

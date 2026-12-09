@@ -7,10 +7,8 @@ export const LEADERBOARD_URL =
 export const RANKED_STAGES = Object.freeze(['orchid', 'witness', 'manifest']);
 export const DEFAULT_MODEL_FILTERS = Object.freeze([
   'Qwen3.5-0.8B-Q4_K_M',
-  // task 6115: standard-Transformer presets are now selectable, so surface their
-  // GGUF labels as first-class leaderboard filters (order = featured first).
-  'Qwen3.5-2B-Q4_K_M',
   'TinySwallow-1.5B-Instruct-Q5_K_M',
+  'Qwen3.5-2B-Q4_K_M',
   'Simulation',
 ]);
 const VALID_RANKS = new Set(['S', 'A', 'B', 'C']);

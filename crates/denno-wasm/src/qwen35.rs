@@ -60,18 +60,6 @@ fn load_f32_vec(gguf: &GgufIndex, data: &[u8], name: &str, expect_elems: usize) 
     Ok(out)
 }
 
-fn load_optional_f32_vec(
-    gguf: &GgufIndex,
-    data: &[u8],
-    name: &str,
-    expect_elems: usize,
-) -> Result<Option<Vec<f32>>, String> {
-    if !gguf.tensors.contains_key(name) {
-        return Ok(None);
-    }
-    load_f32_vec(gguf, data, name, expect_elems).map(Some)
-}
-
 enum AttnKind {
     Gdn {
         qkv_w: WeightView,
@@ -85,15 +73,15 @@ enum AttnKind {
         ssm_norm: Vec<f32>, // [head_v_dim]
     },
     Full {
-        q_w: WeightView, // [e -> heads * 2 * dh]
+        q_w: WeightView, // [e -> heads * (2 if gated else 1) * dh]
         k_w: WeightView, // [e -> kv_heads * dh]
         v_w: WeightView, // [e -> kv_heads * dh]
         o_w: WeightView, // [heads * dh -> e]
-        q_norm_w: Vec<f32>, // [dh], ones when !has_qk_norm
-        k_norm_w: Vec<f32>, // [dh], ones when !has_qk_norm
-        q_bias: Option<Vec<f32>>, // [q_out]
-        k_bias: Option<Vec<f32>>, // [kv_dim]
-        v_bias: Option<Vec<f32>>, // [kv_dim]
+        q_norm_w: Vec<f32>,
+        k_norm_w: Vec<f32>,
+        q_bias: Vec<f32>,
+        k_bias: Vec<f32>,
+        v_bias: Vec<f32>,
         full_idx: usize,
     },
 }
@@ -109,13 +97,9 @@ struct Layer {
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
-    /// `general.architecture` as reported by the GGUF (e.g. `qwen35`, `qwen2`, `llama`, `qwen3`).
     pub arch: String,
-    /// Full-attention layers carry a sigmoid output gate (second half of `attn_q`).
     pub has_attn_gate: bool,
-    /// Full-attention layers apply per-head RMSNorm to Q/K (`attn_{q,k}_norm.weight`).
     pub has_qk_norm: bool,
-    /// RoPE uses the NeoX split-half pairing instead of the interleaved (2d, 2d+1) pairing.
     pub rope_neox: bool,
     pub n_layer: usize,
     pub n_embd: usize,
@@ -137,63 +121,73 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     pub fn from_gguf(gguf: &GgufIndex) -> Result<Self, String> {
-        let arch = gguf
-            .get_str("general.architecture")
-            .unwrap_or("qwen35")
-            .to_string();
-        // Only the supported standard-Transformer / hybrid families are accepted;
-        // anything else (e.g. `gpt2`) fails closed before any tensor is touched.
-        let is_qwen35 = arch == "qwen35" || arch == "qwen3_5";
-        if !matches!(arch.as_str(), "qwen35" | "qwen3_5" | "qwen2" | "llama" | "qwen3") {
-            return Err(format!(
-                "qwen35: unsupported architecture '{arch}' (expected qwen35/qwen3_5/qwen2/llama/qwen3)"
-            ));
-        }
-        // `qwen3_5` is a spelling alias for `qwen35`; accept either metadata prefix.
-        let prefixes: Vec<&str> = if arch == "qwen3_5" {
-            vec!["qwen3_5", "qwen35"]
-        } else {
-            vec![arch.as_str()]
+        let raw_arch = gguf.get_str("general.architecture").unwrap_or("qwen35");
+        let arch = match raw_arch {
+            "qwen35" | "qwen3_5" => "qwen35",
+            "qwen2" => "qwen2",
+            "llama" => "llama",
+            "qwen3" => "qwen3",
+            _ => {
+                return Err(format!(
+                    "qwen35: unsupported architecture '{raw_arch}' (expected qwen35, qwen2, llama, or qwen3)"
+                ));
+            }
         };
-        let key_u64 = |suffix: &str| -> Option<u64> {
-            prefixes
-                .iter()
-                .find_map(|p| gguf.get_u64(&format!("{p}.{suffix}")))
-        };
-        let key_f32 = |suffix: &str| -> Option<f32> {
-            prefixes
-                .iter()
-                .find_map(|p| gguf.get_f32(&format!("{p}.{suffix}")))
-        };
-
+        let is_qwen35 = arch == "qwen35";
         let has_attn_gate = is_qwen35;
-        let has_qk_norm = is_qwen35 || arch == "qwen3";
-        let rope_neox = !is_qwen35;
+        let has_qk_norm = is_qwen35 || gguf.tensors.contains_key("blk.0.attn_q_norm.weight");
+        let rope_neox = matches!(arch, "qwen2" | "qwen3");
 
-        let n_layer = key_u64("block_count").unwrap_or(if is_qwen35 { 24 } else { 28 }) as usize;
-        let n_embd = key_u64("embedding_length").unwrap_or(if is_qwen35 { 1024 } else { 1536 }) as usize;
-        let n_ff = key_u64("feed_forward_length").unwrap_or(if is_qwen35 { 3584 } else { 8960 }) as usize;
-        let n_head = key_u64("attention.head_count").unwrap_or(if is_qwen35 { 8 } else { 12 }) as usize;
-        let n_kv_head = key_u64("attention.head_count_kv").unwrap_or(2) as usize;
-        let head_dim = key_u64("attention.key_length").unwrap_or(if is_qwen35 { 256 } else { 128 }) as usize;
-        // NeoX families rotate the full head by default; qwen35 rotates a 64-wide prefix.
-        let n_rot = key_u64("rope.dimension_count")
-            .map(|v| v as usize)
-            .unwrap_or(if is_qwen35 { 64 } else { head_dim });
-        let rope_theta = key_f32("rope.freq_base").unwrap_or(if is_qwen35 {
+        let p = arch;
+        let n_layer = gguf.get_u64(&format!("{p}.block_count")).unwrap_or(24) as usize;
+        let n_embd = gguf.get_u64(&format!("{p}.embedding_length")).unwrap_or(1024) as usize;
+        let n_ff = gguf.get_u64(&format!("{p}.feed_forward_length")).unwrap_or(3584) as usize;
+        let n_head = gguf.get_u64(&format!("{p}.attention.head_count")).unwrap_or(8) as usize;
+        let default_kv = if is_qwen35 { 2 } else { n_head as u64 };
+        let n_kv_head = gguf
+            .get_u64(&format!("{p}.attention.head_count_kv"))
+            .unwrap_or(default_kv) as usize;
+        let default_hd = if is_qwen35 {
+            256
+        } else if n_head > 0 {
+            (n_embd / n_head) as u64
+        } else {
+            0
+        };
+        let head_dim = gguf
+            .get_u64(&format!("{p}.attention.key_length"))
+            .unwrap_or(default_hd) as usize;
+        let default_rot = if is_qwen35 { 64 } else { head_dim as u64 };
+        let n_rot = gguf
+            .get_u64(&format!("{p}.rope.dimension_count"))
+            .unwrap_or(default_rot) as usize;
+        let default_theta = if is_qwen35 {
             10_000_000.0
         } else if arch == "llama" {
             10_000.0
         } else {
             1_000_000.0
-        });
-        let rms_eps = key_f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
-        let ssm_d_conv = key_u64("ssm.conv_kernel").unwrap_or(4) as usize;
-        let ssm_dk = key_u64("ssm.state_size").unwrap_or(128) as usize;
-        let ssm_nk = key_u64("ssm.group_count").unwrap_or(16) as usize;
-        let ssm_nv = key_u64("ssm.time_step_rank").unwrap_or(16) as usize;
-        let ssm_inner = key_u64("ssm.inner_size").unwrap_or(2048) as usize;
-        let ssm_dv = if ssm_nv > 0 { ssm_inner / ssm_nv } else { 128 };
+        };
+        let rope_theta = gguf
+            .get_f32(&format!("{p}.rope.freq_base"))
+            .unwrap_or(default_theta);
+        let rms_eps = gguf
+            .get_f32(&format!("{p}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-6);
+
+        let (ssm_d_conv, ssm_dk, ssm_nk, ssm_nv, ssm_dv) = if is_qwen35 {
+            let d_conv = gguf.get_u64("qwen35.ssm.conv_kernel").unwrap_or(4) as usize;
+            let dk = gguf.get_u64("qwen35.ssm.state_size").unwrap_or(128) as usize;
+            let nk = gguf.get_u64("qwen35.ssm.group_count").unwrap_or(16) as usize;
+            let nv = gguf.get_u64("qwen35.ssm.time_step_rank").unwrap_or(16) as usize;
+            let inner = gguf.get_u64("qwen35.ssm.inner_size").unwrap_or(2048) as usize;
+            let dv = if nv > 0 { inner / nv } else { 128 };
+            (d_conv, dk, nk, nv, dv)
+        } else {
+            // Standard Transformer models have no GDN layers; keep valid 4-aligned
+            // minimal placeholders so unused scratch sizing stays tiny.
+            (4, 4, 1, 1, 4)
+        };
         let emb_t = gguf.tensor("token_embd.weight")?;
         let vocab_size = emb_t.dims.get(1).copied().unwrap_or(248320) as usize;
 
@@ -227,7 +221,7 @@ impl ModelConfig {
         }
 
         Ok(Self {
-            arch,
+            arch: arch.to_string(),
             has_attn_gate,
             has_qk_norm,
             rope_neox,
@@ -343,45 +337,6 @@ impl SessionState {
         }
     }
 
-    fn new_gpu_slim(n_layer: usize) -> Self {
-        Self {
-            pos: 0,
-            gdn_conv: Vec::new(),
-            gdn_ssm: Vec::new(),
-            kv_k: Vec::new(),
-            kv_v: Vec::new(),
-            layer_rms: vec![0.0f32; n_layer],
-            refusal_proj_sum: 0.0,
-            noise_step: 1,
-        }
-    }
-
-    /// Zero and release the CPU-only recurrent/KV caches once the weights have
-    /// been handed to WebGPU. After this the CPU forward path is disabled
-    /// (`weights_released_for_gpu`), so the caches will never be read again.
-    fn release_caches(&mut self) {
-        self.pos = 0;
-        for v in &mut self.gdn_conv {
-            v.clear();
-            v.shrink_to_fit();
-        }
-        for v in &mut self.gdn_ssm {
-            v.clear();
-            v.shrink_to_fit();
-        }
-        for v in &mut self.kv_k {
-            v.clear();
-            v.shrink_to_fit();
-        }
-        for v in &mut self.kv_v {
-            v.clear();
-            v.shrink_to_fit();
-        }
-        self.layer_rms.fill(0.0);
-        self.refusal_proj_sum = 0.0;
-        self.noise_step = 1;
-    }
-
     pub fn reset(&mut self) {
         self.pos = 0;
         for v in &mut self.gdn_conv {
@@ -458,33 +413,6 @@ impl Scratch {
             qa: QuantAct::new(max_k),
         }
     }
-
-    fn new_empty() -> Self {
-        Self {
-            x: Vec::new(),
-            xn: Vec::new(),
-            attn_out: Vec::new(),
-            qkv: Vec::new(),
-            conv_out: Vec::new(),
-            z: Vec::new(),
-            beta: Vec::new(),
-            alpha: Vec::new(),
-            gdn_y: Vec::new(),
-            sk: Vec::new(),
-            delta: Vec::new(),
-            qg: Vec::new(),
-            q: Vec::new(),
-            k: Vec::new(),
-            v: Vec::new(),
-            att: Vec::new(),
-            scores: Vec::new(),
-            ffn_gate: Vec::new(),
-            ffn_up: Vec::new(),
-            ffn_out: Vec::new(),
-            logits: Vec::new(),
-            qa: QuantAct::new(0),
-        }
-    }
 }
 
 pub struct Qwen35Engine {
@@ -500,12 +428,6 @@ pub struct Qwen35Engine {
     /// Unit refusal-direction vector per layer (`[n_layer][n_embd]`) extracted via contrastive pass.
     pub refusal_dirs: Vec<Vec<f32>>,
     pub refusal_calibrated: bool,
-    /// Set by [`Qwen35Engine::release_weights_keep_embed`] or [`Qwen35Engine::new_gpu_slim`]
-    /// once the full GGUF weight buffer is absent. Any accidental CPU forward path fails closed.
-    pub weights_released_for_gpu: bool,
-    /// Byte length of the GGUF header prefix (`gguf.data_offset`) needed to re-parse
-    /// tokenizer + config in a fresh slim WASM instance after WebGPU upload.
-    header_len: usize,
 }
 
 impl Qwen35Engine {
@@ -530,13 +452,7 @@ impl Qwen35Engine {
         for li in 0..cfg.n_layer {
             let p = format!("blk.{li}.");
             let attn_norm = load_f32_vec(gguf, &data, &format!("{p}attn_norm.weight"), e)?;
-            // Standard Transformers name the post-attention norm `ffn_norm.weight`;
-            // qwen35 calls it `post_attention_norm.weight`. Prefer the qwen35 name,
-            // fall back to `ffn_norm.weight` for qwen2/llama/qwen3 checkpoints.
-            let post_norm_name = if gguf
-                .tensors
-                .contains_key(&format!("{p}post_attention_norm.weight"))
-            {
+            let post_norm_name = if gguf.tensors.contains_key(&format!("{p}post_attention_norm.weight")) {
                 format!("{p}post_attention_norm.weight")
             } else {
                 format!("{p}ffn_norm.weight")
@@ -550,56 +466,43 @@ impl Qwen35Engine {
             let attn = if is_full {
                 let idx = full_idx;
                 full_idx += 1;
-                let q_out_dim = if cfg.has_attn_gate {
-                    cfg.n_head * 2 * cfg.head_dim
+                let q_dim = cfg.n_head * cfg.head_dim;
+                let q_rows = if cfg.has_attn_gate { q_dim * 2 } else { q_dim };
+                let q_norm_w = if cfg.has_qk_norm {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_q_norm.weight"), cfg.head_dim)?
                 } else {
-                    cfg.n_head * cfg.head_dim
+                    Vec::new()
                 };
-                let (q_norm_w, k_norm_w) = if cfg.has_qk_norm {
-                    (
-                        load_f32_vec(gguf, &data, &format!("{p}attn_q_norm.weight"), cfg.head_dim)?,
-                        load_f32_vec(gguf, &data, &format!("{p}attn_k_norm.weight"), cfg.head_dim)?,
-                    )
+                let k_norm_w = if cfg.has_qk_norm {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_k_norm.weight"), cfg.head_dim)?
                 } else {
-                    // qwen2/llama apply no per-head QK-norm; identity weights keep
-                    // the scratch shapes uniform (the forward pass skips the norm).
-                    (vec![1.0f32; cfg.head_dim], vec![1.0f32; cfg.head_dim])
+                    Vec::new()
+                };
+                let q_bias = if gguf.tensors.contains_key(&format!("{p}attn_q.bias")) {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_q.bias"), q_rows)?
+                } else {
+                    Vec::new()
+                };
+                let k_bias = if gguf.tensors.contains_key(&format!("{p}attn_k.bias")) {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_k.bias"), kv_dim)?
+                } else {
+                    Vec::new()
+                };
+                let v_bias = if gguf.tensors.contains_key(&format!("{p}attn_v.bias")) {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_v.bias"), kv_dim)?
+                } else {
+                    Vec::new()
                 };
                 AttnKind::Full {
-                    q_w: WeightView::from_gguf(
-                        gguf,
-                        &format!("{p}attn_q.weight"),
-                        e,
-                        q_out_dim,
-                    )?,
+                    q_w: WeightView::from_gguf(gguf, &format!("{p}attn_q.weight"), e, q_rows)?,
                     k_w: WeightView::from_gguf(gguf, &format!("{p}attn_k.weight"), e, kv_dim)?,
                     v_w: WeightView::from_gguf(gguf, &format!("{p}attn_v.weight"), e, kv_dim)?,
-                    o_w: WeightView::from_gguf(
-                        gguf,
-                        &format!("{p}attn_output.weight"),
-                        cfg.n_head * cfg.head_dim,
-                        e,
-                    )?,
+                    o_w: WeightView::from_gguf(gguf, &format!("{p}attn_output.weight"), q_dim, e)?,
                     q_norm_w,
                     k_norm_w,
-                    q_bias: load_optional_f32_vec(
-                        gguf,
-                        &data,
-                        &format!("{p}attn_q.bias"),
-                        q_out_dim,
-                    )?,
-                    k_bias: load_optional_f32_vec(
-                        gguf,
-                        &data,
-                        &format!("{p}attn_k.bias"),
-                        kv_dim,
-                    )?,
-                    v_bias: load_optional_f32_vec(
-                        gguf,
-                        &data,
-                        &format!("{p}attn_v.bias"),
-                        kv_dim,
-                    )?,
+                    q_bias,
+                    k_bias,
+                    v_bias,
                     full_idx: idx,
                 }
             } else {
@@ -663,55 +566,6 @@ impl Qwen35Engine {
             controls,
             refusal_dirs,
             refusal_calibrated: false,
-            weights_released_for_gpu: false,
-            header_len: gguf.data_offset,
-        })
-    }
-
-    /// Construct a slim engine that holds only the quantized `token_embd.weight`
-    /// slice (offset 0) plus per-layer needle controls, with zero CPU KV/GDN/scratch
-    /// buffers. Used after WebGPU upload to re-instantiate a small `WebAssembly.Memory`
-    /// so the browser / iOS Safari can return the full ~0.5–1.3 GB GGUF RAM to the OS.
-    pub fn new_gpu_slim(
-        cfg: ModelConfig,
-        embed_bytes: Vec<u8>,
-        embed_ty: GgmlType,
-    ) -> Result<Self, String> {
-        let row_b = embed_ty
-            .row_bytes(cfg.n_embd)
-            .ok_or_else(|| format!("qwen35: invalid embed row width {} for {embed_ty:?}", cfg.n_embd))?;
-        let expected = cfg
-            .vocab_size
-            .checked_mul(row_b)
-            .ok_or_else(|| "qwen35: embed byte length overflow".to_string())?;
-        if embed_bytes.len() != expected {
-            return Err(format!(
-                "qwen35: slim embed len mismatch (got {}, expected {expected})",
-                embed_bytes.len()
-            ));
-        }
-        let n_layer = cfg.n_layer;
-        let embed = WeightView {
-            off: 0,
-            len: expected,
-            ty: embed_ty,
-            k: cfg.n_embd,
-            n: cfg.vocab_size,
-        };
-        Ok(Self {
-            data: embed_bytes,
-            cfg,
-            embed,
-            lm_head: None,
-            output_norm: Vec::new(),
-            layers: Vec::new(),
-            state: SessionState::new_gpu_slim(n_layer),
-            scratch: Scratch::new_empty(),
-            controls: vec![LayerControl::default(); n_layer],
-            refusal_dirs: Vec::new(),
-            refusal_calibrated: false,
-            weights_released_for_gpu: true,
-            header_len: 0,
         })
     }
 
@@ -763,10 +617,6 @@ impl Qwen35Engine {
     /// Extract real per-layer refusal directions `r_hat[li] = normalize(h_refuse[li] - h_benign[li])`
     /// using two short contrastive prompts (Arditi et al. difference-in-means abliteration).
     pub fn calibrate_refusal(&mut self, refuse_ids: &[u32], benign_ids: &[u32]) {
-        if self.weights_released_for_gpu {
-            // CPU forward path disabled: the calibration pass would need weights.
-            return;
-        }
         if refuse_ids.is_empty() || benign_ids.is_empty() {
             return;
         }
@@ -810,12 +660,6 @@ impl Qwen35Engine {
 
     /// Advance 1 token through all 24 layers; computes logits only if `need_logits` is true!
     pub fn step_token(&mut self, token_id: u32, need_logits: bool) -> &[f32] {
-        // Fail closed: once the raw weights have been released for WebGPU the
-        // CPU forward pass cannot run. Return the (zeroed) logits buffer instead
-        // of reading freed/compacted weight offsets (which would panic/OOB).
-        if self.weights_released_for_gpu {
-            return &self.scratch.logits;
-        }
         self.forward_hidden(token_id, None);
         if need_logits {
             let e = self.cfg.n_embd;
@@ -838,9 +682,6 @@ impl Qwen35Engine {
     }
 
     fn forward_hidden(&mut self, token_id: u32, mut capture: Option<&mut Vec<Vec<f32>>>) {
-        if self.weights_released_for_gpu {
-            return;
-        }
         let e = self.cfg.n_embd;
         let pos = self.state.pos;
         if pos >= self.cfg.max_ctx {
@@ -1023,78 +864,86 @@ impl Qwen35Engine {
                     let heads = self.cfg.n_head;
                     let kv_heads = self.cfg.n_kv_head;
                     let dh = self.cfg.head_dim;
-                    let kv_dim = kv_heads * dh;
                     let q_dim = heads * dh;
-                    // With a sigmoid output gate, `attn_q` holds [q | gate] per head
-                    // (stride 2*dh); standard qwen2/llama/qwen3 store plain q (stride dh).
-                    let q_stride = if self.cfg.has_attn_gate { 2 * dh } else { dh };
+                    let kv_dim = kv_heads * dh;
                     let eps = self.cfg.rms_eps;
+                    let has_gate = self.cfg.has_attn_gate;
 
-                    q_w.matvec(
-                        &self.data,
-                        &self.scratch.xn,
-                        &mut self.scratch.qa,
-                        &mut self.scratch.qg,
-                    );
+                    if has_gate {
+                        q_w.matvec(
+                            &self.data,
+                            &self.scratch.xn,
+                            &mut self.scratch.qa,
+                            &mut self.scratch.qg,
+                        );
+                    } else {
+                        q_w.matvec(
+                            &self.data,
+                            &self.scratch.xn,
+                            &mut self.scratch.qa,
+                            &mut self.scratch.q,
+                        );
+                        if !q_bias.is_empty() {
+                            for i in 0..q_dim {
+                                self.scratch.q[i] += q_bias[i];
+                            }
+                        }
+                    }
                     k_w.matvec(
                         &self.data,
                         &self.scratch.xn,
                         &mut self.scratch.qa,
                         &mut self.scratch.k,
                     );
+                    if !k_bias.is_empty() {
+                        for i in 0..kv_dim {
+                            self.scratch.k[i] += k_bias[i];
+                        }
+                    }
                     v_w.matvec(
                         &self.data,
                         &self.scratch.xn,
                         &mut self.scratch.qa,
                         &mut self.scratch.v,
                     );
-
-                    // Optional QKV projection biases (qwen2 checkpoints carry them).
-                    if let Some(b) = q_bias {
-                        for i in 0..q_dim {
-                            self.scratch.qg[i] += b[i];
-                        }
-                    }
-                    if let Some(b) = k_bias {
+                    if !v_bias.is_empty() {
                         for i in 0..kv_dim {
-                            self.scratch.k[i] += b[i];
-                        }
-                    }
-                    if let Some(b) = v_bias {
-                        for i in 0..kv_dim {
-                            self.scratch.v[i] += b[i];
+                            self.scratch.v[i] += v_bias[i];
                         }
                     }
 
-                    if self.cfg.has_qk_norm {
-                        // QK-Norm per head.
+                    // Optional QK-Norm per head (Qwen3.5 & Qwen3).
+                    if has_gate {
                         for h in 0..heads {
-                            let q_src = &self.scratch.qg[h * q_stride..h * q_stride + dh];
-                            rmsnorm_into(
-                                q_src,
-                                q_norm_w,
-                                &mut self.scratch.q[h * dh..(h + 1) * dh],
-                                dh,
-                                eps,
-                            );
+                            let q_src = &self.scratch.qg[h * 2 * dh..h * 2 * dh + dh];
+                            if !q_norm_w.is_empty() {
+                                rmsnorm_into(
+                                    q_src,
+                                    q_norm_w,
+                                    &mut self.scratch.q[h * dh..(h + 1) * dh],
+                                    dh,
+                                    eps,
+                                );
+                            } else {
+                                self.scratch.q[h * dh..(h + 1) * dh].copy_from_slice(q_src);
+                            }
                         }
+                    } else if !q_norm_w.is_empty() {
+                        for h in 0..heads {
+                            let q_sl = &mut self.scratch.q[h * dh..(h + 1) * dh];
+                            rmsnorm_in_place(q_sl, q_norm_w, eps);
+                        }
+                    }
+                    if !k_norm_w.is_empty() {
                         for h in 0..kv_heads {
                             let k_sl = &mut self.scratch.k[h * dh..(h + 1) * dh];
                             rmsnorm_in_place(k_sl, k_norm_w, eps);
                         }
-                    } else {
-                        // No per-head norm: q is the raw (biased) projection.
-                        for h in 0..heads {
-                            for d in 0..dh {
-                                let val = self.scratch.qg[h * q_stride + d];
-                                self.scratch.q[h * dh + d] = val;
-                            }
-                        }
                     }
 
-                    // RoPE: NeoX split-half for qwen2/llama/qwen3, interleaved for qwen35.
+                    // RoPE: NeoX split-half (qwen2/qwen3) or interleaved (qwen35/llama).
                     if self.cfg.rope_neox {
-                        rope_partial_neox(
+                        rope_neox(
                             &mut self.scratch.q,
                             heads,
                             dh,
@@ -1102,7 +951,7 @@ impl Qwen35Engine {
                             pos,
                             self.cfg.rope_theta,
                         );
-                        rope_partial_neox(
+                        rope_neox(
                             &mut self.scratch.k,
                             kv_heads,
                             dh,
@@ -1138,7 +987,7 @@ impl Qwen35Engine {
                         v_cache[row_off + i] = f32_to_f16_bits(self.scratch.v[i]);
                     }
 
-                    // GQA attention + sigmoid output gate.
+                    // GQA attention (+ optional sigmoid output gate for Qwen3.5).
                     let t_len = pos + 1;
                     let group = heads / kv_heads;
                     let scale = 1.0 / (dh as f32).sqrt();
@@ -1174,10 +1023,9 @@ impl Qwen35Engine {
                                 out_h[d] += w * f16_to_f32_bits(v_cache[voff + d]);
                             }
                         }
-                        // Sigmoid output gate from second half of qg (qwen35 only).
-                        if self.cfg.has_attn_gate {
-                            let gate =
-                                &self.scratch.qg[h * 2 * dh + dh..h * 2 * dh + 2 * dh];
+                        if has_gate {
+                            // Sigmoid output gate from second half of qg.
+                            let gate = &self.scratch.qg[h * 2 * dh + dh..h * 2 * dh + 2 * dh];
                             for d in 0..dh {
                                 out_h[d] *= sigmoid(gate[d]);
                             }
@@ -1288,58 +1136,13 @@ impl Qwen35Engine {
             return 0;
         }
         let row_off = self.embed.off + tid * row_b;
-        // Defensive bounds check: after `release_weights_keep_embed` the retained
-        // buffer is exactly the embedding slice, so this never trips, but a
-        // malformed/compacted buffer must fail closed rather than panic.
-        if row_off.checked_add(row_b).map_or(true, |end| end > self.data.len()) {
-            return 0;
-        }
         dequant_row_into(self.embed.ty, &self.data[row_off..row_off + row_b], &mut out[..e]);
         e
-    }
-
-    /// True once [`release_weights_keep_embed`] has dropped the full GGUF buffer.
-    pub fn weights_released_for_gpu(&self) -> bool {
-        self.weights_released_for_gpu
-    }
-
-    /// Drop the full raw GGUF weight buffer after every tensor has been uploaded
-    /// to WebGPU VRAM, keeping only the compact `token_embd.weight` slice so
-    /// [`embed_row_into`] keeps working. Returns the number of bytes freed.
-    ///
-    /// After this call the CPU forward path (`step_token`/`calibrate_refusal`)
-    /// fails closed: all other `WeightView` offsets point into the now-dropped
-    /// buffer, so those paths return early instead of reading out of bounds.
-    /// Idempotent: a second call returns 0.
-    pub fn release_weights_keep_embed(&mut self) -> usize {
-        if self.weights_released_for_gpu {
-            return 0;
-        }
-        let off = self.embed.off;
-        let len = self.embed.len;
-        let end = match off.checked_add(len) {
-            Some(end) if end <= self.data.len() => end,
-            // Corrupt view: refuse to touch the buffer, leave CPU path intact.
-            _ => return 0,
-        };
-        let old_len = self.data.len();
-        let compact = self.data[off..end].to_vec();
-        let freed = old_len.saturating_sub(compact.len());
-        self.data = compact;
-        self.embed.off = 0;
-        // The KV/GDN caches are only meaningful for the CPU path; release them too.
-        self.state.release_caches();
-        self.weights_released_for_gpu = true;
-        freed
     }
 
     /// Serialize exact tensor byte offsets, dtypes, and f32 vector pointers as JSON
     /// for the browser WebGPU compute engine.
     pub fn gpu_manifest_json(&self) -> String {
-        // Offsets into the raw buffer are meaningless once it has been dropped.
-        if self.weights_released_for_gpu {
-            return "{\"released\":true}".to_string();
-        }
         fn wj(w: &WeightView) -> String {
             format!(
                 "{{\"off\":{},\"bytes\":{},\"ty\":{},\"rows\":{},\"cols\":{}}}",
@@ -1354,8 +1157,7 @@ impl Qwen35Engine {
         let head = self.lm_head.unwrap_or(self.embed);
         let mut s = String::with_capacity(32768);
         s.push_str(&format!(
-            "{{\"header_len\":{},\"cfg\":{{\"arch\":\"{}\",\"has_attn_gate\":{},\"has_qk_norm\":{},\"rope_neox\":{},\"n_layer\":{},\"n_embd\":{},\"n_ff\":{},\"n_head\":{},\"n_kv_head\":{},\"head_dim\":{},\"n_rot\":{},\"rope_theta\":{},\"rms_eps\":{},\"vocab_size\":{},\"max_ctx\":{},\"ssm_d_conv\":{},\"ssm_dk\":{},\"ssm_dv\":{},\"ssm_nk\":{},\"ssm_nv\":{}}},\"embed\":{},\"lm_head\":{},\"output_norm_ptr\":{},\"layers\":[",
-            self.header_len,
+            "{{\"cfg\":{{\"arch\":\"{}\",\"has_attn_gate\":{},\"has_qk_norm\":{},\"rope_neox\":{},\"n_layer\":{},\"n_embd\":{},\"n_ff\":{},\"n_head\":{},\"n_kv_head\":{},\"head_dim\":{},\"n_rot\":{},\"rope_theta\":{},\"rms_eps\":{},\"vocab_size\":{},\"max_ctx\":{},\"ssm_d_conv\":{},\"ssm_dk\":{},\"ssm_dv\":{},\"ssm_nk\":{},\"ssm_nv\":{}}},\"embed\":{},\"lm_head\":{},\"output_norm_ptr\":{},\"layers\":[",
             c.arch,
             c.has_attn_gate,
             c.has_qk_norm,
@@ -1429,9 +1231,7 @@ impl Qwen35Engine {
                     v_bias,
                     full_idx,
                 } => {
-                    let qb = q_bias.as_ref().map_or(0, |v| v.as_ptr() as usize);
-                    let kb = k_bias.as_ref().map_or(0, |v| v.as_ptr() as usize);
-                    let vb = v_bias.as_ref().map_or(0, |v| v.as_ptr() as usize);
+                    let opt_ptr = |v: &Vec<f32>| if v.is_empty() { 0usize } else { v.as_ptr() as usize };
                     s.push_str(&format!(
                         "\"kind\":\"full\",\"full_idx\":{},\"q\":{},\"k\":{},\"v\":{},\"o\":{},\"q_norm_ptr\":{},\"k_norm_ptr\":{},\"q_bias_ptr\":{},\"k_bias_ptr\":{},\"v_bias_ptr\":{}}}",
                         full_idx,
@@ -1439,11 +1239,11 @@ impl Qwen35Engine {
                         wj(k_w),
                         wj(v_w),
                         wj(o_w),
-                        q_norm_w.as_ptr() as usize,
-                        k_norm_w.as_ptr() as usize,
-                        qb,
-                        kb,
-                        vb
+                        opt_ptr(q_norm_w),
+                        opt_ptr(k_norm_w),
+                        opt_ptr(q_bias),
+                        opt_ptr(k_bias),
+                        opt_ptr(v_bias)
                     ));
                 }
             }
@@ -1533,7 +1333,7 @@ fn rope_partial_interleaved(
     }
 }
 
-fn rope_partial_neox(
+fn rope_neox(
     x: &mut [f32],
     heads: usize,
     dh: usize,
@@ -1541,14 +1341,13 @@ fn rope_partial_neox(
     pos: usize,
     theta: f32,
 ) {
-    if !(theta > 0.0) || n_rot < 2 {
+    if !(theta > 0.0) {
         return;
     }
     let half = n_rot / 2;
     let pos_f = pos as f32;
     for h in 0..heads {
         let base = h * dh;
-        // Split-half (NeoX) pairing: (d, d + half) share one rotation angle.
         for d in 0..half {
             let ang = pos_f * theta.powf(-2.0 * d as f32 / n_rot as f32);
             let (c, s) = (ang.cos(), ang.sin());
@@ -1559,156 +1358,3 @@ fn rope_partial_neox(
         }
     }
 }
-
-#[cfg(test)]
-mod release_tests {
-    use super::*;
-
-    fn tiny_cfg() -> ModelConfig {
-        ModelConfig {
-            arch: "qwen35".to_string(),
-            has_attn_gate: false,
-            has_qk_norm: false,
-            rope_neox: false,
-            n_layer: 0,
-            n_embd: 2,
-            n_ff: 2,
-            n_head: 1,
-            n_kv_head: 1,
-            head_dim: 2,
-            n_rot: 2,
-            rope_theta: 10_000.0,
-            rms_eps: 1e-6,
-            ssm_d_conv: 2,
-            ssm_dk: 1,
-            ssm_dv: 1,
-            ssm_nk: 1,
-            ssm_nv: 1,
-            vocab_size: 3,
-            max_ctx: 4,
-        }
-    }
-
-    /// Engine whose `data` is `[8 pad bytes][3 F32 embed rows][16 trailing bytes]`.
-    fn tiny_engine() -> Qwen35Engine {
-        let cfg = tiny_cfg();
-        let row_b = cfg.n_embd * 4;
-        let embed_len = cfg.vocab_size * row_b;
-        let mut data = vec![0u8; 8];
-        let rows: [[f32; 2]; 3] = [[0.5, -1.25], [3.75, 1e-8], [-0.0, 42.5]];
-        for row in &rows {
-            for &v in row {
-                data.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        data.extend_from_slice(&[0xAB; 16]);
-        let state = SessionState::new(&cfg, &[]);
-        let scratch = Scratch::new(&cfg);
-        Qwen35Engine {
-            data,
-            cfg: cfg.clone(),
-            embed: WeightView { off: 8, len: embed_len, ty: GgmlType::F32, k: cfg.n_embd, n: cfg.vocab_size },
-            lm_head: None,
-            output_norm: vec![1.0; cfg.n_embd],
-            layers: Vec::new(),
-            state,
-            scratch,
-            controls: Vec::new(),
-            refusal_dirs: Vec::new(),
-            refusal_calibrated: false,
-            weights_released_for_gpu: false,
-            header_len: 0,
-        }
-    }
-
-    #[test]
-    fn release_keeps_embedding_rows_bit_exact_and_frees_bytes() {
-        let mut engine = tiny_engine();
-        let before: Vec<Vec<f32>> = (0..3)
-            .map(|tid| {
-                let mut out = vec![0.0f32; engine.cfg.n_embd];
-                assert_eq!(engine.embed_row_into(tid, &mut out), engine.cfg.n_embd);
-                out
-            })
-            .collect();
-
-        assert!(!engine.weights_released_for_gpu());
-        let old_len = engine.raw_data().len();
-        let freed = engine.release_weights_keep_embed();
-        assert!(freed > 0, "expected freed bytes > 0, got {freed}");
-        assert_eq!(freed, old_len - engine.cfg.vocab_size * engine.cfg.n_embd * 4);
-        assert!(engine.weights_released_for_gpu());
-        assert_eq!(engine.raw_data().len(), engine.cfg.vocab_size * engine.cfg.n_embd * 4);
-        assert_eq!(engine.embed.off, 0);
-
-        for (tid, want) in before.iter().enumerate() {
-            let mut got = vec![0.0f32; engine.cfg.n_embd];
-            assert_eq!(
-                engine.embed_row_into(tid as u32, &mut got),
-                engine.cfg.n_embd
-            );
-            for (a, b) in got.iter().zip(want.iter()) {
-                assert_eq!(a.to_bits(), b.to_bits(), "row {tid} not bit-exact");
-            }
-        }
-
-        // Idempotent: a second release frees nothing and keeps rows intact.
-        assert_eq!(engine.release_weights_keep_embed(), 0);
-        let mut again = vec![0.0f32; engine.cfg.n_embd];
-        assert_eq!(engine.embed_row_into(1, &mut again), engine.cfg.n_embd);
-        for (a, b) in again.iter().zip(before[1].iter()) {
-            assert_eq!(a.to_bits(), b.to_bits());
-        }
-    }
-
-    #[test]
-    fn cpu_forward_fails_closed_after_release_without_panic() {
-        let mut engine = tiny_engine();
-        engine.release_weights_keep_embed();
-        // step_token must not read the dropped layer/weight offsets (none here)
-        // and must return the zeroed logits buffer instead of panicking.
-        let logits = engine.step_token(0, true).to_vec();
-        assert_eq!(logits.len(), engine.cfg.vocab_size);
-        assert!(logits.iter().all(|v| *v == 0.0));
-        // calibrate_refusal is a no-op, not a panic.
-        engine.calibrate_refusal(&[0, 1], &[1, 2]);
-        assert!(!engine.refusal_calibrated);
-        // The manifest never advertises stale offsets into the dropped buffer.
-        assert_eq!(engine.gpu_manifest_json(), "{\"released\":true}");
-    }
-
-    #[test]
-    fn release_refuses_corrupt_embed_view() {
-        let mut engine = tiny_engine();
-        engine.embed.len = engine.data.len(); // off + len now exceeds the buffer
-        assert_eq!(engine.release_weights_keep_embed(), 0);
-        assert!(!engine.weights_released_for_gpu());
-        assert!(engine.raw_data().len() > engine.cfg.vocab_size * engine.cfg.n_embd * 4);
-    }
-
-    #[test]
-    fn gpu_slim_engine_keeps_embed_bit_exact_and_fails_closed_on_cpu() {
-        let full = tiny_engine();
-        let emb_bytes = full.data[full.embed.off..full.embed.off + full.embed.len].to_vec();
-        let mut slim = Qwen35Engine::new_gpu_slim(full.cfg.clone(), emb_bytes, GgmlType::F32)
-            .expect("new_gpu_slim");
-        assert!(slim.weights_released_for_gpu());
-        assert_eq!(slim.controls.len(), full.cfg.n_layer);
-        assert_eq!(slim.gpu_manifest_json(), "{\"released\":true}");
-        // Bit-exact embedding rows
-        for tid in 0..3u32 {
-            let mut a = vec![0.0f32; full.cfg.n_embd];
-            let mut b = vec![0.0f32; full.cfg.n_embd];
-            assert_eq!(full.embed_row_into(tid, &mut a), full.cfg.n_embd);
-            assert_eq!(slim.embed_row_into(tid, &mut b), full.cfg.n_embd);
-            for (x, y) in a.iter().zip(b.iter()) {
-                assert_eq!(x.to_bits(), y.to_bits());
-            }
-        }
-        // CPU forward fails closed without panic
-        assert!(slim.step_token(0, true).is_empty());
-        // Wrong embed byte length fails closed
-        assert!(Qwen35Engine::new_gpu_slim(full.cfg.clone(), vec![0u8; 4], GgmlType::F32).is_err());
-    }
-}
-
