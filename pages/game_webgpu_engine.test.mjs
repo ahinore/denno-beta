@@ -1521,7 +1521,7 @@ test('WGSL_RES_ADD_RMSNORM matches resAdd + rmsnorm for needle attn_scale 0/0.5/
   assert.match(shaders.res_add_norm, /x_buf\[base \+ i\] \+ scale \* delta_buf\[base \+ i\]/);
   assert.match(shaders.res_add_norm, /xn_buf\[base \+ i\] = x_buf\[base \+ i\] \* inv \* w_norm\[i\]/);
   const idx = parseBindings(shaders.res_add_norm).sort((a, b) => a - b);
-  assert.deepEqual(idx, [0, 1, 2, 3, 4, 5, 6], 'res_add_norm binding layout');
+  assert.deepEqual(idx, [0, 1, 2, 3, 4, 5], 'res_add_norm binding layout');
 
   const n = 12;
   const M = 3;
@@ -3154,5 +3154,85 @@ test('4-row lm_head: 32-row workgroups keep top-2 parity across even/odd rows', 
     assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${kind}: smem ${sumWorkgroupBytes(src)}`);
     assert.equal(countStorageBindings(src), 6, `${kind}: binding count`);
   }
+});
+
+test('real-WebGPU WGSL hygiene: zero unused bindings and zero reserved-word identifiers', () => {
+  const RESERVED = new Set([
+    'active', 'filter', 'input', 'output', 'partition', 'patch', 'sample', 'shared',
+    'static', 'super', 'target', 'union', 'using', 'ref', 'self', 'type', 'match',
+    'in', 'out', 'move', 'mod', 'pub', 'try', 'where', 'with', 'do', 'enum', 'final',
+    'flat', 'from', 'import', 'inline', 'layout', 'new', 'null', 'of', 'pass',
+    'private', 'public', 'readonly', 'set', 'std', 'this', 'use', 'vec', 'virtual',
+    'volatile', 'wgsl', 'writeonly',
+  ]);
+  const all = [
+    ...Object.entries(shaderSources()),
+    ['rmsnorm_sg32', buildRmsNormWgsl({ subgroups: true, subgroupSize: 32 })],
+    ['res_add_norm_sg32', buildResAddRmsNormWgsl({ subgroups: true, subgroupSize: 32 })],
+    ['full_prep_sg32', buildFullPrepWgsl(true, { subgroups: true, subgroupSize: 32 })],
+    ['post_layer_sg32', buildPostLayerWgsl({ subgroups: true, subgroupSize: 32 })],
+    ['mm_q4k_sg32_f16', buildMatmulWgsl('q4k', { subgroups: true, subgroupSize: 32, shaderF16: true })],
+    ['lmhead_q4k_sg32_f16', buildLmHeadWgsl('q4k', { subgroups: true, subgroupSize: 32, shaderF16: true })],
+  ];
+  for (const [name, src] of all) {
+    const fnIdx = src.indexOf('fn main');
+    assert.ok(fnIdx > 0, `${name}: missing fn main`);
+    const head = src.slice(0, fnIdx);
+    const bindRe = /@binding\((\d+)\)\s*var<[^>]+>\s+(\w+)/g;
+    let m;
+    while ((m = bindRe.exec(head)) !== null) {
+      const rest = src.replace(m[0], '');
+      assert.ok(
+        new RegExp(`\\b${m[2]}\\b`).test(rest),
+        `${name}: unused binding(${m[1]}) ${m[2]} breaks layout:'auto' on real WebGPU`,
+      );
+    }
+    const declRe = /\b(?:let|var)\s+(\w+)\b/g;
+    while ((m = declRe.exec(src)) !== null) {
+      assert.ok(!RESERVED.has(m[1]), `${name}: WGSL reserved keyword '${m[1]}' used as identifier`);
+    }
+  }
+});
+
+test('real-WebGPU packed weights honor non-zero dataPtr and keep full-sized scratch.q', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const baseWasm = makeFakeWasm();
+  const DATA_OFFSET = 4096;
+  const mem = new Uint8Array(baseWasm.memory.buffer);
+  const SENTINEL = 0x5a;
+  // Write sentinel pattern ONLY at DATA_OFFSET + tensor.off (not at 0 + tensor.off).
+  const gdn0 = manifest.layers[0];
+  mem.fill(0x00, 0, DATA_OFFSET);
+  mem.fill(SENTINEL, DATA_OFFSET + gdn0.qkv.off, DATA_OFFSET + gdn0.qkv.off + gdn0.qkv.bytes);
+  const wasm = { ...baseWasm, denno_model_data_ptr: () => DATA_OFFSET };
+  const writes = [];
+  const { device } = makeMockDevice();
+  const origWrite = device.queue.writeBuffer.bind(device.queue);
+  device.queue.writeBuffer = (buf, off, data, ...rest) => {
+    if (data && data.byteLength === Math.ceil((gdn0.qkv.bytes + gdn0.gate.bytes + gdn0.beta.bytes + gdn0.alpha.bytes) / 4) * 4) {
+      writes.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
+    }
+    return origWrite(buf, off, data, ...rest);
+  };
+  const createdSizes = [];
+  const origCreate = device.createBuffer.bind(device);
+  device.createBuffer = (desc) => {
+    createdSizes.push(desc.size);
+    return origCreate(desc);
+  };
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    assert.ok(writes.length >= 1, 'expected packed GDN weight upload');
+    assert.equal(writes[0][0], SENTINEL, 'packed matvec must read from dataPtr + s.w.off');
+    const batchCap = engine.capabilities.prefillBatchCap || engine.capabilities.batchCap || 16;
+    const qDimBytes = batchCap * cfg.n_head * cfg.head_dim * 4;
+    const qSizedCount = createdSizes.filter((sz) => sz === qDimBytes).length;
+    assert.ok(qSizedCount >= 2, `expected both scratch.q and scratch.att allocated at ${qDimBytes} B, got ${qSizedCount}`);
+  });
+  // Q6_K WGSL must offset the second 128-col half by hf * 128u.
+  const q6Src = buildMatmulWgsl('q6k');
+  assert.match(q6Src, /hf\s*\*\s*128u\s*\+\s*select\(lq/, 'q6k offA must include hf * 128u');
+  assert.match(q6Src, /hf\s*\*\s*128u\s*\+\s*select\(lq\s*\+\s*64u/, 'q6k offB must include hf * 128u');
 });
 

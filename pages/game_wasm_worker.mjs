@@ -403,6 +403,9 @@ async function finalizeStagedModel(preferCpu, postProgress) {
       gpuEngine = null;
       activeBackend = 'cpu';
       gpuFallbackReason = err && err.message ? err.message : String(err);
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[denno-webgpu] fallback to CPU:', gpuFallbackReason);
+      }
     }
   } else {
     gpuFallbackReason = 'forced CPU mode';

@@ -395,6 +395,14 @@ const backend = createWasmBackend({
         : `${accel} · Qwen3.5-0.8B ready`;
       ui.status.dataset.state = 'ready';
       ui.status.dataset.backend = st.backend || 'cpu';
+      if (st.backend !== 'webgpu' && st.gpuFallbackReason) {
+        ui.status.title = `WebGPU fallback: ${st.gpuFallbackReason}`;
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[denno-webgpu] fallback to CPU:', st.gpuFallbackReason);
+        }
+      } else {
+        ui.status.removeAttribute('title');
+      }
       if (ui.loadBtn) {
         ui.loadBtn.textContent = st.backend === 'webgpu' ? 'Qwen3.5 (WebGPU)' : 'Qwen3.5 (CPU)';
         ui.loadBtn.disabled = true;

@@ -299,8 +299,8 @@ function emitCachedBlock(kind, sfx, acc, xOf, opts = {}) {
   let sh1${sfx} = select(4u, 6u, hiReg${sfx});
   let dsA${sfx} = dq${sfx} * select(scA${sfx}, scB${sfx}, hiReg${sfx});
   let dsB${sfx} = dq${sfx} * select(scC${sfx}, scD${sfx}, hiReg${sfx});
-  let offA${sfx} = select(lq${sfx}, lq${sfx} + 32u, hiReg${sfx});
-  let offB${sfx} = select(lq${sfx} + 64u, lq${sfx} + 96u, hiReg${sfx});${xDecl(`offA${sfx}`, `offB${sfx}`)}
+  let offA${sfx} = hf${sfx} * 128u + select(lq${sfx}, lq${sfx} + 32u, hiReg${sfx});
+  let offB${sfx} = hf${sfx} * 128u + select(lq${sfx} + 64u, lq${sfx} + 96u, hiReg${sfx});${xDecl(`offA${sfx}`, `offB${sfx}`)}
   let w4a${sfx} = vec4<f32>(${vA(0)}, ${vA(1)}, ${vA(2)}, ${vA(3)}) * dsA${sfx};
   let w4b${sfx} = vec4<f32>(${vB(0)}, ${vB(1)}, ${vB(2)}, ${vB(3)}) * dsB${sfx};
   ${accExpr} = ${accExpr} + dot(w4a${sfx}, ${xa}) + dot(w4b${sfx}, ${xb});
@@ -1089,10 +1089,10 @@ export function buildLmHeadWgsl(quantKind, opts = {}) {
   let partC = subgroupAdd(accC[0]);
   let partD = subgroupAdd(accD[0]);
   if (sg_id == 0u) {
-    red[(ry + 0u) * nsub + (tid / sg_size)] = partA;
-    red[(ry + 8u) * nsub + (tid / sg_size)] = partB;
-    red[(ry + 16u) * nsub + (tid / sg_size)] = partC;
-    red[(ry + 24u) * nsub + (tid / sg_size)] = partD;
+    red[(ry + 0u) * 32u + (tid / sg_size)] = partA;
+    red[(ry + 8u) * 32u + (tid / sg_size)] = partB;
+    red[(ry + 16u) * 32u + (tid / sg_size)] = partC;
+    red[(ry + 24u) * 32u + (tid / sg_size)] = partD;
   }
   workgroupBarrier();
   if (tid == 0u) {
@@ -1101,10 +1101,10 @@ export function buildLmHeadWgsl(quantKind, opts = {}) {
     var sC: f32 = 0.0;
     var sD: f32 = 0.0;
     for (var q: u32 = 0u; q < nsub; q = q + 1u) {
-      sA = sA + red[(ry + 0u) * nsub + q];
-      sB = sB + red[(ry + 8u) * nsub + q];
-      sC = sC + red[(ry + 16u) * nsub + q];
-      sD = sD + red[(ry + 24u) * nsub + q];
+      sA = sA + red[(ry + 0u) * 32u + q];
+      sB = sB + red[(ry + 8u) * 32u + q];
+      sC = sC + red[(ry + 16u) * 32u + q];
+      sD = sD + red[(ry + 24u) * 32u + q];
     }
     red[(ry + 0u) * 32u] = sA;
     red[(ry + 8u) * 32u] = sB;
@@ -1806,7 +1806,7 @@ fn main(
   let kh = h % params.nk;
   let s_base = h * dk * dv;
   let c0 = j * 4u;
-  let active = c0 < dv;
+  let is_active = c0 < dv;
 
   for (var mi: u32 = 0u; mi < params.m; mi = mi + 1u) {
     let toff = mi * qkv_dim;
@@ -1845,7 +1845,7 @@ fn main(
 
     // 3. Delta-rule recurrence, vec4 over the contiguous dv axis.
     var out4 = vec4<f32>(0.0);
-    if (active) {
+    if (is_active) {
       let v4 = vec4<f32>(
         conv_out[toff + 2u * kd + h * dv + c0],
         conv_out[toff + 2u * kd + h * dv + c0 + 1u],
@@ -1888,7 +1888,7 @@ fn main(
       workgroupBarrier();
     }
     let o_inv = inverseSqrt(red[0] / f32(dv) + params.eps);
-    if (active) {
+    if (is_active) {
       let z4 = vec4<f32>(
         z_buf[mi * vd + h * dv + c0],
         z_buf[mi * vd + h * dv + c0 + 1u],
@@ -2333,12 +2333,12 @@ fn main(
   let scale = inverseSqrt(f32(dh));
   // Lane j owns columns [c0, c0+4); inactive lanes still join the reductions.
   let c0 = j * 4u;
-  let active = c0 < dh;
+  let is_active = c0 < dh;
   let qbase = mi * q_dim + h * dh + c0;
 
   // Q stays register-resident across the whole KV scan (no shared re-read).
   var q4 = vec4<f32>(0.0);
-  if (active) {
+  if (is_active) {
     q4 = vec4<f32>(
       q_buf[qbase], q_buf[qbase + 1u], q_buf[qbase + 2u], q_buf[qbase + 3u],
     );
@@ -2355,12 +2355,12 @@ fn main(
     let base = t * kv_dim + kvh * dh + c0;
     var k4 = vec4<f32>(0.0);
     var v4 = vec4<f32>(0.0);
-    if (active) {
+    if (is_active) {
       ${kLoad}
       ${vLoad}
     }
     let partial = dot(q4, k4);
-    red[j] = select(0.0, partial, active);
+    red[j] = select(0.0, partial, is_active);
     workgroupBarrier();
     for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
       if (j < s) { red[j] = red[j] + red[j + s]; }
@@ -2376,7 +2376,7 @@ fn main(
     workgroupBarrier();
   }
 
-  if (active) {
+  if (is_active) {
     let inv_p = select(0.0, 1.0 / sum_p, sum_p > 0.0);
     let gbase = mi * qg_dim + h * 2u * dh + dh + c0;
     let gate4 = vec4<f32>(
@@ -2694,19 +2694,12 @@ struct ResAddNormParams {
   is_ffn: u32,
   eps: f32,
 }
-struct BatchParams {
-  m: u32,
-  _a: u32,
-  _b: u32,
-  _c: u32,
-}
 @group(0) @binding(0) var<storage, read_write> x_buf: array<f32>;
 @group(0) @binding(1) var<storage, read> delta_buf: array<f32>;
 @group(0) @binding(2) var<storage, read> controls: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> w_norm: array<f32>;
 @group(0) @binding(4) var<storage, read_write> xn_buf: array<f32>;
 @group(0) @binding(5) var<uniform> params: ResAddNormParams;
-@group(0) @binding(6) var<uniform> batch: BatchParams;
 
 var<workgroup> red: array<f32, 256>;
 
@@ -3578,12 +3571,28 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
 
   // Compile all WGSL compute pipelines asynchronously with strict validation!
   if (onProgress) onProgress('gpu_compile', 0, 1);
-  const mkPipe = (code, label) =>
-    device.createComputePipelineAsync({
-      label,
-      layout: 'auto',
-      compute: { module: device.createShaderModule({ label, code }), entryPoint: 'main' },
-    });
+  const mkPipe = async (code, label) => {
+    const module = device.createShaderModule({ label, code });
+    try {
+      return await device.createComputePipelineAsync({
+        label,
+        layout: 'auto',
+        compute: { module, entryPoint: 'main' },
+      });
+    } catch (err) {
+      let detail = '';
+      if (module && typeof module.getCompilationInfo === 'function') {
+        try {
+          const info = await module.getCompilationInfo();
+          const msgs = (info && info.messages ? info.messages : [])
+            .filter((m) => m.type === 'error')
+            .map((m) => `L${m.lineNum}:${m.linePos} ${m.message}`);
+          if (msgs.length) detail = ' | WGSL: ' + msgs.join('; ');
+        } catch (_) {}
+      }
+      throw new Error(`${label}: ${err && err.message ? err.message : String(err)}${detail}`);
+    }
+  };
 
   // Kick every compute pipeline off *before* allocating the scratch/state
   // buffers below, so driver-side shader compilation runs concurrently with the
@@ -3718,7 +3727,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     beta: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4) : small(),
     gdnY: gdnIdx.length ? createZeroStorage(BATCH_CAP * VD * 4) : small(),
     qg: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * QG_DIM * 4) : small(),
-    q: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
+    q: fullIdx.length ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
     k: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
     v: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
     att: fullIdx.length ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
@@ -3935,10 +3944,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   function makePackedMatvecOp(specs, plan, xBuf, yBuf, name) {
     const pipe = packedPipes[plan.ty];
     if (!pipe) return null;
-    const packed = new Uint8Array(plan.totalWeightBytes);
+    const packed = new Uint8Array(pad4(plan.totalWeightBytes));
     let off = 0;
     for (const s of specs) {
-      const src = new Uint8Array(wasm.memory.buffer, s.w.off, s.w.bytes);
+      const src = new Uint8Array(wasm.memory.buffer, dataPtr + s.w.off, s.w.bytes);
       packed.set(src, off);
       off += s.w.bytes;
     }
@@ -3989,7 +3998,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         { binding: 3, resource: { buffer: wBuf } },
         { binding: 4, resource: { buffer: scratch.xn } },
         { binding: 5, resource: { buffer: uBuf } },
-        { binding: 6, resource: { buffer: batchU } },
       ],
     });
     return { pipe: pipes.resAddNorm, bg };
@@ -4516,7 +4524,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
 
     for (let li = 0; li < N_LAYER; li++) {
       const l = gpuLayers[li];
-      dispatchOp(pass, l.attnNorm);
+      pass.setPipeline(l.attnNorm.pipe);
+      pass.setBindGroup(0, l.attnNorm.bg);
+      pass.dispatchWorkgroups(M);
 
       if (l.kind === 'gdn') {
         // One packed dispatch for qkv+gate+beta+alpha, or four fallback passes.
