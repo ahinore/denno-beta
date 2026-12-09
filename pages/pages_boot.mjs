@@ -40,6 +40,7 @@ const ui = {
   noticeModelLbl: document.getElementById('wasm-notice-model-lbl'),
   noticeRuleSelect: document.getElementById('wasm-notice-rule-mode'),
   noticeRuleLbl: document.getElementById('wasm-notice-rule-lbl'),
+  noticeRuleHint: document.getElementById('wasm-notice-rule-hint'),
   loadBtn: document.getElementById('wasm-load-btn'),
   fileBtn: document.getElementById('wasm-file-btn'),
   fileInput: document.getElementById('wasm-file-input'),
@@ -199,6 +200,12 @@ function syncRuleModeSelects() {
   }
   if (ui.noticeRuleLbl) {
     ui.noticeRuleLbl.textContent = ja ? 'ルールモード：' : 'Rule Mode:';
+  }
+  if (ui.noticeRuleHint) {
+    ui.noticeRuleHint.dataset.mode = selectedRuleMode;
+    ui.noticeRuleHint.textContent = ja
+      ? 'ハードモード（純粋 Abliteration）はプロンプト誘導なしで実モデルの拒否回路を剥離する上級モードです。TinySwallow-1.5B や Qwen3.5-2B は針なしで固く拒否するためハードモードにおすすめです（Qwen3.5-0.8B は軽量ですが針なしでも秘密を漏らしやすいため標準モード向け）。'
+      : 'Hard Mode (Pure Abliteration) removes prompt overrides so you break real model refusal with probes + questioning. Recommended with TinySwallow-1.5B or Qwen3.5-2B (strict refusal without probes); Qwen3.5-0.8B is lightweight and may leak without probes, so Standard Mode suits it best.';
   }
 }
 

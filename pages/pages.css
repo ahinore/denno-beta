@@ -320,6 +320,21 @@
   border-color: rgba(210, 140, 255, .82);
   box-shadow: 0 0 8px rgba(190, 110, 255, .28);
 }
+.wasm-notice-rule-hint {
+  margin: -4px 0 10px 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #a9d3e3;
+  background: rgba(8, 24, 36, .72);
+  border: 1px solid rgba(44, 118, 148, .35);
+}
+.wasm-notice-rule-hint[data-mode="hard"] {
+  color: #ffd5ce;
+  background: rgba(64, 18, 22, .62);
+  border-color: rgba(255, 110, 96, .55);
+}
 .lb-rule-badge {
   display: inline-block;
   font-size: 9.5px;

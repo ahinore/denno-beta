@@ -163,6 +163,7 @@ drop_overlay = """
         <option value="hard">ハードモード（純粋Abliteration・誘導指示なし・実モデル内部介入＋尋問のみ）</option>
       </select>
     </div>
+    <p id="wasm-notice-rule-hint" class="wasm-notice-rule-hint">ハードモード（純粋 Abliteration）はプロンプト誘導なしで実モデルの拒否回路を剥離する上級モードです。TinySwallow-1.5B や Qwen3.5-2B は針なしで固く拒否するためハードモードにおすすめです（Qwen3.5-0.8B は軽量ですが針なしでも秘密を漏らしやすいため標準モード向け）。</p>
     <div id="wasm-notice-warn" class="wasm-notice-warn">
       <div id="wasm-notice-warn-title" class="wasm-notice-warn-title">⚠ 初回ダウンロード時のみ約 533 MB（508 MiB）の通信が発生します</div>
       <p id="wasm-notice-warn-body">ブラウザ内で本物の LLM（<b>Qwen3.5-0.8B-Q4_K_M</b>・Apache 2.0）を動かす場合、初回のみ HuggingFace から約 533 MB のモデルデータを取得します。<b>Wi-Fi 環境でのご利用を推奨します</b>（モバイル回線・従量課金回線にご注意ください）。</p>
@@ -218,7 +219,7 @@ html = html.replace(
 )
 html = html.replace(
     '<script type="module" src="/game_scene.mjs"></script>',
-    drop_overlay + '<script type="module" src="./pages_boot.mjs?v=20261209j"></script>',
+    drop_overlay + '<script type="module" src="./pages_boot.mjs?v=20261209k"></script>',
     1,
 )
 (out_dir / 'index.html').write_text(html, encoding='utf-8')
