@@ -479,7 +479,7 @@ fn invalid_utf8_token_bytes_become_replacement_chars() {
         .arr_str("tokenizer.ggml.merges", &[])
         .build();
 
-    // ヘッダ層は Err にせず置換文字で読む。
+    // ヘッダ層は Err にせず置換文字で読む (lossy 復号は全メタデータ共通の既存挙動)。
     let h = GgufHeader::parse(&bytes).expect("ヘッダは読めるはず");
     let Some(GgufValue::Arr(items)) = h.get("tokenizer.ggml.tokens") else {
         panic!("tokens が配列でない");
@@ -487,11 +487,11 @@ fn invalid_utf8_token_bytes_become_replacement_chars() {
     assert_eq!(items[0].as_str(), Some("a"));
     assert_eq!(items[1].as_str(), Some("\u{fffd}\u{fffd}"));
 
-    // トークナイザ構築も通り、置換文字トークンとして引ける。
-    let tok = tokenizer(&bytes);
-    assert_eq!(tok.vocab_size(), 2);
-    assert_eq!(tok.token_text(1).as_deref(), Some("\u{fffd}\u{fffd}"));
-    assert_eq!(tok.decode(&[0, 1]).unwrap(), "a\u{fffd}\u{fffd}");
+    // task 5174: トークナイザ構築は U+FFFD を含む語彙を fail-closed で拒否する。
+    // byte-level BPE の語彙は U+FFFD を含み得ないため、これは元が不正 UTF-8 の
+    // 証拠。静かに置換文字トークンとして取り込まない。
+    let e = tokenizer_err(&bytes);
+    assert!(e.contains("不正な UTF-8"), "想定外のメッセージ: {e}");
 }
 
 #[test]

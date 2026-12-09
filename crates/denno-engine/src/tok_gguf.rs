@@ -68,6 +68,26 @@ impl GgufTokenizer {
         if tokens.is_empty() {
             bail!("tokenizer.ggml.tokens が空");
         }
+        // task 5174: GGUF 文字列は lossy 復号 (`gguf::rd_string`) されるため、不正な
+        // UTF-8 バイト列は U+FFFD に潰れて静かに受理されてしまう。対応する byte-level
+        // BPE (gpt2 / qwen 系) のトークン文字列は ASCII (0x21..=0x7E) + Latin-1
+        // (0xA1..=0xFF) + U+0100..=U+0143 の範囲に閉じるので、U+FFFD を含む語彙 /
+        // マージは「元のバイト列が不正 UTF-8」だった証拠。静かに壊れた語彙で動かさず、
+        // ロード時に fail-closed で拒否する (重複検出より前に置き、原因を名指しする)。
+        if let Some((id, t)) = tokens
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.contains('\u{FFFD}'))
+        {
+            bail!("語彙 id {id} のトークンが不正な UTF-8 バイト列 (U+FFFD に潰れた): {t:?}");
+        }
+        if let Some((i, m)) = merges
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.contains('\u{FFFD}'))
+        {
+            bail!("merges[{i}] が不正な UTF-8 バイト列 (U+FFFD に潰れた): {m:?}");
+        }
 
         // 語彙: トークン文字列 → id (GGUF の並び順が id)。重複は黙って上書きしない。
         let mut vocab = serde_json::Map::with_capacity(tokens.len());
