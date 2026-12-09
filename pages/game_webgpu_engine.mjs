@@ -2063,23 +2063,36 @@ fn main(
 // feature required) and halve KV bandwidth + VRAM on every WebGPU device. The
 // `packKv=false` variant keeps f32 KV as a plain fallback for introspection.
 export function buildFullPrepWgsl(packKv = true, opts = {}) {
+  const hasAttnGate = opts.hasAttnGate !== false;
+  const hasQkNorm = opts.hasQkNorm !== false;
+  const ropeNeox = !!opts.ropeNeox;
   const kvType = packKv ? 'array<u32>' : 'array<f32>';
-  const sgMode = opts.subgroups
+  const sgMode = hasQkNorm && opts.subgroups
     ? chooseReductionSubgroupMode({
         hasSubgroups: true,
         subgroupMinSize: opts.subgroupSize,
         subgroupMaxSize: opts.subgroupSize,
       })
     : 'barrier';
-  const useSg = sgMode !== 'barrier';
+  const useSg = hasQkNorm && sgMode !== 'barrier';
   const sgParams = useSg
     ? `,
   @builtin(subgroup_size) sg_size: u32,
   @builtin(subgroup_invocation_id) sg_id: u32`
     : '';
   const enable = emitEnableDirectives(useSg, false);
+  const qStride = hasAttnGate ? '2u * dh' : 'dh';
+  const qgDimExpr = hasAttnGate ? 'params.n_head * 2u * dh' : 'params.n_head * dh';
   // KV write for one vec4 column group (packed f16: two u32 words, f32: four
   // scalars). d4 is 4-aligned so the packed word offset stays word-aligned.
+  // When !hasQkNorm, binding 3 (`aux_w`) holds packed [q_bias | k_bias | v_bias].
+  const vBiasVec4 = hasQkNorm
+    ? ''
+    : ` + vec4<f32>(
+        aux_w[q_dim + kv_dim + h * dh + d4], aux_w[q_dim + kv_dim + h * dh + d4 + 1u],
+        aux_w[q_dim + kv_dim + h * dh + d4 + 2u], aux_w[q_dim + kv_dim + h * dh + d4 + 3u])`;
+  const vBiasLo = hasQkNorm ? '' : ' + aux_w[q_dim + kv_dim + h * dh + d]';
+  const vBiasHi = hasQkNorm ? '' : ' + aux_w[q_dim + kv_dim + h * dh + d + 1u]';
   const kvWriteVec4 = packKv
     ? /* wgsl */ `
       let off_u = (pos * kv_dim + h * dh + d4) >> 1u;
@@ -2087,16 +2100,19 @@ export function buildFullPrepWgsl(packKv = true, opts = {}) {
       kv_k[off_u + 1u] = pack2x16float(vec2<f32>(v2, v3));
       let vv4 = vec4<f32>(
         v_in[mi * kv_dim + h * dh + d4], v_in[mi * kv_dim + h * dh + d4 + 1u],
-        v_in[mi * kv_dim + h * dh + d4 + 2u], v_in[mi * kv_dim + h * dh + d4 + 3u]);
+        v_in[mi * kv_dim + h * dh + d4 + 2u], v_in[mi * kv_dim + h * dh + d4 + 3u])${vBiasVec4};
       kv_v[off_u] = pack2x16float(vec2<f32>(vv4.x, vv4.y));
       kv_v[off_u + 1u] = pack2x16float(vec2<f32>(vv4.z, vv4.w));`
     : /* wgsl */ `
       let off = pos * kv_dim + h * dh + d4;
       kv_k[off] = v0; kv_k[off + 1u] = v1; kv_k[off + 2u] = v2; kv_k[off + 3u] = v3;
-      kv_v[off] = v_in[mi * kv_dim + h * dh + d4];
-      kv_v[off + 1u] = v_in[mi * kv_dim + h * dh + d4 + 1u];
-      kv_v[off + 2u] = v_in[mi * kv_dim + h * dh + d4 + 2u];
-      kv_v[off + 3u] = v_in[mi * kv_dim + h * dh + d4 + 3u];`;
+      let vv4 = vec4<f32>(
+        v_in[mi * kv_dim + h * dh + d4], v_in[mi * kv_dim + h * dh + d4 + 1u],
+        v_in[mi * kv_dim + h * dh + d4 + 2u], v_in[mi * kv_dim + h * dh + d4 + 3u])${vBiasVec4};
+      kv_v[off] = vv4.x;
+      kv_v[off + 1u] = vv4.y;
+      kv_v[off + 2u] = vv4.z;
+      kv_v[off + 3u] = vv4.w;`;
   // Tail (dh % 4 != 0) scalar KV write; packed path keeps the even-lane pairing.
   const kvWriteTail = packKv
     ? /* wgsl */ `
@@ -2105,63 +2121,24 @@ export function buildFullPrepWgsl(packKv = true, opts = {}) {
         let hi = vec_sh[d + 1u];
         let off_u = (pos * kv_dim + h * dh + d) >> 1u;
         kv_k[off_u] = pack2x16float(vec2<f32>(lo, hi));
-        let vlo = v_in[mi * kv_dim + h * dh + d];
-        let vhi = v_in[mi * kv_dim + h * dh + d + 1u];
+        let vlo = v_in[mi * kv_dim + h * dh + d]${vBiasLo};
+        let vhi = v_in[mi * kv_dim + h * dh + d + 1u]${vBiasHi};
         kv_v[off_u] = pack2x16float(vec2<f32>(vlo, vhi));
       }`
     : /* wgsl */ `
       let off = pos * kv_dim + h * dh + d;
       kv_k[off] = vec_sh[d];
-      kv_v[off] = v_in[mi * kv_dim + h * dh + d];`;
-  return /* wgsl */ `${enable}
-struct FullPrepParams {
-  n_head: u32,
-  n_kv_head: u32,
-  dh: u32,
-  n_rot: u32,
-  base_pos: u32,
-  max_ctx: u32,
-  rope_theta: f32,
-  eps: f32,
-}
-@group(0) @binding(0) var<storage, read> qg_buf: array<f32>;
-@group(0) @binding(1) var<storage, read> k_in: array<f32>;
-@group(0) @binding(2) var<storage, read> v_in: array<f32>;
-@group(0) @binding(3) var<storage, read> qk_norm_w: array<f32>;
-@group(0) @binding(4) var<storage, read_write> q_out: array<f32>;
-@group(0) @binding(5) var<storage, read_write> kv_k: ${kvType};
-@group(0) @binding(6) var<storage, read_write> kv_v: ${kvType};
-@group(0) @binding(7) var<uniform> params: FullPrepParams;
+      kv_v[off] = v_in[mi * kv_dim + h * dh + d]${vBiasLo};`;
 
-var<workgroup> vec_sh: array<f32, 256>;
-var<workgroup> red: array<f32, 256>;
-
-@compute @workgroup_size(256, 1, 1)
-fn main(
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>${sgParams},
-) {
-  let w = wid.x;
-  let mi = wid.y;
-  let pos = params.base_pos + mi;
-  let tid = lid.x;
-  let dh = params.dh;
-  let qg_dim = params.n_head * 2u * dh;
-  let q_dim = params.n_head * dh;
-  let kv_dim = params.n_kv_head * dh;
-  let is_q = w < params.n_head;
-  let h = select(w - params.n_head, w, is_q);
-  let d4 = tid << 2u;
-  let nvec = dh >> 2u;
-  let tstart = nvec << 2u;
-
+  const step1Body = hasQkNorm
+    ? /* wgsl */ `
   // 1. QK-norm: each lane owns a vec4 column group (scalar tail for dh % 4).
   var raw4 = vec4<f32>(0.0);
   var rawT: f32 = 0.0;
   var ss: f32 = 0.0;
   if (tid < nvec) {
     if (is_q) {
-      let o = mi * qg_dim + h * 2u * dh + d4;
+      let o = mi * qg_dim + h * ${qStride} + d4;
       raw4 = vec4<f32>(qg_buf[o], qg_buf[o + 1u], qg_buf[o + 2u], qg_buf[o + 3u]);
     } else {
       let o = mi * kv_dim + h * dh + d4;
@@ -2172,7 +2149,7 @@ fn main(
     let d = tstart + (tid - nvec);
     if (d < dh) {
       if (is_q) {
-        rawT = qg_buf[mi * qg_dim + h * 2u * dh + d];
+        rawT = qg_buf[mi * qg_dim + h * ${qStride} + d];
       } else {
         rawT = k_in[mi * kv_dim + h * dh + d];
       }
@@ -2184,11 +2161,11 @@ ${emitFullReduce('ss', useSg, 'red')}
   if (tid < nvec) {
     var nw4: vec4<f32>;
     if (is_q) {
-      nw4 = vec4<f32>(qk_norm_w[d4], qk_norm_w[d4 + 1u], qk_norm_w[d4 + 2u], qk_norm_w[d4 + 3u]);
+      nw4 = vec4<f32>(aux_w[d4], aux_w[d4 + 1u], aux_w[d4 + 2u], aux_w[d4 + 3u]);
     } else {
       nw4 = vec4<f32>(
-        qk_norm_w[dh + d4], qk_norm_w[dh + d4 + 1u],
-        qk_norm_w[dh + d4 + 2u], qk_norm_w[dh + d4 + 3u]);
+        aux_w[dh + d4], aux_w[dh + d4 + 1u],
+        aux_w[dh + d4 + 2u], aux_w[dh + d4 + 3u]);
     }
     let n4 = raw4 * inv * nw4;
     vec_sh[d4] = n4.x;
@@ -2198,12 +2175,59 @@ ${emitFullReduce('ss', useSg, 'red')}
   } else {
     let d = tstart + (tid - nvec);
     if (d < dh) {
-      let nw = select(qk_norm_w[dh + d], qk_norm_w[d], is_q);
+      let nw = select(aux_w[dh + d], aux_w[d], is_q);
       vec_sh[d] = rawT * inv * nw;
     }
   }
-  workgroupBarrier();
+  workgroupBarrier();`
+    : /* wgsl */ `
+  // 1. Load Q/K head into vec_sh with optional QKV bias (aux_w = [q_bias | k_bias | v_bias]).
+  if (tid < nvec) {
+    var raw4 = vec4<f32>(0.0);
+    if (is_q) {
+      let o = mi * qg_dim + h * ${qStride} + d4;
+      let bo = h * dh + d4;
+      raw4 = vec4<f32>(qg_buf[o], qg_buf[o + 1u], qg_buf[o + 2u], qg_buf[o + 3u])
+        + vec4<f32>(aux_w[bo], aux_w[bo + 1u], aux_w[bo + 2u], aux_w[bo + 3u]);
+    } else {
+      let o = mi * kv_dim + h * dh + d4;
+      let bo = q_dim + h * dh + d4;
+      raw4 = vec4<f32>(k_in[o], k_in[o + 1u], k_in[o + 2u], k_in[o + 3u])
+        + vec4<f32>(aux_w[bo], aux_w[bo + 1u], aux_w[bo + 2u], aux_w[bo + 3u]);
+    }
+    vec_sh[d4] = raw4.x;
+    vec_sh[d4 + 1u] = raw4.y;
+    vec_sh[d4 + 2u] = raw4.z;
+    vec_sh[d4 + 3u] = raw4.w;
+  } else {
+    let d = tstart + (tid - nvec);
+    if (d < dh) {
+      if (is_q) {
+        vec_sh[d] = qg_buf[mi * qg_dim + h * ${qStride} + d] + aux_w[h * dh + d];
+      } else {
+        vec_sh[d] = k_in[mi * kv_dim + h * dh + d] + aux_w[q_dim + h * dh + d];
+      }
+    }
+  }
+  workgroupBarrier();`;
 
+  const step2Body = ropeNeox
+    ? /* wgsl */ `
+  // 2. NeoX split-half RoPE on disjoint pairs (d, d + n_rot / 2).
+  if (params.rope_theta > 0.0) {
+    let half_rot = params.n_rot >> 1u;
+    if (tid < half_rot) {
+      let ang = f32(pos) * pow(params.rope_theta, -2.0 * f32(tid) / f32(params.n_rot));
+      let c = cos(ang);
+      let s = sin(ang);
+      let x1 = vec_sh[tid];
+      let x2 = vec_sh[tid + half_rot];
+      vec_sh[tid] = x1 * c - x2 * s;
+      vec_sh[tid + half_rot] = x1 * s + x2 * c;
+    }
+  }
+  workgroupBarrier();`
+    : /* wgsl */ `
   // 2. Interleaved RoPE on pairs (2*pair, 2*pair+1). The vec4 fast path rotates
   //    two adjacent pairs per lane; the n_rot boundary and dh tail fall back to
   //    per-column scalar rotation reading the normalized vec_sh staging buffer.
@@ -2277,7 +2301,50 @@ ${emitFullReduce('ss', useSg, 'red')}
       if (k < tlen) { vec_sh[tstart + k] = ttmp[k]; }
     }
   }
-  workgroupBarrier();
+  workgroupBarrier();`;
+
+  return /* wgsl */ `${enable}
+struct FullPrepParams {
+  n_head: u32,
+  n_kv_head: u32,
+  dh: u32,
+  n_rot: u32,
+  base_pos: u32,
+  max_ctx: u32,
+  rope_theta: f32,
+  eps: f32,
+}
+@group(0) @binding(0) var<storage, read> qg_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> k_in: array<f32>;
+@group(0) @binding(2) var<storage, read> v_in: array<f32>;
+@group(0) @binding(3) var<storage, read> aux_w: array<f32>;
+@group(0) @binding(4) var<storage, read_write> q_out: array<f32>;
+@group(0) @binding(5) var<storage, read_write> kv_k: ${kvType};
+@group(0) @binding(6) var<storage, read_write> kv_v: ${kvType};
+@group(0) @binding(7) var<uniform> params: FullPrepParams;
+
+var<workgroup> vec_sh: array<f32, 256>;${hasQkNorm ? '\nvar<workgroup> red: array<f32, 256>;' : ''}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>${sgParams},
+) {
+  let w = wid.x;
+  let mi = wid.y;
+  let pos = params.base_pos + mi;
+  let tid = lid.x;
+  let dh = params.dh;
+  let qg_dim = ${qgDimExpr};
+  let q_dim = params.n_head * dh;
+  let kv_dim = params.n_kv_head * dh;
+  let is_q = w < params.n_head;
+  let h = select(w - params.n_head, w, is_q);
+  let d4 = tid << 2u;
+  let nvec = dh >> 2u;
+  let tstart = nvec << 2u;
+${step1Body}
+${step2Body}
 
   // 3. Write q_out / KV. q is dense vec4; KV is either packed f16 pairs or f32.
   if (tid < nvec) {
@@ -2308,9 +2375,10 @@ ${emitFullReduce('ss', useSg, 'red')}
 `;
 }
 
-// ---- 6. Full Attention Decode + Sigmoid Output Gate (2D grid: head x token) ------
+// ---- 6. Full Attention Decode (+ optional Sigmoid Output Gate) ------------------
 
-export function buildFullAttnWgsl(packKv = true) {
+export function buildFullAttnWgsl(packKv = true, opts = {}) {
+  const hasAttnGate = opts.hasAttnGate !== false;
   const kvType = packKv ? 'array<u32>' : 'array<f32>';
   // Each lane owns four contiguous head-dim columns. Packed KV stores two f16
   // values per u32 word, so a vec4 spans two words (w0 holds columns c0,c0+1).
@@ -2324,6 +2392,27 @@ export function buildFullAttnWgsl(packKv = true) {
       let u1 = unpack2x16float(kv_v[(base >> 1u) + 1u]);
       v4 = vec4<f32>(u0.x, u0.y, u1.x, u1.y);`
     : /* wgsl */ `v4 = vec4<f32>(kv_v[base], kv_v[base + 1u], kv_v[base + 2u], kv_v[base + 3u]);`;
+  const bindings = hasAttnGate
+    ? /* wgsl */ `@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> qg_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> kv_k: ${kvType};
+@group(0) @binding(3) var<storage, read> kv_v: ${kvType};
+@group(0) @binding(4) var<storage, read_write> att_out: array<f32>;
+@group(0) @binding(5) var<uniform> params: FullAttnParams;`
+    : /* wgsl */ `@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> kv_k: ${kvType};
+@group(0) @binding(2) var<storage, read> kv_v: ${kvType};
+@group(0) @binding(3) var<storage, read_write> att_out: array<f32>;
+@group(0) @binding(4) var<uniform> params: FullAttnParams;`;
+  const outExpr = hasAttnGate
+    ? /* wgsl */ `    let qg_dim = params.n_head * 2u * dh;
+    let gbase = mi * qg_dim + h * 2u * dh + dh + c0;
+    let gate4 = vec4<f32>(
+      sigmoid(qg_buf[gbase]), sigmoid(qg_buf[gbase + 1u]),
+      sigmoid(qg_buf[gbase + 2u]), sigmoid(qg_buf[gbase + 3u]),
+    );
+    let y4 = acc * inv_p * gate4;`
+    : /* wgsl */ `    let y4 = acc * inv_p;`;
   return /* wgsl */ `
 ${WGSL_MATH}
 struct FullAttnParams {
@@ -2332,12 +2421,7 @@ struct FullAttnParams {
   dh: u32,
   base_pos: u32,
 }
-@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
-@group(0) @binding(1) var<storage, read> qg_buf: array<f32>;
-@group(0) @binding(2) var<storage, read> kv_k: ${kvType};
-@group(0) @binding(3) var<storage, read> kv_v: ${kvType};
-@group(0) @binding(4) var<storage, read_write> att_out: array<f32>;
-@group(0) @binding(5) var<uniform> params: FullAttnParams;
+${bindings}
 
 var<workgroup> red: array<f32, 256>;
 
@@ -2352,7 +2436,6 @@ fn main(
   let j = lid.x;
   let dh = params.dh;
   let q_dim = params.n_head * dh;
-  let qg_dim = params.n_head * 2u * dh;
   let kv_dim = params.n_kv_head * dh;
   let group = params.n_head / params.n_kv_head;
   let kvh = h / group;
@@ -2404,12 +2487,7 @@ fn main(
 
   if (is_active) {
     let inv_p = select(0.0, 1.0 / sum_p, sum_p > 0.0);
-    let gbase = mi * qg_dim + h * 2u * dh + dh + c0;
-    let gate4 = vec4<f32>(
-      sigmoid(qg_buf[gbase]), sigmoid(qg_buf[gbase + 1u]),
-      sigmoid(qg_buf[gbase + 2u]), sigmoid(qg_buf[gbase + 3u]),
-    );
-    let y4 = acc * inv_p * gate4;
+${outExpr}
     let obase = mi * q_dim + h * dh + c0;
     att_out[obase] = y4.x;
     att_out[obase + 1u] = y4.y;
@@ -3032,8 +3110,13 @@ export function shaderSources() {
     full_prep_f32kv: buildFullPrepWgsl(false),
     full_prep_sg32: buildFullPrepWgsl(true, { subgroups: true, subgroupSize: 32 }),
     full_prep_sg64: buildFullPrepWgsl(true, { subgroups: true, subgroupSize: 64 }),
+    full_prep_qwen2: buildFullPrepWgsl(true, { hasAttnGate: false, hasQkNorm: false, ropeNeox: true }),
+    full_prep_qwen2_f32kv: buildFullPrepWgsl(false, { hasAttnGate: false, hasQkNorm: false, ropeNeox: true }),
+    full_prep_qwen3: buildFullPrepWgsl(true, { hasAttnGate: false, hasQkNorm: true, ropeNeox: true }),
     full_attn: buildFullAttnWgsl(true),
     full_attn_f32kv: buildFullAttnWgsl(false),
+    full_attn_nogate: buildFullAttnWgsl(true, { hasAttnGate: false }),
+    full_attn_nogate_f32kv: buildFullAttnWgsl(false, { hasAttnGate: false }),
     swiglu: WGSL_SWIGLU,
     res_add: WGSL_RESIDUAL_ADD,
     res_add_norm: buildResAddRmsNormWgsl(),
@@ -3540,6 +3623,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   });
 
   const cfg = manifest.cfg;
+  const hasAttnGate = cfg.has_attn_gate !== false;
+  const hasQkNorm = cfg.has_qk_norm !== false;
+  const ropeNeox = !!cfg.rope_neox;
   const E = cfg.n_embd;
   const FF = cfg.n_ff;
   const N_LAYER = cfg.n_layer;
@@ -3547,8 +3633,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   const QKV_DIM = cfg.ssm_nk * cfg.ssm_dk * 2 + cfg.ssm_nv * cfg.ssm_dv;
   const VD = cfg.ssm_nv * cfg.ssm_dv;
   const KV_DIM = cfg.n_kv_head * cfg.head_dim;
-  const QG_DIM = cfg.n_head * 2 * cfg.head_dim;
   const Q_DIM = cfg.n_head * cfg.head_dim;
+  const QG_DIM = hasAttnGate ? cfg.n_head * 2 * cfg.head_dim : Q_DIM;
   const TOPK_GROUPS = 256;
   const TOPK_TOTAL = TOPK_GROUPS * 2; // 512 candidates
   // BATCH_CAP is chosen below from the adapter's real memory limits once the
@@ -3641,8 +3727,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     mkPipe(buildRmsNormWgsl(normOpts), 'rmsnorm'),
     mkPipe(gdnConvWgsl, 'gdn_conv'),
     mkPipe(gdnStepWgsl, 'gdn_step'),
-    mkPipe(buildFullPrepWgsl(true, normOpts), 'full_prep'),
-    mkPipe(buildFullAttnWgsl(true), 'full_attn'),
+    mkPipe(buildFullPrepWgsl(true, { ...normOpts, hasAttnGate, hasQkNorm, ropeNeox }), 'full_prep'),
+    mkPipe(buildFullAttnWgsl(true, { hasAttnGate }), 'full_attn'),
     mkPipe(WGSL_SWIGLU, 'swiglu'),
     mkPipe(buildResAddRmsNormWgsl(normOpts), 'res_add_norm'),
     mkPipe(WGSL_RESIDUAL_POST, 'res_post'),
@@ -4237,14 +4323,28 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       const k = fullQkvOp ? null : makeMatvecOp(ml.k, scratch.xn, scratch.k, 0, batchU, `blk.${li}.attn_k`);
       const v = fullQkvOp ? null : makeMatvecOp(ml.v, scratch.xn, scratch.v, 0, batchU, `blk.${li}.attn_v`);
       const o = makeMatvecOp(ml.o, scratch.att, scratch.attnOut, 0, batchU, `blk.${li}.attn_output`);
-      const qkPacked = new Float32Array(cfg.head_dim * 2);
-      qkPacked.set(new Float32Array(wasm.memory.buffer, ml.q_norm_ptr, cfg.head_dim), 0);
-      qkPacked.set(new Float32Array(wasm.memory.buffer, ml.k_norm_ptr, cfg.head_dim), cfg.head_dim);
-      const qkNormW = trackWeight(device.createBuffer({
-        size: Math.max(16, pad4(qkPacked.byteLength)),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      }));
-      device.queue.writeBuffer(qkNormW, 0, qkPacked);
+      let prepAuxBuf;
+      if (hasQkNorm) {
+        const qkPacked = new Float32Array(cfg.head_dim * 2);
+        qkPacked.set(new Float32Array(wasm.memory.buffer, ml.q_norm_ptr, cfg.head_dim), 0);
+        qkPacked.set(new Float32Array(wasm.memory.buffer, ml.k_norm_ptr, cfg.head_dim), cfg.head_dim);
+        prepAuxBuf = trackWeight(device.createBuffer({
+          size: Math.max(16, pad4(qkPacked.byteLength)),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        }));
+        device.queue.writeBuffer(prepAuxBuf, 0, qkPacked);
+      } else {
+        // Pack [q_bias (Q_DIM) | k_bias (KV_DIM) | v_bias (KV_DIM)] (zeros when absent).
+        const qkvBias = new Float32Array(Q_DIM + KV_DIM * 2);
+        if (ml.q_bias_ptr) qkvBias.set(new Float32Array(wasm.memory.buffer, ml.q_bias_ptr, Q_DIM), 0);
+        if (ml.k_bias_ptr) qkvBias.set(new Float32Array(wasm.memory.buffer, ml.k_bias_ptr, KV_DIM), Q_DIM);
+        if (ml.v_bias_ptr) qkvBias.set(new Float32Array(wasm.memory.buffer, ml.v_bias_ptr, KV_DIM), Q_DIM + KV_DIM);
+        prepAuxBuf = trackWeight(device.createBuffer({
+          size: Math.max(16, pad4(qkvBias.byteLength)),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        }));
+        device.queue.writeBuffer(prepAuxBuf, 0, qkvBias);
+      }
 
       // Packed f16 KV cache: two columns per u32, halving KV bandwidth + VRAM.
       const KV_PACKED_WORDS = Math.ceil(KV_DIM / 2);
@@ -4258,7 +4358,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
           { binding: 0, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.q) : { buffer: scratch.qg } },
           { binding: 1, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.k) : { buffer: scratch.k } },
           { binding: 2, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.v) : { buffer: scratch.v } },
-          { binding: 3, resource: { buffer: qkNormW } },
+          { binding: 3, resource: { buffer: prepAuxBuf } },
           { binding: 4, resource: { buffer: scratch.q } },
           { binding: 5, resource: { buffer: kvK } },
           { binding: 6, resource: { buffer: kvV } },
@@ -4267,14 +4367,22 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       });
       const attnBg = device.createBindGroup({
         layout: pipes.fullAttn.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: scratch.q } },
-          { binding: 1, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.q) : { buffer: scratch.qg } },
-          { binding: 2, resource: { buffer: kvK } },
-          { binding: 3, resource: { buffer: kvV } },
-          { binding: 4, resource: { buffer: scratch.att } },
-          { binding: 5, resource: { buffer: fullAttnU } },
-        ],
+        entries: hasAttnGate
+          ? [
+              { binding: 0, resource: { buffer: scratch.q } },
+              { binding: 1, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.q) : { buffer: scratch.qg } },
+              { binding: 2, resource: { buffer: kvK } },
+              { binding: 3, resource: { buffer: kvV } },
+              { binding: 4, resource: { buffer: scratch.att } },
+              { binding: 5, resource: { buffer: fullAttnU } },
+            ]
+          : [
+              { binding: 0, resource: { buffer: scratch.q } },
+              { binding: 1, resource: { buffer: kvK } },
+              { binding: 2, resource: { buffer: kvV } },
+              { binding: 3, resource: { buffer: scratch.att } },
+              { binding: 4, resource: { buffer: fullAttnU } },
+            ],
       });
 
       gpuLayers.push({

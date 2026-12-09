@@ -106,7 +106,8 @@ wasm_bar = """
   <span id="wasm-status" class="wasm-status" data-state="idle">Qwen3.5-0.8B（未読込・初回約533MB通信 / Wi-Fi推奨）</span>
   <select id="wasm-model-select" class="wasm-select" aria-label="Model preset">
     <option value="qwen35-0.8b">Qwen3.5-0.8B (~533 MB · 軽量/スマホ推奨)</option>
-    <option value="qwen35-2b">Qwen3.5-2B (~1.28 GB · 高品質日本語/PC推奨)</option>
+    <option value="tinyswallow-1.5b">TinySwallow-1.5B (~1.13 GB · 日本語特化/おすすめ)</option>
+    <option value="qwen35-2b">Qwen3.5-2B (~1.28 GB · 高品質多言語/PC推奨)</option>
   </select>
   <button id="wasm-load-btn" class="wasm-btn" type="button">Qwen3.5-0.8B 読込 (~533 MB)</button>
   <button id="wasm-file-btn" class="wasm-btn ghost" type="button">ローカル .gguf</button>
@@ -124,10 +125,10 @@ wasm_bar = """
 
 license_details = """
   <details>
-    <summary>WASM · Qwen3.5 (0.8B / 2B) &amp; licenses</summary>
+    <summary>WASM · Models (Qwen3.5 / TinySwallow) &amp; licenses</summary>
     <div class="drawer-body wasm-license-box">
-      <p>Runs <b>Qwen3.5-0.8B (Q4_K_M, ~533 MB)</b> or <b>Qwen3.5-2B (Q4_K_M, ~1.28 GB)</b> completely inside your browser via WebGPU / Rust WebAssembly SIMD128. Weights are fetched directly from HuggingFace Hub and cached locally in OPFS (or loaded from a local <code>.gguf</code> file).</p>
-      <p>Models: <a href="https://huggingface.co/Qwen/Qwen3.5-0.8B" target="_blank" rel="noopener noreferrer">Qwen3.5-0.8B</a> / <a href="https://huggingface.co/Qwen/Qwen3.5-2B" target="_blank" rel="noopener noreferrer">Qwen3.5-2B</a> (Alibaba Cloud / Qwen Team, <b>Apache License 2.0</b>) · GGUF: <a href="https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF" target="_blank" rel="noopener noreferrer">unsloth/Qwen3.5-0.8B-GGUF</a> / <a href="https://huggingface.co/unsloth/Qwen3.5-2B-GGUF" target="_blank" rel="noopener noreferrer">unsloth/Qwen3.5-2B-GGUF</a> · 3D: Three.js (MIT) &amp; Sculta · <a href="./THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Notices</a></p>
+      <p>Runs <b>Qwen3.5-0.8B (Q4_K_M, ~533 MB)</b>, <b>TinySwallow-1.5B-Instruct (Q5_K_M, ~1.13 GB, Japanese specialist)</b>, or <b>Qwen3.5-2B (Q4_K_M, ~1.28 GB)</b> completely inside your browser via WebGPU / Rust WebAssembly SIMD128. Also supports local <code>qwen35</code> / <code>qwen2</code> / <code>llama</code> / <code>qwen3</code> <code>.gguf</code> files.</p>
+      <p>Models: <a href="https://huggingface.co/SakanaAI/TinySwallow-1.5B-Instruct-GGUF" target="_blank" rel="noopener noreferrer">TinySwallow-1.5B-Instruct</a> (Sakana AI, <b>Apache License 2.0</b>) · <a href="https://huggingface.co/Qwen/Qwen3.5-0.8B" target="_blank" rel="noopener noreferrer">Qwen3.5-0.8B</a> / <a href="https://huggingface.co/Qwen/Qwen3.5-2B" target="_blank" rel="noopener noreferrer">Qwen3.5-2B</a> (Alibaba Cloud / Qwen Team, <b>Apache License 2.0</b>) · GGUF: <a href="https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF" target="_blank" rel="noopener noreferrer">unsloth/Qwen3.5-0.8B-GGUF</a> / <a href="https://huggingface.co/unsloth/Qwen3.5-2B-GGUF" target="_blank" rel="noopener noreferrer">unsloth/Qwen3.5-2B-GGUF</a> · 3D: Three.js (MIT) &amp; Sculta · <a href="./THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Notices</a></p>
     </div>
   </details>
 """
@@ -147,7 +148,8 @@ drop_overlay = """
       <label id="wasm-notice-model-lbl" for="wasm-notice-model">使用モデル：</label>
       <select id="wasm-notice-model" class="wasm-select notice-select">
         <option value="qwen35-0.8b">Qwen3.5-0.8B (~533 MB · 軽量/スマホ推奨)</option>
-        <option value="qwen35-2b">Qwen3.5-2B (~1.28 GB · 高品質日本語/PC推奨)</option>
+        <option value="tinyswallow-1.5b">TinySwallow-1.5B (~1.13 GB · 日本語特化/おすすめ)</option>
+        <option value="qwen35-2b">Qwen3.5-2B (~1.28 GB · 高品質多言語/PC推奨)</option>
       </select>
     </div>
     <div id="wasm-notice-warn" class="wasm-notice-warn">

@@ -22,7 +22,7 @@ const autoLoad = params.get('autoload') === '1';
 const skipNotice = params.get('skipnotice') === '1';
 const preferCpu = params.get('backend') === 'cpu';
 
-const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209e', import.meta.url), { type: 'module' });
+const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209f', import.meta.url), { type: 'module' });
 const wasmUrl = new URL('./denno_wasm.wasm', import.meta.url).href;
 
 const ui = {
@@ -249,8 +249,8 @@ function renderLocalizedUi() {
   }
   if (ui.noticeLi3) {
     ui.noticeLi3.textContent = ja
-      ? 'WebGPU / WASM 自動切替：対応ブラウザでは WebGPU で高速推論（非対応時は WASM SIMD128 CPU へ自動フォールバック）します。PC は日本語品質の高い Qwen3.5-2B、スマホは軽量の Qwen3.5-0.8B がおすすめです。'
-      : 'WebGPU + WASM fallback: Automatically accelerates inference on WebGPU when available, or falls back to WASM SIMD128 CPU. Qwen3.5-2B is recommended on PC for stronger Japanese; Qwen3.5-0.8B is lighter for mobile.';
+      ? 'WebGPU / WASM 自動切替：対応ブラウザでは WebGPU で高速推論します。自然な日本語には Sakana AI の TinySwallow-1.5B、多言語・高品質には Qwen3.5-2B、スマホの軽量動作には Qwen3.5-0.8B がおすすめです。'
+      : 'WebGPU + WASM fallback: Accelerates on WebGPU when available, or falls back to WASM SIMD128 CPU. Try TinySwallow-1.5B for natural Japanese, Qwen3.5-2B for strong multilingual quality, or Qwen3.5-0.8B on mobile.';
   }
 
   if (ui.noticeDownloadBtn) {

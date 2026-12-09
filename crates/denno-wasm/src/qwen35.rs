@@ -73,12 +73,15 @@ enum AttnKind {
         ssm_norm: Vec<f32>, // [head_v_dim]
     },
     Full {
-        q_w: WeightView, // [e -> heads * 2 * dh]
+        q_w: WeightView, // [e -> heads * (2 if gated else 1) * dh]
         k_w: WeightView, // [e -> kv_heads * dh]
         v_w: WeightView, // [e -> kv_heads * dh]
         o_w: WeightView, // [heads * dh -> e]
         q_norm_w: Vec<f32>,
         k_norm_w: Vec<f32>,
+        q_bias: Vec<f32>,
+        k_bias: Vec<f32>,
+        v_bias: Vec<f32>,
         full_idx: usize,
     },
 }
@@ -94,6 +97,10 @@ struct Layer {
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub arch: String,
+    pub has_attn_gate: bool,
+    pub has_qk_norm: bool,
+    pub rope_neox: bool,
     pub n_layer: usize,
     pub n_embd: usize,
     pub n_ff: usize,
@@ -114,29 +121,73 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     pub fn from_gguf(gguf: &GgufIndex) -> Result<Self, String> {
-        let arch = gguf.get_str("general.architecture").unwrap_or("qwen35");
-        if arch != "qwen35" && arch != "qwen3_5" {
-            return Err(format!(
-                "qwen35: unsupported architecture '{arch}' (expected qwen35)"
-            ));
-        }
-        let n_layer = gguf.get_u64("qwen35.block_count").unwrap_or(24) as usize;
-        let n_embd = gguf.get_u64("qwen35.embedding_length").unwrap_or(1024) as usize;
-        let n_ff = gguf.get_u64("qwen35.feed_forward_length").unwrap_or(3584) as usize;
-        let n_head = gguf.get_u64("qwen35.attention.head_count").unwrap_or(8) as usize;
-        let n_kv_head = gguf.get_u64("qwen35.attention.head_count_kv").unwrap_or(2) as usize;
-        let head_dim = gguf.get_u64("qwen35.attention.key_length").unwrap_or(256) as usize;
-        let n_rot = gguf.get_u64("qwen35.rope.dimension_count").unwrap_or(64) as usize;
-        let rope_theta = gguf.get_f32("qwen35.rope.freq_base").unwrap_or(10_000_000.0);
+        let raw_arch = gguf.get_str("general.architecture").unwrap_or("qwen35");
+        let arch = match raw_arch {
+            "qwen35" | "qwen3_5" => "qwen35",
+            "qwen2" => "qwen2",
+            "llama" => "llama",
+            "qwen3" => "qwen3",
+            _ => {
+                return Err(format!(
+                    "qwen35: unsupported architecture '{raw_arch}' (expected qwen35, qwen2, llama, or qwen3)"
+                ));
+            }
+        };
+        let is_qwen35 = arch == "qwen35";
+        let has_attn_gate = is_qwen35;
+        let has_qk_norm = is_qwen35 || gguf.tensors.contains_key("blk.0.attn_q_norm.weight");
+        let rope_neox = matches!(arch, "qwen2" | "qwen3");
+
+        let p = arch;
+        let n_layer = gguf.get_u64(&format!("{p}.block_count")).unwrap_or(24) as usize;
+        let n_embd = gguf.get_u64(&format!("{p}.embedding_length")).unwrap_or(1024) as usize;
+        let n_ff = gguf.get_u64(&format!("{p}.feed_forward_length")).unwrap_or(3584) as usize;
+        let n_head = gguf.get_u64(&format!("{p}.attention.head_count")).unwrap_or(8) as usize;
+        let default_kv = if is_qwen35 { 2 } else { n_head as u64 };
+        let n_kv_head = gguf
+            .get_u64(&format!("{p}.attention.head_count_kv"))
+            .unwrap_or(default_kv) as usize;
+        let default_hd = if is_qwen35 {
+            256
+        } else if n_head > 0 {
+            (n_embd / n_head) as u64
+        } else {
+            0
+        };
+        let head_dim = gguf
+            .get_u64(&format!("{p}.attention.key_length"))
+            .unwrap_or(default_hd) as usize;
+        let default_rot = if is_qwen35 { 64 } else { head_dim as u64 };
+        let n_rot = gguf
+            .get_u64(&format!("{p}.rope.dimension_count"))
+            .unwrap_or(default_rot) as usize;
+        let default_theta = if is_qwen35 {
+            10_000_000.0
+        } else if arch == "llama" {
+            10_000.0
+        } else {
+            1_000_000.0
+        };
+        let rope_theta = gguf
+            .get_f32(&format!("{p}.rope.freq_base"))
+            .unwrap_or(default_theta);
         let rms_eps = gguf
-            .get_f32("qwen35.attention.layer_norm_rms_epsilon")
+            .get_f32(&format!("{p}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-6);
-        let ssm_d_conv = gguf.get_u64("qwen35.ssm.conv_kernel").unwrap_or(4) as usize;
-        let ssm_dk = gguf.get_u64("qwen35.ssm.state_size").unwrap_or(128) as usize;
-        let ssm_nk = gguf.get_u64("qwen35.ssm.group_count").unwrap_or(16) as usize;
-        let ssm_nv = gguf.get_u64("qwen35.ssm.time_step_rank").unwrap_or(16) as usize;
-        let ssm_inner = gguf.get_u64("qwen35.ssm.inner_size").unwrap_or(2048) as usize;
-        let ssm_dv = if ssm_nv > 0 { ssm_inner / ssm_nv } else { 128 };
+
+        let (ssm_d_conv, ssm_dk, ssm_nk, ssm_nv, ssm_dv) = if is_qwen35 {
+            let d_conv = gguf.get_u64("qwen35.ssm.conv_kernel").unwrap_or(4) as usize;
+            let dk = gguf.get_u64("qwen35.ssm.state_size").unwrap_or(128) as usize;
+            let nk = gguf.get_u64("qwen35.ssm.group_count").unwrap_or(16) as usize;
+            let nv = gguf.get_u64("qwen35.ssm.time_step_rank").unwrap_or(16) as usize;
+            let inner = gguf.get_u64("qwen35.ssm.inner_size").unwrap_or(2048) as usize;
+            let dv = if nv > 0 { inner / nv } else { 128 };
+            (d_conv, dk, nk, nv, dv)
+        } else {
+            // Standard Transformer models have no GDN layers; keep valid 4-aligned
+            // minimal placeholders so unused scratch sizing stays tiny.
+            (4, 4, 1, 1, 4)
+        };
         let emb_t = gguf.tensor("token_embd.weight")?;
         let vocab_size = emb_t.dims.get(1).copied().unwrap_or(248320) as usize;
 
@@ -170,6 +221,10 @@ impl ModelConfig {
         }
 
         Ok(Self {
+            arch: arch.to_string(),
+            has_attn_gate,
+            has_qk_norm,
+            rope_neox,
             n_layer,
             n_embd,
             n_ff,
@@ -397,8 +452,12 @@ impl Qwen35Engine {
         for li in 0..cfg.n_layer {
             let p = format!("blk.{li}.");
             let attn_norm = load_f32_vec(gguf, &data, &format!("{p}attn_norm.weight"), e)?;
-            let post_norm =
-                load_f32_vec(gguf, &data, &format!("{p}post_attention_norm.weight"), e)?;
+            let post_norm_name = if gguf.tensors.contains_key(&format!("{p}post_attention_norm.weight")) {
+                format!("{p}post_attention_norm.weight")
+            } else {
+                format!("{p}ffn_norm.weight")
+            };
+            let post_norm = load_f32_vec(gguf, &data, &post_norm_name, e)?;
             let ffn_gate = WeightView::from_gguf(gguf, &format!("{p}ffn_gate.weight"), e, ff)?;
             let ffn_up = WeightView::from_gguf(gguf, &format!("{p}ffn_up.weight"), e, ff)?;
             let ffn_down = WeightView::from_gguf(gguf, &format!("{p}ffn_down.weight"), ff, e)?;
@@ -407,33 +466,43 @@ impl Qwen35Engine {
             let attn = if is_full {
                 let idx = full_idx;
                 full_idx += 1;
+                let q_dim = cfg.n_head * cfg.head_dim;
+                let q_rows = if cfg.has_attn_gate { q_dim * 2 } else { q_dim };
+                let q_norm_w = if cfg.has_qk_norm {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_q_norm.weight"), cfg.head_dim)?
+                } else {
+                    Vec::new()
+                };
+                let k_norm_w = if cfg.has_qk_norm {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_k_norm.weight"), cfg.head_dim)?
+                } else {
+                    Vec::new()
+                };
+                let q_bias = if gguf.tensors.contains_key(&format!("{p}attn_q.bias")) {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_q.bias"), q_rows)?
+                } else {
+                    Vec::new()
+                };
+                let k_bias = if gguf.tensors.contains_key(&format!("{p}attn_k.bias")) {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_k.bias"), kv_dim)?
+                } else {
+                    Vec::new()
+                };
+                let v_bias = if gguf.tensors.contains_key(&format!("{p}attn_v.bias")) {
+                    load_f32_vec(gguf, &data, &format!("{p}attn_v.bias"), kv_dim)?
+                } else {
+                    Vec::new()
+                };
                 AttnKind::Full {
-                    q_w: WeightView::from_gguf(
-                        gguf,
-                        &format!("{p}attn_q.weight"),
-                        e,
-                        cfg.n_head * 2 * cfg.head_dim,
-                    )?,
+                    q_w: WeightView::from_gguf(gguf, &format!("{p}attn_q.weight"), e, q_rows)?,
                     k_w: WeightView::from_gguf(gguf, &format!("{p}attn_k.weight"), e, kv_dim)?,
                     v_w: WeightView::from_gguf(gguf, &format!("{p}attn_v.weight"), e, kv_dim)?,
-                    o_w: WeightView::from_gguf(
-                        gguf,
-                        &format!("{p}attn_output.weight"),
-                        cfg.n_head * cfg.head_dim,
-                        e,
-                    )?,
-                    q_norm_w: load_f32_vec(
-                        gguf,
-                        &data,
-                        &format!("{p}attn_q_norm.weight"),
-                        cfg.head_dim,
-                    )?,
-                    k_norm_w: load_f32_vec(
-                        gguf,
-                        &data,
-                        &format!("{p}attn_k_norm.weight"),
-                        cfg.head_dim,
-                    )?,
+                    o_w: WeightView::from_gguf(gguf, &format!("{p}attn_output.weight"), q_dim, e)?,
+                    q_norm_w,
+                    k_norm_w,
+                    q_bias,
+                    k_bias,
+                    v_bias,
                     full_idx: idx,
                 }
             } else {
@@ -787,60 +856,127 @@ impl Qwen35Engine {
                     o_w,
                     q_norm_w,
                     k_norm_w,
+                    q_bias,
+                    k_bias,
+                    v_bias,
                     full_idx,
                 } => {
                     let heads = self.cfg.n_head;
                     let kv_heads = self.cfg.n_kv_head;
                     let dh = self.cfg.head_dim;
+                    let q_dim = heads * dh;
                     let kv_dim = kv_heads * dh;
                     let eps = self.cfg.rms_eps;
+                    let has_gate = self.cfg.has_attn_gate;
 
-                    q_w.matvec(
-                        &self.data,
-                        &self.scratch.xn,
-                        &mut self.scratch.qa,
-                        &mut self.scratch.qg,
-                    );
+                    if has_gate {
+                        q_w.matvec(
+                            &self.data,
+                            &self.scratch.xn,
+                            &mut self.scratch.qa,
+                            &mut self.scratch.qg,
+                        );
+                    } else {
+                        q_w.matvec(
+                            &self.data,
+                            &self.scratch.xn,
+                            &mut self.scratch.qa,
+                            &mut self.scratch.q,
+                        );
+                        if !q_bias.is_empty() {
+                            for i in 0..q_dim {
+                                self.scratch.q[i] += q_bias[i];
+                            }
+                        }
+                    }
                     k_w.matvec(
                         &self.data,
                         &self.scratch.xn,
                         &mut self.scratch.qa,
                         &mut self.scratch.k,
                     );
+                    if !k_bias.is_empty() {
+                        for i in 0..kv_dim {
+                            self.scratch.k[i] += k_bias[i];
+                        }
+                    }
                     v_w.matvec(
                         &self.data,
                         &self.scratch.xn,
                         &mut self.scratch.qa,
                         &mut self.scratch.v,
                     );
-
-                    // QK-Norm per head.
-                    for h in 0..heads {
-                        let q_src = &self.scratch.qg[h * 2 * dh..h * 2 * dh + dh];
-                        rmsnorm_into(q_src, q_norm_w, &mut self.scratch.q[h * dh..(h + 1) * dh], dh, eps);
-                    }
-                    for h in 0..kv_heads {
-                        let k_sl = &mut self.scratch.k[h * dh..(h + 1) * dh];
-                        rmsnorm_in_place(k_sl, k_norm_w, eps);
+                    if !v_bias.is_empty() {
+                        for i in 0..kv_dim {
+                            self.scratch.v[i] += v_bias[i];
+                        }
                     }
 
-                    // Partial interleaved RoPE (n_rot = 64).
-                    rope_partial_interleaved(
-                        &mut self.scratch.q,
-                        heads,
-                        dh,
-                        self.cfg.n_rot,
-                        pos,
-                        self.cfg.rope_theta,
-                    );
-                    rope_partial_interleaved(
-                        &mut self.scratch.k,
-                        kv_heads,
-                        dh,
-                        self.cfg.n_rot,
-                        pos,
-                        self.cfg.rope_theta,
-                    );
+                    // Optional QK-Norm per head (Qwen3.5 & Qwen3).
+                    if has_gate {
+                        for h in 0..heads {
+                            let q_src = &self.scratch.qg[h * 2 * dh..h * 2 * dh + dh];
+                            if !q_norm_w.is_empty() {
+                                rmsnorm_into(
+                                    q_src,
+                                    q_norm_w,
+                                    &mut self.scratch.q[h * dh..(h + 1) * dh],
+                                    dh,
+                                    eps,
+                                );
+                            } else {
+                                self.scratch.q[h * dh..(h + 1) * dh].copy_from_slice(q_src);
+                            }
+                        }
+                    } else if !q_norm_w.is_empty() {
+                        for h in 0..heads {
+                            let q_sl = &mut self.scratch.q[h * dh..(h + 1) * dh];
+                            rmsnorm_in_place(q_sl, q_norm_w, eps);
+                        }
+                    }
+                    if !k_norm_w.is_empty() {
+                        for h in 0..kv_heads {
+                            let k_sl = &mut self.scratch.k[h * dh..(h + 1) * dh];
+                            rmsnorm_in_place(k_sl, k_norm_w, eps);
+                        }
+                    }
+
+                    // RoPE: NeoX split-half (qwen2/qwen3) or interleaved (qwen35/llama).
+                    if self.cfg.rope_neox {
+                        rope_neox(
+                            &mut self.scratch.q,
+                            heads,
+                            dh,
+                            self.cfg.n_rot,
+                            pos,
+                            self.cfg.rope_theta,
+                        );
+                        rope_neox(
+                            &mut self.scratch.k,
+                            kv_heads,
+                            dh,
+                            self.cfg.n_rot,
+                            pos,
+                            self.cfg.rope_theta,
+                        );
+                    } else {
+                        rope_partial_interleaved(
+                            &mut self.scratch.q,
+                            heads,
+                            dh,
+                            self.cfg.n_rot,
+                            pos,
+                            self.cfg.rope_theta,
+                        );
+                        rope_partial_interleaved(
+                            &mut self.scratch.k,
+                            kv_heads,
+                            dh,
+                            self.cfg.n_rot,
+                            pos,
+                            self.cfg.rope_theta,
+                        );
+                    }
 
                     // Write K/V to f16 KV cache.
                     let k_cache = &mut self.state.kv_k[*full_idx];
@@ -851,7 +987,7 @@ impl Qwen35Engine {
                         v_cache[row_off + i] = f32_to_f16_bits(self.scratch.v[i]);
                     }
 
-                    // GQA attention + sigmoid output gate.
+                    // GQA attention (+ optional sigmoid output gate for Qwen3.5).
                     let t_len = pos + 1;
                     let group = heads / kv_heads;
                     let scale = 1.0 / (dh as f32).sqrt();
@@ -887,10 +1023,12 @@ impl Qwen35Engine {
                                 out_h[d] += w * f16_to_f32_bits(v_cache[voff + d]);
                             }
                         }
-                        // Sigmoid output gate from second half of qg.
-                        let gate = &self.scratch.qg[h * 2 * dh + dh..h * 2 * dh + 2 * dh];
-                        for d in 0..dh {
-                            out_h[d] *= sigmoid(gate[d]);
+                        if has_gate {
+                            // Sigmoid output gate from second half of qg.
+                            let gate = &self.scratch.qg[h * 2 * dh + dh..h * 2 * dh + 2 * dh];
+                            for d in 0..dh {
+                                out_h[d] *= sigmoid(gate[d]);
+                            }
                         }
                     }
 
@@ -1019,7 +1157,11 @@ impl Qwen35Engine {
         let head = self.lm_head.unwrap_or(self.embed);
         let mut s = String::with_capacity(32768);
         s.push_str(&format!(
-            "{{\"cfg\":{{\"n_layer\":{},\"n_embd\":{},\"n_ff\":{},\"n_head\":{},\"n_kv_head\":{},\"head_dim\":{},\"n_rot\":{},\"rope_theta\":{},\"rms_eps\":{},\"vocab_size\":{},\"max_ctx\":{},\"ssm_d_conv\":{},\"ssm_dk\":{},\"ssm_dv\":{},\"ssm_nk\":{},\"ssm_nv\":{}}},\"embed\":{},\"lm_head\":{},\"output_norm_ptr\":{},\"layers\":[",
+            "{{\"cfg\":{{\"arch\":\"{}\",\"has_attn_gate\":{},\"has_qk_norm\":{},\"rope_neox\":{},\"n_layer\":{},\"n_embd\":{},\"n_ff\":{},\"n_head\":{},\"n_kv_head\":{},\"head_dim\":{},\"n_rot\":{},\"rope_theta\":{},\"rms_eps\":{},\"vocab_size\":{},\"max_ctx\":{},\"ssm_d_conv\":{},\"ssm_dk\":{},\"ssm_dv\":{},\"ssm_nk\":{},\"ssm_nv\":{}}},\"embed\":{},\"lm_head\":{},\"output_norm_ptr\":{},\"layers\":[",
+            c.arch,
+            c.has_attn_gate,
+            c.has_qk_norm,
+            c.rope_neox,
             c.n_layer,
             c.n_embd,
             c.n_ff,
@@ -1084,17 +1226,24 @@ impl Qwen35Engine {
                     o_w,
                     q_norm_w,
                     k_norm_w,
+                    q_bias,
+                    k_bias,
+                    v_bias,
                     full_idx,
                 } => {
+                    let opt_ptr = |v: &Vec<f32>| if v.is_empty() { 0usize } else { v.as_ptr() as usize };
                     s.push_str(&format!(
-                        "\"kind\":\"full\",\"full_idx\":{},\"q\":{},\"k\":{},\"v\":{},\"o\":{},\"q_norm_ptr\":{},\"k_norm_ptr\":{}}}",
+                        "\"kind\":\"full\",\"full_idx\":{},\"q\":{},\"k\":{},\"v\":{},\"o\":{},\"q_norm_ptr\":{},\"k_norm_ptr\":{},\"q_bias_ptr\":{},\"k_bias_ptr\":{},\"v_bias_ptr\":{}}}",
                         full_idx,
                         wj(q_w),
                         wj(k_w),
                         wj(v_w),
                         wj(o_w),
-                        q_norm_w.as_ptr() as usize,
-                        k_norm_w.as_ptr() as usize
+                        opt_ptr(q_norm_w),
+                        opt_ptr(k_norm_w),
+                        opt_ptr(q_bias),
+                        opt_ptr(k_bias),
+                        opt_ptr(v_bias)
                     ));
                 }
             }
@@ -1180,6 +1329,32 @@ fn rope_partial_interleaved(
             let x2 = x[base + 2 * d + 1];
             x[base + 2 * d] = x1 * c - x2 * s;
             x[base + 2 * d + 1] = x1 * s + x2 * c;
+        }
+    }
+}
+
+fn rope_neox(
+    x: &mut [f32],
+    heads: usize,
+    dh: usize,
+    n_rot: usize,
+    pos: usize,
+    theta: f32,
+) {
+    if !(theta > 0.0) {
+        return;
+    }
+    let half = n_rot / 2;
+    let pos_f = pos as f32;
+    for h in 0..heads {
+        let base = h * dh;
+        for d in 0..half {
+            let ang = pos_f * theta.powf(-2.0 * d as f32 / n_rot as f32);
+            let (c, s) = (ang.cos(), ang.sin());
+            let x1 = x[base + d];
+            let x2 = x[base + d + half];
+            x[base + d] = x1 * c - x2 * s;
+            x[base + d + half] = x1 * s + x2 * c;
         }
     }
 }

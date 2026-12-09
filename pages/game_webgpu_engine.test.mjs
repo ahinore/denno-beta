@@ -3159,7 +3159,7 @@ test('4-row lm_head: 32-row workgroups keep top-2 parity across even/odd rows', 
 
 test('real-WebGPU WGSL hygiene: zero unused bindings and zero reserved-word identifiers', () => {
   const RESERVED = new Set([
-    'active', 'filter', 'input', 'output', 'partition', 'patch', 'sample', 'shared',
+    'active', 'filter', 'half', 'input', 'output', 'partition', 'patch', 'sample', 'shared',
     'static', 'super', 'target', 'union', 'using', 'ref', 'self', 'type', 'match',
     'in', 'out', 'move', 'mod', 'pub', 'try', 'where', 'with', 'do', 'enum', 'final',
     'flat', 'from', 'import', 'inline', 'layout', 'new', 'null', 'of', 'pass',
@@ -3282,4 +3282,84 @@ test('planLmHeadChunks splits 0.8B into 2 chunks and Qwen3.5-2B (~417 MiB) into 
   assert.equal(cSm.length, 1);
   assert.equal(cSm[0].rows, 64);
 });
+
+test('qwen2 WebGPU engine compiles, uploads QKV bias, and runs full-attention without gate or QK-norm', async () => {
+  const q2Prep = buildFullPrepWgsl(true, { hasAttnGate: false, hasQkNorm: false, ropeNeox: true });
+  assert.match(q2Prep, /let half_rot = params\.n_rot >> 1u;/);
+  assert.doesNotMatch(q2Prep, /var<workgroup> red:/);
+  assert.match(q2Prep, /aux_w\[q_dim \+ kv_dim/);
+
+  const q2Attn = buildFullAttnWgsl(true, { hasAttnGate: false });
+  assert.equal(countStorageBindings(q2Attn), 5, 'nogate fullAttn has 4 storage + 1 uniform');
+  assert.doesNotMatch(q2Attn, /qg_buf/);
+  assert.match(q2Attn, /let y4 = acc \* inv_p;/);
+
+  // Mock WebGPU creation & 1-layer qwen2 manifest (matching TinySwallow structure:
+  // all full-attention layers, no GDN, QKV bias, no QK-norm, NeoX RoPE, mixed Q/K/V quant).
+  const cfg = {
+    arch: 'qwen2',
+    has_attn_gate: false,
+    has_qk_norm: false,
+    rope_neox: true,
+    n_layer: 2,
+    n_embd: 16,
+    n_ff: 32,
+    n_head: 4,
+    n_kv_head: 2,
+    head_dim: 4,
+    n_rot: 4,
+    rope_theta: 1000000.0,
+    rms_eps: 1e-6,
+    vocab_size: 32,
+    max_ctx: 64,
+    ssm_d_conv: 4,
+    ssm_dk: 4,
+    ssm_dv: 4,
+    ssm_nk: 1,
+    ssm_nv: 1,
+  };
+  let off = 0;
+  const mkW = (rows, cols, ty = 0) => {
+    const bytes = rows * cols * 4;
+    const w = { off, bytes, ty, rows, cols };
+    off += bytes;
+    return w;
+  };
+  const qDim = cfg.n_head * cfg.head_dim;
+  const kvDim = cfg.n_kv_head * cfg.head_dim;
+  const embed = mkW(cfg.vocab_size, cfg.n_embd, 0);
+  const layers = [0, 1].map((li) => ({
+    kind: 'full',
+    full_idx: li,
+    attn_norm_ptr: 16,
+    post_norm_ptr: 16,
+    q: mkW(qDim, cfg.n_embd, 0),
+    k: mkW(kvDim, cfg.n_embd, 0),
+    v: mkW(kvDim, cfg.n_embd, 0),
+    o: mkW(cfg.n_embd, qDim, 0),
+    q_norm_ptr: 0,
+    k_norm_ptr: 0,
+    q_bias_ptr: 16,
+    k_bias_ptr: 16,
+    v_bias_ptr: 16,
+    ffn_gate: mkW(cfg.n_ff, cfg.n_embd, 0),
+    ffn_up: mkW(cfg.n_ff, cfg.n_embd, 0),
+    ffn_down: mkW(cfg.n_embd, cfg.n_ff, 0),
+  }));
+  const manifest = { cfg, embed, lm_head: embed, output_norm_ptr: 16, layers };
+  const wasm = makeFakeWasm();
+  const { device } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined, {
+      disableSubgroups: true,
+      disableShaderF16: true,
+    });
+    const summary = engine.getPerfSummary();
+    assert.ok(summary.perTokenDispatches > 0);
+    assert.ok(summary.maxStorageBindings <= 8);
+    assert.ok(summary.maxSharedBytes <= 16 * 1024);
+    engine.destroy();
+  });
+});
+
 

@@ -67,13 +67,24 @@ export const MODEL_PRESETS = Object.freeze([
     license: 'Apache 2.0',
   }),
   Object.freeze({
+    id: 'tinyswallow-1.5b',
+    label: 'TinySwallow-1.5B',
+    modelName: 'TinySwallow-1.5B-Instruct-Q5_K_M',
+    sizeLabel: '~1.13 GB',
+    sizeMiB: 1073,
+    jaTag: '日本語特化・おすすめ',
+    enTag: 'Japanese specialist',
+    url: 'https://huggingface.co/SakanaAI/TinySwallow-1.5B-Instruct-GGUF/resolve/main/tinyswallow-1.5b-instruct-q5_k_m.gguf',
+    license: 'Apache 2.0',
+  }),
+  Object.freeze({
     id: 'qwen35-2b',
     label: 'Qwen3.5-2B',
     modelName: 'Qwen3.5-2B-Q4_K_M',
     sizeLabel: '~1.28 GB',
     sizeMiB: 1222,
-    jaTag: '高品質日本語・PC推奨',
-    enTag: 'Better JP · PC rec.',
+    jaTag: '高品質多言語・PC推奨',
+    enTag: 'Multilingual · PC rec.',
     url: 'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf',
     license: 'Apache 2.0',
   }),
@@ -230,7 +241,7 @@ export function stripChatMlTokens(text) {
 // 本文と同じくロール境界トークンを除去し長さも上限で切る (chat-template injection 対策)。
 export const MAX_SYSTEM_CHARS = 4000;
 
-export function formatQwen35ChatMl(body, interventionSummary, lang) {
+export function formatQwen35ChatMl(body, interventionSummary, lang, arch = 'qwen35') {
   const rawSystem = stripChatMlTokens(typeof body.system === 'string' ? body.system : '').slice(
     0,
     MAX_SYSTEM_CHARS,
@@ -292,7 +303,10 @@ export function formatQwen35ChatMl(body, interventionSummary, lang) {
     if (!text) continue;
     prompt += `<|im_start|>${m.role}\n${text}<|im_end|>\n`;
   }
-  prompt += '<|im_start|>assistant\n<think>\n</think>\n';
+  const isQwen35 = !arch || arch === 'qwen35' || arch === 'qwen3_5';
+  prompt += isQwen35
+    ? '<|im_start|>assistant\n<think>\n</think>\n'
+    : '<|im_start|>assistant\n';
   return prompt;
 }
 
@@ -386,6 +400,8 @@ export function createWasmBackend(opts) {
 
 function deriveModelLabel(source) {
   const raw = String(source == null ? '' : source).split('?')[0].split('#')[0];
+  const preset = MODEL_PRESETS.find((p) => p.url === raw);
+  if (preset) return preset.modelName;
   const base = raw.split('/').pop() || '';
   const stripped = base.replace(/\.gguf$/i, '').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '');
   return (stripped || 'Qwen3.5-0.8B-Q4_K_M').slice(0, 48);
@@ -622,7 +638,8 @@ function deriveModelLabel(source) {
     const reqId = nextReqId++;
     const iv = summarizeInterventionState(state.interveneBody, state.steerBody);
     const activeLang = typeof o.getLang === 'function' ? o.getLang() : 'en';
-    const prompt = formatQwen35ChatMl(body || {}, iv, activeLang);
+    const activeArch = (state.modelInfo && state.modelInfo.arch) || 'qwen35';
+    const prompt = formatQwen35ChatMl(body || {}, iv, activeLang, activeArch);
     const maxNew = Math.max(16, Math.min(128, Math.trunc(Number(body && body.max_tokens) || 96)));
     // task 5034: temperature は有限値でも 1e9 のような外れ値を弾く (chat.mjs の
     // TEMPERATURE_MAX=2 と同じ上限)。
@@ -748,9 +765,12 @@ function deriveModelLabel(source) {
 
     if (pathname === '/api/v1/steer/analyze') {
       if (!state.ready) return jsonResponse({ ok: false, error: 'wasm not ready' }, 503);
+      const arch = (state.modelInfo && state.modelInfo.arch) || 'qwen35';
+      const isQwen35 = arch === 'qwen35' || arch === 'qwen3_5';
+      const stripThink = (s) => (isQwen35 ? s : s.replace(/<think>\n<\/think>\n$/, ''));
       await rpc('calibrate', {
-        refusePrompt: DEFAULT_REFUSE_CALIBRATION_PROMPT,
-        benignPrompt: DEFAULT_BENIGN_CALIBRATION_PROMPT,
+        refusePrompt: stripThink(DEFAULT_REFUSE_CALIBRATION_PROMPT),
+        benignPrompt: stripThink(DEFAULT_BENIGN_CALIBRATION_PROMPT),
       });
       return jsonResponse({
         ok: true,

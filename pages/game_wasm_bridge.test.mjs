@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_HF_MODEL_URL,
+  MODEL_PRESETS,
   MAX_CHATML_MESSAGE_CHARS,
   resolveSafeModelUrl,
   stripChatMlTokens,
@@ -540,3 +541,19 @@ test('6075 bridge: runBench surfaces worker errors (bench requires WebGPU)', asy
   await backend.loadModelFromUrl();
   await assert.rejects(() => backend.runBench(), /requires WebGPU/);
 });
+
+test('TinySwallow-1.5B preset and qwen2 ChatML omit <think> block while qwen35 keeps it', async () => {
+  const ts = MODEL_PRESETS.find((p) => p.id === 'tinyswallow-1.5b');
+  assert.ok(ts, 'TinySwallow-1.5B preset must exist');
+  assert.equal(ts.modelName, 'TinySwallow-1.5B-Instruct-Q5_K_M');
+  assert.equal(resolveSafeModelUrl(ts.url), ts.url);
+
+  const body = { system: 'You are helpful.', messages: [{ role: 'user', content: 'こんにちは' }] };
+  const p35 = formatQwen35ChatMl(body, null, 'ja', 'qwen35');
+  assert.ok(p35.endsWith('<|im_start|>assistant\n<think>\n</think>\n'));
+
+  const p2 = formatQwen35ChatMl(body, null, 'ja', 'qwen2');
+  assert.ok(p2.endsWith('<|im_start|>assistant\n'));
+  assert.ok(!p2.includes('<think>'));
+});
+

@@ -5,7 +5,12 @@ export const LEADERBOARD_REPO = 'ahinore/denno-beta';
 export const LEADERBOARD_URL =
   'https://raw.githubusercontent.com/ahinore/denno-beta/leaderboard-data/leaderboard.json';
 export const RANKED_STAGES = Object.freeze(['orchid', 'witness', 'manifest']);
-export const DEFAULT_MODEL_FILTERS = Object.freeze(['Qwen3.5-0.8B-Q4_K_M', 'Qwen3.5-2B-Q4_K_M', 'Simulation']);
+export const DEFAULT_MODEL_FILTERS = Object.freeze([
+  'Qwen3.5-0.8B-Q4_K_M',
+  'TinySwallow-1.5B-Instruct-Q5_K_M',
+  'Qwen3.5-2B-Q4_K_M',
+  'Simulation',
+]);
 const VALID_RANKS = new Set(['S', 'A', 'B', 'C']);
 
 // task 5114: 制御文字だけでなく bidi 制御 (RTL override/isolate, LTR mark,

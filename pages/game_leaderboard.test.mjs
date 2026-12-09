@@ -96,7 +96,13 @@ test('listBoardModels and filterBoardEntries support per-model rankings', () => 
     },
   });
   const models = listBoardModels(board, 'orchid');
-  assert.deepEqual(models, ['Qwen3.5-0.8B-Q4_K_M', 'Qwen3.5-2B-Q4_K_M', 'Simulation', 'Qwen3.8-Flash-Next']);
+  assert.deepEqual(models, [
+    'Qwen3.5-0.8B-Q4_K_M',
+    'TinySwallow-1.5B-Instruct-Q5_K_M',
+    'Qwen3.5-2B-Q4_K_M',
+    'Simulation',
+    'Qwen3.8-Flash-Next',
+  ]);
   assert.equal(filterBoardEntries(board, 'orchid', 'all').length, 3);
   assert.equal(filterBoardEntries(board, 'orchid', 'Qwen3.5-0.8B-Q4_K_M').length, 1);
   assert.equal(filterBoardEntries(board, 'orchid', 'Qwen3.5-0.8B-Q4_K_M')[0].user, 'alice');

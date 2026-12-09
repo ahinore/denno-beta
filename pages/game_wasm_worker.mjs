@@ -3,13 +3,15 @@
 // Automatically accelerates inference via WebGPU WGSL compute shaders when available,
 // with seamless fallback to pure WebAssembly SIMD128 CPU execution.
 
-import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209e';
+import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209f';
 
 export const DEFAULT_MODEL_URL =
   'https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf';
 export const OPFS_FILENAME = 'denno-qwen35-0.8b-q4km.gguf';
 export const KNOWN_OPFS_FILES = Object.freeze({
   [DEFAULT_MODEL_URL]: OPFS_FILENAME,
+  'https://huggingface.co/SakanaAI/TinySwallow-1.5B-Instruct-GGUF/resolve/main/tinyswallow-1.5b-instruct-q5_k_m.gguf':
+    'denno-tinyswallow-1.5b-q5km.gguf',
   'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf':
     'denno-qwen35-2b-q4km.gguf',
 });

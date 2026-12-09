@@ -429,8 +429,8 @@ pub unsafe extern "C" fn denno_model_info(out_ptr: *mut u8, out_cap: usize) -> i
         };
         let c = &r.engine.cfg;
         let json = format!(
-            "{{\"arch\":\"qwen35\",\"n_layer\":{},\"n_embd\":{},\"vocab_size\":{},\"max_ctx\":{},\"refusal_calibrated\":{}}}",
-            c.n_layer, c.n_embd, c.vocab_size, c.max_ctx, r.engine.refusal_calibrated
+            "{{\"arch\":\"{}\",\"n_layer\":{},\"n_embd\":{},\"vocab_size\":{},\"max_ctx\":{},\"refusal_calibrated\":{}}}",
+            c.arch, c.n_layer, c.n_embd, c.vocab_size, c.max_ctx, r.engine.refusal_calibrated
         );
         let n = json.len().min(out_cap);
         if !out_ptr.is_null() && n > 0 {

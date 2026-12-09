@@ -532,7 +532,7 @@ fn model_config_rejects_unknown_architecture() {
     let mut kv: HashMap<String, GgufVal> = HashMap::new();
     kv.insert(
         "general.architecture".to_string(),
-        GgufVal::Str("llama".to_string()),
+        GgufVal::Str("gpt2".to_string()),
     );
     let mut tensors = HashMap::new();
     tensors.insert(
@@ -551,6 +551,40 @@ fn model_config_rejects_unknown_architecture() {
         data_offset: 0,
     };
     assert!(ModelConfig::from_gguf(&gguf).is_err());
+}
+
+#[test]
+fn model_config_accepts_qwen2_tinyswallow_shape() {
+    let mut kv: HashMap<String, GgufVal> = HashMap::new();
+    kv.insert("general.architecture".to_string(), GgufVal::Str("qwen2".to_string()));
+    kv.insert("qwen2.block_count".to_string(), GgufVal::U32(28));
+    kv.insert("qwen2.embedding_length".to_string(), GgufVal::U32(1536));
+    kv.insert("qwen2.feed_forward_length".to_string(), GgufVal::U32(8960));
+    kv.insert("qwen2.attention.head_count".to_string(), GgufVal::U32(12));
+    kv.insert("qwen2.attention.head_count_kv".to_string(), GgufVal::U32(2));
+    kv.insert("qwen2.rope.freq_base".to_string(), GgufVal::F32(1_000_000.0));
+    let mut tensors = HashMap::new();
+    tensors.insert(
+        "token_embd.weight".to_string(),
+        TensorInfo {
+            name: "token_embd.weight".to_string(),
+            dims: vec![1536, 151936],
+            ty: GgmlType::Q6K,
+            byte_offset: 0,
+            byte_len: 0,
+        },
+    );
+    let gguf = GgufIndex { kv, tensors, data_offset: 0 };
+    let cfg = ModelConfig::from_gguf(&gguf).expect("qwen2 config valid");
+    assert_eq!(cfg.arch, "qwen2");
+    assert!(!cfg.has_attn_gate);
+    assert!(!cfg.has_qk_norm);
+    assert!(cfg.rope_neox);
+    assert_eq!(cfg.n_layer, 28);
+    assert_eq!(cfg.n_embd, 1536);
+    assert_eq!(cfg.head_dim, 128);
+    assert_eq!(cfg.n_rot, 128);
+    assert_eq!(cfg.vocab_size, 151936);
 }
 
 // ---------------------------------------------------------------------------
