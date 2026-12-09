@@ -1654,7 +1654,8 @@ fn system_to_text(v: &Option<serde_json::Value>) -> Result<Option<String>, ApiEr
                 })?;
                 if ty != "text" {
                     return Err(ApiError::invalid_request(format!(
-                        "system[{i}].type: unsupported value {ty:?} (text blocks only)"
+                        "system[{i}].type: unsupported value {:?} (text blocks only)",
+                        redact_credential_tokens(ty)
                     )));
                 }
                 let text = b.get("text").and_then(|t| t.as_str()).ok_or_else(|| {
@@ -3385,9 +3386,12 @@ fn map_anthropic_messages(
     let mut messages = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         if m.role != "user" && m.role != "assistant" {
+            // task 5154: OpenAI 経路 (`split_messages`, P2921) と同じく、
+            // 反射する role は資格情報形の部分を伏せる。`{:?}` だけでは
+            // `sk-live-...` が `error.message` にそのまま載っていた。
             return Err(ApiError::invalid_request(format!(
                 "messages[].role: must be \"user\" or \"assistant\", got {:?}",
-                m.role
+                redact_credential_tokens(&m.role)
             )));
         }
         messages.push(ChatMessage {
