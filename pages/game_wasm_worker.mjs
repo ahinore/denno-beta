@@ -3,11 +3,24 @@
 // Automatically accelerates inference via WebGPU WGSL compute shaders when available,
 // with seamless fallback to pure WebAssembly SIMD128 CPU execution.
 
-import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209c';
+import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209e';
 
 export const DEFAULT_MODEL_URL =
   'https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf';
 export const OPFS_FILENAME = 'denno-qwen35-0.8b-q4km.gguf';
+export const KNOWN_OPFS_FILES = Object.freeze({
+  [DEFAULT_MODEL_URL]: OPFS_FILENAME,
+  'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf':
+    'denno-qwen35-2b-q4km.gguf',
+});
+
+export function opfsFilenameForUrl(url) {
+  const u = String(url || DEFAULT_MODEL_URL).split('?')[0].split('#')[0];
+  if (KNOWN_OPFS_FILES[u]) return KNOWN_OPFS_FILES[u];
+  const base = (u.split('/').pop() || '').replace(/\.gguf$/i, '').toLowerCase();
+  const slug = base.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  return slug ? `denno-${slug}.gguf` : OPFS_FILENAME;
+}
 // Deterministic, self-contained prompt for the opt-in `bench` RPC. The engine
 // pads/truncates the tokenized ids to the requested turn-1 length, so this only
 // needs to be stable, not exactly 64 tokens.
@@ -117,11 +130,11 @@ async function opfsRoot() {
   }
 }
 
-async function checkOpfsCache() {
+async function checkOpfsCache(filename = OPFS_FILENAME) {
   const root = await opfsRoot();
   if (!root) return { supported: false, cached: false, bytes: 0 };
   try {
-    const fh = await root.getFileHandle(OPFS_FILENAME, { create: false });
+    const fh = await root.getFileHandle(filename, { create: false });
     const file = await fh.getFile();
     if (file && file.size >= MIN_GGUF_BYTES) {
       return { supported: true, cached: true, bytes: file.size };
@@ -132,15 +145,34 @@ async function checkOpfsCache() {
   }
 }
 
-async function clearOpfsCache() {
+async function checkAllKnownCaches() {
+  const caches = {};
+  for (const [url, fname] of Object.entries(KNOWN_OPFS_FILES)) {
+    caches[url] = await checkOpfsCache(fname);
+  }
+  return caches;
+}
+
+async function clearOpfsCache(filename = OPFS_FILENAME) {
   const root = await opfsRoot();
   if (!root) return false;
   try {
-    await root.removeEntry(OPFS_FILENAME);
+    await root.removeEntry(filename);
     return true;
   } catch (_) {
     return false;
   }
+}
+
+function releaseActiveGpuEngine() {
+  if (gpuEngine) {
+    try {
+      if (typeof gpuEngine.destroy === 'function') gpuEngine.destroy();
+    } catch (_) {}
+    gpuEngine = null;
+  }
+  activeBackend = 'cpu';
+  modelReady = false;
 }
 
 function writeModelChunk(basePtr, offset, chunk) {
@@ -250,7 +282,7 @@ async function streamUnknownLengthIntoStaging(resp, postProgress) {
   return { total: offset, savedToOpfs: false };
 }
 
-async function downloadAndStageUrl(url, postProgress) {
+async function downloadAndStageUrl(url, opfsFilename, postProgress) {
   const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
   if (!resp.ok) {
     throw new Error(`Model download failed (HTTP ${resp.status})`);
@@ -272,7 +304,7 @@ async function downloadAndStageUrl(url, postProgress) {
 
   let opfsSync = null;
   let opfsWritable = null;
-  let opfsTmpName = OPFS_FILENAME + '.part';
+  let opfsTmpName = opfsFilename + '.part';
   const root = await opfsRoot();
   if (root) {
     try {
@@ -347,10 +379,10 @@ async function downloadAndStageUrl(url, postProgress) {
       }
       const tmpFh = await root.getFileHandle(opfsTmpName);
       if (typeof tmpFh.move === 'function') {
-        await tmpFh.move(OPFS_FILENAME);
+        await tmpFh.move(opfsFilename);
         savedToOpfs = true;
       } else {
-        const dstFh = await root.getFileHandle(OPFS_FILENAME, { create: true });
+        const dstFh = await root.getFileHandle(opfsFilename, { create: true });
         if (typeof dstFh.createWritable === 'function') {
           const w = await dstFh.createWritable();
           for (let pos = 0; pos < total; pos += STREAM_CHUNK_BYTES) {
@@ -648,17 +680,24 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     try {
       switch (msg.type) {
         case 'check_cache': {
-          const [res, gpu] = await Promise.all([checkOpfsCache(), probeWebGpuSupport()]);
+          const fname = opfsFilenameForUrl(msg.url);
+          const [res, caches, gpu] = await Promise.all([
+            checkOpfsCache(fname),
+            checkAllKnownCaches(),
+            probeWebGpuSupport(),
+          ]);
           reply({
             ok: true,
             ...res,
+            caches,
             webgpuAvailable: !!gpu.available,
             gpuAdapter: gpu.available ? gpu.adapterName : null,
           });
           break;
         }
         case 'clear_cache': {
-          const cleared = await clearOpfsCache();
+          const fname = opfsFilenameForUrl(msg.url);
+          const cleared = await clearOpfsCache(fname);
           reply({ ok: true, cleared });
           break;
         }
@@ -673,16 +712,18 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
         }
         case 'load_url': {
           const url = msg.url || DEFAULT_MODEL_URL;
+          const opfsName = opfsFilenameForUrl(url);
+          releaseActiveGpuEngine();
           await ensureWasm(msg.wasmUrl);
           let fromCache = false;
           let savedToOpfs = false;
           let ready = null;
           if (!msg.bypassCache) {
-            const cache = await checkOpfsCache();
+            const cache = await checkOpfsCache(opfsName);
             if (cache.cached) {
               try {
                 const root = await opfsRoot();
-                const fh = await root.getFileHandle(OPFS_FILENAME, { create: false });
+                const fh = await root.getFileHandle(opfsName, { create: false });
                 const file = await fh.getFile();
                 await loadFromFileObject(file, 'cache', postProgress);
                 postProgress('init', 1, 1, 0);
@@ -696,7 +737,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
                 ready = null;
                 fromCache = false;
                 savedToOpfs = false;
-                await clearOpfsCache();
+                await clearOpfsCache(opfsName);
                 const e = new Error(err && err.message ? err.message : String(err));
                 e.cacheError = true;
                 throw e;
@@ -704,7 +745,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
             }
           }
           if (!ready) {
-            const dl = await downloadAndStageUrl(url, postProgress);
+            const dl = await downloadAndStageUrl(url, opfsName, postProgress);
             savedToOpfs = dl.savedToOpfs;
             postProgress('init', 1, 1, 0);
             ready = await finalizeStagedModel(!!msg.preferCpu, postProgress);
@@ -713,6 +754,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           break;
         }
         case 'load_file': {
+          releaseActiveGpuEngine();
           await ensureWasm(msg.wasmUrl);
           await loadFromFileObject(msg.file, 'file', postProgress);
           postProgress('init', 1, 1, 0);

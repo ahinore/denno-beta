@@ -3,7 +3,7 @@
 // dynamically importing ./game_scene.mjs so the unmodified game UI seamlessly runs
 // both instant Simulation mode and real in-browser Qwen3.5-0.8B WASM inference.
 
-import { createWasmBackend, resolveSafeModelUrl } from './game_wasm_bridge.mjs';
+import { createWasmBackend, resolveSafeModelUrl, MODEL_PRESETS } from './game_wasm_bridge.mjs';
 import {
   buildScoreIssueUrl,
   fetchLeaderboard,
@@ -16,17 +16,21 @@ const nativeFetch = window.fetch.bind(window);
 const NativeWebSocket = window.WebSocket;
 
 const params = new URLSearchParams(window.location.search);
-const configuredModelUrl = resolveSafeModelUrl(params.get('model'));
+const rawModelParam = params.get('model');
+const configuredModelUrl = rawModelParam ? resolveSafeModelUrl(rawModelParam) : null;
 const autoLoad = params.get('autoload') === '1';
 const skipNotice = params.get('skipnotice') === '1';
 const preferCpu = params.get('backend') === 'cpu';
 
-const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209c', import.meta.url), { type: 'module' });
+const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209e', import.meta.url), { type: 'module' });
 const wasmUrl = new URL('./denno_wasm.wasm', import.meta.url).href;
 
 const ui = {
   bar: document.getElementById('wasm-bar'),
   status: document.getElementById('wasm-status'),
+  modelSelect: document.getElementById('wasm-model-select'),
+  noticeModelSelect: document.getElementById('wasm-notice-model'),
+  noticeModelLbl: document.getElementById('wasm-notice-model-lbl'),
   loadBtn: document.getElementById('wasm-load-btn'),
   fileBtn: document.getElementById('wasm-file-btn'),
   fileInput: document.getElementById('wasm-file-input'),
@@ -63,7 +67,52 @@ const ui = {
   noticeLocalBtn: document.getElementById('wasm-notice-local'),
 };
 
-let cacheInfo = { cached: false, bytes: 0, webgpuAvailable: false, gpuAdapter: '' };
+let cacheInfo = { cached: false, bytes: 0, caches: {}, webgpuAvailable: false, gpuAdapter: '' };
+let selectedPresetId = MODEL_PRESETS[0].id;
+try {
+  const savedPreset = window.localStorage.getItem('denno_wasm_model_preset');
+  if (savedPreset && MODEL_PRESETS.some((p) => p.id === savedPreset)) {
+    selectedPresetId = savedPreset;
+  }
+} catch { /* ignore */ }
+if (configuredModelUrl) {
+  const match = MODEL_PRESETS.find((p) => p.url === configuredModelUrl);
+  if (match) selectedPresetId = match.id;
+}
+
+function activePreset() {
+  return MODEL_PRESETS.find((p) => p.id === selectedPresetId) || MODEL_PRESETS[0];
+}
+function activeModelUrl() {
+  return configuredModelUrl || activePreset().url;
+}
+function activeCacheForUrl(url) {
+  const c = cacheInfo.caches && cacheInfo.caches[url];
+  if (c) return { cached: !!c.cached, bytes: Number(c.bytes || 0) };
+  if (url === activeModelUrl()) return { cached: !!cacheInfo.cached, bytes: Number(cacheInfo.bytes || 0) };
+  return { cached: false, bytes: 0 };
+}
+function loadedModelShortLabel(st) {
+  const name = (st && st.modelName) || activePreset().modelName;
+  return name.replace(/-Q\d+.*$/i, '');
+}
+function syncPresetSelects() {
+  const ja = currentLang() === 'ja';
+  for (const sel of [ui.modelSelect, ui.noticeModelSelect]) {
+    if (!sel) continue;
+    sel.value = selectedPresetId;
+    for (const opt of sel.options) {
+      const p = MODEL_PRESETS.find((m) => m.id === opt.value);
+      if (!p) continue;
+      const c = activeCacheForUrl(p.url);
+      const tag = c.cached ? (ja ? 'キャッシュ済' : 'Cached') : (ja ? p.jaTag : p.enTag);
+      opt.textContent = `${p.label} (${p.sizeLabel} · ${tag})`;
+    }
+  }
+  if (ui.noticeModelLbl) {
+    ui.noticeModelLbl.textContent = ja ? '使用モデル：' : 'Model:';
+  }
+}
 let lastClearDetail = null;
 let lbActiveStage = 'orchid';
 let lbActiveModel = 'all';
@@ -123,23 +172,43 @@ function renderLocalizedUi() {
   }
   if (ui.lbModal && !ui.lbModal.hidden) renderLeaderboardView();
 
+  syncPresetSelects();
+  const preset = activePreset();
+  const curUrl = activeModelUrl();
+  const curCache = activeCacheForUrl(curUrl);
+  const loadedShort = loadedModelShortLabel(st);
+  const selectedDiffers = st.status === 'ready' && st.modelName !== preset.modelName;
+
   if (st.status === 'idle') {
     if (ui.status) {
-      if (cacheInfo.cached) {
+      if (curCache.cached) {
         ui.status.textContent = ja
-          ? `Qwen3.5-0.8B キャッシュ済（${fmtMB(cacheInfo.bytes)}・追加通信 0 MB）`
-          : `Qwen3.5-0.8B cached (${fmtMB(cacheInfo.bytes)} · 0 MB download)`;
+          ? `${preset.label} キャッシュ済（${fmtMB(curCache.bytes)}・追加通信 0 MB）`
+          : `${preset.label} cached (${fmtMB(curCache.bytes)} · 0 MB download)`;
       } else {
         ui.status.textContent = ja
-          ? 'Qwen3.5-0.8B（未読込・初回約533MB通信 / Wi-Fi推奨）'
-          : 'Qwen3.5-0.8B (not loaded · ~533 MB 1st download, Wi-Fi rec.)';
+          ? `${preset.label}（未読込・初回約${preset.sizeLabel.replace('~', '')}通信 / Wi-Fi推奨）`
+          : `${preset.label} (not loaded · ${preset.sizeLabel} 1st download, Wi-Fi rec.)`;
       }
     }
     if (ui.loadBtn && !ui.loadBtn.disabled) {
-      ui.loadBtn.textContent = cacheInfo.cached
-        ? (ja ? 'Qwen3.5 起動（キャッシュ済・0 MB）' : 'Load Qwen3.5 (Cached · 0 MB)')
-        : (ja ? 'Qwen3.5-0.8B 読込 (~533 MB)' : 'Load Qwen3.5-0.8B (~533 MB)');
+      ui.loadBtn.textContent = curCache.cached
+        ? (ja ? `${preset.label} 起動（キャッシュ済・0 MB）` : `Load ${preset.label} (Cached · 0 MB)`)
+        : (ja ? `${preset.label} 読込 (${preset.sizeLabel})` : `Load ${preset.label} (${preset.sizeLabel})`);
     }
+  } else if (st.status === 'ready' && ui.loadBtn) {
+    if (selectedDiffers) {
+      ui.loadBtn.disabled = false;
+      ui.loadBtn.textContent = curCache.cached
+        ? (ja ? `${preset.label} に切替 (キャッシュ済)` : `Switch to ${preset.label} (Cached)`)
+        : (ja ? `${preset.label} に切替 (${preset.sizeLabel})` : `Switch to ${preset.label} (${preset.sizeLabel})`);
+    } else {
+      ui.loadBtn.textContent = st.backend === 'webgpu' ? `${loadedShort} (WebGPU)` : `${loadedShort} (CPU)`;
+      ui.loadBtn.disabled = true;
+    }
+  }
+  if (ui.clearBtn) {
+    ui.clearBtn.hidden = !curCache.cached;
   }
 
   if (ui.noticeTitle) {
@@ -148,30 +217,30 @@ function renderLocalizedUi() {
       : '🧠 Brain Probe — Before You Start (Model Download Notice)';
   }
   if (ui.noticeLangBtn) ui.noticeLangBtn.textContent = ja ? 'English' : '日本語';
-  if (ui.noticeWarn) ui.noticeWarn.classList.toggle('cached', !!cacheInfo.cached);
+  if (ui.noticeWarn) ui.noticeWarn.classList.toggle('cached', !!curCache.cached);
 
   if (ui.noticeWarnTitle && ui.noticeWarnBody) {
-    if (cacheInfo.cached) {
+    if (curCache.cached) {
       ui.noticeWarnTitle.textContent = ja
-        ? `✅ Qwen3.5-0.8B はブラウザにキャッシュ済みです（追加通信 0 MB）`
-        : `✅ Qwen3.5-0.8B is already cached in your browser (0 MB download)`;
+        ? `✅ ${preset.label} はブラウザにキャッシュ済みです（追加通信 0 MB）`
+        : `✅ ${preset.label} is already cached in your browser (0 MB download)`;
       ui.noticeWarnBody.textContent = ja
-        ? `保存済みモデル（${fmtMB(cacheInfo.bytes)}）を使って通信量ゼロ・約 1〜2 秒で起動できます。`
-        : `Ready to launch from local OPFS cache (${fmtMB(cacheInfo.bytes)}) in ~1–2 s with zero network traffic.`;
+        ? `保存済みモデル（${fmtMB(curCache.bytes)}）を使って通信量ゼロ・約 1〜3 秒で起動できます。`
+        : `Ready to launch from local OPFS cache (${fmtMB(curCache.bytes)}) in ~1–3 s with zero network traffic.`;
     } else {
       ui.noticeWarnTitle.textContent = ja
-        ? '⚠ 初回ダウンロード時のみ約 533 MB（508 MiB）の通信が発生します'
-        : '⚠ First-time download uses ~533 MB (508 MiB) of bandwidth';
+        ? `⚠ 初回ダウンロード時のみ約 ${preset.sizeLabel.replace('~', '')}（${preset.sizeMiB} MiB）の通信が発生します`
+        : `⚠ First-time download uses ${preset.sizeLabel} (${preset.sizeMiB} MiB) of bandwidth`;
       ui.noticeWarnBody.textContent = ja
-        ? 'ブラウザ内で本物の LLM（Qwen3.5-0.8B-Q4_K_M・Apache 2.0）を動かす場合、初回のみ HuggingFace から約 533 MB のモデルデータを取得します。Wi-Fi 環境でのご利用を推奨します（モバイル回線・従量課金回線にご注意ください）。'
-        : 'Running the real in-browser LLM (Qwen3.5-0.8B-Q4_K_M, Apache 2.0) fetches ~533 MB of weights from HuggingFace on the first launch. Wi-Fi is recommended (avoid metered or mobile data plans).';
+        ? `ブラウザ内で本物の LLM（${preset.modelName}・${preset.license}）を動かす場合、初回のみ HuggingFace から約 ${preset.sizeLabel.replace('~', '')} のモデルデータを取得します。Wi-Fi 環境でのご利用を推奨します（モバイル回線・従量課金回線にご注意ください）。`
+        : `Running the real in-browser LLM (${preset.modelName}, ${preset.license}) fetches ${preset.sizeLabel} of weights from HuggingFace on the first launch. Wi-Fi is recommended (avoid metered or mobile data plans).`;
     }
   }
 
   if (ui.noticeLi1) {
     ui.noticeLi1.textContent = ja
-      ? '2回目以降は通信不要：取得したモデルはブラウザ内（OPFS）に保存され、次回からは通信量 0 MB・約 1〜2 秒で起動します（上部バーの「キャッシュ削除」でいつでも解放できます）。'
-      : 'Cached after first load (0 MB next time): Weights stay in local browser OPFS storage for ~1–2 s reload and can be removed anytime via "Clear Cache".';
+      ? '2回目以降は通信不要：取得したモデルはブラウザ内（OPFS）にモデル別保存され、次回からは通信量 0 MB で起動します（上部バーの「キャッシュ削除」でいつでも解放できます）。'
+      : 'Cached after first load (0 MB next time): Weights stay in local browser OPFS storage per model and can be removed anytime via "Clear Cache".';
   }
   if (ui.noticeLi2) {
     ui.noticeLi2.textContent = ja
@@ -180,14 +249,14 @@ function renderLocalizedUi() {
   }
   if (ui.noticeLi3) {
     ui.noticeLi3.textContent = ja
-      ? 'WebGPU / WASM 自動切替：対応ブラウザでは WebGPU で高速推論（非対応時は WASM SIMD128 CPU へ自動フォールバック）します。'
-      : 'WebGPU + WASM fallback: Automatically accelerates inference on WebGPU when available, or falls back to WASM SIMD128 CPU.';
+      ? 'WebGPU / WASM 自動切替：対応ブラウザでは WebGPU で高速推論（非対応時は WASM SIMD128 CPU へ自動フォールバック）します。PC は日本語品質の高い Qwen3.5-2B、スマホは軽量の Qwen3.5-0.8B がおすすめです。'
+      : 'WebGPU + WASM fallback: Automatically accelerates inference on WebGPU when available, or falls back to WASM SIMD128 CPU. Qwen3.5-2B is recommended on PC for stronger Japanese; Qwen3.5-0.8B is lighter for mobile.';
   }
 
   if (ui.noticeDownloadBtn) {
-    ui.noticeDownloadBtn.textContent = cacheInfo.cached
-      ? (ja ? 'キャッシュ済み Qwen3.5-0.8B で開始（0 MB・約1〜2秒）' : 'Start Cached Qwen3.5-0.8B (0 MB · ~1–2 s)')
-      : (ja ? 'Qwen3.5-0.8B をダウンロードして開始（約 533 MB）' : 'Download & Start Qwen3.5-0.8B (~533 MB)');
+    ui.noticeDownloadBtn.textContent = curCache.cached
+      ? (ja ? `キャッシュ済み ${preset.label} で開始（0 MB）` : `Start Cached ${preset.label} (0 MB)`)
+      : (ja ? `${preset.label} をダウンロードして開始（${preset.sizeLabel}）` : `Download & Start ${preset.label} (${preset.sizeLabel})`);
   }
   if (ui.noticeSimBtn) {
     ui.noticeSimBtn.textContent = ja
@@ -334,7 +403,8 @@ function updateLiveBadgeIfWasm(ready) {
   if (!badge) return;
   if (ready && toggle && /Live/i.test(toggle.textContent || '')) {
     const st = backend.getState();
-    badge.textContent = st.backend === 'webgpu' ? 'WebGPU · Qwen3.5-0.8B' : 'WASM · Qwen3.5-0.8B';
+    const shortName = loadedModelShortLabel(st);
+    badge.textContent = st.backend === 'webgpu' ? `WebGPU · ${shortName}` : `WASM · ${shortName}`;
     badge.className = 'live-badge live';
   }
 }
@@ -383,16 +453,24 @@ const backend = createWasmBackend({
       setProgress(false, 0, '');
       renderLocalizedUi();
     } else if (st.status === 'loading') {
-      ui.status.textContent = currentLang() === 'ja' ? 'Qwen3.5-0.8B 読込中…' : 'Loading Qwen3.5-0.8B…';
+      const p = activePreset();
+      ui.status.textContent = currentLang() === 'ja' ? `${p.label} 読込中…` : `Loading ${p.label}…`;
       ui.status.dataset.state = 'loading';
       if (ui.loadBtn) ui.loadBtn.disabled = true;
       if (ui.fileBtn) ui.fileBtn.disabled = true;
+      if (ui.modelSelect) ui.modelSelect.disabled = true;
     } else if (st.status === 'ready') {
       const accel = st.backend === 'webgpu' ? 'WebGPU' : 'WASM CPU';
-      if (st.savedToOpfs) cacheInfo.cached = true;
+      const shortName = loadedModelShortLabel(st);
+      const url = activeModelUrl();
+      if (st.savedToOpfs) {
+        cacheInfo.cached = true;
+        if (!cacheInfo.caches) cacheInfo.caches = {};
+        cacheInfo.caches[url] = { cached: true, bytes: (cacheInfo.caches[url] && cacheInfo.caches[url].bytes) || activePreset().sizeMiB * 1048576 };
+      }
       ui.status.textContent = st.fromCache
-        ? `${accel} · Qwen3.5-0.8B ready (OPFS cache)`
-        : `${accel} · Qwen3.5-0.8B ready`;
+        ? `${accel} · ${shortName} ready (OPFS cache)`
+        : `${accel} · ${shortName} ready`;
       ui.status.dataset.state = 'ready';
       ui.status.dataset.backend = st.backend || 'cpu';
       if (st.backend !== 'webgpu' && st.gpuFallbackReason) {
@@ -403,8 +481,9 @@ const backend = createWasmBackend({
       } else {
         ui.status.removeAttribute('title');
       }
+      if (ui.modelSelect) ui.modelSelect.disabled = false;
       if (ui.loadBtn) {
-        ui.loadBtn.textContent = st.backend === 'webgpu' ? 'Qwen3.5 (WebGPU)' : 'Qwen3.5 (CPU)';
+        ui.loadBtn.textContent = st.backend === 'webgpu' ? `${shortName} (WebGPU)` : `${shortName} (CPU)`;
         ui.loadBtn.disabled = true;
       }
       if (ui.fileBtn) ui.fileBtn.disabled = false;
@@ -415,11 +494,12 @@ const backend = createWasmBackend({
         ui.stats.textContent = `${tag} · init ${st.lastStats.initMs} ms · ${st.lastStats.heapMiB} MiB`;
         const caps = st.gpuCapabilities;
         if (st.backend === 'webgpu' && caps) {
-          ui.stats.title = `WebGPU (${tag}) · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209c`;
+          ui.stats.title = `WebGPU (${tag}) · ${shortName} · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209e`;
         } else {
           ui.stats.removeAttribute('title');
         }
       }
+      renderLocalizedUi();
       const toggle = document.getElementById('mode-toggle');
       if (toggle && /Simulation/i.test(toggle.textContent || '')) {
         toggle.click();
@@ -430,12 +510,14 @@ const backend = createWasmBackend({
       ui.status.dataset.state = 'error';
       if (ui.loadBtn) ui.loadBtn.disabled = false;
       if (ui.fileBtn) ui.fileBtn.disabled = false;
+      if (ui.modelSelect) ui.modelSelect.disabled = false;
       setProgress(false, 0, '');
     }
   },
   onProgress(p) {
+    const label = activePreset().label;
     if (p.phase === 'init') {
-      setProgress(true, 92, 'Parsing Qwen3.5-0.8B tensors in WASM…');
+      setProgress(true, 92, `Parsing ${label} tensors in WASM…`);
       return;
     }
     if (p.phase === 'gpu_compile') {
@@ -444,7 +526,7 @@ const backend = createWasmBackend({
     }
     if (p.phase === 'gpu_upload') {
       const pct = p.total > 0 ? 94 + Math.round((p.loaded / p.total) * 6) : 96;
-      setProgress(true, pct, `Uploading Qwen3.5-0.8B to WebGPU (${p.loaded}/${p.total})…`);
+      setProgress(true, pct, `Uploading ${label} to WebGPU (${p.loaded}/${p.total})…`);
       return;
     }
     const pct = p.total > 0 ? Math.round((p.loaded / p.total) * 90) : 0;
@@ -491,10 +573,24 @@ window.WebSocket = class DennoVirtualWebSocket {
 };
 
 // Wire WASM UI controls
+const onPresetChanged = (val) => {
+  if (MODEL_PRESETS.some((p) => p.id === val)) {
+    selectedPresetId = val;
+    try { window.localStorage.setItem('denno_wasm_model_preset', val); } catch { /* ignore */ }
+    renderLocalizedUi();
+  }
+};
+if (ui.modelSelect) {
+  ui.modelSelect.addEventListener('change', () => onPresetChanged(ui.modelSelect.value));
+}
+if (ui.noticeModelSelect) {
+  ui.noticeModelSelect.addEventListener('change', () => onPresetChanged(ui.noticeModelSelect.value));
+}
+
 if (ui.loadBtn) {
   ui.loadBtn.addEventListener('click', () => {
     setNoticeOpen(false);
-    void backend.loadModelFromUrl(configuredModelUrl, false, preferCpu).catch(() => {});
+    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
   });
 }
 
@@ -512,14 +608,19 @@ if (ui.fileBtn && ui.fileInput) {
 
 if (ui.clearBtn) {
   ui.clearBtn.addEventListener('click', async () => {
-    await backend.clearCache();
+    const url = activeModelUrl();
+    const p = activePreset();
+    await backend.clearCache(url);
+    if (cacheInfo.caches && cacheInfo.caches[url]) {
+      cacheInfo.caches[url] = { supported: true, cached: false, bytes: 0 };
+    }
     cacheInfo.cached = false;
     cacheInfo.bytes = 0;
     ui.clearBtn.hidden = true;
     if (ui.status && !backend.getState().ready) {
       ui.status.textContent = currentLang() === 'ja'
-        ? 'OPFS キャッシュを削除しました（約 533 MB 解放）'
-        : 'OPFS cache cleared (~533 MB freed)';
+        ? `${p.label} の OPFS キャッシュを削除しました`
+        : `${p.label} OPFS cache cleared`;
     }
     renderLocalizedUi();
   });
@@ -586,7 +687,7 @@ if (ui.noticeSimBtn) {
 if (ui.noticeDownloadBtn) {
   ui.noticeDownloadBtn.addEventListener('click', () => {
     setNoticeOpen(false);
-    void backend.loadModelFromUrl(configuredModelUrl, false, preferCpu).catch(() => {});
+    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
   });
 }
 if (ui.noticeLocalBtn && ui.fileInput) {
@@ -664,25 +765,26 @@ if (!autoLoad && !skipNotice) {
 
 // Check OPFS cache state on boot
 backend
-  .checkCache()
+  .checkCache(activeModelUrl())
   .then((cache) => {
     if (cache) {
       cacheInfo = {
         cached: !!cache.cached,
         bytes: Number(cache.bytes || 0),
+        caches: (cache.caches && typeof cache.caches === 'object') ? cache.caches : {},
         webgpuAvailable: !!cache.webgpuAvailable,
         gpuAdapter: String(cache.gpuAdapter || ''),
       };
       if (ui.stats && cacheInfo.webgpuAvailable && !preferCpu) {
         ui.stats.textContent = `WebGPU ready (${cacheInfo.gpuAdapter || 'GPU'}) · OPFS cache · Apache 2.0`;
       }
-      if (cacheInfo.cached && ui.clearBtn) {
+      if (activeCacheForUrl(activeModelUrl()).cached && ui.clearBtn) {
         ui.clearBtn.hidden = false;
       }
       renderLocalizedUi();
     }
     if (autoLoad) {
-      void backend.loadModelFromUrl(configuredModelUrl, false, preferCpu).catch(() => {});
+      void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
     }
   })
   .catch(() => {});

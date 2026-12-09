@@ -37,6 +37,29 @@
   opacity: .55;
   cursor: default;
 }
+.wasm-select {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  border: 1px solid #2f8aa8;
+  border-radius: 4px;
+  color: #ccf7ff;
+  background: rgba(8, 28, 40, .92);
+  max-width: 240px;
+}
+.wasm-notice-model-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #bceeff;
+}
+.wasm-select.notice-select {
+  flex: 1;
+  max-width: none;
+  padding: 5px 8px;
+  font-size: 12px;
+}
 .wasm-progress-wrap {
   display: flex;
   align-items: center;

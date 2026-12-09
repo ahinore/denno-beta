@@ -70,6 +70,11 @@ pub unsafe extern "C" fn denno_dealloc(ptr: *mut u8, len: usize) {
 /// without duplicating 500 MB in JS memory. Returns pointer to writable buffer or 0 on OOM.
 #[no_mangle]
 pub extern "C" fn denno_model_buf_alloc(total_bytes: usize) -> *mut u8 {
+    // Release any previously loaded runtime before allocating a new GGUF buffer so
+    // switching models (e.g. 0.8B -> 2B) does not hold both models in WASM memory.
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = None;
+    });
     STAGING_MODEL.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
@@ -94,6 +99,11 @@ pub extern "C" fn denno_model_buf_alloc(total_bytes: usize) -> *mut u8 {
 pub extern "C" fn denno_model_buf_grow(total_bytes: usize) -> *mut u8 {
     STAGING_MODEL.with(|cell| {
         let mut buf = cell.borrow_mut();
+        if buf.is_empty() {
+            RUNTIME.with(|rt| {
+                *rt.borrow_mut() = None;
+            });
+        }
         if total_bytes > buf.len() {
             let extra = total_bytes - buf.len();
             // Amortized `try_reserve` (not `_exact`) so repeated grows can extend in

@@ -25,6 +25,7 @@ import {
   MATVEC_ROWS_PER_LANE,
   lmHeadWgCount,
   matvecWgCount,
+  planLmHeadChunks,
   countStorageBindings,
   sumWorkgroupBytes,
   applyRepeatPenaltyInPlace,
@@ -1770,7 +1771,7 @@ test('mock-WebGPU: fused lm_head replaces rep_penalty + logits topk', async () =
       seed: 1,
       isAborted: () => false,
     });
-    assert.ok(stats.pipeDispatches.lm_head >= 2, 'fused lm_head must dispatch both chunks');
+    assert.ok(stats.pipeDispatches.lm_head >= 1, 'fused lm_head must dispatch planned chunks');
     assert.equal(stats.pipeDispatches.topk_cand, 1, 'candidate reduce dispatched once');
     assert.equal(stats.pipeDispatches.penalty_map, 1, 'penalty bitmap built once');
     assert.equal(stats.pipeDispatches.rep_penalty, undefined, 'old rep_penalty pass must not run');
@@ -3258,5 +3259,27 @@ test('disableSubgroups and disableShaderF16 force portable barrier + f32 even wh
     },
     { features: ['subgroups', 'shader-f16'], info: { subgroupMinSize: 32, subgroupMaxSize: 32 } },
   );
+});
+
+test('planLmHeadChunks splits 0.8B into 2 chunks and Qwen3.5-2B (~417 MiB) into 4 chunks <= 104 MiB', () => {
+  const cap = 104 * 1024 * 1024;
+  // Qwen3.5-0.8B Q6_K: 248320 rows x 840 B = 208.6 MB -> 2 chunks
+  const c08 = planLmHeadChunks(248320, 840, cap);
+  assert.equal(c08.length, 2);
+  assert.equal(c08.reduce((s, c) => s + c.rows, 0), 248320);
+  for (const c of c08) assert.ok(c.bytes <= cap);
+  // Qwen3.5-2B Q6_K: 248320 rows x 1680 B = 417.2 MB -> 4 chunks
+  const c2b = planLmHeadChunks(248320, 1680, cap);
+  assert.equal(c2b.length, 4);
+  assert.equal(c2b.reduce((s, c) => s + c.rows, 0), 248320);
+  assert.equal(c2b[0].rowBase, 0);
+  for (let i = 0; i < c2b.length; i++) {
+    assert.ok(c2b[i].bytes <= cap, `chunk ${i} exceeded 104 MiB: ${c2b[i].bytes}`);
+    if (i > 0) assert.equal(c2b[i].rowBase, c2b[i - 1].rowBase + c2b[i - 1].rows);
+  }
+  // Small model stays 1 chunk
+  const cSm = planLmHeadChunks(64, 128, cap);
+  assert.equal(cSm.length, 1);
+  assert.equal(cSm[0].rows, 64);
 });
 

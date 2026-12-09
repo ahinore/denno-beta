@@ -876,6 +876,32 @@ export function matvecWgCount(rows) {
   return Math.ceil(rows / MATVEC_ROWS_PER_WG);
 }
 
+// Partition lm_head into K >= 1 contiguous row chunks, each <= maxChunkBytes
+// (default 104 MiB, safely below WebGPU's 128 MiB default storage binding cap).
+// Yields 2 chunks for Qwen3.5-0.8B (~208 MiB) and 4 chunks for Qwen3.5-2B (~417 MiB).
+export function planLmHeadChunks(rows, rowBytes, maxChunkBytes = 104 * 1024 * 1024) {
+  const r = Math.max(1, Math.floor(Number(rows) || 0));
+  const rb = Math.max(1, Number(rowBytes) || 1);
+  const cap = Math.max(rb, Math.floor(Number(maxChunkBytes) || 104 * 1024 * 1024));
+  const maxRows = Math.max(1, Math.floor(cap / rb));
+  const count = Math.max(1, Math.ceil(r / maxRows));
+  const baseRows = Math.floor(r / count);
+  const extra = r % count;
+  const chunks = [];
+  let rowBase = 0;
+  for (let i = 0; i < count; i++) {
+    const chunkRows = baseRows + (i < extra ? 1 : 0);
+    chunks.push({
+      rowBase,
+      rows: chunkRows,
+      byteOffset: rowBase * rb,
+      bytes: chunkRows * rb,
+    });
+    rowBase += chunkRows;
+  }
+  return chunks;
+}
+
 // Static shader audit helpers (used by getPerfSummary and the CPU test gate).
 export function countStorageBindings(src) {
   return (src.match(/@group\(0\)\s*@binding\(\d+\)/g) || []).length;
@@ -4271,41 +4297,41 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     }
   }
 
-  // Output norm + lm_head split cleanly into 2 chunks (each <= 104 MiB < 128 MiB default limit!)
+  // Output norm + lm_head dynamically partitioned into K chunks (each <= 104 MiB < 128 MiB limit)
   if (onProgress) onProgress('gpu_upload', N_LAYER + 1, N_LAYER + 2);
   const outputNorm = makeNormOp(manifest.output_norm_ptr, scratch.logitX, scratch.logitXn);
   const head = manifest.lm_head;
   const rowBytes = head.bytes / head.rows;
-  const halfRows = Math.floor(head.rows / 2);
-  const remRows = head.rows - halfRows;
-  let lmHead0 = null;
-  let lmHead1 = null;
+  const maxHeadChunkBytes = Math.min(104 * 1024 * 1024, maxStorage);
+  const headChunks = planLmHeadChunks(head.rows, rowBytes, maxHeadChunkBytes);
+  let lmHeadOps = [];
   let fusedHead = null;
   if (fusedLmHead) {
-    // Two weight chunks (row_base 0 and halfRows) both feed one shared candidate
-    // buffer; each workgroup emits its local top-2 for the final tiny reduce.
-    const wg0 = lmHeadWgCount(halfRows);
-    const wg1 = lmHeadWgCount(remRows);
-    const candCount = (wg0 + wg1) * 2;
+    // K weight chunks all feed one shared candidate buffer; each workgroup emits
+    // its local top-2 for the final tiny reduce.
+    let candOffset = 0;
+    const chunkPlans = headChunks.map((ch) => {
+      const wg = lmHeadWgCount(ch.rows);
+      const item = { ...ch, wg, candOffset };
+      candOffset += wg;
+      return item;
+    });
+    const candCount = candOffset * 2;
     scratch.candIds = createZeroStorage(candCount * 4);
     scratch.candVals = createZeroStorage(candCount * 4);
     scratch.penaltyMap = createZeroStorage(Math.ceil(VOCAB / 32) * 4);
-    const w0 = uploadBytes(head.off, halfRows * rowBytes);
-    const w1 = uploadBytes(head.off + halfRows * rowBytes, remRows * rowBytes);
-    const mkHeadU = (rows, rowBase, candOffset) => {
+    const mkHeadU = (rows, rowBase, cOff) => {
       const ab = new ArrayBuffer(32);
       const u = new Uint32Array(ab);
       new Float32Array(ab)[4] = 1.0;
       u[0] = rows;
       u[1] = E;
       u[2] = rowBase;
-      u[3] = candOffset;
+      u[3] = cOff;
       const buf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(buf, 0, u);
       return buf;
     };
-    const u0 = mkHeadU(halfRows, 0, 0);
-    const u1 = mkHeadU(remRows, halfRows, wg0);
     const mkHeadBg = (wBuf, uBuf) =>
       device.createBindGroup({
         layout: lmHeadPipe.getBindGroupLayout(0),
@@ -4318,6 +4344,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
           { binding: 5, resource: { buffer: uBuf } },
         ],
       });
+    const chunks = chunkPlans.map((cp) => {
+      const wBuf = uploadBytes(head.off + cp.byteOffset, cp.bytes);
+      const uBuf = mkHeadU(cp.rows, cp.rowBase, cp.candOffset);
+      return { wg: cp.wg, u: uBuf, bg: mkHeadBg(wBuf, uBuf) };
+    });
     const penaltyMapU = createUniformU32(new Uint32Array([0, VOCAB, 0, 0]));
     const penaltyMapBg = device.createBindGroup({
       layout: penaltyMapPipe.getBindGroupLayout(0),
@@ -4339,33 +4370,22 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       ],
     });
     fusedHead = {
-      wg0,
-      wg1,
-      u0,
-      u1,
-      bg0: mkHeadBg(w0, u0),
-      bg1: mkHeadBg(w1, u1),
+      chunks,
       penaltyMapU,
       penaltyMapBg,
       topkCandBg,
       candCount,
     };
   } else {
-    lmHead0 = makeMatvecOp(
-      { off: head.off, bytes: halfRows * rowBytes, ty: head.ty, rows: halfRows, cols: head.cols },
-      scratch.logitXn,
-      scratch.logits,
-      0,
-      logitBatchU,
-      'lm_head.0',
-    );
-    lmHead1 = makeMatvecOp(
-      { off: head.off + halfRows * rowBytes, bytes: remRows * rowBytes, ty: head.ty, rows: remRows, cols: head.cols },
-      scratch.logitXn,
-      scratch.logits,
-      halfRows,
-      logitBatchU,
-      'lm_head.1',
+    lmHeadOps = headChunks.map((ch, idx) =>
+      makeMatvecOp(
+        { off: head.off + ch.byteOffset, bytes: ch.bytes, ty: head.ty, rows: ch.rows, cols: head.cols },
+        scratch.logitXn,
+        scratch.logits,
+        ch.rowBase,
+        logitBatchU,
+        `lm_head.${idx}`,
+      ),
     );
   }
   if (onProgress) onProgress('gpu_upload', N_LAYER + 2, N_LAYER + 2);
@@ -4619,8 +4639,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
           device.queue.writeBuffer(fusedHead.penaltyMapU, 0, v.rpU32);
         }
         v.lmhF32[0] = pen;
-        device.queue.writeBuffer(fusedHead.u0, 16, v.lmhF32);
-        device.queue.writeBuffer(fusedHead.u1, 16, v.lmhF32);
+        for (const ch of fusedHead.chunks) {
+          device.queue.writeBuffer(ch.u, 16, v.lmhF32);
+        }
         const lp = enc.beginComputePass();
         dispatchOp(lp, outputNorm);
         if (hLen > 0) {
@@ -4629,10 +4650,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
           lp.dispatchWorkgroups(Math.ceil(hLen / 64));
         }
         lp.setPipeline(lmHeadPipe);
-        lp.setBindGroup(0, fusedHead.bg0);
-        lp.dispatchWorkgroups(fusedHead.wg0);
-        lp.setBindGroup(0, fusedHead.bg1);
-        lp.dispatchWorkgroups(fusedHead.wg1);
+        for (const ch of fusedHead.chunks) {
+          lp.setBindGroup(0, ch.bg);
+          lp.dispatchWorkgroups(ch.wg);
+        }
         lp.setPipeline(topkCandPipe);
         lp.setBindGroup(0, fusedHead.topkCandBg);
         lp.dispatchWorkgroups(TOPK_GROUPS);
@@ -4640,8 +4661,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       } else {
         const lp = enc.beginComputePass();
         dispatchOp(lp, outputNorm);
-        dispatchOp(lp, lmHead0);
-        dispatchOp(lp, lmHead1);
+        for (const op of lmHeadOps) {
+          dispatchOp(lp, op);
+        }
 
         if (history && history.length > 0 && repeatPenalty > 1.001) {
           const hLen = Math.min(history.length, cfg.max_ctx);
@@ -4923,14 +4945,15 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       n += 1; // ffnDown
       n += 1; // resPost
     }
-    n += 4; // outputNorm + two head chunks + candidate/topk reduce
+    n += 2 + headChunks.length; // outputNorm + K head chunks + candidate/topk reduce
     return n;
   }
   function getPerfSummary() {
     const audit = perfAudit();
-    const remRows = head.rows - halfRows;
-    const wg0 = fusedHead ? lmHeadWgCount(halfRows) : matvecWgCount(halfRows);
-    const wg1 = fusedHead ? lmHeadWgCount(remRows) : matvecWgCount(remRows);
+    const chunkWgs = headChunks.map((ch) => (fusedHead ? lmHeadWgCount(ch.rows) : matvecWgCount(ch.rows)));
+    const wgTotal = chunkWgs.reduce((a, b) => a + b, 0);
+    const wg0 = chunkWgs[0] || 0;
+    const wg1 = chunkWgs[1] || 0;
     // Count each distinct backing buffer once: aliased scratch entries (e.g.
     // attnOut/ffnOut) share one GPUBuffer and must not be double counted.
     const scratchBuffers = new Set();
@@ -4961,7 +4984,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       perTokenDispatches: perTokenDispatches(),
       perTokenPenaltyDispatches: 1,
       perTokenWeightBytes: perTokenWeightBytes(),
-      lmHeadWgCounts: { wg0, wg1, total: wg0 + wg1 },
+      lmHeadWgCounts: { wg0, wg1, chunks: chunkWgs, total: wgTotal },
       maxStorageBindings: audit.maxStorageBindings,
       maxSharedBytes: audit.maxSharedBytes,
       scratchBytes,
@@ -5086,6 +5109,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     runSelfBench,
     invalidatePrefixCache,
     resetState,
+    destroy() {
+      deviceLost = true;
+      try {
+        if (typeof device.destroy === 'function') device.destroy();
+      } catch (_) {}
+    },
   };
 }
 
