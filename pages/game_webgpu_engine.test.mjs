@@ -39,6 +39,7 @@ import {
   refFullAttnScalar,
   shaderSources,
   planPrefillChunks,
+  computePrefillBatchCap,
   createReferenceModel,
   referencePrefill,
   refMatmul,
@@ -145,18 +146,28 @@ test('full attention shaders drive the token axis through workgroup_id.y', () =>
   assert.match(shaders.full_attn, /base_pos/, 'full_attn must derive position from base_pos');
 });
 
-test('planPrefillChunks handles clean tails for every edge length', () => {
-  for (const n of [1, 2, 7, 8, 9, 16, 17, 32]) {
-    const chunks = planPrefillChunks(n);
-    const total = chunks.reduce((a, c) => a + c.m, 0);
-    assert.equal(total, n, `chunk total for ${n}`);
-    let cursor = 0;
-    for (const c of chunks) {
-      assert.equal(c.start, cursor, `chunk start for ${n}`);
-      assert.ok(c.m >= 1 && c.m <= MAX_PREFILL_B, `chunk size for ${n}`);
-      cursor += c.m;
-    }
-  }
+test('planPrefillChunks clamps B into [1, MAX_PREFILL_B] and never over-splits', () => {
+  // B larger than the shader accumulator cap must be clamped, not trusted.
+  const big = planPrefillChunks(40, 64);
+  assert.ok(big.every((c) => c.m <= MAX_PREFILL_B));
+  assert.equal(big.reduce((a, c) => a + c.m, 0), 40);
+  // Non-positive / degenerate inputs.
+  assert.deepEqual(planPrefillChunks(0, 16), []);
+  assert.deepEqual(planPrefillChunks(-5, 16), []);
+  assert.deepEqual(planPrefillChunks(3, 0), [{ start: 0, m: 1 }, { start: 1, m: 1 }, { start: 2, m: 1 }]);
+});
+
+test('computePrefillBatchCap falls back cleanly under tight mobile limits', () => {
+  // Default desktop limits fit the full B=16 activation block.
+  assert.equal(computePrefillBatchCap({ maxStorageBufferBindingSize: 134217728, maxBufferSize: 268435456 }, [1024, 4096]), 16);
+  // A 65536-wide row is 256 KiB per token: a 2 MiB binding cap fits B=8,
+  // a 1 MiB cap fits B=4 and a 256 KiB cap fits only B=1.
+  const wide = [65536];
+  assert.equal(computePrefillBatchCap({ maxStorageBufferBindingSize: 2 << 20, maxBufferSize: 1 << 30 }, wide), 8);
+  assert.equal(computePrefillBatchCap({ maxStorageBufferBindingSize: 1 << 20, maxBufferSize: 1 << 30 }, wide), 4);
+  assert.equal(computePrefillBatchCap({ maxStorageBufferBindingSize: 256 << 10, maxBufferSize: 1 << 30 }, wide), 1);
+  // Never exceeds MAX_PREFILL_B even with a huge maxCap request.
+  assert.equal(computePrefillBatchCap({ maxStorageBufferBindingSize: 1 << 30, maxBufferSize: 1 << 30 }, [8], 64), MAX_PREFILL_B);
 });
 
 // ---------------------------------------------------------------------------
@@ -419,8 +430,58 @@ globalThis.GPUBufferUsage = {
 };
 globalThis.GPUMapMode = { READ: 1 };
 
+// Parse the storage-buffer access mode of every @group(0) @binding(N) in a WGSL
+// source: 'read' (read-only storage), 'read_write' (storage), or 'other'
+// (uniform / sampler / texture). Used by the mock bind-group aliasing validator.
+function parseBindingAccessModes(code) {
+  const modes = {};
+  if (!code) return modes;
+  const re = /@group\(0\)\s*@binding\((\d+)\)\s*var<([a-z_]+)(?:,\s*([a-z_]+))?>/g;
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    const idx = Number(m[1]);
+    const space = m[2];
+    const access = m[3] || '';
+    modes[idx] = space === 'storage' ? (access === 'read_write' ? 'read_write' : 'read') : 'other';
+  }
+  return modes;
+}
+
+// WebGPU strict aliasing rule: within a single bind group / dispatch a GPUBuffer
+// must not be bound simultaneously as read-only storage and storage read_write
+// (or as two overlapping writable ranges). We assert the read+read_write case,
+// which is exactly what scratch aliasing must never introduce.
+function findAliasingViolations(bindGroups) {
+  const violations = [];
+  for (let gi = 0; gi < bindGroups.length; gi++) {
+    const bg = bindGroups[gi];
+    if (!bg || !Array.isArray(bg.entries)) continue;
+    const byBuffer = new Map();
+    for (const e of bg.entries) {
+      if (!e || !e.buffer) continue;
+      const mode = (bg.modes && bg.modes[e.binding]) || 'other';
+      if (mode !== 'read' && mode !== 'read_write') continue;
+      if (!byBuffer.has(e.buffer)) byBuffer.set(e.buffer, []);
+      byBuffer.get(e.buffer).push({ binding: e.binding, mode });
+    }
+    for (const [buffer, uses] of byBuffer) {
+      if (uses.length < 2) continue;
+      const hasRead = uses.some((u) => u.mode === 'read');
+      const hasWrite = uses.some((u) => u.mode === 'read_write');
+      if (hasRead && hasWrite) {
+        violations.push({ group: gi, label: bg.label || null, bindings: uses.map((u) => u.binding), buffer });
+      }
+    }
+  }
+  return violations;
+}
+
 function makeMockDevice(opts = {}) {
-  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, clears: 0, pipeStarts: 0, pipeStartsAtFirstWrite: -1, pipeDispatches: {}, buffers: [], smallWrites: [] };
+  const stats = {
+    submits: 0, writes: 0, dispatches: 0, maps: 0, clears: 0, pipeStarts: 0,
+    pipeStartsAtFirstWrite: -1, pipeDispatches: {}, buffers: [], smallWrites: [],
+    bindGroups: [], dispatchTrace: [],
+  };
   const makeBuffer = (desc) => {
     const size = Math.max(16, desc.size | 0);
     stats.buffers.push({ size, usage: desc.usage });
@@ -436,12 +497,21 @@ function makeMockDevice(opts = {}) {
     };
   };
   let curLabel = null;
+  let curBg = null;
   const pass = {
     setPipeline(p) { curLabel = p && p.label ? p.label : null; },
-    setBindGroup() {},
-    dispatchWorkgroups() {
+    setBindGroup(index, bg) { if (index === 0) curBg = bg || null; },
+    dispatchWorkgroups(x, y, z) {
       stats.dispatches += 1;
       if (curLabel) stats.pipeDispatches[curLabel] = (stats.pipeDispatches[curLabel] || 0) + 1;
+      stats.dispatchTrace.push({
+        label: curLabel,
+        x: x | 0,
+        y: y === undefined ? 1 : y | 0,
+        z: z === undefined ? 1 : z | 0,
+        submit: stats.submits,
+        bg: curBg,
+      });
     },
     end() {},
   };
@@ -455,12 +525,26 @@ function makeMockDevice(opts = {}) {
     lost: new Promise(() => {}),
     features: new Set(opts.features || []),
     createBuffer: makeBuffer,
-    createShaderModule: () => ({}),
+    createShaderModule: (d) => ({ code: (d && d.code) || '', label: d && d.label }),
     createComputePipelineAsync: async (d) => {
       stats.pipeStarts += 1;
-      return { getBindGroupLayout: () => ({}), label: d && d.label };
+      const code = (d && d.compute && d.compute.module && d.compute.module.code) || '';
+      const modes = parseBindingAccessModes(code);
+      const label = d && d.label;
+      return { getBindGroupLayout: () => ({ modes }), label, code };
     },
-    createBindGroup: () => ({}),
+    createBindGroup: (desc) => {
+      const entries = ((desc && desc.entries) || []).map((e) => ({
+        binding: e.binding,
+        buffer: e.resource && e.resource.buffer ? e.resource.buffer : null,
+        offset: (e.resource && e.resource.offset) || 0,
+        size: e.resource && e.resource.size,
+      }));
+      const modes = (desc && desc.layout && desc.layout.modes) || {};
+      const bg = { entries, modes, label: opts.bindGroupLabel || null };
+      stats.bindGroups.push(bg);
+      return bg;
+    },
     createCommandEncoder: () => encoder,
     pushErrorScope() {},
     popErrorScope: async () => null,
@@ -581,7 +665,7 @@ function withMockGpu(device, fn, opts = {}) {
     value: {
       gpu: {
         requestAdapter: async () => ({
-          limits: { maxStorageBufferBindingSize: 134217728, maxBufferSize: 268435456 },
+          limits: opts.limits || { maxStorageBufferBindingSize: 134217728, maxBufferSize: 268435456 },
           info: {
             vendor: 'mock',
             subgroupMinSize: opts.subgroupMinSize,
@@ -660,6 +744,121 @@ test('mock-WebGPU: submit and writeBuffer counts collapse for a 32-token prompt'
       console.error('T6015_STATS ' + JSON.stringify({ tokens, chunks, ...stats }));
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// 3b. Adaptive prefill chunking + scratch compaction invariants (mock WebGPU)
+// ---------------------------------------------------------------------------
+
+// Drive a fresh engine through `promptIds` and return its dispatch trace plus
+// perf summary. `disableScratchAliasing` builds the un-compacted baseline.
+async function runMockEngine(cfg, manifest, promptIds, { maxNew = 1, disableScratchAliasing = false, limits } = {}) {
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  let engine = null;
+  await withMockGpu(device, async () => {
+    engine = await createWebGpuEngine(wasm, manifest, undefined, { disableScratchAliasing });
+    await engine.generate({
+      promptIds,
+      maxNew,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+  }, { limits });
+  return { stats, perf: engine.getPerfSummary() };
+}
+
+test('mock-WebGPU: zero read+read_write buffer aliasing in every bind group', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const { stats } = await runMockEngine(cfg, manifest, [1, 2, 3, 4, 5, 6, 7], { maxNew: 3 });
+  assert.ok(stats.bindGroups.length > 0, 'no bind groups created');
+  const violations = findAliasingViolations(stats.bindGroups);
+  assert.equal(
+    violations.length,
+    0,
+    'read+read_write aliasing detected: ' + JSON.stringify(violations.map((v) => ({ bindings: v.bindings }))),
+  );
+});
+
+test('mock-WebGPU: prefill dispatch grids are tightly sized to each chunk M', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const FF = cfg.n_ff;
+  for (const M of [1, 3, 7, 8, 15, 16, 25]) {
+    const ids = Array.from({ length: M }, (_, i) => (i * 3 + 1) % cfg.vocab_size);
+    const { stats, perf } = await runMockEngine(cfg, manifest, ids, { maxNew: 1 });
+    const B = perf.batchCap;
+    const chunks = planPrefillChunks(M, B);
+    assert.ok(B >= 1 && B <= MAX_PREFILL_B, `batchCap out of range for M=${M}: ${B}`);
+
+    // Group dispatch traces by submit; the reset clear is submit 0, so prefill
+    // chunk i is the first dispatch group tagged submit === i + 1.
+    const bySubmit = new Map();
+    for (const t of stats.dispatchTrace) {
+      if (!bySubmit.has(t.submit)) bySubmit.set(t.submit, []);
+      bySubmit.get(t.submit).push(t);
+    }
+    for (let i = 0; i < chunks.length; i++) {
+      const { m } = chunks[i];
+      const group = bySubmit.get(i + 1) || [];
+      assert.ok(group.length > 0, `no dispatches for chunk ${i} (M=${M})`);
+      for (const t of group) {
+        if (t.label === 'full_prep' || t.label === 'full_attn') {
+          assert.equal(t.y, m, `${t.label} y-grid must equal chunk M=${m} (got ${t.y}, M=${M})`);
+        }
+        if (t.label === 'res_add_norm' || t.label === 'res_post') {
+          assert.equal(t.x, m, `${t.label} x-grid must equal chunk M=${m} (got ${t.x}, M=${M})`);
+        }
+        if (t.label === 'swiglu') {
+          assert.equal(t.x, Math.ceil((m * FF) / 256), `swiglu grid must match M=${m}`);
+        }
+      }
+      if (m < B) {
+        assert.ok(
+          group.every((t) => !(t.label === 'full_prep' && t.y === B)),
+          `chunk of ${m} tokens dispatched a padded full_prep y=${B}`,
+        );
+      }
+    }
+    assert.equal(chunks.reduce((a, c) => a + c.m, 0), M, `chunk sum for M=${M}`);
+  }
+});
+
+test('mock-WebGPU: adaptive batch cap shrinks to B=8 under a tight storage-binding limit', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const { perf } = await runMockEngine(cfg, manifest, [1, 2, 3], {
+    maxNew: 1,
+    limits: { maxStorageBufferBindingSize: 1600, maxBufferSize: 1600 },
+  });
+  assert.equal(perf.batchCap, 8, `expected B=8 under 1600-byte binding limit, got ${perf.batchCap}`);
+  assert.ok(perf.activeFastPaths.includes('batched-prefill'));
+});
+
+test('mock-WebGPU: scratch compaction preserves the dispatch trace and shrinks scratchBytes', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const ids = Array.from({ length: 20 }, (_, i) => (i * 5 + 2) % cfg.vocab_size);
+  const aliased = await runMockEngine(cfg, manifest, ids, { maxNew: 2 });
+  const plain = await runMockEngine(cfg, manifest, ids, { maxNew: 2, disableScratchAliasing: true });
+
+  const traceOf = (stats) => stats.dispatchTrace.map((t) => ({ label: t.label, x: t.x, y: t.y, z: t.z }));
+  assert.deepEqual(traceOf(aliased.stats), traceOf(plain.stats), 'dispatch trace changed after compaction');
+
+  assert.equal(aliased.perf.scratchAliased, true);
+  assert.equal(plain.perf.scratchAliased, false);
+  const saved = plain.perf.scratchBytes - aliased.perf.scratchBytes;
+  assert.equal(saved, aliased.perf.batchCap * cfg.n_embd * 4, 'attnOut/ffnOut alias should save one E-row buffer');
+  assert.ok(aliased.perf.scratchBytes < plain.perf.scratchBytes, 'scratchBytes did not decrease');
+  // Weights are untouched by scratch compaction.
+  assert.equal(aliased.perf.weightBytes, plain.perf.weightBytes);
+  assert.ok(aliased.perf.weightBytes > 0);
+  assert.equal(aliased.perf.batchCap, plain.perf.batchCap);
 });
 
 // ---------------------------------------------------------------------------
