@@ -21,7 +21,7 @@ const autoLoad = params.get('autoload') === '1';
 const skipNotice = params.get('skipnotice') === '1';
 const preferCpu = params.get('backend') === 'cpu';
 
-const worker = new Worker(new URL('./game_wasm_worker.mjs', import.meta.url), { type: 'module' });
+const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209c', import.meta.url), { type: 'module' });
 const wasmUrl = new URL('./denno_wasm.wasm', import.meta.url).href;
 
 const ui = {
@@ -413,6 +413,12 @@ const backend = createWasmBackend({
       if (ui.stats && st.lastStats) {
         const tag = st.backend === 'webgpu' ? (st.gpuAdapter || 'WebGPU') : 'SIMD128';
         ui.stats.textContent = `${tag} · init ${st.lastStats.initMs} ms · ${st.lastStats.heapMiB} MiB`;
+        const caps = st.gpuCapabilities;
+        if (st.backend === 'webgpu' && caps) {
+          ui.stats.title = `WebGPU (${tag}) · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209c`;
+        } else {
+          ui.stats.removeAttribute('title');
+        }
       }
       const toggle = document.getElementById('mode-toggle');
       if (toggle && /Simulation/i.test(toggle.textContent || '')) {

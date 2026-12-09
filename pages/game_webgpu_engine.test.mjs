@@ -3236,3 +3236,27 @@ test('real-WebGPU packed weights honor non-zero dataPtr and keep full-sized scra
   assert.match(q6Src, /hf\s*\*\s*128u\s*\+\s*select\(lq\s*\+\s*64u/, 'q6k offB must include hf * 128u');
 });
 
+test('disableSubgroups and disableShaderF16 force portable barrier + f32 even when adapter advertises them', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device } = makeMockDevice({
+    features: ['subgroups', 'shader-f16'],
+    adapterInfo: { subgroupMinSize: 32, subgroupMaxSize: 32 },
+  });
+  await withMockGpu(
+    device,
+    async () => {
+      const engine = await createWebGpuEngine(wasm, manifest, undefined, {
+        disableSubgroups: true,
+        disableShaderF16: true,
+      });
+      assert.equal(engine.capabilities.subgroups, false);
+      assert.equal(engine.capabilities.subgroupMode, 'barrier');
+      assert.equal(engine.capabilities.shaderF16, false);
+      assert.equal(engine.hasShaderF16, false);
+    },
+    { features: ['subgroups', 'shader-f16'], info: { subgroupMinSize: 32, subgroupMaxSize: 32 } },
+  );
+});
+

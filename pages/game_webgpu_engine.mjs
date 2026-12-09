@@ -3420,6 +3420,8 @@ export async function probeWebGpuSupport() {
 
 export async function createWebGpuEngine(wasm, manifest, onProgress, options = {}) {
   const disableScratchAliasing = !!(options && options.disableScratchAliasing);
+  const disableSubgroups = !!(options && options.disableSubgroups);
+  const disableShaderF16 = !!(options && options.disableShaderF16);
   const probe = await probeWebGpuSupport();
   if (!probe.available) {
     throw new Error('WebGPU unavailable: ' + probe.reason);
@@ -3434,19 +3436,25 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     maxBufferSize: Math.max(256 * 1024 * 1024, maxBuf),
   };
 
-  // Optional `subgroups` fast path: request the feature only when the adapter
-  // exposes it with a fixed 16/32-lane subgroup, and retry without it if the
-  // requestDevice call is rejected so the barrier reduction always remains a
-  // safe fallback.
+  // Optional `subgroups` fast path: request the feature only when allowed and
+  // the adapter exposes it with a fixed 16/32-lane subgroup, and retry without
+  // it if the requestDevice call is rejected so the barrier reduction always
+  // remains a safe fallback.
   const adapterFeatures = adapter.features;
   const hasSubgroups =
-    !!adapterFeatures && typeof adapterFeatures.has === 'function' && adapterFeatures.has('subgroups');
-  // Optional `shader-f16`: when the adapter exposes it we request it and enable
-  // the `enable f16;` fast path (halved x_smem staging in lm_head / decode
-  // MatVec). Detection here is only an availability probe; the feature is
-  // confirmed against the granted `device.features` after requestDevice.
+    !disableSubgroups &&
+    !!adapterFeatures &&
+    typeof adapterFeatures.has === 'function' &&
+    adapterFeatures.has('subgroups');
+  // Optional `shader-f16`: when allowed and the adapter exposes it we request
+  // it and enable the `enable f16;` fast path (halved x_smem staging in lm_head
+  // / decode MatVec). Detection here is only an availability probe; the feature
+  // is confirmed against the granted `device.features` after requestDevice.
   const hasShaderF16 =
-    !!adapterFeatures && typeof adapterFeatures.has === 'function' && adapterFeatures.has('shader-f16');
+    !disableShaderF16 &&
+    !!adapterFeatures &&
+    typeof adapterFeatures.has === 'function' &&
+    adapterFeatures.has('shader-f16');
   const adapterInfo = adapter.info || {};
   let subgroupMode = chooseSubgroupMode({
     hasSubgroups,

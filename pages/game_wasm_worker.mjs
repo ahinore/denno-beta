@@ -3,7 +3,7 @@
 // Automatically accelerates inference via WebGPU WGSL compute shaders when available,
 // with seamless fallback to pure WebAssembly SIMD128 CPU execution.
 
-import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs';
+import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209c';
 
 export const DEFAULT_MODEL_URL =
   'https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf';
@@ -395,9 +395,18 @@ async function finalizeStagedModel(preferCpu, postProgress) {
   if (!preferCpu) {
     try {
       const manifest = readGpuManifest();
-      gpuEngine = await createWebGpuEngine(wasm, manifest, (phase, loaded, total) => {
-        postProgress(phase, loaded, total, 0);
-      });
+      // Keep production browsers on the portable barrier + f32 staging path:
+      // WGSL 2D workgroups (@workgroup_size(32,4)/(32,8)) do not guarantee
+      // row-aligned subgroup packing across D3D12/Vulkan/Metal drivers, and
+      // barrier+f32 already hits ~45 tok/s reliably across GPUs.
+      gpuEngine = await createWebGpuEngine(
+        wasm,
+        manifest,
+        (phase, loaded, total) => {
+          postProgress(phase, loaded, total, 0);
+        },
+        { disableSubgroups: true, disableShaderF16: true },
+      );
       activeBackend = 'webgpu';
     } catch (err) {
       gpuEngine = null;
