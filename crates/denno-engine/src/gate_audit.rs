@@ -650,6 +650,17 @@ pub const DEFAULT_ON_GATES: &[GatePtx] = &[
         path_env: "DENNO_PF_GDN_C64_PTX",
         on: crate::cuda::gdn_pf_c64_opt4_on,
     },
+    // task 5107: GDN prefill のパス 2 (wy) を 512 スレッドのワイドブロック版
+    // (`dno_gdn_c64_wy_opt5`、smem は opt4 と同じ 101,120 B) で撃つ。値は opt4 と
+    // ビット一致。lab t5107c / t5107d の 14k で `ssm` busy が -16.2 / -17.7 ms
+    // (-3.3% / -3.5%) だったので既定 on。`=0` で opt4 へ切り戻す。
+    GatePtx {
+        env: "DENNO_PF_GDN_OPT5",
+        ptx: "kernels_gdn_pf_c64.ptx",
+        entries: &["dno_gdn_c64_wy_opt5"],
+        path_env: "DENNO_PF_GDN_C64_PTX",
+        on: crate::cuda::gdn_pf_c64_opt5_on,
+    },
     // 3636: 小さい nt (turn2 の 19 トークン) の hc mix down (Q8_0) を k 分割し、
     // 部分和を s 昇順で足す (決定論)。既定 on (lab t3636b)。
     GatePtx {

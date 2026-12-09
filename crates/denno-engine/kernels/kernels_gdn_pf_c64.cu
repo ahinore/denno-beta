@@ -53,6 +53,13 @@
 #define C64_CS 3
 #define C64_PRE_THREADS 128
 #define C64_WY_THREADS 256
+// task 5107: パス 2 の**ワイドブロック版** (`DENNO_PF_GDN_OPT5`)。1 ブロックの
+// 動的 smem が 101,120 B なので 1 block/SM に固定され、ワープ数がそのまま
+// 占有になる (ncu t5107b: 理論 16.7% / 実測 16.66%、grid 1440 = 8.47 waves、
+// DRAM 10.7% / L2 9.1% = 完全にレイテンシ律速)。スレッドを 256 -> 512 に
+// 増やして 16 ワープ/SM にし、遅延を隠す。値は 1 ビットも変えない
+// (列 0..255 は tid < 256 の側だけが受け持つ)。
+#define C64_WY5_THREADS 512
 #define C64_SCAN_THREADS 256
 // パス 2 の動的共有メモリ。ホストの c64_wy_smem_bytes と一致。
 #define C64_WY_SMEM_C64 99072
@@ -320,7 +327,7 @@ dno_gdn_c64_pre(
 // lite 版で +8 して 32-way -> 4-way にしたのと同じ手)。
 #define C64_WY_LDK_OPT4 136
 
-template <int RDEC_STRIDE, int LDK>
+template <int RDEC_STRIDE, int LDK, int THREADS>
 __device__ __forceinline__ void c64_wy_body(
     const __nv_bfloat16* __restrict__ qn,
     const __nv_bfloat16* __restrict__ kn,
@@ -365,13 +372,13 @@ __device__ __forceinline__ void c64_wy_body(
     // ---- 読み込み ----
     {
         const long long qbase = ((long long)(kh * nchunks + ci) * C) * C64_DK;
-        for (int e = tid; e < C * C64_DK; e += C64_WY_THREADS) {
+        for (int e = tid; e < C * C64_DK; e += THREADS) {
             const int row = e / C64_DK;
             const int c = e - row * C64_DK;
             sK[row * LDK + c] = kn[qbase + e];
             sQ[row * LDK + c] = qn[qbase + e];
         }
-        for (int e = tid; e < C; e += C64_WY_THREADS) {
+        for (int e = tid; e < C; e += THREADS) {
             sLam[e] = lam_g[(long long)h * n + t0 + e];
             sB[e] = b_g[(long long)h * n + t0 + e];
             sEg[e] = eg_g[(long long)h * n + t0 + e];
@@ -392,7 +399,7 @@ __device__ __forceinline__ void c64_wy_body(
     // ---- G = Q K^T (mma)。dot は sAd に置き、係数を掛けて sGb へ ----
     {
         const int mt = C / 16;
-        for (int tile = warp; tile < mt * mt; tile += C64_WY_THREADS / 32) {
+        for (int tile = warp; tile < mt * mt; tile += THREADS / 32) {
             const int mi = tile / mt;
             const int ni = tile - mi * mt;
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
@@ -408,7 +415,7 @@ __device__ __forceinline__ void c64_wy_body(
         }
     }
     __syncthreads();
-    for (int e = tid; e < C * C; e += C64_WY_THREADS) {
+    for (int e = tid; e < C * C; e += THREADS) {
         const int i = e / C;
         const int j = e - i * C;
         sGb[e] = (j <= i) ? c64_bf(sAd[e] * sRdec[i * RDEC_STRIDE + j]) : c64_bf(0.0f);
@@ -418,7 +425,7 @@ __device__ __forceinline__ void c64_wy_body(
     // ---- A = K K^T (mma)。dot を sAd に上書きし、係数を掛けて sAd / sAb へ ----
     {
         const int mt = C / 16;
-        for (int tile = warp; tile < mt * mt; tile += C64_WY_THREADS / 32) {
+        for (int tile = warp; tile < mt * mt; tile += THREADS / 32) {
             const int mi = tile / mt;
             const int ni = tile - mi * mt;
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
@@ -434,7 +441,7 @@ __device__ __forceinline__ void c64_wy_body(
         }
     }
     __syncthreads();
-    for (int e = tid; e < C * C; e += C64_WY_THREADS) {
+    for (int e = tid; e < C * C; e += THREADS) {
         const int i = e / C;
         const int j = e - i * C;
         if (j < i) {
@@ -456,7 +463,8 @@ __device__ __forceinline__ void c64_wy_body(
         for (int bi = 0; bi < mb; ++bi) {
             const int m0 = bi * 16;
             // 今の 16 行の RHS (f32)。
-            {
+            // task 5107: ワイドブロック (512 スレッド) では列は 256 本しか無い。
+            if (tid < 2 * C64_DK) {
                 const int c = tid;
                 for (int i = 0; i < 16; ++i) {
                     const int row = m0 + i;
@@ -474,7 +482,7 @@ __device__ __forceinline__ void c64_wy_body(
             // 既に解けた行 (0..m0) を引く: acc = sXf - A[m0..][0..m0] X[0..m0]
             // (sAb は符号反転済みなので acc += sAb @ X)。
             if (bi > 0) {
-                for (int tile = warp; tile < 256 / 16; tile += C64_WY_THREADS / 32) {
+                for (int tile = warp; tile < 256 / 16; tile += THREADS / 32) {
                     const int ncol = tile * 16;
                     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
                     wmma::load_matrix_sync(acc, sXf + ncol, 256, wmma::mem_row_major);
@@ -490,7 +498,8 @@ __device__ __forceinline__ void c64_wy_body(
                 __syncthreads();
             }
             // ブロック内 (16x16 下三角) はスレッド 1 本 = 1 列の直列。
-            {
+            // task 5107: ワイドブロック (512 スレッド) では列は 256 本しか無い。
+            if (tid < 2 * C64_DK) {
                 const int c = tid;
                 for (int i = 0; i < 16; ++i) {
                     float acc = sXf[i * 256 + c];
@@ -502,7 +511,8 @@ __device__ __forceinline__ void c64_wy_body(
             }
             __syncthreads();
             // 解けた 16 行を bf16 に落として次の mma の入力にする。
-            {
+            // task 5107: ワイドブロック (512 スレッド) では列は 256 本しか無い。
+            if (tid < 2 * C64_DK) {
                 const int c = tid;
                 for (int i = 0; i < 16; ++i) {
                     sXb[(long long)(m0 + i) * 256 + c] = c64_bf(sXf[i * 256 + c]);
@@ -515,14 +525,14 @@ __device__ __forceinline__ void c64_wy_body(
     // ---- 書き出し ----
     {
         const long long obase = ((long long)(h * nchunks + ci) * C) * C64_DK;
-        for (int e = tid; e < C * C64_DK; e += C64_WY_THREADS) {
+        for (int e = tid; e < C * C64_DK; e += THREADS) {
             const int row = e / C64_DK;
             const int c = e - row * C64_DK;
             wout[obase + e] = sXb[(long long)row * 256 + c];
             uout[obase + e] = sXb[(long long)row * 256 + C64_DK + c];
         }
         const long long gbase = ((long long)(h * nchunks + ci) * C) * C;
-        for (int e = tid; e < C * C; e += C64_WY_THREADS) {
+        for (int e = tid; e < C * C; e += THREADS) {
             gout[gbase + e] = sGb[e];
         }
     }
@@ -543,8 +553,8 @@ dno_gdn_c64_wy(
     int n, int nk, int nv, int chunk, int nchunks)
 {
     extern __shared__ unsigned char smem[];
-    c64_wy_body<C64_WY_RDEC_STRIDE, C64_DK>(qn, kn, vn, lam_g, b_g, eg_g, wout, uout, gout, n,
-                                           nk, nv, chunk, nchunks, smem);
+    c64_wy_body<C64_WY_RDEC_STRIDE, C64_DK, C64_WY_THREADS>(
+        qn, kn, vn, lam_g, b_g, eg_g, wout, uout, gout, n, nk, nv, chunk, nchunks, smem);
 }
 
 // task 4441: Rdec の行 stride を 65 にした版 (`DENNO_PF_GDN_OPT4`、既定 off)。
@@ -563,8 +573,37 @@ dno_gdn_c64_wy_opt4(
     int n, int nk, int nv, int chunk, int nchunks)
 {
     extern __shared__ unsigned char smem[];
-    c64_wy_body<C64_WY_RDEC_STRIDE_OPT4, C64_WY_LDK_OPT4>(qn, kn, vn, lam_g, b_g, eg_g, wout, uout,
-                                                         gout, n, nk, nv, chunk, nchunks, smem);
+    c64_wy_body<C64_WY_RDEC_STRIDE_OPT4, C64_WY_LDK_OPT4, C64_WY_THREADS>(
+        qn, kn, vn, lam_g, b_g, eg_g, wout, uout, gout, n, nk, nv, chunk, nchunks, smem);
+}
+
+// task 5107: パス 2 の**ワイドブロック版** (`DENNO_PF_GDN_OPT5`)。
+//
+// ncu t5107b (`dno_gdn_c64_wy_opt4`、depth8k、1,913 tok のチャンク) の実測:
+//   - 動的 smem 101.12 KB = 1 block/SM 固定、理論占有 16.67% / 実測 16.66%
+//     (8 ワープ/SM)、grid 1,440 = 8.47 waves
+//   - DRAM 10.7% / L2 9.1% / Compute 48.5% / L1 52.1% = どの資源も詰まっていない
+//     (「latency issues」)。共有メモリの余剰ウェーブフロント 33%。
+// smem を減らして 2 block/SM にするには置き場を作り直すことになり、値の
+// 丸め位置を触る危険が大きい。代わりに 1 ブロックの**ワープ数**を 8 -> 16 に
+// 増やして (スレッド 512) レイテンシを隠す。smem の必要量は同じ 101,120 B。
+// 値は opt4 と 1 ビットも変えない (列 0..255 は tid < 256 の側だけが受ける)。
+extern "C" __global__ void
+dno_gdn_c64_wy_opt5(
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    const __nv_bfloat16* __restrict__ vn,
+    const float* __restrict__ lam_g,
+    const float* __restrict__ b_g,
+    const float* __restrict__ eg_g,
+    __nv_bfloat16* __restrict__ wout,
+    __nv_bfloat16* __restrict__ uout,
+    __nv_bfloat16* __restrict__ gout,
+    int n, int nk, int nv, int chunk, int nchunks)
+{
+    extern __shared__ unsigned char smem[];
+    c64_wy_body<C64_WY_RDEC_STRIDE_OPT4, C64_WY_LDK_OPT4, C64_WY5_THREADS>(
+        qn, kn, vn, lam_g, b_g, eg_g, wout, uout, gout, n, nk, nv, chunk, nchunks, smem);
 }
 
 // ---------------------------------------------------------------------------
