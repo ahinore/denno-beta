@@ -3356,11 +3356,15 @@ export async function mountGameScene(root, opts) {
       if (liveMode === LIVE_MODE.LIVE && fetchImpl) {
         try {
           let gotFirst = false;
+          let streamErr = '';
           const reply = await streamInterrogation({
             state: baseState,
             text,
             fetch: fetchImpl,
             maxTokens: 256,
+            onError: (errMsg) => {
+              streamErr = String(errMsg || 'LLM error');
+            },
             onToken: (delta, full) => {
               if (line) {
                 if (!gotFirst) {
@@ -3373,12 +3377,25 @@ export async function mountGameScene(root, opts) {
               }
             },
           });
+          if (streamErr && !reply.text) {
+            if (line) {
+              line.classList.remove('thinking');
+              line.classList.remove('streaming');
+              line.textContent = (lang === 'ja' ? '⚠ 推論エラー: ' : '⚠ Inference error: ') + streamErr;
+              scrollLogToBottom(true);
+            } else {
+              appendLine('system', streamErr);
+            }
+            render();
+            return;
+          }
           if (line) {
             line.classList.remove('thinking');
             line.classList.remove('streaming');
             line.textContent = reply.text;
             scrollLogToBottom(false);
           }
+          if (streamErr) appendLine('system', '⚠ ' + streamErr);
           const result = evaluateReply(state, reply.text);
           state = result.state;
           afterReply(result);

@@ -5,9 +5,9 @@
 
 // Cache-busting version: bump whenever the engine's WGSL changes so a stale
 // service-worker/module cache can never serve an old shader.
-export const ENGINE_VERSION = '20261209j';
+export const ENGINE_VERSION = '20261209m';
 
-import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209j';
+import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs?v=20261209m';
 import {
   MODEL_PRESETS,
   resolveModelPreset,
@@ -36,6 +36,8 @@ export const BENCH_PROMPT =
   'Every brass needle on the table pointed toward the sealed door in the cellar.';
 const MIN_GGUF_BYTES = 16 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
+const IS_MOBILE =
+  typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent || '');
 
 let wasm = null;
 let wasmModule = null;
@@ -467,7 +469,15 @@ async function finalizeStagedModel(preferCpu, postProgress, stagedFile = null) {
         // workgroups with a runtime sg_size guard, but the worker still disables
         // subgroups / shader-f16 until that is verified on real Chrome 159 /
         // D3D12 / Vulkan / Metal hardware (AMD GPUs previously garbled tokens).
-        { disableSubgroups: true, disableShaderF16: true },
+        // On mobile browsers (iOS Safari / Android Chrome), cap prefill batch
+        // width to 4 and pace every chunk to prevent Metal/Vulkan watchdog loss
+        // and transient command-buffer memory spikes on Turn 3+.
+        {
+          disableSubgroups: true,
+          disableShaderF16: true,
+          maxBatchCap: IS_MOBILE ? 4 : 16,
+          prefillPaceChunks: IS_MOBILE ? 1 : 2,
+        },
       );
       activeBackend = 'webgpu';
     } catch (err) {
@@ -897,8 +907,19 @@ async function runGenerate(msg) {
     }
 
     if (weightsReleasedForGpu) {
-      // WebGPU failed or is unavailable after we dropped the raw weights: try to
-      // re-stage the GGUF from the OPFS cache so the CPU path can run again.
+      // On mobile browsers, never try to re-stage a full 0.5-1.3 GB GGUF into
+      // WASM CPU RAM right after a WebGPU failure: that doubles peak RAM and
+      // triggers an iOS Safari Jetsam tab kill. Fail cleanly with guidance.
+      if (IS_MOBILE) {
+        self.postMessage({
+          type: 'gen_error',
+          reqId,
+          error:
+            'WebGPU 推論が中断されました（モバイル省メモリ保護）。ページを再読み込みすると OPFS キャッシュからすぐ復帰できます。',
+        });
+        return;
+      }
+      // Desktop: try to re-stage the GGUF from the OPFS cache so the CPU path can run.
       activeGenReqId = null;
       const restaged = await restageCpuFromOpfs((phase, loaded, total, mbps) =>
         self.postMessage({ type: 'load_progress', phase, loaded, total, mbps: +(mbps || 0).toFixed(1) }),

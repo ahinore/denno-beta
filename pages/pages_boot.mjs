@@ -28,7 +28,7 @@ const autoLoad = params.get('autoload') === '1';
 const skipNotice = params.get('skipnotice') === '1';
 const preferCpu = params.get('backend') === 'cpu';
 
-const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209j', import.meta.url), { type: 'module' });
+const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209m', import.meta.url), { type: 'module' });
 const wasmUrl = new URL('./denno_wasm.wasm', import.meta.url).href;
 
 const ui = {
@@ -672,7 +672,7 @@ if (ui.loadBtn) {
         if (st.backend === 'webgpu' && caps) {
           const freedNote = st.lastStats.weightsFreedMiB > 0 ? ` · WASM freed ${st.lastStats.weightsFreedMiB} MiB` : '';
           const calNote = st.modelInfo && st.modelInfo.refusal_calibrated ? ' · ablit=calibrated' : '';
-          ui.stats.title = `WebGPU (${tag}) · ${shortName}${freedNote}${calNote} · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209j`;
+          ui.stats.title = `WebGPU (${tag}) · ${shortName}${freedNote}${calNote} · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209m`;
         } else {
           ui.stats.removeAttribute('title');
         }

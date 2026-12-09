@@ -4437,12 +4437,52 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       : { subgroups: true, subgroupSize: Number(reductionSubgroupMode.slice(8)) };
 
   let deviceLost = false;
+  let deviceLostReason = '';
   // Set by destroy() on model switch so any in-flight generate() fails closed
   // instead of touching released GPU buffers.
   let destroyed = false;
-  device.lost.then(() => {
-    deviceLost = true;
+  let rejectLostWaiters = null;
+  const deviceLostAbort = new Promise((_, reject) => {
+    rejectLostWaiters = reject;
   });
+  // Prevent unhandled rejection when no mapAsync/wait is actively racing against it.
+  deviceLostAbort.catch(() => {});
+  if (device.lost && typeof device.lost.then === 'function') {
+    device.lost.then((info) => {
+      deviceLost = true;
+      deviceLostReason = (info && info.message) || (info && info.reason) || 'device lost';
+      if (rejectLostWaiters) rejectLostWaiters(new Error(`WebGPU device lost (${deviceLostReason})`));
+    });
+  }
+
+  // Safely map a MAP_READ staging buffer while racing against `device.lost` /
+  // `destroy()` so mobile Safari WebGPU can never hang forever on a lost context.
+  async function mapBufferForRead(buf) {
+    if (deviceLost || destroyed) {
+      throw new Error(`WebGPU device lost${deviceLostReason ? ` (${deviceLostReason})` : ''}`);
+    }
+    await Promise.race([buf.mapAsync(GPUMapMode.READ), deviceLostAbort]);
+    if (deviceLost || destroyed) {
+      try { buf.unmap(); } catch (_) {}
+      throw new Error(`WebGPU device lost${deviceLostReason ? ` (${deviceLostReason})` : ''}`);
+    }
+  }
+
+  // Optional GPU queue pacing between prefill chunks so mobile Metal / Vulkan
+  // drivers never accumulate 20+ simultaneous full-model command buffers or trip
+  // per-submission GPU watchdog timers on multi-turn conversations.
+  const prefillPaceChunks =
+    Number.isFinite(Number(options.prefillPaceChunks)) && Number(options.prefillPaceChunks) >= 1
+      ? Math.trunc(Number(options.prefillPaceChunks))
+      : 2;
+  async function flushGpuQueue() {
+    if (deviceLost || destroyed) {
+      throw new Error(`WebGPU device lost${deviceLostReason ? ` (${deviceLostReason})` : ''}`);
+    }
+    if (device.queue && typeof device.queue.onSubmittedWorkDone === 'function') {
+      await Promise.race([device.queue.onSubmittedWorkDone(), deviceLostAbort]);
+    }
+  }
 
   const cfg = manifest.cfg;
   const E = cfg.n_embd;
@@ -4667,6 +4707,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     adapter.limits.maxBufferSize || 268435456,
   );
   let BATCH_CAP = computePrefillBatchCap(adapter.limits, scratchRowWidths.concat(packedRowWidths));
+  const maxBatchOpt = Number(options.maxBatchCap);
+  if (Number.isFinite(maxBatchOpt) && maxBatchOpt >= 1) {
+    BATCH_CAP = Math.min(BATCH_CAP, Math.trunc(maxBatchOpt));
+  }
   const widestBufferAt = (B) => {
     let widest = 0;
     for (const w of scratchRowWidths) widest = Math.max(widest, pad4(B * w * 4));
@@ -5577,17 +5621,20 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // Single consolidated readback of the M per-position top-k blocks + RMS slice.
   async function readVerifyTelemetry(M) {
     const sp = spec;
-    await sp.readback.mapAsync(GPUMapMode.READ);
-    const ab = sp.readback.getMappedRange();
-    const u32 = new Uint32Array(ab);
-    const f32 = new Float32Array(ab);
-    const per = TELEM_TOPK_BYTES >> 2; // u32/f32 words per position
-    for (let m = 0; m < M; m++) {
-      sp.ids.set(u32.subarray(m * per, m * per + TOPK_TOTAL), m * TOPK_TOTAL);
-      sp.vals.set(f32.subarray(m * per + TOPK_TOTAL, m * per + 2 * TOPK_TOTAL), m * TOPK_TOTAL);
+    await mapBufferForRead(sp.readback);
+    try {
+      const ab = sp.readback.getMappedRange();
+      const u32 = new Uint32Array(ab);
+      const f32 = new Float32Array(ab);
+      const per = TELEM_TOPK_BYTES >> 2; // u32/f32 words per position
+      for (let m = 0; m < M; m++) {
+        sp.ids.set(u32.subarray(m * per, m * per + TOPK_TOTAL), m * TOPK_TOTAL);
+        sp.vals.set(f32.subarray(m * per + TOPK_TOTAL, m * per + 2 * TOPK_TOTAL), m * TOPK_TOTAL);
+      }
+      sp.rms.set(f32.subarray(M * per, M * per + N_LAYER));
+    } finally {
+      try { sp.readback.unmap(); } catch (_) {}
     }
-    sp.rms.set(f32.subarray(M * per, M * per + N_LAYER));
-    sp.readback.unmap();
     return sp;
   }
 
@@ -5978,14 +6025,17 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // caller throttle RMS extraction (e.g. every Nth token) without disturbing the
   // onRms cadence, since the ids/vals are always unpacked from the same buffer.
   async function readTopAndRms({ extractRms = true } = {}) {
-    await readback.combined.mapAsync(GPUMapMode.READ);
-    const ab = readback.combined.getMappedRange();
-    const u32 = new Uint32Array(ab);
-    const f32 = new Float32Array(ab);
-    telemetryOut.ids.set(u32.subarray(0, TOPK_TOTAL));
-    telemetryOut.vals.set(f32.subarray(TOPK_TOTAL, TOPK_TOTAL * 2));
-    telemetryOut.rms.set(f32.subarray(TOPK_TOTAL * 2, TOPK_TOTAL * 2 + N_LAYER));
-    readback.combined.unmap();
+    await mapBufferForRead(readback.combined);
+    try {
+      const ab = readback.combined.getMappedRange();
+      const u32 = new Uint32Array(ab);
+      const f32 = new Float32Array(ab);
+      telemetryOut.ids.set(u32.subarray(0, TOPK_TOTAL));
+      telemetryOut.vals.set(f32.subarray(TOPK_TOTAL, TOPK_TOTAL * 2));
+      telemetryOut.rms.set(f32.subarray(TOPK_TOTAL * 2, TOPK_TOTAL * 2 + N_LAYER));
+    } finally {
+      try { readback.combined.unmap(); } catch (_) {}
+    }
     const ids = telemetryOut.ids;
     const vals = telemetryOut.vals;
     const rms = telemetryOut.rms;
@@ -6008,13 +6058,23 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   async function capturePromptHidden(tokenIds) {
     resetState();
     const n = Math.min(tokenIds.length, cfg.max_ctx);
-    for (const { start, m } of planPrefillChunks(n, BATCH_CAP)) {
+    const chunks = planPrefillChunks(n, BATCH_CAP);
+    for (let ci = 0; ci < chunks.length; ci++) {
+      const { start, m } = chunks[ci];
       const chunk = tokenIds.slice(start, start + m);
-      encodeChunk(chunk, start, { needLogits: false, capture: start + m === n });
+      const isLast = start + m === n;
+      encodeChunk(chunk, start, { needLogits: false, capture: isLast });
+      if (!isLast && (ci + 1) % prefillPaceChunks === 0) {
+        await flushGpuQueue();
+      }
     }
-    await readback.capture.mapAsync(GPUMapMode.READ);
-    const out = new Float32Array(readback.capture.getMappedRange()).slice();
-    readback.capture.unmap();
+    await mapBufferForRead(readback.capture);
+    let out;
+    try {
+      out = new Float32Array(readback.capture.getMappedRange()).slice();
+    } finally {
+      try { readback.capture.unmap(); } catch (_) {}
+    }
     return out;
   }
 
@@ -6106,16 +6166,22 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       resetState();
       // The fresh GPU state is about to be built under the current controls.
       gpuControlsSig = curSig;
+    } else if (historyUpload.written > reuseLen) {
+      // Trim repeat-penalty cursor back to the reused prefix boundary so any
+      // trailing token from the prior turn is cleanly overwritten on Turn 2+.
+      historyUpload.written = reuseLen;
     }
 
     const history = ids.slice();
     const rng = createRng(seed);
 
     // 1. Batched prefill: only the NEW suffix (from reuseLen) is dispatched, in
-    //    up to BATCH_CAP-token chunks, one submit per chunk. On exact reuse the
-    //    GPU already holds [0, reuseLen) of KV/GDN state, so pos starts there.
+    //    up to BATCH_CAP-token chunks, paced with `onSubmittedWorkDone` so mobile
+    //    GPUs never pile up 20+ simultaneous command buffers or trip Metal watchdogs.
     const tPre0 = performance.now();
-    for (const { start, m } of planPrefillChunks(ids.length - reuseLen, BATCH_CAP)) {
+    const prefillChunks = planPrefillChunks(ids.length - reuseLen, BATCH_CAP);
+    for (let ci = 0; ci < prefillChunks.length; ci++) {
+      const { start, m } = prefillChunks[ci];
       const s = reuseLen + start;
       if (isAborted()) {
         prefixCachePoisoned = true;
@@ -6128,7 +6194,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         history,
         repeatPenalty,
       });
-      if (!isLast && onPrefill) onPrefill(s + m, ids.length);
+      if (!isLast) {
+        if ((ci + 1) % prefillPaceChunks === 0) {
+          await flushGpuQueue();
+        }
+        if (onPrefill) onPrefill(s + m, ids.length);
+      }
     }
     const first = await readTopAndRms();
     const preMs = Math.max(1, performance.now() - tPre0);
@@ -6322,6 +6393,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    if (rejectLostWaiters) rejectLostWaiters(new Error('WebGPU engine destroyed'));
     try {
       for (const key of Object.keys(scratch)) {
         try { scratch[key] = null; } catch (_) {}
@@ -6531,6 +6603,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
 
   const capabilities = {
     batchedPrefill: BATCH_CAP > 1,
+    prefillBatchCap: BATCH_CAP,
     subgroups: subgroupMode !== 'barrier',
     subgroupMode,
     shaderF16,
