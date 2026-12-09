@@ -405,6 +405,181 @@ ${reduce}
 `;
 }
 
+// ---------------------------------------------------------------------------
+// Packed multi-output matmul: several same-quant projections that share the exact
+// same input activation vector (`scratch.xn`) are concatenated into ONE weight
+// buffer and computed in ONE dispatch. Each projection writes to its own
+// 256-byte-aligned sub-range of a single contiguous output buffer, so downstream
+// kernels (gdnConv / gdnStep / fullPrep) keep their natural [M, rows] stride and
+// bind only a sliced view of the packed buffer. This removes the 3x-4x redundant
+// `scratch.xn` re-reads and the dispatch/barrier overhead of tiny grids (e.g. the
+// 16-row ssm_beta / ssm_alpha projections).
+// ---------------------------------------------------------------------------
+
+export function alignUp(n, align) {
+  const a = align | 0;
+  if (a <= 1) return n;
+  return Math.ceil(n / a) * a;
+}
+
+// Decide whether a set of input-sharing projections can be packed. Returns a
+// pure layout description (no GPU objects) so it can be unit-tested on CPU.
+//   specs: [{ name, ty, rows, cols, bytes }]
+// Falls back (fused:false) when fewer than two projections share a quant type /
+// column count, or when the concatenated weight bytes would exceed `maxBytes`
+// (104 MiB by default, below WebGPU's 128 MiB maxStorageBufferBindingSize).
+export function planProjectionFusion(specs, opts = {}) {
+  const maxBytes = opts.maxBytes != null ? opts.maxBytes : 104 * 1024 * 1024;
+  const align = opts.align != null ? opts.align : 256;
+  const batchCap = opts.batchCap != null ? opts.batchCap : 1;
+  const list = (specs || []).filter(Boolean);
+  if (list.length < 2) return { fused: false, reason: 'too-few' };
+  const ty = list[0].ty;
+  const cols = list[0].cols;
+  for (const s of list) {
+    if (s.ty !== ty) return { fused: false, reason: 'mixed-quant' };
+    if (s.cols !== cols) return { fused: false, reason: 'mixed-cols' };
+  }
+  let totalWeightBytes = 0;
+  for (const s of list) totalWeightBytes += s.bytes;
+  if (totalWeightBytes > maxBytes) return { fused: false, reason: 'too-large' };
+  const regions = [];
+  let cursor = 0;
+  let rowStart = 0;
+  for (const s of list) {
+    const regionBytes = batchCap * s.rows * 4;
+    const outOffsetBytes = alignUp(cursor, align);
+    regions.push({ name: s.name, rowStart, rows: s.rows, outOffsetBytes, regionBytes });
+    cursor = outOffsetBytes + regionBytes;
+    rowStart += s.rows;
+  }
+  return {
+    fused: true,
+    ty,
+    cols,
+    rowsTotal: rowStart,
+    totalWeightBytes,
+    regions,
+    outBytes: alignUp(cursor, align),
+  };
+}
+
+// Build a packed multi-output matmul for one quant type. The weight buffer is the
+// row-major concatenation of every packed tensor; the epilogue maps a global row
+// back to (projection, local row) and writes to the matching aligned sub-range.
+export function buildPackedMatmulWgsl(quantKind) {
+  const layout = QUANT_LAYOUT[quantKind] || QUANT_LAYOUT.f32;
+  const cached = !!layout.cachedX;
+
+  const body = cached
+    ? emitCachedBlock(quantKind, '', 'acc', (e) => `xs[${e}]`)
+    : emitUncachedBody(quantKind, '', 'acc', (e, mi) => `x_buf[${mi} * cols + ${e}]`, 'w_buf');
+
+  const loop = cached
+    ? /* wgsl */ `
+  let n_blocks = cols >> 8u;
+  let row_off = row * n_blocks * ${layout.blockBytes}u;
+  let lin = ry * 32u + tid;
+  for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
+    for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
+      for (var lt: u32 = lin; lt < 256u; lt = lt + 128u) {
+        xs[lt] = x_buf[mi * cols + bi * 256u + lt];
+      }
+      workgroupBarrier();
+      if (row < rows) {
+        ${body}
+      }
+      workgroupBarrier();
+    }
+  }`
+    : /* wgsl */ `
+  if (row < rows) {
+    ${body}
+  }`;
+
+  // Resolve which packed projection this global row belongs to, then write the
+  // reduced sum into that projection's aligned sub-range (token-major stride).
+  const writeTarget = (sumExpr) => /* wgsl */ `
+      var wbase: u32 = 0u;
+      var wrow: u32 = 0u;
+      var worows: u32 = 0u;
+      if (row >= params.rs0 && row < params.rs0 + params.rn0) {
+        wbase = params.ob0; wrow = row - params.rs0; worows = params.rn0;
+      } else if (row >= params.rs1 && row < params.rs1 + params.rn1) {
+        wbase = params.ob1; wrow = row - params.rs1; worows = params.rn1;
+      } else if (row >= params.rs2 && row < params.rs2 + params.rn2) {
+        wbase = params.ob2; wrow = row - params.rs2; worows = params.rn2;
+      } else if (row >= params.rs3 && row < params.rs3 + params.rn3) {
+        wbase = params.ob3; wrow = row - params.rs3; worows = params.rn3;
+      }
+      y_buf[wbase + mi * worows + wrow] = ${sumExpr};`;
+
+  const reduce = /* wgsl */ `
+  let idx = ry * 32u + tid;
+  for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
+    smem[idx] = acc[mi];
+    workgroupBarrier();
+    if (tid < 16u) { smem[idx] = smem[idx] + smem[idx + 16u]; }
+    workgroupBarrier();
+    if (tid < 8u) { smem[idx] = smem[idx] + smem[idx + 8u]; }
+    workgroupBarrier();
+    if (tid < 4u) { smem[idx] = smem[idx] + smem[idx + 4u]; }
+    workgroupBarrier();
+    if (tid < 2u) { smem[idx] = smem[idx] + smem[idx + 2u]; }
+    workgroupBarrier();
+    if (tid == 0u && row < rows) {
+      ${writeTarget('smem[idx] + smem[idx + 1u]')}
+    }
+    workgroupBarrier();
+  }`;
+
+  return /* wgsl */ `${matmulStructs()}
+struct PackedMatmulParams {
+  rows: u32,
+  cols: u32,
+  rs0: u32,
+  rn0: u32,
+  ob0: u32,
+  rs1: u32,
+  rn1: u32,
+  ob1: u32,
+  rs2: u32,
+  rn2: u32,
+  ob2: u32,
+  rs3: u32,
+  rn3: u32,
+  ob3: u32,
+  _p0: u32,
+  _p1: u32,
+}
+@group(0) @binding(0) var<storage, read> w_buf: array<u32>;
+@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y_buf: array<f32>;
+@group(0) @binding(3) var<uniform> params: PackedMatmulParams;
+@group(0) @binding(4) var<uniform> batch: BatchParams;
+${emitLoaders('', 'w_buf')}
+var<workgroup> smem: array<f32, 128>;${cached ? '\nvar<workgroup> xs: array<f32, 256>;' : ''}
+
+@compute @workgroup_size(32, 4, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let tid = lid.x;
+  let ry = lid.y;
+  let row = wid.x * 4u + ry;
+  let rows = params.rows;
+  let cols = params.cols;
+  var acc: array<f32, 16>;
+  for (var zi: u32 = 0u; zi < 16u; zi = zi + 1u) {
+    acc[zi] = 0.0;
+  }
+${loop}
+${reduce}
+}
+`;
+}
+
 // Fused ffn_gate + ffn_up + swiglu: one dispatch computes both projections from
 // the same activations and writes silu(gate) * up straight into the ffn output,
 // eliminating the ffnUp global round-trip and two dispatches per layer. Only
@@ -1807,6 +1982,70 @@ fn main(
 }
 `;
 
+// ---- 7b. Fused residual-1 + post-norm (RMSNorm before FFN) -------------------
+// `resAdd` (x += needle_attn_scale * attnOut) and the following `postNorm`
+// (RMSNorm into scratch.xn) are fused into ONE per-token workgroup dispatch:
+// the residual is added and the norm is reduced from the just-written x_buf in a
+// single pass. This removes 24 dispatches/token and 24 full scratch.x global
+// read/write round-trips while keeping the needle `attn_scale` inhibition
+// bit-for-bit identical (the scale is read from the same controls vec4). The
+// RMS reduction reads back the values this same lane wrote, so no extra barrier
+// beyond the tree reduction is needed.
+const WGSL_RES_ADD_RMSNORM = /* wgsl */ `
+struct ResAddNormParams {
+  n: u32,
+  layer: u32,
+  is_ffn: u32,
+  eps: f32,
+}
+struct BatchParams {
+  m: u32,
+  _a: u32,
+  _b: u32,
+  _c: u32,
+}
+@group(0) @binding(0) var<storage, read_write> x_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> delta_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> controls: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> w_norm: array<f32>;
+@group(0) @binding(4) var<storage, read_write> xn_buf: array<f32>;
+@group(0) @binding(5) var<uniform> params: ResAddNormParams;
+@group(0) @binding(6) var<uniform> batch: BatchParams;
+
+var<workgroup> red: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let tid = lid.x;
+  let mi = wid.x;
+  let n = params.n;
+  let base = mi * n;
+  let ctrl = controls[params.layer];
+  let scale = select(ctrl.x, ctrl.y, params.is_ffn != 0u);
+  var ss: f32 = 0.0;
+  for (var i: u32 = tid; i < n; i = i + 256u) {
+    let v = x_buf[base + i] + scale * delta_buf[base + i];
+    x_buf[base + i] = v;
+    ss = ss + v * v;
+  }
+  red[tid] = ss;
+  workgroupBarrier();
+  var stride: u32 = 128u;
+  while (stride > 0u) {
+    if (tid < stride) { red[tid] = red[tid] + red[tid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let inv = inverseSqrt(red[0] / f32(n) + params.eps);
+  for (var i: u32 = tid; i < n; i = i + 256u) {
+    xn_buf[base + i] = x_buf[base + i] * inv * w_norm[i];
+  }
+}
+`;
+
 // ---- 8. Repeat Penalty + GPU Top-K Reduction (256 workgroups x 2 -> 512 cands) -
 
 const WGSL_REPEAT_PENALTY = /* wgsl */ `
@@ -2053,6 +2292,9 @@ export function shaderSources() {
     full_attn_f32kv: buildFullAttnWgsl(false),
     swiglu: WGSL_SWIGLU,
     res_add: WGSL_RESIDUAL_ADD,
+    res_add_norm: WGSL_RES_ADD_RMSNORM,
+    packed_matmul_q4k: buildPackedMatmulWgsl('q4k'),
+    packed_matmul_f32: buildPackedMatmulWgsl('f32'),
     res_post: WGSL_RESIDUAL_POST,
     post_layer: WGSL_POST_LAYER,
     rep_penalty: WGSL_REPEAT_PENALTY,
@@ -2335,6 +2577,37 @@ export function jsFusedResidualPost(x, delta, opts) {
   return rmsOut;
 }
 
+// JS mirror of WGSL_RES_ADD_RMSNORM for CPU parity tests. Applies
+// `x += scale * delta` in place and returns the RMSNormed output
+// (`x * inv * w`), matching the fused GPU pass exactly.
+export function jsFusedResidualAddNorm(x, delta, opts) {
+  const {
+    n,
+    layer,
+    isFfn = false,
+    controls,
+    w,
+    eps = 1e-6,
+    m = 1,
+    xnOut = null,
+  } = opts;
+  const ctrl = (controls && controls[layer]) || { attn: 1, ffn: 1, ablit: 0 };
+  const scale = isFfn ? ctrl.ffn : ctrl.attn;
+  const xn = xnOut || new Float32Array(m * n);
+  for (let mi = 0; mi < m; mi++) {
+    const base = mi * n;
+    let ss = 0;
+    for (let i = 0; i < n; i++) {
+      const v = x[base + i] + scale * delta[base + i];
+      x[base + i] = v;
+      ss += v * v;
+    }
+    const inv = 1 / Math.sqrt(ss / n + eps);
+    for (let i = 0; i < n; i++) xn[base + i] = x[base + i] * inv * w[i];
+  }
+  return xn;
+}
+
 // ---- WebGPU Engine Factory ----------------------------------------------------
 
 function pad4(n) {
@@ -2367,6 +2640,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const adapter = probe.adapter;
   const maxStorage = Math.min(adapter.limits.maxStorageBufferBindingSize || 134217728, 268435456);
   const maxBuf = Math.min(adapter.limits.maxBufferSize || 268435456, 536870912);
+  // Storage-buffer binding offsets must be a multiple of this (default 256 B).
+  const minAlign = adapter.limits.minStorageBufferOffsetAlignment || 256;
   const requiredLimits = {
     maxStorageBufferBindingSize: Math.max(128 * 1024 * 1024, maxStorage),
     maxBufferSize: Math.max(256 * 1024 * 1024, maxBuf),
@@ -2490,8 +2765,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const [
     mvQ4k, mvQ5k, mvQ6k, mvQ80, mvF32,
     pRms, pGdnConv, pGdnStep, pFullPrep, pFullAttn,
-    pSwiglu, pResAdd, pResPost, pRepPen, pTopk,
+    pSwiglu, pResAdd, pResAddNorm, pResPost, pRepPen, pTopk,
     fq4k, fq5k, fq6k, fq80, ff32,
+    pkQ4k, pkQ5k, pkQ6k, pkQ80, pkF32,
   ] = await Promise.all([
     mkPipe(buildMatmulWgsl('q4k', mmOpts), 'mm_q4k'),
     mkPipe(buildMatmulWgsl('q5k', mmOpts), 'mm_q5k'),
@@ -2505,6 +2781,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     mkPipe(buildFullAttnWgsl(true), 'full_attn'),
     mkPipe(WGSL_SWIGLU, 'swiglu'),
     mkPipe(WGSL_RESIDUAL_ADD, 'res_add'),
+    mkPipe(WGSL_RES_ADD_RMSNORM, 'res_add_norm'),
     mkPipe(WGSL_RESIDUAL_POST, 'res_post'),
     mkPipe(WGSL_REPEAT_PENALTY, 'rep_penalty'),
     mkPipe(WGSL_TOPK_REDUCE, 'topk'),
@@ -2513,6 +2790,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     mkPipe(buildFusedSwiGLUWgsl('q6k'), 'fused_swiglu_q6k'),
     mkPipe(buildFusedSwiGLUWgsl('q8_0'), 'fused_swiglu_q8_0'),
     mkPipe(buildFusedSwiGLUWgsl('f32'), 'fused_swiglu_f32'),
+    mkPipe(buildPackedMatmulWgsl('q4k'), 'packed_mm_q4k'),
+    mkPipe(buildPackedMatmulWgsl('q5k'), 'packed_mm_q5k'),
+    mkPipe(buildPackedMatmulWgsl('q6k'), 'packed_mm_q6k'),
+    mkPipe(buildPackedMatmulWgsl('q8_0'), 'packed_mm_q8_0'),
+    mkPipe(buildPackedMatmulWgsl('f32'), 'packed_mm_f32'),
   ]);
 
   const fusedPipes = {
@@ -2521,6 +2803,17 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     [GGML_Q6_K]: fq6k,
     [GGML_Q8_0]: fq80,
     [GGML_F32]: ff32,
+  };
+
+  // Packed multi-output projection pipelines, keyed by quant type. Used to fuse
+  // the input-sharing qkv+gate+beta+alpha (GDN) and q+k+v (full attention)
+  // projections into a single dispatch when they share a quant type.
+  const packedPipes = {
+    [GGML_Q4_K]: pkQ4k,
+    [GGML_Q5_K]: pkQ5k,
+    [GGML_Q6_K]: pkQ6k,
+    [GGML_Q8_0]: pkQ80,
+    [GGML_F32]: pkF32,
   };
 
   // Specialised lm_head pipeline (shared-x staging + fused penalty/top-k). Only
@@ -2555,6 +2848,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     fullAttn: pFullAttn,
     swiglu: pSwiglu,
     resAdd: pResAdd,
+    resAddNorm: pResAddNorm,
     resPost: pResPost,
     repPenalty: pRepPen,
     topk: pTopk,
@@ -2723,6 +3017,78 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     return { pipe: pipes.rmsnorm, bg, wgX: 1 };
   }
 
+  // Packed multi-output projection: concatenates same-quant weight tensors into
+  // one GPU buffer and dispatches one matmul writing to aligned sub-ranges of a
+  // single contiguous output buffer. `specs` are [{ name, w }] in region order;
+  // `plan` is the pure layout from planProjectionFusion().
+  function makePackedMatvecOp(specs, plan, xBuf, yBuf, name) {
+    const pipe = packedPipes[plan.ty];
+    if (!pipe) return null;
+    const packed = new Uint8Array(plan.totalWeightBytes);
+    let off = 0;
+    for (const s of specs) {
+      const src = new Uint8Array(wasm.memory.buffer, s.w.off, s.w.bytes);
+      packed.set(src, off);
+      off += s.w.bytes;
+    }
+    const wBuf = device.createBuffer({
+      size: Math.max(16, pad4(packed.byteLength)),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(wBuf, 0, packed);
+    const uArr = new Uint32Array(16);
+    uArr[0] = plan.rowsTotal;
+    uArr[1] = plan.cols;
+    for (let p = 0; p < 4; p++) {
+      const rg = plan.regions[p] || { rowStart: 0, rows: 0, outOffsetBytes: 0 };
+      uArr[2 + p * 3] = rg.rowStart;
+      uArr[3 + p * 3] = rg.rows;
+      uArr[4 + p * 3] = rg.outOffsetBytes >>> 2;
+    }
+    const uBuf = createUniformU32(uArr);
+    const bg = device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: wBuf } },
+        { binding: 1, resource: { buffer: xBuf } },
+        { binding: 2, resource: { buffer: yBuf } },
+        { binding: 3, resource: { buffer: uBuf } },
+        { binding: 4, resource: { buffer: batchU } },
+      ],
+    });
+    return { pipe, bg, wgX: Math.ceil(plan.rowsTotal / 4), name };
+  }
+
+  // Fused residual-1 (x += attn_scale*attnOut) + post-norm (RMSNorm -> xn).
+  function makeResAddNormOp(wPtr, layer) {
+    const wBuf = uploadF32FromWasmPtr(wPtr, E);
+    const uArr = new ArrayBuffer(16);
+    const u32 = new Uint32Array(uArr);
+    u32[0] = E;
+    u32[1] = layer;
+    u32[2] = 0; // is_ffn = 0 (attention residual)
+    new Float32Array(uArr)[3] = cfg.rms_eps;
+    const uBuf = createUniformU32(new Uint32Array(uArr));
+    const bg = device.createBindGroup({
+      layout: pipes.resAddNorm.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: scratch.x } },
+        { binding: 1, resource: { buffer: scratch.attnOut } },
+        { binding: 2, resource: { buffer: scratch.controls } },
+        { binding: 3, resource: { buffer: wBuf } },
+        { binding: 4, resource: { buffer: scratch.xn } },
+        { binding: 5, resource: { buffer: uBuf } },
+        { binding: 6, resource: { buffer: batchU } },
+      ],
+    });
+    return { pipe: pipes.resAddNorm, bg };
+  }
+
+  // Build the sliced downstream binding for a packed output region.
+  function packedRegionBinding(buffer, region) {
+    return { buffer, offset: region.outOffsetBytes, size: region.regionBytes };
+  }
+
   const swigluBg = device.createBindGroup({
     layout: pipes.swiglu.getBindGroupLayout(0),
     entries: [
@@ -2753,6 +3119,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   // Upload all 24 layers + state buffers
   const gpuLayers = [];
   const stateBuffersToZero = [];
+  // Fusion telemetry counters (reported through engine.capabilities).
+  let fusedGdnProjLayers = 0;
+  let fusedFullQkvLayers = 0;
 
   for (let li = 0; li < N_LAYER; li++) {
     if (onProgress && (li % 4 === 0 || li === N_LAYER - 1)) {
@@ -2760,7 +3129,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     }
     const ml = manifest.layers[li];
     const attnNorm = makeNormOp(ml.attn_norm_ptr, scratch.x, scratch.xn);
-    const postNorm = makeNormOp(ml.post_norm_ptr, scratch.x, scratch.xn);
+    // residual-1 (x += attn_scale*attnOut) + post-norm (RMSNorm -> xn) fused into
+    // ONE dispatch, replacing the previous separate resAdd + postNorm pair.
+    const resAddNorm = makeResAddNormOp(ml.post_norm_ptr, li);
     // Fuse ffn_gate + ffn_up + swiglu into one dispatch when both projections use
     // the same quant type; otherwise keep the three-pass fallback.
     const canFuse = ml.ffn_gate.ty === ml.ffn_up.ty && !!fusedPipes[ml.ffn_gate.ty];
@@ -2774,18 +3145,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       ? null
       : makeMatvecOp(ml.ffn_up, scratch.xn, scratch.ffnUp, 0, batchU, `blk.${li}.ffn_up`);
     const ffnDown = makeMatvecOp(ml.ffn_down, scratch.ffnGate, scratch.ffnOut, 0, batchU, `blk.${li}.ffn_down`);
-
-    const resAttnU = createUniformU32(new Uint32Array([E, li, 0, 0]));
-    const resAttnBg = device.createBindGroup({
-      layout: pipes.resAdd.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: scratch.x } },
-        { binding: 1, resource: { buffer: scratch.attnOut } },
-        { binding: 2, resource: { buffer: scratch.controls } },
-        { binding: 3, resource: { buffer: resAttnU } },
-        { binding: 4, resource: { buffer: batchU } },
-      ],
-    });
 
     // Static per-layer fused residual-2 + post uniform (layer index fixed).
     const resPostU = createUniformU32(new Uint32Array([E, li, 1, 0]));
@@ -2804,10 +3163,37 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     });
 
     if (ml.kind === 'gdn') {
-      const qkv = makeMatvecOp(ml.qkv, scratch.xn, scratch.qkv, 0, batchU, `blk.${li}.attn_qkv`);
-      const gate = makeMatvecOp(ml.gate, scratch.xn, scratch.z, 0, batchU, `blk.${li}.attn_gate`);
-      const beta = makeMatvecOp(ml.beta, scratch.xn, scratch.beta, 0, batchU, `blk.${li}.ssm_beta`);
-      const alpha = makeMatvecOp(ml.alpha, scratch.xn, scratch.alpha, 0, batchU, `blk.${li}.ssm_alpha`);
+      // Pack the four input-sharing GDN projections (qkv, gate, beta, alpha) into
+      // ONE weight buffer + ONE dispatch when they share a quant type and fit in
+      // <= 104 MiB; otherwise fall back to four separate dispatches.
+      const gdnProjSpecs = [
+        { name: 'qkv', w: ml.qkv },
+        { name: 'gate', w: ml.gate },
+        { name: 'beta', w: ml.beta },
+        { name: 'alpha', w: ml.alpha },
+      ];
+      const gdnPlan = planProjectionFusion(
+        gdnProjSpecs.map((s) => ({ name: s.name, ty: s.w.ty, rows: s.w.rows, cols: s.w.cols, bytes: s.w.bytes })),
+        { batchCap: BATCH_CAP, align: minAlign },
+      );
+      let gdnProjOp = null;
+      let gdnProjOut = null;
+      let gdnReg = null;
+      if (gdnPlan.fused && packedPipes[gdnPlan.ty]) {
+        const outBuf = createZeroStorage(gdnPlan.outBytes);
+        const op = makePackedMatvecOp(gdnProjSpecs, gdnPlan, scratch.xn, outBuf, `blk.${li}.gdn_proj`);
+        if (op) {
+          gdnProjOp = op;
+          gdnProjOut = outBuf;
+          gdnReg = {};
+          for (const r of gdnPlan.regions) gdnReg[r.name] = r;
+          fusedGdnProjLayers += 1;
+        }
+      }
+      const qkv = gdnProjOp ? null : makeMatvecOp(ml.qkv, scratch.xn, scratch.qkv, 0, batchU, `blk.${li}.attn_qkv`);
+      const gate = gdnProjOp ? null : makeMatvecOp(ml.gate, scratch.xn, scratch.z, 0, batchU, `blk.${li}.attn_gate`);
+      const beta = gdnProjOp ? null : makeMatvecOp(ml.beta, scratch.xn, scratch.beta, 0, batchU, `blk.${li}.ssm_beta`);
+      const alpha = gdnProjOp ? null : makeMatvecOp(ml.alpha, scratch.xn, scratch.alpha, 0, batchU, `blk.${li}.ssm_alpha`);
       const out = makeMatvecOp(ml.out, scratch.gdnY, scratch.attnOut, 0, batchU, `blk.${li}.ssm_out`);
 
       const convW = uploadF32FromWasmPtr(ml.conv1d_ptr, QKV_DIM * cfg.ssm_d_conv);
@@ -2829,7 +3215,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       const convBg = device.createBindGroup({
         layout: pipes.gdnConv.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: scratch.qkv } },
+          { binding: 0, resource: gdnProjOp ? packedRegionBinding(gdnProjOut, gdnReg.qkv) : { buffer: scratch.qkv } },
           { binding: 1, resource: { buffer: convW } },
           { binding: 2, resource: { buffer: convState } },
           { binding: 3, resource: { buffer: scratch.convOut } },
@@ -2840,9 +3226,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         layout: pipes.gdnStep.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: scratch.convOut } },
-          { binding: 1, resource: { buffer: scratch.z } },
-          { binding: 2, resource: { buffer: scratch.alpha } },
-          { binding: 3, resource: { buffer: scratch.beta } },
+          { binding: 1, resource: gdnProjOp ? packedRegionBinding(gdnProjOut, gdnReg.gate) : { buffer: scratch.z } },
+          { binding: 2, resource: gdnProjOp ? packedRegionBinding(gdnProjOut, gdnReg.alpha) : { buffer: scratch.alpha } },
+          { binding: 3, resource: gdnProjOp ? packedRegionBinding(gdnProjOut, gdnReg.beta) : { buffer: scratch.beta } },
           { binding: 4, resource: { buffer: ssmConst } },
           { binding: 5, resource: { buffer: ssmState } },
           { binding: 6, resource: { buffer: scratch.gdnY } },
@@ -2853,7 +3239,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       gpuLayers.push({
         kind: 'gdn',
         attnNorm,
-        postNorm,
+        resAddNorm,
+        gdnProjOp,
         qkv,
         gate,
         beta,
@@ -2865,13 +3252,37 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         ffnGate,
         ffnUp,
         ffnDown,
-        resAttnBg,
         resPostBg,
       });
     } else {
-      const q = makeMatvecOp(ml.q, scratch.xn, scratch.qg, 0, batchU, `blk.${li}.attn_q`);
-      const k = makeMatvecOp(ml.k, scratch.xn, scratch.k, 0, batchU, `blk.${li}.attn_k`);
-      const v = makeMatvecOp(ml.v, scratch.xn, scratch.v, 0, batchU, `blk.${li}.attn_v`);
+      // Pack q, k, v (all read scratch.xn) into ONE weight buffer + ONE dispatch
+      // when they share a quant type and fit in <= 104 MiB; else separate.
+      const fullQkvSpecs = [
+        { name: 'q', w: ml.q },
+        { name: 'k', w: ml.k },
+        { name: 'v', w: ml.v },
+      ];
+      const fullPlan = planProjectionFusion(
+        fullQkvSpecs.map((s) => ({ name: s.name, ty: s.w.ty, rows: s.w.rows, cols: s.w.cols, bytes: s.w.bytes })),
+        { batchCap: BATCH_CAP, align: minAlign },
+      );
+      let fullQkvOp = null;
+      let fullQkvOut = null;
+      let fullReg = null;
+      if (fullPlan.fused && packedPipes[fullPlan.ty]) {
+        const outBuf = createZeroStorage(fullPlan.outBytes);
+        const op = makePackedMatvecOp(fullQkvSpecs, fullPlan, scratch.xn, outBuf, `blk.${li}.full_qkv`);
+        if (op) {
+          fullQkvOp = op;
+          fullQkvOut = outBuf;
+          fullReg = {};
+          for (const r of fullPlan.regions) fullReg[r.name] = r;
+          fusedFullQkvLayers += 1;
+        }
+      }
+      const q = fullQkvOp ? null : makeMatvecOp(ml.q, scratch.xn, scratch.qg, 0, batchU, `blk.${li}.attn_q`);
+      const k = fullQkvOp ? null : makeMatvecOp(ml.k, scratch.xn, scratch.k, 0, batchU, `blk.${li}.attn_k`);
+      const v = fullQkvOp ? null : makeMatvecOp(ml.v, scratch.xn, scratch.v, 0, batchU, `blk.${li}.attn_v`);
       const o = makeMatvecOp(ml.o, scratch.att, scratch.attnOut, 0, batchU, `blk.${li}.attn_output`);
       const qkPacked = new Float32Array(cfg.head_dim * 2);
       qkPacked.set(new Float32Array(wasm.memory.buffer, ml.q_norm_ptr, cfg.head_dim), 0);
@@ -2891,9 +3302,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       const prepBg = device.createBindGroup({
         layout: pipes.fullPrep.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: scratch.qg } },
-          { binding: 1, resource: { buffer: scratch.k } },
-          { binding: 2, resource: { buffer: scratch.v } },
+          { binding: 0, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.q) : { buffer: scratch.qg } },
+          { binding: 1, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.k) : { buffer: scratch.k } },
+          { binding: 2, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.v) : { buffer: scratch.v } },
           { binding: 3, resource: { buffer: qkNormW } },
           { binding: 4, resource: { buffer: scratch.q } },
           { binding: 5, resource: { buffer: kvK } },
@@ -2905,7 +3316,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         layout: pipes.fullAttn.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: scratch.q } },
-          { binding: 1, resource: { buffer: scratch.qg } },
+          { binding: 1, resource: fullQkvOp ? packedRegionBinding(fullQkvOut, fullReg.q) : { buffer: scratch.qg } },
           { binding: 2, resource: { buffer: kvK } },
           { binding: 3, resource: { buffer: kvV } },
           { binding: 4, resource: { buffer: scratch.att } },
@@ -2916,7 +3327,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       gpuLayers.push({
         kind: 'full',
         attnNorm,
-        postNorm,
+        resAddNorm,
+        fullQkvOp,
         q,
         k,
         v,
@@ -2927,7 +3339,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         ffnGate,
         ffnUp,
         ffnDown,
-        resAttnBg,
         resPostBg,
       });
     }
@@ -3154,7 +3565,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
 
     const enc = device.createCommandEncoder();
     const pass = enc.beginComputePass();
-    const resWg = Math.ceil((M * E) / 256);
     const swigluWg = Math.ceil((M * FF) / 256);
     const convWg = Math.ceil(QKV_DIM / 64);
 
@@ -3163,10 +3573,15 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       dispatchOp(pass, l.attnNorm);
 
       if (l.kind === 'gdn') {
-        dispatchOp(pass, l.qkv);
-        dispatchOp(pass, l.gate);
-        dispatchOp(pass, l.beta);
-        dispatchOp(pass, l.alpha);
+        // One packed dispatch for qkv+gate+beta+alpha, or four fallback passes.
+        if (l.gdnProjOp) {
+          dispatchOp(pass, l.gdnProjOp);
+        } else {
+          dispatchOp(pass, l.qkv);
+          dispatchOp(pass, l.gate);
+          dispatchOp(pass, l.beta);
+          dispatchOp(pass, l.alpha);
+        }
 
         pass.setPipeline(pipes.gdnConv);
         pass.setBindGroup(0, l.convBg);
@@ -3178,9 +3593,14 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
 
         dispatchOp(pass, l.out);
       } else {
-        dispatchOp(pass, l.q);
-        dispatchOp(pass, l.k);
-        dispatchOp(pass, l.v);
+        // One packed dispatch for q+k+v, or three fallback passes.
+        if (l.fullQkvOp) {
+          dispatchOp(pass, l.fullQkvOp);
+        } else {
+          dispatchOp(pass, l.q);
+          dispatchOp(pass, l.k);
+          dispatchOp(pass, l.v);
+        }
 
         pass.setPipeline(pipes.fullPrep);
         pass.setBindGroup(0, l.prepBg);
@@ -3193,13 +3613,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         dispatchOp(pass, l.o);
       }
 
-      // Residual 1 (needle attn_scale)
-      pass.setPipeline(pipes.resAdd);
-      pass.setBindGroup(0, l.resAttnBg);
-      pass.dispatchWorkgroups(resWg);
+      // Residual 1 (needle attn_scale) + post-norm fused into one per-token pass.
+      pass.setPipeline(pipes.resAddNorm);
+      pass.setBindGroup(0, l.resAddNorm.bg);
+      pass.dispatchWorkgroups(M);
 
       // SwiGLU FFN: one fused dispatch (gate+up+swiglu) when possible, else 3 passes.
-      dispatchOp(pass, l.postNorm);
       if (l.ffnFusedOp) {
         dispatchOp(pass, l.ffnFusedOp);
       } else {
@@ -3455,6 +3874,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       fusedLmHead: !!fusedLmHead,
       onlineSoftmax: true,
       vectorizedGdn: gdnVec4,
+      fusedGdnProjLayers,
+      fusedFullQkvLayers,
+      fusedResNorm: true,
     },
     syncControlsFromWasm,
     calibrateRefusal,
