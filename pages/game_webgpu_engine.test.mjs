@@ -34,6 +34,7 @@ import {
   planPrefillChunks,
   createReferenceModel,
   referencePrefill,
+  refMatmul,
   createWebGpuEngine,
   chooseSubgroupMode,
   dequantBlockRef,
@@ -46,6 +47,10 @@ import {
   packF16Pair,
   unpackF16Pair,
   jsFusedResidualPost,
+  jsFusedResidualAddNorm,
+  planProjectionFusion,
+  buildPackedMatmulWgsl,
+  alignUp,
 } from './game_webgpu_engine.mjs';
 
 // ---------------------------------------------------------------------------
@@ -406,9 +411,10 @@ globalThis.GPUBufferUsage = {
 globalThis.GPUMapMode = { READ: 1 };
 
 function makeMockDevice() {
-  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, pipeDispatches: {} };
+  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, pipeDispatches: {}, buffers: [] };
   const makeBuffer = (desc) => {
     const size = Math.max(16, desc.size | 0);
+    stats.buffers.push({ size, usage: desc.usage });
     const ab = new ArrayBuffer(size);
     if ((desc.usage & GPUBufferUsage.MAP_READ) !== 0) new Float32Array(ab).fill(1.0);
     return {
@@ -1042,7 +1048,7 @@ test('packed KV shaders emit pack2x16float and halve the u32 word count', () => 
 // 11. Dispatch-count reduction from the fused residual-2 + post pass
 // ---------------------------------------------------------------------------
 
-test('fused residual-2 + post emits one dispatch per layer and drops post_layer', async () => {
+test('fused residual-1+norm and residual-2 emit one dispatch per layer, drop post_layer/res_add', async () => {
   const cfg = smallCfg();
   const manifest = buildManifest(cfg);
   const wasm = makeFakeWasm();
@@ -1062,10 +1068,217 @@ test('fused residual-2 + post emits one dispatch per layer and drops post_layer'
     });
     const chunks = Math.ceil(32 / MAX_PREFILL_B);
     const layers = cfg.n_layer;
-    // Only residual-1 (attn) still uses res_add; residual-2 folded into res_post.
-    assert.equal(stats.pipeDispatches.res_add, layers * chunks, 'res_add count');
+    // residual-1 + postNorm now fused into res_add_norm; residual-2 into res_post.
+    assert.equal(stats.pipeDispatches.res_add_norm, layers * chunks, 'res_add_norm count');
     assert.equal(stats.pipeDispatches.res_post, layers * chunks, 'res_post count');
+    assert.equal(stats.pipeDispatches.res_add, undefined, 'standalone res_add must not run');
     assert.equal(stats.pipeDispatches.post_layer, undefined, 'post_layer must not run');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11b. Packed multi-output projection fusion (qkv+gate+beta+alpha, q+k+v)
+// ---------------------------------------------------------------------------
+
+// Deterministic pseudo-random weight matrix [rows, cols].
+function randMat(rows, cols, seed) {
+  const rng = lcg(seed);
+  const W = new Float32Array(rows * cols);
+  for (let i = 0; i < W.length; i++) W[i] = (rng() * 2 - 1) * 0.2;
+  return W;
+}
+
+test('packed projection math equals separate projections (M=1 and M=8)', () => {
+  const E = 16;
+  const specsRows = [10, 6, 3, 3]; // qkv, gate, beta, alpha row counts
+  const mats = specsRows.map((r, i) => randMat(r, E, 101 + i));
+  const rowsTotal = specsRows.reduce((a, b) => a + b, 0);
+  const Wpacked = new Float32Array(rowsTotal * E);
+  let ro = 0;
+  for (let i = 0; i < mats.length; i++) {
+    Wpacked.set(mats[i], ro * E);
+    ro += specsRows[i];
+  }
+  for (const M of [1, 8]) {
+    const X = randMat(M, E, 7 + M);
+    const packed = refMatmul(Wpacked, rowsTotal, E, X, M, M > 1);
+    let base = 0;
+    for (let i = 0; i < mats.length; i++) {
+      const sep = refMatmul(mats[i], specsRows[i], E, X, M, M > 1);
+      for (let m = 0; m < M; m++) {
+        for (let r = 0; r < specsRows[i]; r++) {
+          const p = packed[m * rowsTotal + base + r];
+          const s = sep[m * specsRows[i] + r];
+          assert.ok(Math.abs(p - s) <= 1e-5, `M=${M} proj ${i} row ${r} col ${m}: ${p} vs ${s}`);
+        }
+      }
+      base += specsRows[i];
+    }
+  }
+});
+
+test('planProjectionFusion packs same-quant subsets with aligned, in-budget layout', () => {
+  const align = 256;
+  const batchCap = 8;
+  const specs = [
+    { name: 'qkv', ty: 12, rows: 64, cols: 128, bytes: 64 * 288 },
+    { name: 'gate', ty: 12, rows: 32, cols: 128, bytes: 32 * 288 },
+    { name: 'beta', ty: 12, rows: 16, cols: 128, bytes: 16 * 288 },
+    { name: 'alpha', ty: 12, rows: 16, cols: 128, bytes: 16 * 288 },
+  ];
+  const plan = planProjectionFusion(specs, { batchCap, align });
+  assert.equal(plan.fused, true);
+  assert.equal(plan.rowsTotal, 128);
+  assert.equal(plan.totalWeightBytes, specs.reduce((a, s) => a + s.bytes, 0));
+  assert.ok(plan.totalWeightBytes <= 104 * 1024 * 1024, 'packed weights exceed 104 MiB');
+  let prevEnd = 0;
+  for (const r of plan.regions) {
+    assert.equal(r.outOffsetBytes % align, 0, `${r.name}: offset not ${align}-aligned`);
+    assert.ok(r.outOffsetBytes >= prevEnd, `${r.name}: overlapping region`);
+    assert.equal(r.regionBytes, batchCap * r.rows * 4, `${r.name}: region size`);
+    prevEnd = r.outOffsetBytes + r.regionBytes;
+  }
+  assert.ok(plan.outBytes >= prevEnd, 'output buffer too small');
+  assert.equal(plan.outBytes % align, 0, 'output size not aligned');
+  // Row starts are cumulative.
+  assert.deepEqual(plan.regions.map((r) => r.rowStart), [0, 64, 96, 112]);
+});
+
+test('planProjectionFusion falls back on mixed quant types and oversize packs', () => {
+  const mixed = planProjectionFusion([
+    { name: 'a', ty: 12, rows: 8, cols: 8, bytes: 64 },
+    { name: 'b', ty: 14, rows: 8, cols: 8, bytes: 64 },
+  ]);
+  assert.equal(mixed.fused, false);
+  assert.equal(mixed.reason, 'mixed-quant');
+
+  const cols = planProjectionFusion([
+    { name: 'a', ty: 12, rows: 8, cols: 8, bytes: 64 },
+    { name: 'b', ty: 12, rows: 8, cols: 16, bytes: 128 },
+  ]);
+  assert.equal(cols.fused, false);
+  assert.equal(cols.reason, 'mixed-cols');
+
+  const big = planProjectionFusion(
+    [
+      { name: 'a', ty: 12, rows: 8, cols: 8, bytes: 60 * 1024 * 1024 },
+      { name: 'b', ty: 12, rows: 8, cols: 8, bytes: 60 * 1024 * 1024 },
+    ],
+    { maxBytes: 104 * 1024 * 1024 },
+  );
+  assert.equal(big.fused, false);
+  assert.equal(big.reason, 'too-large');
+
+  assert.equal(alignUp(0, 256), 0);
+  assert.equal(alignUp(1, 256), 256);
+  assert.equal(alignUp(256, 256), 256);
+  assert.equal(alignUp(257, 256), 512);
+});
+
+test('packed matmul shader maps global rows back to aligned sub-ranges', () => {
+  for (const kind of ['q4k', 'f32']) {
+    const src = buildPackedMatmulWgsl(kind);
+    assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}: one entry`);
+    assert.match(src, /struct PackedMatmulParams/, `${kind}: missing params struct`);
+    assert.match(src, /params\.rs0/, `${kind}: missing region mapping`);
+    assert.match(src, /wbase \+ mi \* worows \+ wrow/, `${kind}: epilogue not region-aware`);
+    const idx = parseBindings(src).sort((a, b) => a - b);
+    assert.deepEqual(idx, [0, 1, 2, 3, 4], `${kind}: binding layout`);
+  }
+});
+
+test('WGSL_RES_ADD_RMSNORM matches resAdd + rmsnorm for needle attn_scale 0/0.5/1/1.5', () => {
+  const shaders = shaderSources();
+  assert.ok(shaders.res_add_norm, 'res_add_norm shader missing');
+  assert.equal((shaders.res_add_norm.match(/@compute\b/g) || []).length, 1);
+  assert.match(shaders.res_add_norm, /x_buf\[base \+ i\] \+ scale \* delta_buf\[base \+ i\]/);
+  assert.match(shaders.res_add_norm, /xn_buf\[base \+ i\] = x_buf\[base \+ i\] \* inv \* w_norm\[i\]/);
+  const idx = parseBindings(shaders.res_add_norm).sort((a, b) => a - b);
+  assert.deepEqual(idx, [0, 1, 2, 3, 4, 5, 6], 'res_add_norm binding layout');
+
+  const n = 12;
+  const M = 3;
+  const w = randMat(1, n, 55);
+  const rng = lcg(99);
+  const baseX = new Float32Array(M * n);
+  const baseD = new Float32Array(M * n);
+  for (let i = 0; i < baseX.length; i++) {
+    baseX[i] = (rng() * 2 - 1) * 0.5;
+    baseD[i] = (rng() * 2 - 1) * 0.5;
+  }
+  for (const attn of [0.0, 0.5, 1.0, 1.5]) {
+    const controls = [{ attn, ffn: 1, ablit: 0 }];
+    // Fused path.
+    const xF = Float32Array.from(baseX);
+    const xnF = jsFusedResidualAddNorm(xF, baseD, { n, layer: 0, controls, w, eps: 1e-6, m: M });
+    // Sequential reference: resAdd then rmsnorm.
+    const xS = Float32Array.from(baseX);
+    for (let i = 0; i < xS.length; i++) xS[i] += attn * baseD[i];
+    const xnS = new Float32Array(M * n);
+    for (let m = 0; m < M; m++) {
+      let ss = 0;
+      for (let i = 0; i < n; i++) ss += xS[m * n + i] * xS[m * n + i];
+      const inv = 1 / Math.sqrt(ss / n + 1e-6);
+      for (let i = 0; i < n; i++) xnS[m * n + i] = xS[m * n + i] * inv * w[i];
+    }
+    assert.ok(maxAbsDiff(xF, xS) < 1e-6, `attn=${attn}: residual x mismatch`);
+    assert.ok(maxAbsDiff(xnF, xnS) < 1e-6, `attn=${attn}: fused norm mismatch`);
+  }
+});
+
+test('mock-WebGPU: packed projections cut per-token dispatch count sharply', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const gdnLayers = cfg.layer_kinds.filter((k) => k === 'gdn').length;
+    const fullLayers = cfg.layer_kinds.filter((k) => k === 'full').length;
+    // All weights are f32 in the mock manifest -> every layer fuses.
+    assert.equal(engine.capabilities.fusedGdnProjLayers, gdnLayers);
+    assert.equal(engine.capabilities.fusedFullQkvLayers, fullLayers);
+    assert.equal(engine.capabilities.fusedResNorm, true);
+
+    // Single-token decode: exactly one packed projection dispatch per layer.
+    stats.pipeDispatches = {};
+    await engine.generate({
+      promptIds: [1],
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    assert.equal(stats.pipeDispatches.packed_mm_f32, gdnLayers + fullLayers, 'one packed dispatch per layer');
+    assert.equal(stats.pipeDispatches.res_add_norm, cfg.n_layer, 'one res_add_norm per layer');
+
+    // Total dispatches for a single decode token must beat the unfused baseline.
+    // Fused per layer = attnNorm + proj(1) + conv/step or prep/attn + out +
+    // resAddNorm + ffnFused + ffnDown + resPost = 9. Baseline = 13 (gdn) / 12
+    // (full): 4->1 and 3->1 projections plus resAdd+postNorm 2->1.
+    const pd = stats.pipeDispatches;
+    const fusedLayerPerToken = gdnLayers * 9 + fullLayers * 9;
+    const baselineLayerPerToken = gdnLayers * 13 + fullLayers * 12;
+    const savedPerToken = baselineLayerPerToken - fusedLayerPerToken;
+    const logitDispatches =
+      (pd.lm_head || 0) +
+      (pd.topk_cand || 0) +
+      (pd.penalty_map || 0) +
+      (pd.topk || 0) +
+      (pd.rep_penalty || 0) +
+      ((pd.rmsnorm || 0) - cfg.n_layer); // outputNorm rmsnorm (attnNorm is per layer)
+    assert.ok(logitDispatches >= 1, 'logits path must dispatch');
+    assert.equal(stats.dispatches, fusedLayerPerToken + logitDispatches, 'fused total dispatch count');
+    assert.ok(savedPerToken >= 11, `expected >= 11 saved dispatches/token, got ${savedPerToken}`);
+    assert.ok(stats.dispatches < baselineLayerPerToken + logitDispatches, 'no reduction vs baseline');
+
+    // Every GPU buffer created by the engine stays within the 104 MiB budget.
+    for (const b of stats.buffers) {
+      assert.ok(b.size <= 104 * 1024 * 1024, `buffer ${b.size} B exceeds 104 MiB`);
+    }
   });
 });
 
