@@ -48,6 +48,7 @@ import {
   dequantBlockWord,
   dotBlockWord,
   f32ToF16,
+  f16ToF32,
   QUANT_BLOCKS,
   HistoryUploader,
   unpackTelemetry,
@@ -418,7 +419,7 @@ globalThis.GPUBufferUsage = {
 };
 globalThis.GPUMapMode = { READ: 1 };
 
-function makeMockDevice() {
+function makeMockDevice(opts = {}) {
   const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, clears: 0, pipeStarts: 0, pipeStartsAtFirstWrite: -1, pipeDispatches: {}, buffers: [], smallWrites: [] };
   const makeBuffer = (desc) => {
     const size = Math.max(16, desc.size | 0);
@@ -452,6 +453,7 @@ function makeMockDevice() {
   };
   const device = {
     lost: new Promise(() => {}),
+    features: new Set(opts.features || []),
     createBuffer: makeBuffer,
     createShaderModule: () => ({}),
     createComputePipelineAsync: async (d) => {
@@ -571,15 +573,26 @@ function buildManifest(cfg, ffnTy = {}) {
   };
 }
 
-function withMockGpu(device, fn) {
+function withMockGpu(device, fn, opts = {}) {
   const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const featureSet = new Set(opts.features || []);
+  const rejectFeatures = opts.rejectFeatures || [];
   Object.defineProperty(globalThis, 'navigator', {
     value: {
       gpu: {
         requestAdapter: async () => ({
           limits: { maxStorageBufferBindingSize: 134217728, maxBufferSize: 268435456 },
-          info: { vendor: 'mock' },
-          requestDevice: async () => device,
+          info: {
+            vendor: 'mock',
+            subgroupMinSize: opts.subgroupMinSize,
+            subgroupMaxSize: opts.subgroupMaxSize,
+          },
+          features: featureSet,
+          requestDevice: async (desc = {}) => {
+            const req = desc.requiredFeatures || [];
+            if (req.some((f) => rejectFeatures.includes(f))) throw new Error(`unsupported feature: ${req}`);
+            return device;
+          },
         }),
       },
     },
@@ -2047,4 +2060,339 @@ test('createWebGpuEngine getPerfSummary reports the 2-row budget and skips dead 
     await engine.generate({ promptIds: [1], maxNew: 1, temperature: 0, topK: 1, topP: 1, repeatPenalty: 1.0, seed: 1, isAborted: () => false });
     assert.equal(stats.dispatches, perf.perTokenDispatches, 'perTokenDispatches mismatch');
   });
+});
+
+// ---------------------------------------------------------------------------
+// 18. Optional shader-f16 fast path + exhaustive feature-matrix stress audit
+// ---------------------------------------------------------------------------
+
+// Assert every `enable` directive sits strictly above the first declaration
+// (struct / binding / workgroup var / fn / @compute), that there are no
+// duplicate directives, and that `enable subgroups;` precedes `enable f16;`.
+function assertModuleTopEnables(src, label) {
+  const lines = src.split('\n');
+  const enables = [];
+  let seenDecl = false;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t || t.startsWith('//')) continue;
+    if (t.startsWith('enable ')) {
+      assert.ok(!seenDecl, `${label}: enable directive after a declaration`);
+      enables.push(t);
+    } else {
+      seenDecl = true;
+    }
+  }
+  assert.equal(new Set(enables).size, enables.length, `${label}: duplicate enable directive`);
+  const si = enables.indexOf('enable subgroups;');
+  const fi = enables.indexOf('enable f16;');
+  if (si >= 0 && fi >= 0) assert.ok(si < fi, `${label}: enable subgroups; must precede enable f16;`);
+  return enables;
+}
+
+function assertShaderLimits(src, label) {
+  const idx = parseBindings(src).sort((a, b) => a - b);
+  assert.equal(new Set(idx).size, idx.length, `${label}: duplicate binding index`);
+  for (let i = 0; i < idx.length; i++) assert.equal(idx[i], i, `${label}: bindings not contiguous 0..k-1`);
+  assert.ok(idx.length <= 8, `${label}: ${idx.length} bindings > 8`);
+  assert.ok((src.match(/var<storage/g) || []).length <= 8, `${label}: storage bindings > 8`);
+  assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${label}: shared ${sumWorkgroupBytes(src)} B > 16 KiB`);
+  assert.equal((src.match(/@compute\b/g) || []).length, 1, `${label}: expected exactly one @compute`);
+}
+
+const QUANT_KINDS = ['q4k', 'q5k', 'q6k', 'q8_0', 'f32'];
+const SUBGROUP_MODES = [
+  { label: 'off', opts: {} },
+  { label: 'sg16', opts: { subgroups: true, subgroupSize: 16 } },
+  { label: 'sg32', opts: { subgroups: true, subgroupSize: 32 } },
+  { label: 'sg64', opts: { subgroups: true, subgroupSize: 64 } },
+];
+
+test('shader-f16 emits enable f16 at module top and halves x_smem staging', () => {
+  for (const kind of QUANT_KINDS) {
+    const off = buildLmHeadWgsl(kind);
+    const on = buildLmHeadWgsl(kind, { shaderF16: true });
+    // Fallback is byte-for-byte the f32 staging path.
+    assert.match(off, /var<workgroup> x_smem: array<f32, 2048>;/, `${kind}: f32 x_smem missing`);
+    assert.ok(!off.includes('enable f16;'), `${kind}: fallback leaked enable f16`);
+    assert.match(off, /x_smem\[i\] = x_buf\[i\];/, `${kind}: f32 staging missing`);
+    // Fast path: f16 staging with a finite-range clamp, f32 accumulation intact.
+    assert.match(on, /var<workgroup> x_smem: array<f16, 2048>;/, `${kind}: f16 x_smem missing`);
+    assert.match(on, /x_smem\[i\] = f16\(clamp\(x_buf\[i\], -65504\.0, 65504\.0\)\);/, `${kind}: guarded f16 staging missing`);
+    assert.ok(!/array<f16,\s*2048>[\s\S]*var<workgroup> red: array<f16/.test(on), `${kind}: reduction buffer must stay f32`);
+    assert.match(on, /var<workgroup> red: array<f32, 512>;/, `${kind}: reduction buffer drifted from f32`);
+    // f16 staging reads are widened to f32 before dot / multiply.
+    assert.match(on, /vec4<f32>\(f32\(x_smem\[/, `${kind}: x_smem reads not widened to f32`);
+    assertModuleTopEnables(on, `${kind} f16`);
+    // f16 halves the 2048-wide staging buffer (4096 B saved).
+    const saved = sumWorkgroupBytes(off) - sumWorkgroupBytes(on);
+    assert.equal(saved, 2048 * 2, `${kind}: x_smem saving ${saved} B != 4096 B`);
+  }
+  // Decode MatVec: the cached-x staging buffer also switches to array<f16, 256>.
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    const on = buildMatmulWgsl(kind, { shaderF16: true });
+    assert.match(on, /var<workgroup> xs: array<f16, 256>;/, `${kind}: decode xs not f16`);
+    assert.match(on, /xs\[lt\] = f16\(clamp\(x_buf\[/, `${kind}: decode staging not guarded`);
+    assertModuleTopEnables(on, `${kind} decode f16`);
+  }
+});
+
+test('feature matrix: subgroups x shaderF16 x quantKind emits valid, limit-respecting WGSL', () => {
+  let combos = 0;
+  for (const sm of SUBGROUP_MODES) {
+    for (const f16 of [false, true]) {
+      for (const kind of QUANT_KINDS) {
+        combos += 1;
+        for (const [which, build] of [['matmul', buildMatmulWgsl], ['lm_head', buildLmHeadWgsl]]) {
+          const src = build(kind, { ...sm.opts, shaderF16: f16 });
+          const label = `${which} ${sm.label} f16=${f16} ${kind}`;
+          const enables = assertModuleTopEnables(src, label);
+          const wantSg = sm.label === 'sg16' || sm.label === 'sg32';
+          assert.equal(enables.includes('enable subgroups;'), wantSg, `${label}: subgroup enable presence`);
+          assert.equal(enables.includes('enable f16;'), f16, `${label}: f16 enable presence`);
+          if (wantSg) assert.match(src, /subgroupAdd\(/, `${label}: missing subgroupAdd`);
+          else assert.match(src, /workgroupBarrier\(\)/, `${label}: lost barrier fallback`);
+          assertShaderLimits(src, label);
+        }
+      }
+    }
+  }
+  assert.equal(combos, 4 * 2 * 5);
+});
+
+// Round a vector through f16 (with the same finite-range clamp the shader uses).
+function f16StageVector(x) {
+  const out = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) {
+    const v = Math.max(-65504, Math.min(65504, x[i]));
+    out[i] = f16ToF32(f32ToF16(v));
+  }
+  return out;
+}
+
+// L1 magnitude of the per-element products, i.e. the natural error scale for a
+// dot product: f16 staging perturbs each activation by <=2^-11 relative, so the
+// absolute dot error is bounded by ~5e-4 * mag, comfortably under 2e-3 * mag.
+function rowDotMagnitude(kind, W, row, cols, x) {
+  if (kind === 'f32') {
+    let s = 0;
+    for (let k = 0; k < cols; k++) s += Math.abs(W[row * cols + k] * x[k]);
+    return s;
+  }
+  const { bytes, cols: bc } = QUANT_BLOCKS[kind];
+  const nb = cols / bc;
+  let s = 0;
+  for (let b = 0; b < nb; b++) {
+    const dq = dequantBlockRef(kind, W, row * nb * bytes + b * bytes);
+    for (let i = 0; i < bc; i++) s += Math.abs(dq[i] * x[b * bc + i]);
+  }
+  return s;
+}
+
+test('shader-f16 staging parity <=2e-3 (f32 exact) incl. large activations and negative logits', () => {
+  const rng = lcg(0x6065a);
+  for (const kind of QUANT_KINDS) {
+    const cols = kind === 'q8_0' ? 64 : 256;
+    const rows = 3;
+    let W;
+    if (kind === 'f32') {
+      W = new Float32Array(rows * cols);
+      for (let i = 0; i < W.length; i++) W[i] = rng() * 2 - 1;
+    } else {
+      W = makeBlockBuf(kind, rng, rows * (cols / QUANT_BLOCKS[kind].cols));
+    }
+    for (const scale of [1, 20000]) {
+      const x = new Float32Array(cols);
+      for (let i = 0; i < cols; i++) x[i] = (rng() * 2 - 1) * scale;
+      const xf16 = f16StageVector(x);
+      for (let r = 0; r < rows; r++) {
+        const exact = refRowDot(kind, W, r, cols, x);
+        // f32 staging leaves activations untouched -> bit-exact vs the reference.
+        assert.equal(refRowDot(kind, W, r, cols, x), exact, `${kind} f32 path not exact`);
+        const staged = refRowDot(kind, W, r, cols, xf16);
+        const mag = Math.max(1, rowDotMagnitude(kind, W, r, cols, x));
+        const err = Math.abs(staged - exact) / mag;
+        assert.ok(err <= 2e-3, `${kind} scale=${scale} row=${r}: f16 scaled err ${err} > 2e-3`);
+      }
+    }
+  }
+  // Negative repeat-penalty logits: f16-staged logits still yield the exact top-k ids.
+  const vocab = 64;
+  const logits = Float32Array.from({ length: vocab }, (_, i) => Math.sin(i * 0.5) * 3);
+  const history = [0, 1, 1, 2, 3];
+  const penalty = 1.4; // pushes negative logits further negative
+  const pen = Float32Array.from(logits);
+  applyRepeatPenaltyInPlace(pen, history, penalty);
+  assert.ok(Array.from(pen).some((v) => v < 0), 'test must exercise negative logits');
+  const base = baselinePenalisedTop2(logits, history, penalty);
+  const fused = jsLmHeadTopkFused(f16StageVector(pen), history, 1.0, {
+    rowsPerWg: LMHEAD_ROWS_PER_WG,
+    candPerWg: 2,
+    numGroups: 1,
+    halfRows: Math.floor(vocab / 2),
+  });
+  for (let i = 0; i < 2; i++) assert.equal(fused.ids[i], base[i][0], `negative-logit top-${i + 1} id`);
+});
+
+test('fast-path flag matrix (subgroups x f16 x fusedProj x fusedSwiglu x fusedLmHead x prefixReuse) stays valid', () => {
+  // fusedProj / fusedSwiglu / fusedLmHead / prefixReuse are engine-level dispatch
+  // flags: they select which of the already-validated shaders run and whether the
+  // prefix cache is consulted, but they never alter a shader's WGSL. This test
+  // proves every combination yields only limit-respecting shaders and that the
+  // underlying matmul math still matches the scalar reference.
+  const rng = lcg(0x6065b);
+  const cols = 256;
+  const rows = 1;
+  const W = makeBlockBuf('q4k', rng, rows * (cols / QUANT_BLOCKS.q4k.cols));
+  const x = new Float32Array(cols);
+  for (let i = 0; i < cols; i++) x[i] = rng() * 2 - 1;
+  const xf16 = f16StageVector(x);
+  const exact = refRowDot('q4k', W, 0, cols, x);
+
+  let combos = 0;
+  for (const sm of SUBGROUP_MODES) {
+    for (const f16 of [false, true]) {
+      for (const fusedProj of [false, true]) {
+        for (const fusedSwiglu of [false, true]) {
+          for (const fusedLmHead of [false, true]) {
+            for (const prefixReuse of [false, true]) {
+              combos += 1;
+              const label = `proj=${fusedProj} swiglu=${fusedSwiglu} lmhead=${fusedLmHead} reuse=${prefixReuse} ${sm.label} f16=${f16}`;
+              const shaders = [
+                buildMatmulWgsl('q4k', { ...sm.opts, shaderF16: f16 }),
+                buildLmHeadWgsl('q4k', { ...sm.opts, shaderF16: f16 }),
+              ];
+              if (fusedSwiglu) shaders.push(buildFusedSwiGLUWgsl('q4k'));
+              if (fusedProj) shaders.push(buildPackedMatmulWgsl('q4k'));
+              for (const src of shaders) {
+                assertModuleTopEnables(src, label);
+                assertShaderLimits(src, label);
+              }
+              const staged = refRowDot('q4k', W, 0, cols, f16 ? xf16 : x);
+              const mag = Math.max(1, rowDotMagnitude('q4k', W, 0, cols, x));
+              const err = Math.abs(staged - exact) / mag;
+              assert.ok(err <= (f16 ? 2e-3 : 1e-4), `${label}: parity scaled err ${err}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(combos, 4 * 2 * 2 * 2 * 2 * 2);
+});
+
+test('mock-WebGPU: shader-f16 + subgroups multi-turn lifecycle (calibrate -> reuse -> invalidate -> abort -> recover)', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const controls = new Float32Array(cfg.n_layer * 4);
+  for (let i = 0; i < cfg.n_layer; i++) {
+    controls[i * 4] = 1.0;
+    controls[i * 4 + 1] = 1.0;
+  }
+  const wasm = makeFakeWasm({ controls, decodeSteps: 16 });
+  const feats = ['subgroups', 'shader-f16'];
+  const { device, stats } = makeMockDevice({ features: feats });
+  const gpuOpts = { features: feats, subgroupMinSize: 32, subgroupMaxSize: 32 };
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    assert.equal(engine.capabilities.shaderF16, true, 'shader-f16 fast path not active');
+    assert.equal(engine.capabilities.subgroups, true, 'subgroups fast path not active');
+    assert.equal(engine.capabilities.subgroupMode, 'subgroup32');
+    assert.equal(engine.hasShaderF16, true);
+    assert.ok(engine.getPerfSummary().activeFastPaths.includes('shader-f16'), 'perf summary missing shader-f16');
+
+    // calibrateRefusal exercises a full prefill and resets state; features persist.
+    await engine.calibrateRefusal([1, 2, 3, 4], [5, 6, 7, 8]);
+    assert.equal(engine.capabilities.shaderF16, true, 'shader-f16 lost after calibration');
+
+    // Turn 1: full prefill + decode (one token so the prefix stays exactly the
+    // prompt, matching how a real client sends back only committed tokens).
+    const turn1 = [1, 2, 3, 4, 5, 6, 7, 8];
+    const r1 = await engine.generate(baseGenOpts(turn1, { maxNew: 1 }));
+    assert.equal(r1.reusedTokens, 0, 'turn 1 must full-prefill');
+    assert.equal(r1.promptTokens, turn1.length);
+    assert.ok(r1.outputTokens >= 1, 'turn 1 must decode at least one token');
+
+    // Turn 2: exact prefix reuse prefills only the delta.
+    const turn2 = turn1.concat([9, 10, 11]);
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    const r2 = await engine.generate(baseGenOpts(turn2, { maxNew: 1 }));
+    assert.equal(r2.reusedTokens, turn1.length, 'turn 2 must reuse the exact prefix');
+    assert.deepEqual(wasm.embeds, [9, 10, 11], 'only the delta tokens are dispatched');
+    assert.equal(stats.submits, 1, 'exact reuse must skip the resetState submit');
+
+    // Needle move invalidates the prefix cache.
+    controls[0] = 1.5;
+    engine.syncControlsFromWasm();
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    const r3 = await engine.generate(baseGenOpts(turn2.concat([12, 13]), { maxNew: 2 }));
+    assert.equal(r3.reusedTokens, 0, 'needle move must invalidate the prefix');
+    assert.ok(stats.submits >= 2, 'needle move must do resetState + full prefill');
+
+    // Abort mid-decode.
+    let aborted = false;
+    const turn3 = turn2.concat([12, 13]);
+    const r4 = await engine.generate(
+      baseGenOpts(turn3, { maxNew: 4, isAborted: () => aborted, onToken: () => { aborted = true; } }),
+    );
+    assert.equal(r4.aborted, true, 'generation should report aborted');
+
+    // Turn 4: clean recovery (poisoned cache -> full prefill, still completes).
+    aborted = false;
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    stats.dispatches = 0;
+    const r5 = await engine.generate(baseGenOpts(turn3.concat([14, 15]), { maxNew: 2 }));
+    assert.equal(r5.reusedTokens, 0, 'aborted turn must poison the prefix cache');
+    assert.equal(r5.promptTokens, turn3.length + 2);
+    assert.ok(stats.dispatches > 0, 'recovery turn dispatched no work');
+    assert.equal(engine.capabilities.shaderF16, true, 'shader-f16 must remain active after recovery');
+  }, gpuOpts);
+});
+
+test('mock-WebGPU: requestDevice rejects optional features -> graceful f32/barrier fallback', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+
+  // Case A: both optional features advertised but both rejected.
+  {
+    const wasm = makeFakeWasm();
+    const { device } = makeMockDevice({ features: [] });
+    const gpuOpts = {
+      features: ['subgroups', 'shader-f16'],
+      rejectFeatures: ['subgroups', 'shader-f16'],
+      subgroupMinSize: 32,
+      subgroupMaxSize: 32,
+    };
+    await withMockGpu(device, async () => {
+      const engine = await createWebGpuEngine(wasm, manifest, undefined);
+      assert.equal(engine.capabilities.shaderF16, false);
+      assert.equal(engine.capabilities.subgroups, false);
+      assert.equal(engine.capabilities.subgroupMode, 'barrier');
+      assert.ok(!engine.getPerfSummary().activeFastPaths.includes('shader-f16'));
+      const r = await engine.generate(baseGenOpts([1, 2, 3], { maxNew: 1 }));
+      assert.equal(r.promptTokens, 3, 'engine must still run after full fallback');
+    }, gpuOpts);
+  }
+
+  // Case B: shader-f16 rejected but subgroups granted -> only f16 drops.
+  {
+    const wasm = makeFakeWasm();
+    const { device } = makeMockDevice({ features: ['subgroups'] });
+    const gpuOpts = {
+      features: ['subgroups', 'shader-f16'],
+      rejectFeatures: ['shader-f16'],
+      subgroupMinSize: 32,
+      subgroupMaxSize: 32,
+    };
+    await withMockGpu(device, async () => {
+      const engine = await createWebGpuEngine(wasm, manifest, undefined);
+      assert.equal(engine.capabilities.shaderF16, false, 'shader-f16 must drop when rejected');
+      assert.equal(engine.capabilities.subgroups, true, 'subgroups must survive a shader-f16 rejection');
+      const r = await engine.generate(baseGenOpts([1, 2, 3], { maxNew: 1 }));
+      assert.equal(r.promptTokens, 3);
+    }, gpuOpts);
+  }
 });

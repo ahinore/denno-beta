@@ -88,6 +88,16 @@ export function chooseSubgroupMode({ hasSubgroups, subgroupMinSize, subgroupMaxS
   return 'barrier';
 }
 
+// Emit the optional WGSL `enable` directives strictly at module top, before any
+// declaration (struct, binding, function). `enable subgroups;` must precede
+// `enable f16;` when both are active; order among directives is otherwise free.
+function emitEnableDirectives(useSubgroups, useF16) {
+  const dirs = [];
+  if (useSubgroups) dirs.push('enable subgroups;');
+  if (useF16) dirs.push('enable f16;');
+  return dirs.length ? `${dirs.join('\n')}\n` : '';
+}
+
 // Unaligned-safe loaders: rd_u32() reads 4 bytes from any byte offset by
 // combining two 32-bit words, so 2-byte-aligned blocks (Q6_K 210 B, Q8_0 34 B)
 // never issue a misaligned storage access.
@@ -457,15 +467,20 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
     : 'barrier';
   const useSg = sgMode === 'subgroup16' || sgMode === 'subgroup32';
   const cached = !!layout.cachedX;
+  const f16 = !!opts.shaderF16;
+  // When shader-f16 is active the cached activation staging buffer `xs` is
+  // declared as `array<f16, 256>` (512 B instead of 1 KiB) and reads are
+  // widened back to f32 before the dot product so accumulation stays exact.
+  const xStage = (e) => (f16 ? `f32(xs[${e}])` : `xs[${e}]`);
 
   // 2 rows per lane: the (32,4) workgroup covers 8 output rows (ry and ry+4), so
   // every activation vec4 staged in `xs` (or loaded from x_buf) is reused across
   // two weight rows directly in registers, and wgX halves (ceil(rows/8)).
   const body0 = cached
-    ? emitCachedBlock(quantKind, '', 'acc', (e) => `xs[${e}]`, { rowOff: 'row_off' })
+    ? emitCachedBlock(quantKind, '', 'acc', xStage, { rowOff: 'row_off' })
     : emitUncachedBody(quantKind, '', 'acc', (e, mi) => `x_buf[${mi} * cols + ${e}]`, 'w_buf', { rowVar: 'row0' });
   const body1 = cached
-    ? emitCachedBlock(quantKind, '2', 'acc2', (e) => `xs[${e}]`, {
+    ? emitCachedBlock(quantKind, '2', 'acc2', xStage, {
         rowOff: 'row_off2',
         xNames: { a: 'x4a', b: 'x4b' },
       })
@@ -480,7 +495,7 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
   for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
     for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
       for (var lt: u32 = lin; lt < 256u; lt = lt + 128u) {
-        xs[lt] = x_buf[mi * cols + bi * 256u + lt];
+        xs[lt] = ${f16 ? 'f16(clamp(x_buf[mi * cols + bi * 256u + lt], -65504.0, 65504.0))' : 'x_buf[mi * cols + bi * 256u + lt]'};
       }
       workgroupBarrier();
       if (row0 < rows) {
@@ -506,7 +521,7 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
   @builtin(subgroup_size) sg_size: u32,
   @builtin(subgroup_invocation_id) sg_id: u32`
     : '';
-  const enable = useSg ? 'enable subgroups;\n' : '';
+  const enable = emitEnableDirectives(useSg, f16);
 
   return /* wgsl */ `${enable}${matmulStructs()}
 @group(0) @binding(0) var<storage, read> w_buf: array<u32>;
@@ -515,7 +530,7 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
 @group(0) @binding(3) var<uniform> params: MatmulParams;
 @group(0) @binding(4) var<uniform> batch: BatchParams;
 ${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}
-var<workgroup> smem: array<f32, 256>;${cached ? '\nvar<workgroup> xs: array<f32, 256>;' : ''}
+var<workgroup> smem: array<f32, 256>;${cached ? `\nvar<workgroup> xs: array<${f16 ? 'f16' : 'f32'}, 256>;` : ''}
 
 @compute @workgroup_size(32, 4, 1)
 fn main(
@@ -825,9 +840,9 @@ export function countStorageBindings(src) {
 }
 export function sumWorkgroupBytes(src) {
   let total = 0;
-  const re = /var<workgroup>\s+\w+\s*:\s*array<(?:f32|u32),\s*(\d+)>/g;
+  const re = /var<workgroup>\s+\w+\s*:\s*array<(f32|f16|u32),\s*(\d+)>/g;
   let m;
-  while ((m = re.exec(src)) !== null) total += Number(m[1]) * 4;
+  while ((m = re.exec(src)) !== null) total += Number(m[2]) * (m[1] === 'f16' ? 2 : 4);
   return total;
 }
 
@@ -844,7 +859,8 @@ export function lmHeadFusedSupported({ E, ty } = {}) {
 
 // Single-row dot-product body against the shared x_smem staging buffer. Used for
 // the odd row1 tail of a workgroup when rows is not a multiple of 16.
-function emitLmHeadRow(kind, acc, rowVar = 'row') {
+function emitLmHeadRow(kind, acc, rowVar = 'row', f16 = false) {
+  const xr = (e) => (f16 ? `f32(${e})` : e);
   if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k') {
     const layout = QUANT_LAYOUT[kind];
     return /* wgsl */ `
@@ -852,7 +868,7 @@ function emitLmHeadRow(kind, acc, rowVar = 'row') {
     let n_blocks = cols >> 8u;
     let row_off = ${rowVar} * n_blocks * ${layout.blockBytes}u;
     for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
-      ${emitCachedBlock(kind, '', acc, (e) => `x_smem[bi * 256u + (${e})]`, { rowOff: 'row_off' })}
+      ${emitCachedBlock(kind, '', acc, (e) => xr(`x_smem[bi * 256u + (${e})]`), { rowOff: 'row_off' })}
     }`;
   }
   if (kind === 'q8_0') {
@@ -871,7 +887,7 @@ function emitLmHeadRow(kind, acc, rowVar = 'row') {
         let qw = rd_u32(base + 2u + ioq);
         let xo = bi * 32u + ioq;
         let w4 = vec4<f32>(dq * ${s8(0)}, dq * ${s8(1)}, dq * ${s8(2)}, dq * ${s8(3)});
-        let x4 = vec4<f32>(x_smem[xo], x_smem[xo + 1u], x_smem[xo + 2u], x_smem[xo + 3u]);
+        let x4 = vec4<f32>(${xr('x_smem[xo]')}, ${xr('x_smem[xo + 1u]')}, ${xr('x_smem[xo + 2u]')}, ${xr('x_smem[xo + 3u]')});
         ${acc}[0] = ${acc}[0] + dot(w4, x4);
       }
     }`;
@@ -886,21 +902,22 @@ function emitLmHeadRow(kind, acc, rowVar = 'row') {
         bitcast<f32>(w_buf[rowb + k + 1u]),
         bitcast<f32>(w_buf[rowb + k + 2u]),
         bitcast<f32>(w_buf[rowb + k + 3u]));
-      let x4 = vec4<f32>(x_smem[k], x_smem[k + 1u], x_smem[k + 2u], x_smem[k + 3u]);
+      let x4 = vec4<f32>(${xr('x_smem[k]')}, ${xr('x_smem[k + 1u]')}, ${xr('x_smem[k + 2u]')}, ${xr('x_smem[k + 3u]')});
       ${acc}[0] = ${acc}[0] + dot(w4, x4);
     }
     for (var kt: u32 = (nvec << 2u) + tid; kt < cols; kt = kt + 32u) {
       let wv = bitcast<f32>(w_buf[rowb + kt]);
-      ${acc}[0] = ${acc}[0] + wv * x_smem[kt];
+      ${acc}[0] = ${acc}[0] + wv * ${xr('x_smem[kt]')};
     }`;
 }
 
 // Two-row-per-lane dot-product body: row0 and row1 share each x_smem vec4 load,
 // so the activation staging traffic is halved. row1 is guarded for the odd tail.
-function emitLmHeadRows2(kind, accA, accB) {
+function emitLmHeadRows2(kind, accA, accB, f16 = false) {
+  const xr = (e) => (f16 ? `f32(${e})` : e);
   if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k') {
     const layout = QUANT_LAYOUT[kind];
-    const xOf = (e) => `x_smem[bi * 256u + (${e})]`;
+    const xOf = (e) => xr(`x_smem[bi * 256u + (${e})]`);
     return /* wgsl */ `
     let mi = 0u;
     let n_blocks = cols >> 8u;
@@ -930,7 +947,7 @@ function emitLmHeadRows2(kind, accA, accB) {
         let qw = rd_u32(base + 2u + ioq);
         let xo = bi * 32u + ioq;
         let w4 = vec4<f32>(dq * ${s8(0)}, dq * ${s8(1)}, dq * ${s8(2)}, dq * ${s8(3)});
-        let x4 = vec4<f32>(x_smem[xo], x_smem[xo + 1u], x_smem[xo + 2u], x_smem[xo + 3u]);
+        let x4 = vec4<f32>(${xr('x_smem[xo]')}, ${xr('x_smem[xo + 1u]')}, ${xr('x_smem[xo + 2u]')}, ${xr('x_smem[xo + 3u]')});
         ${accA}[0] = ${accA}[0] + dot(w4, x4);
         if (row1 < rows) {
           let base2 = roff2 + bi * 34u;
@@ -953,7 +970,7 @@ function emitLmHeadRows2(kind, accA, accB) {
         bitcast<f32>(w_buf[rowb + k + 1u]),
         bitcast<f32>(w_buf[rowb + k + 2u]),
         bitcast<f32>(w_buf[rowb + k + 3u]));
-      let x4 = vec4<f32>(x_smem[k], x_smem[k + 1u], x_smem[k + 2u], x_smem[k + 3u]);
+      let x4 = vec4<f32>(${xr('x_smem[k]')}, ${xr('x_smem[k + 1u]')}, ${xr('x_smem[k + 2u]')}, ${xr('x_smem[k + 3u]')});
       ${accA}[0] = ${accA}[0] + dot(w4, x4);
       if (row1 < rows) {
         let w42 = vec4<f32>(
@@ -966,7 +983,7 @@ function emitLmHeadRows2(kind, accA, accB) {
     }
     for (var kt: u32 = (nvec << 2u) + tid; kt < cols; kt = kt + 32u) {
       let wv = bitcast<f32>(w_buf[rowb + kt]);
-      let xv = x_smem[kt];
+      let xv = ${xr('x_smem[kt]')};
       ${accA}[0] = ${accA}[0] + wv * xv;
       if (row1 < rows) {
         let wv2 = bitcast<f32>(w_buf[rowb2 + kt]);
@@ -989,8 +1006,9 @@ export function buildLmHeadWgsl(quantKind, opts = {}) {
   @builtin(subgroup_size) sg_size: u32,
   @builtin(subgroup_invocation_id) sg_id: u32`
     : '';
-  const enable = useSg ? 'enable subgroups;\n' : '';
-  const rowBody = emitLmHeadRows2(quantKind, 'accA', 'accB');
+  const enable = emitEnableDirectives(useSg, !!opts.shaderF16);
+  const f16 = !!opts.shaderF16;
+  const rowBody = emitLmHeadRows2(quantKind, 'accA', 'accB', f16);
   const reduce = useSg
     ? /* wgsl */ `
   let nsub = 32u / sg_size;
@@ -1043,7 +1061,7 @@ struct LmHeadParams {
 @group(0) @binding(5) var<uniform> params: LmHeadParams;
 ${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}
 
-var<workgroup> x_smem: array<f32, 2048>;
+var<workgroup> x_smem: array<${f16 ? 'f16' : 'f32'}, 2048>;
 var<workgroup> red: array<f32, 512>;
 var<workgroup> cand_v: array<f32, 16>;
 var<workgroup> cand_i: array<u32, 16>;
@@ -1063,7 +1081,7 @@ fn main(
 
   // Stage the entire activation vector once per workgroup; all 16 rows reuse it.
   for (var i: u32 = lin; i < cols; i = i + 256u) {
-    x_smem[i] = x_buf[i];
+    x_smem[i] = ${f16 ? 'f16(clamp(x_buf[i], -65504.0, 65504.0))' : 'x_buf[i]'};
   }
   workgroupBarrier();
 
@@ -2962,9 +2980,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const adapterFeatures = adapter.features;
   const hasSubgroups =
     !!adapterFeatures && typeof adapterFeatures.has === 'function' && adapterFeatures.has('subgroups');
-  // Optional `shader-f16`: detected for telemetry only. The KV cache always uses
-  // pack2x16float (a CORE WGSL builtin), so halved KV bandwidth is available even
-  // when shader-f16 is absent or rejected by requestDevice.
+  // Optional `shader-f16`: when the adapter exposes it we request it and enable
+  // the `enable f16;` fast path (halved x_smem staging in lm_head / decode
+  // MatVec). Detection here is only an availability probe; the feature is
+  // confirmed against the granted `device.features` after requestDevice.
   const hasShaderF16 =
     !!adapterFeatures && typeof adapterFeatures.has === 'function' && adapterFeatures.has('shader-f16');
   const adapterInfo = adapter.info || {};
@@ -2973,23 +2992,36 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     subgroupMinSize: adapterInfo.subgroupMinSize,
     subgroupMaxSize: adapterInfo.subgroupMaxSize,
   });
+  // Request every optional feature we detected, then degrade gracefully one
+  // feature at a time if requestDevice rejects any combination, so a device is
+  // always produced (barrier reduction + f32 staging as the safe fallback).
+  let requiredFeatures = [];
+  if (subgroupMode !== 'barrier') requiredFeatures.push('subgroups');
+  if (hasShaderF16) requiredFeatures.push('shader-f16');
   let device;
-  if (subgroupMode !== 'barrier') {
+  for (;;) {
     try {
-      device = await adapter.requestDevice({ requiredLimits, requiredFeatures: ['subgroups'] });
+      device = requiredFeatures.length
+        ? await adapter.requestDevice({ requiredLimits, requiredFeatures })
+        : await adapter.requestDevice({ requiredLimits });
+      break;
     } catch (_err) {
-      subgroupMode = 'barrier';
-      device = await adapter.requestDevice({ requiredLimits });
+      if (requiredFeatures.length === 0) throw _err;
+      requiredFeatures = requiredFeatures.slice(0, -1);
+      if (!requiredFeatures.includes('subgroups')) subgroupMode = 'barrier';
     }
-  } else {
-    device = await adapter.requestDevice({ requiredLimits });
   }
+  const deviceHasFeature = (name) =>
+    !!(device.features && typeof device.features.has === 'function' && device.features.has(name));
+  // Only trust shader-f16 when the device actually granted it (real adapters
+  // reflect granted features via device.features; mocks mirror the request).
+  const shaderF16 = hasShaderF16 && requiredFeatures.includes('shader-f16') && deviceHasFeature('shader-f16');
   const mmOpts =
     subgroupMode === 'subgroup16'
-      ? { subgroups: true, subgroupSize: 16 }
+      ? { subgroups: true, subgroupSize: 16, shaderF16 }
       : subgroupMode === 'subgroup32'
-        ? { subgroups: true, subgroupSize: 32 }
-        : {};
+        ? { subgroups: true, subgroupSize: 32, shaderF16 }
+        : { shaderF16 };
 
   let deviceLost = false;
   device.lost.then(() => {
@@ -4336,6 +4368,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     const activeFastPaths = ['rows-per-lane-2', 'f16-kv', 'online-softmax', 'fused-resnorm'];
     if (BATCH_CAP > 1) activeFastPaths.push('batched-prefill');
     if (subgroupMode !== 'barrier') activeFastPaths.push('subgroup-reduce');
+    if (shaderF16) activeFastPaths.push('shader-f16');
     if (gdnVec4) activeFastPaths.push('vec4-gdn');
     if (fusedLmHead) activeFastPaths.push('fused-lm-head');
     if (allFfnFused) activeFastPaths.push('fused-swiglu');
@@ -4360,16 +4393,19 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   return {
     adapterName: probe.adapterName,
     isLost: () => deviceLost,
-    // KV cache is always packed f16 (core pack2x16float); shader-f16 is optional
-    // and only reported for diagnostics.
+    // KV cache is always packed f16 (core pack2x16float); shader-f16 is the
+    // optional WGSL f16 staging fast path and is reported both for diagnostics
+    // (`hasShaderF16` = adapter availability) and active use (`capabilities.shaderF16`).
     kvStorage: 'packed-f16',
     hasShaderF16,
+    shaderF16,
     // Non-breaking fast-path summary so browser benchmarks / the UI can confirm
     // which optimizations are active on a given desktop or mobile adapter.
     capabilities: {
       batchedPrefill: BATCH_CAP > 1,
       subgroups: subgroupMode !== 'barrier',
       subgroupMode,
+      shaderF16,
       f16Kv: true,
       fusedSwiglu: true,
       fusedLmHead: !!fusedLmHead,
