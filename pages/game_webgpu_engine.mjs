@@ -34,6 +34,12 @@ const TY_KIND = {
 export const MAX_PREFILL_B = 16;
 const MATMUL_MAX_B = 16;
 
+// Decode MatVec (and every buildMatmulWgsl projection) computes 2 output rows per
+// lane: the (32,4) workgroup covers 8 rows, halving wgX vs the 1-row/lane path and
+// reusing each staged activation vec4 across both rows in registers.
+export const MATVEC_ROWS_PER_LANE = 2;
+export const MATVEC_ROWS_PER_WG = 4 * MATVEC_ROWS_PER_LANE;
+
 const WGSL_MATH = /* wgsl */ `
 fn silu(x: f32) -> f32 {
   return x / (1.0 + exp(-x));
@@ -137,10 +143,22 @@ fn get_scale_min_k4${sfx}(j: u32, sc_off: u32) -> vec2<f32> {
 // high-nibble halves) and reduced against two vec4<f32> activation loads with
 // the hardware `dot()` FMA builtin, instead of eight scalar multiply-adds. This
 // keeps the weight loop at two vector loads + two dot products per 4-byte word.
-function emitCachedBlock(kind, sfx, acc, xOf) {
+function emitCachedBlock(kind, sfx, acc, xOf, opts = {}) {
+  const rowOff = opts.rowOff || 'row_off';
+  const miVar = opts.mi || 'mi';
+  const xn = opts.xNames || null;
+  const xa = xn ? xn.a : `x4a${sfx}`;
+  const xb = xn ? xn.b : `x4b${sfx}`;
+  const accExpr = `${acc}[${miVar}]`;
+  const xDecl = (aExpr, bExpr) =>
+    xn
+      ? ''
+      : /* wgsl */ `
+  let x4a${sfx} = vec4<f32>(${xOf(aExpr)}, ${xOf(`${aExpr} + 1u`)}, ${xOf(`${aExpr} + 2u`)}, ${xOf(`${aExpr} + 3u`)});
+  let x4b${sfx} = vec4<f32>(${xOf(bExpr)}, ${xOf(`${bExpr} + 1u`)}, ${xOf(`${bExpr} + 2u`)}, ${xOf(`${bExpr} + 3u`)});`;
   if (kind === 'q4k') {
     return /* wgsl */ `
-  let base${sfx} = row_off + bi * 144u;
+  let base${sfx} = ${rowOff} + bi * 144u;
   let dq${sfx} = rd_f16${sfx}(base${sfx});
   let dmin${sfx} = rd_f16${sfx}(base${sfx} + 2u);
   let cq${sfx} = tid >> 3u;
@@ -152,7 +170,7 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
   let ds2${sfx} = dq${sfx} * sm2${sfx}.x;
   let dm2${sfx} = dmin${sfx} * sm2${sfx}.y;
   let qw${sfx} = rd_u32${sfx}(base${sfx} + 16u + cq${sfx} * 32u + ioq${sfx});
-  let xo${sfx} = cq${sfx} * 64u + ioq${sfx};
+  let xo${sfx} = cq${sfx} * 64u + ioq${sfx};${xDecl(`xo${sfx}`, `xo${sfx} + 32u`)}
   let w4a${sfx} = vec4<f32>(
     ds1${sfx} * f32(qw${sfx} & 0x0fu) - dm1${sfx},
     ds1${sfx} * f32((qw${sfx} >> 8u) & 0x0fu) - dm1${sfx},
@@ -163,9 +181,7 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
     ds2${sfx} * f32((qw${sfx} >> 12u) & 0x0fu) - dm2${sfx},
     ds2${sfx} * f32((qw${sfx} >> 20u) & 0x0fu) - dm2${sfx},
     ds2${sfx} * f32((qw${sfx} >> 28u) & 0x0fu) - dm2${sfx});
-  let x4a${sfx} = vec4<f32>(${xOf(`xo${sfx}`)}, ${xOf(`xo${sfx} + 1u`)}, ${xOf(`xo${sfx} + 2u`)}, ${xOf(`xo${sfx} + 3u`)});
-  let x4b${sfx} = vec4<f32>(${xOf(`xo${sfx} + 32u`)}, ${xOf(`xo${sfx} + 33u`)}, ${xOf(`xo${sfx} + 34u`)}, ${xOf(`xo${sfx} + 35u`)});
-  ${acc}[mi] = ${acc}[mi] + dot(w4a${sfx}, x4a${sfx}) + dot(w4b${sfx}, x4b${sfx});
+  ${accExpr} = ${accExpr} + dot(w4a${sfx}, ${xa}) + dot(w4b${sfx}, ${xb});
 `;
   }
   if (kind === 'q5k') {
@@ -175,7 +191,7 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
     const v2 = (t) =>
       `f32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) + select(0u, 16u, (((hw${sfx} >> ${t * 8}u) & u2${sfx}) != 0u)))`;
     return /* wgsl */ `
-  let base${sfx} = row_off + bi * 176u;
+  let base${sfx} = ${rowOff} + bi * 176u;
   let dq${sfx} = rd_f16${sfx}(base${sfx});
   let dmin${sfx} = rd_f16${sfx}(base${sfx} + 2u);
   let cq${sfx} = tid >> 3u;
@@ -190,7 +206,7 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
   let hw${sfx} = rd_u32${sfx}(base${sfx} + 16u + ioq${sfx});
   let u1${sfx} = 1u << (cq${sfx} * 2u);
   let u2${sfx} = 2u << (cq${sfx} * 2u);
-  let xo${sfx} = cq${sfx} * 64u + ioq${sfx};
+  let xo${sfx} = cq${sfx} * 64u + ioq${sfx};${xDecl(`xo${sfx}`, `xo${sfx} + 32u`)}
   let w4a${sfx} = vec4<f32>(
     ds1${sfx} * ${v1(0)} - dm1${sfx},
     ds1${sfx} * ${v1(1)} - dm1${sfx},
@@ -201,9 +217,7 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
     ds2${sfx} * ${v2(1)} - dm2${sfx},
     ds2${sfx} * ${v2(2)} - dm2${sfx},
     ds2${sfx} * ${v2(3)} - dm2${sfx});
-  let x4a${sfx} = vec4<f32>(${xOf(`xo${sfx}`)}, ${xOf(`xo${sfx} + 1u`)}, ${xOf(`xo${sfx} + 2u`)}, ${xOf(`xo${sfx} + 3u`)});
-  let x4b${sfx} = vec4<f32>(${xOf(`xo${sfx} + 32u`)}, ${xOf(`xo${sfx} + 33u`)}, ${xOf(`xo${sfx} + 34u`)}, ${xOf(`xo${sfx} + 35u`)});
-  ${acc}[mi] = ${acc}[mi] + dot(w4a${sfx}, x4a${sfx}) + dot(w4b${sfx}, x4b${sfx});
+  ${accExpr} = ${accExpr} + dot(w4a${sfx}, ${xa}) + dot(w4b${sfx}, ${xb});
 `;
   }
   // q6k: one lane owns a 4-byte ql word (either the low or the high 32-column
@@ -215,7 +229,7 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
   const vB = (t) =>
     `f32(i32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) | (((hw${sfx} >> (${t * 8}u + sh1${sfx})) & 3u) << 4u)) - 32)`;
   return /* wgsl */ `
-  let base${sfx} = row_off + bi * 210u;
+  let base${sfx} = ${rowOff} + bi * 210u;
   let dq${sfx} = rd_f16${sfx}(base${sfx} + 208u);
   let hf${sfx} = tid >> 4u;
   let kk${sfx} = tid & 15u;
@@ -235,12 +249,10 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
   let dsA${sfx} = dq${sfx} * select(scA${sfx}, scB${sfx}, hiReg${sfx});
   let dsB${sfx} = dq${sfx} * select(scC${sfx}, scD${sfx}, hiReg${sfx});
   let offA${sfx} = select(lq${sfx}, lq${sfx} + 32u, hiReg${sfx});
-  let offB${sfx} = select(lq${sfx} + 64u, lq${sfx} + 96u, hiReg${sfx});
+  let offB${sfx} = select(lq${sfx} + 64u, lq${sfx} + 96u, hiReg${sfx});${xDecl(`offA${sfx}`, `offB${sfx}`)}
   let w4a${sfx} = vec4<f32>(${vA(0)}, ${vA(1)}, ${vA(2)}, ${vA(3)}) * dsA${sfx};
   let w4b${sfx} = vec4<f32>(${vB(0)}, ${vB(1)}, ${vB(2)}, ${vB(3)}) * dsB${sfx};
-  let x4a${sfx} = vec4<f32>(${xOf(`offA${sfx}`)}, ${xOf(`offA${sfx} + 1u`)}, ${xOf(`offA${sfx} + 2u`)}, ${xOf(`offA${sfx} + 3u`)});
-  let x4b${sfx} = vec4<f32>(${xOf(`offB${sfx}`)}, ${xOf(`offB${sfx} + 1u`)}, ${xOf(`offB${sfx} + 2u`)}, ${xOf(`offB${sfx} + 3u`)});
-  ${acc}[mi] = ${acc}[mi] + dot(w4a${sfx}, x4a${sfx}) + dot(w4b${sfx}, x4b${sfx});
+  ${accExpr} = ${accExpr} + dot(w4a${sfx}, ${xa}) + dot(w4b${sfx}, ${xb});
 `;
 }
 
@@ -248,13 +260,14 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
 // the F32 fallback. Assumes `tid`, `row`, `rows`, `cols`, `batch` in scope.
 // Both dequantise four consecutive weights into a vec4<f32> and reduce with a
 // single dot() against the four matching activation columns.
-function emitUncachedBody(kind, sfx, acc, xOf, wName) {
+function emitUncachedBody(kind, sfx, acc, xOf, wName, opts = {}) {
+  const rowVar = opts.rowVar || 'row';
   if (kind === 'q8_0') {
     const s8 = (t) =>
       `f32(select(i32((qw${sfx} >> ${t * 8}u) & 0xffu), i32((qw${sfx} >> ${t * 8}u) & 0xffu) - 256, ((qw${sfx} >> ${t * 8}u) & 0xffu) >= 128u))`;
     return /* wgsl */ `
   let nb${sfx} = cols >> 5u;
-  let roff${sfx} = row * nb${sfx} * 34u;
+  let roff${sfx} = ${rowVar} * nb${sfx} * 34u;
   let subq${sfx} = tid >> 3u;
   let ioq${sfx} = (tid & 7u) * 4u;
   for (var b0${sfx}: u32 = 0u; b0${sfx} < nb${sfx}; b0${sfx} = b0${sfx} + 4u) {
@@ -278,7 +291,7 @@ function emitUncachedBody(kind, sfx, acc, xOf, wName) {
 `;
   }
   return /* wgsl */ `
-  let rowb${sfx} = row * cols;
+  let rowb${sfx} = ${rowVar} * cols;
   let nvec${sfx} = cols >> 2u;
   for (var vv${sfx}: u32 = tid; vv${sfx} < nvec${sfx}; vv${sfx} = vv${sfx} + 32u) {
     let k${sfx} = vv${sfx} * 4u;
@@ -360,6 +373,62 @@ function emitSubgroupReduce(acc) {
   }`;
 }
 
+// Two-row-per-lane reduction: each lane holds acc (row0) and acc2 (row1) for the
+// same token loop. Shared memory holds 8 output rows per (32,4) workgroup (rows
+// ry and ry+4), so the tree reduces both halves together.
+function emitBarrierReduce2(acc, acc2) {
+  let out = `
+  let idx = ry * 32u + tid;
+  let idx2 = (ry + 4u) * 32u + tid;
+  for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
+    smem[idx] = ${acc}[mi];
+    smem[idx2] = ${acc2}[mi];
+    workgroupBarrier();
+`;
+  for (const off of [16, 8, 4, 2]) {
+    out += `    if (tid < ${off}u) {
+      smem[idx] = smem[idx] + smem[idx + ${off}u];
+      smem[idx2] = smem[idx2] + smem[idx2 + ${off}u];
+    }
+    workgroupBarrier();
+`;
+  }
+  out += `    if (tid == 0u) {
+      if (row0 < rows) { y_buf[params.out_offset + mi * rows + row0] = smem[idx] + smem[idx + 1u]; }
+      if (row1 < rows) { y_buf[params.out_offset + mi * rows + row1] = smem[idx2] + smem[idx2 + 1u]; }
+    }
+    workgroupBarrier();
+  }`;
+  return out;
+}
+
+function emitSubgroupReduce2(acc, acc2) {
+  return /* wgsl */ `
+  let idx = ry * 32u + tid;
+  let idx2 = (ry + 4u) * 32u + tid;
+  let nsub = 32u / sg_size;
+  for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
+    let part = subgroupAdd(${acc}[mi]);
+    let part2 = subgroupAdd(${acc2}[mi]);
+    if (sg_id == 0u) {
+      smem[ry * nsub + (tid / sg_size)] = part;
+      smem[(ry + 4u) * nsub + (tid / sg_size)] = part2;
+    }
+    workgroupBarrier();
+    if (tid == 0u) {
+      var s0: f32 = 0.0;
+      var s1: f32 = 0.0;
+      for (var q: u32 = 0u; q < nsub; q = q + 1u) {
+        s0 = s0 + smem[ry * nsub + q];
+        s1 = s1 + smem[(ry + 4u) * nsub + q];
+      }
+      if (row0 < rows) { y_buf[params.out_offset + mi * rows + row0] = s0; }
+      if (row1 < rows) { y_buf[params.out_offset + mi * rows + row1] = s1; }
+    }
+    workgroupBarrier();
+  }`;
+}
+
 function matmulStructs() {
   return /* wgsl */ `
 struct MatmulParams {
@@ -389,14 +458,24 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
   const useSg = sgMode === 'subgroup16' || sgMode === 'subgroup32';
   const cached = !!layout.cachedX;
 
-  const body = cached
-    ? emitCachedBlock(quantKind, '', 'acc', (e) => `xs[${e}]`)
-    : emitUncachedBody(quantKind, '', 'acc', (e, mi) => `x_buf[${mi} * cols + ${e}]`, 'w_buf');
+  // 2 rows per lane: the (32,4) workgroup covers 8 output rows (ry and ry+4), so
+  // every activation vec4 staged in `xs` (or loaded from x_buf) is reused across
+  // two weight rows directly in registers, and wgX halves (ceil(rows/8)).
+  const body0 = cached
+    ? emitCachedBlock(quantKind, '', 'acc', (e) => `xs[${e}]`, { rowOff: 'row_off' })
+    : emitUncachedBody(quantKind, '', 'acc', (e, mi) => `x_buf[${mi} * cols + ${e}]`, 'w_buf', { rowVar: 'row0' });
+  const body1 = cached
+    ? emitCachedBlock(quantKind, '2', 'acc2', (e) => `xs[${e}]`, {
+        rowOff: 'row_off2',
+        xNames: { a: 'x4a', b: 'x4b' },
+      })
+    : emitUncachedBody(quantKind, '2', 'acc2', (e, mi) => `x_buf[${mi} * cols + ${e}]`, 'w_buf', { rowVar: 'row1' });
 
   const loop = cached
     ? /* wgsl */ `
   let n_blocks = cols >> 8u;
-  let row_off = row * n_blocks * ${layout.blockBytes}u;
+  let row_off = row0 * n_blocks * ${layout.blockBytes}u;
+  let row_off2 = row1 * n_blocks * ${layout.blockBytes}u;
   let lin = ry * 32u + tid;
   for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
     for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
@@ -404,18 +483,24 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
         xs[lt] = x_buf[mi * cols + bi * 256u + lt];
       }
       workgroupBarrier();
-      if (row < rows) {
-        ${body}
+      if (row0 < rows) {
+        ${body0}
+        if (row1 < rows) {
+          ${body1}
+        }
       }
       workgroupBarrier();
     }
   }`
     : /* wgsl */ `
-  if (row < rows) {
-    ${body}
+  if (row0 < rows) {
+    ${body0}
+  }
+  if (row1 < rows) {
+    ${body1}
   }`;
 
-  const reduce = useSg ? emitSubgroupReduce('acc') : emitBarrierReduce('acc', null);
+  const reduce = useSg ? emitSubgroupReduce2('acc', 'acc2') : emitBarrierReduce2('acc', 'acc2');
   const sgParams = useSg
     ? `,
   @builtin(subgroup_size) sg_size: u32,
@@ -429,8 +514,8 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
 @group(0) @binding(2) var<storage, read_write> y_buf: array<f32>;
 @group(0) @binding(3) var<uniform> params: MatmulParams;
 @group(0) @binding(4) var<uniform> batch: BatchParams;
-${emitLoaders('', 'w_buf')}
-var<workgroup> smem: array<f32, 128>;${cached ? '\nvar<workgroup> xs: array<f32, 256>;' : ''}
+${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}
+var<workgroup> smem: array<f32, 256>;${cached ? '\nvar<workgroup> xs: array<f32, 256>;' : ''}
 
 @compute @workgroup_size(32, 4, 1)
 fn main(
@@ -439,12 +524,15 @@ fn main(
 ) {
   let tid = lid.x;
   let ry = lid.y;
-  let row = wid.x * 4u + ry;
+  let row0 = wid.x * 8u + ry;
+  let row1 = row0 + 4u;
   let rows = params.rows;
   let cols = params.cols;
   var acc: array<f32, 16>;
+  var acc2: array<f32, 16>;
   for (var zi: u32 = 0u; zi < 16u; zi = zi + 1u) {
     acc[zi] = 0.0;
+    acc2[zi] = 0.0;
   }
 ${loop}
 ${reduce}
@@ -716,7 +804,32 @@ ${reduce}
 // generic MatVec path.
 
 export const LMHEAD_MAX_E = 2048;
-export const LMHEAD_ROWS_PER_WG = 8;
+// Two rows per lane: the (32,8) workgroup covers 16 output rows (ry and ry+8),
+// so every activation vec4 staged in x_smem is reused across two weight rows and
+// wgX halves to ceil(rows/16).
+export const LMHEAD_ROWS_PER_LANE = 2;
+export const LMHEAD_ROWS_PER_WG = 8 * LMHEAD_ROWS_PER_LANE;
+
+// Workgroup counts for the 2-row-per-lane paths (exported for the dispatch-budget
+// audit and tests). lm_head: 16 rows/WG, MatVec: 8 rows/WG.
+export function lmHeadWgCount(rows) {
+  return Math.ceil(rows / LMHEAD_ROWS_PER_WG);
+}
+export function matvecWgCount(rows) {
+  return Math.ceil(rows / MATVEC_ROWS_PER_WG);
+}
+
+// Static shader audit helpers (used by getPerfSummary and the CPU test gate).
+export function countStorageBindings(src) {
+  return (src.match(/@group\(0\)\s*@binding\(\d+\)/g) || []).length;
+}
+export function sumWorkgroupBytes(src) {
+  let total = 0;
+  const re = /var<workgroup>\s+\w+\s*:\s*array<(?:f32|u32),\s*(\d+)>/g;
+  let m;
+  while ((m = re.exec(src)) !== null) total += Number(m[1]) * 4;
+  return total;
+}
 
 // Whether the specialised lm_head shader can run for this activation width and
 // quant type. E must fit in the fixed 2048-float workgroup staging buffer and be
@@ -729,16 +842,17 @@ export function lmHeadFusedSupported({ E, ty } = {}) {
   return false;
 }
 
-// Per-row dot-product body against the shared x_smem staging buffer.
-function emitLmHeadRow(kind, acc) {
+// Single-row dot-product body against the shared x_smem staging buffer. Used for
+// the odd row1 tail of a workgroup when rows is not a multiple of 16.
+function emitLmHeadRow(kind, acc, rowVar = 'row') {
   if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k') {
     const layout = QUANT_LAYOUT[kind];
     return /* wgsl */ `
     let mi = 0u;
     let n_blocks = cols >> 8u;
-    let row_off = row * n_blocks * ${layout.blockBytes}u;
+    let row_off = ${rowVar} * n_blocks * ${layout.blockBytes}u;
     for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
-      ${emitCachedBlock(kind, '', acc, (e) => `x_smem[bi * 256u + (${e})]`)}
+      ${emitCachedBlock(kind, '', acc, (e) => `x_smem[bi * 256u + (${e})]`, { rowOff: 'row_off' })}
     }`;
   }
   if (kind === 'q8_0') {
@@ -746,7 +860,7 @@ function emitLmHeadRow(kind, acc) {
       `f32(select(i32((qw >> ${t * 8}u) & 0xffu), i32((qw >> ${t * 8}u) & 0xffu) - 256, ((qw >> ${t * 8}u) & 0xffu) >= 128u))`;
     return /* wgsl */ `
     let nb = cols >> 5u;
-    let roff = row * nb * 34u;
+    let roff = ${rowVar} * nb * 34u;
     let subq = tid >> 3u;
     let ioq = (tid & 7u) * 4u;
     for (var b0: u32 = 0u; b0 < nb; b0 = b0 + 4u) {
@@ -763,7 +877,7 @@ function emitLmHeadRow(kind, acc) {
     }`;
   }
   return /* wgsl */ `
-    let rowb = row * cols;
+    let rowb = ${rowVar} * cols;
     let nvec = cols >> 2u;
     for (var vv: u32 = tid; vv < nvec; vv = vv + 32u) {
       let k = vv * 4u;
@@ -778,6 +892,86 @@ function emitLmHeadRow(kind, acc) {
     for (var kt: u32 = (nvec << 2u) + tid; kt < cols; kt = kt + 32u) {
       let wv = bitcast<f32>(w_buf[rowb + kt]);
       ${acc}[0] = ${acc}[0] + wv * x_smem[kt];
+    }`;
+}
+
+// Two-row-per-lane dot-product body: row0 and row1 share each x_smem vec4 load,
+// so the activation staging traffic is halved. row1 is guarded for the odd tail.
+function emitLmHeadRows2(kind, accA, accB) {
+  if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k') {
+    const layout = QUANT_LAYOUT[kind];
+    const xOf = (e) => `x_smem[bi * 256u + (${e})]`;
+    return /* wgsl */ `
+    let mi = 0u;
+    let n_blocks = cols >> 8u;
+    let row_off = row0 * n_blocks * ${layout.blockBytes}u;
+    let row_off2 = row1 * n_blocks * ${layout.blockBytes}u;
+    for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
+      ${emitCachedBlock(kind, '', accA, xOf, { rowOff: 'row_off' })}
+      if (row1 < rows) {
+        ${emitCachedBlock(kind, '2', accB, xOf, { rowOff: 'row_off2', xNames: { a: 'x4a', b: 'x4b' } })}
+      }
+    }`;
+  }
+  if (kind === 'q8_0') {
+    const s8 = (t, q = 'qw') =>
+      `f32(select(i32((${q} >> ${t * 8}u) & 0xffu), i32((${q} >> ${t * 8}u) & 0xffu) - 256, ((${q} >> ${t * 8}u) & 0xffu) >= 128u))`;
+    return /* wgsl */ `
+    let nb = cols >> 5u;
+    let roff = row0 * nb * 34u;
+    let roff2 = row1 * nb * 34u;
+    let subq = tid >> 3u;
+    let ioq = (tid & 7u) * 4u;
+    for (var b0: u32 = 0u; b0 < nb; b0 = b0 + 4u) {
+      let bi = b0 + subq;
+      if (bi < nb) {
+        let base = roff + bi * 34u;
+        let dq = rd_f16(base);
+        let qw = rd_u32(base + 2u + ioq);
+        let xo = bi * 32u + ioq;
+        let w4 = vec4<f32>(dq * ${s8(0)}, dq * ${s8(1)}, dq * ${s8(2)}, dq * ${s8(3)});
+        let x4 = vec4<f32>(x_smem[xo], x_smem[xo + 1u], x_smem[xo + 2u], x_smem[xo + 3u]);
+        ${accA}[0] = ${accA}[0] + dot(w4, x4);
+        if (row1 < rows) {
+          let base2 = roff2 + bi * 34u;
+          let dq2 = rd_f16(base2);
+          let qw2 = rd_u32(base2 + 2u + ioq);
+          let w42 = vec4<f32>(dq2 * ${s8(0, 'qw2')}, dq2 * ${s8(1, 'qw2')}, dq2 * ${s8(2, 'qw2')}, dq2 * ${s8(3, 'qw2')});
+          ${accB}[0] = ${accB}[0] + dot(w42, x4);
+        }
+      }
+    }`;
+  }
+  return /* wgsl */ `
+    let rowb = row0 * cols;
+    let rowb2 = row1 * cols;
+    let nvec = cols >> 2u;
+    for (var vv: u32 = tid; vv < nvec; vv = vv + 32u) {
+      let k = vv * 4u;
+      let w4 = vec4<f32>(
+        bitcast<f32>(w_buf[rowb + k]),
+        bitcast<f32>(w_buf[rowb + k + 1u]),
+        bitcast<f32>(w_buf[rowb + k + 2u]),
+        bitcast<f32>(w_buf[rowb + k + 3u]));
+      let x4 = vec4<f32>(x_smem[k], x_smem[k + 1u], x_smem[k + 2u], x_smem[k + 3u]);
+      ${accA}[0] = ${accA}[0] + dot(w4, x4);
+      if (row1 < rows) {
+        let w42 = vec4<f32>(
+          bitcast<f32>(w_buf[rowb2 + k]),
+          bitcast<f32>(w_buf[rowb2 + k + 1u]),
+          bitcast<f32>(w_buf[rowb2 + k + 2u]),
+          bitcast<f32>(w_buf[rowb2 + k + 3u]));
+        ${accB}[0] = ${accB}[0] + dot(w42, x4);
+      }
+    }
+    for (var kt: u32 = (nvec << 2u) + tid; kt < cols; kt = kt + 32u) {
+      let wv = bitcast<f32>(w_buf[rowb + kt]);
+      let xv = x_smem[kt];
+      ${accA}[0] = ${accA}[0] + wv * xv;
+      if (row1 < rows) {
+        let wv2 = bitcast<f32>(w_buf[rowb2 + kt]);
+        ${accB}[0] = ${accB}[0] + wv2 * xv;
+      }
     }`;
 }
 
@@ -796,29 +990,36 @@ export function buildLmHeadWgsl(quantKind, opts = {}) {
   @builtin(subgroup_invocation_id) sg_id: u32`
     : '';
   const enable = useSg ? 'enable subgroups;\n' : '';
-  const rowBody = emitLmHeadRow(quantKind, 'accA');
+  const rowBody = emitLmHeadRows2(quantKind, 'accA', 'accB');
   const reduce = useSg
     ? /* wgsl */ `
-  let part = subgroupAdd(accA[0]);
   let nsub = 32u / sg_size;
+  let partA = subgroupAdd(accA[0]);
+  let partB = subgroupAdd(accB[0]);
   if (sg_id == 0u) {
-    red[ry * nsub + (tid / sg_size)] = part;
+    red[ry * nsub + (tid / sg_size)] = partA;
+    red[(ry + 8u) * nsub + (tid / sg_size)] = partB;
   }
   workgroupBarrier();
   if (tid == 0u) {
-    var s: f32 = 0.0;
+    var sA: f32 = 0.0;
+    var sB: f32 = 0.0;
     for (var q: u32 = 0u; q < nsub; q = q + 1u) {
-      s = s + red[ry * nsub + q];
+      sA = sA + red[ry * nsub + q];
+      sB = sB + red[(ry + 8u) * nsub + q];
     }
-    red[ry * 32u] = s;
+    red[ry * 32u] = sA;
+    red[(ry + 8u) * 32u] = sB;
   }
   workgroupBarrier();`
     : /* wgsl */ `
   red[ry * 32u + tid] = accA[0];
+  red[(ry + 8u) * 32u + tid] = accB[0];
   workgroupBarrier();
   for (var s: u32 = 16u; s > 0u; s = s >> 1u) {
     if (tid < s) {
       red[ry * 32u + tid] = red[ry * 32u + tid] + red[ry * 32u + tid + s];
+      red[(ry + 8u) * 32u + tid] = red[(ry + 8u) * 32u + tid] + red[(ry + 8u) * 32u + tid + s];
     }
     workgroupBarrier();
   }`;
@@ -840,12 +1041,12 @@ struct LmHeadParams {
 @group(0) @binding(3) var<storage, read_write> out_ids: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out_vals: array<f32>;
 @group(0) @binding(5) var<uniform> params: LmHeadParams;
-${emitLoaders('', 'w_buf')}
+${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}
 
 var<workgroup> x_smem: array<f32, 2048>;
-var<workgroup> red: array<f32, 256>;
-var<workgroup> cand_v: array<f32, 8>;
-var<workgroup> cand_i: array<u32, 8>;
+var<workgroup> red: array<f32, 512>;
+var<workgroup> cand_v: array<f32, 16>;
+var<workgroup> cand_i: array<u32, 16>;
 
 @compute @workgroup_size(32, 8, 1)
 fn main(
@@ -857,33 +1058,49 @@ fn main(
   let lin = ry * 32u + tid;
   let cols = params.cols;
   let rows = params.rows;
-  let row = wid.x * 8u + ry;
+  let row0 = wid.x * 16u + ry;
+  let row1 = row0 + 8u;
 
-  // Stage the entire activation vector once per workgroup; all 8 rows reuse it.
+  // Stage the entire activation vector once per workgroup; all 16 rows reuse it.
   for (var i: u32 = lin; i < cols; i = i + 256u) {
     x_smem[i] = x_buf[i];
   }
   workgroupBarrier();
 
   var accA: array<f32, 1>;
+  var accB: array<f32, 1>;
   accA[0] = 0.0;
-  if (row < rows) {
+  accB[0] = 0.0;
+  if (row0 < rows) {
 ${rowBody}
   }
 ${reduce}
   if (tid == 0u) {
-    var v = red[ry * 32u];
-    if (row < rows) {
-      let gid = params.row_base + row;
+    var vA = red[ry * 32u];
+    var vB = red[(ry + 8u) * 32u];
+    if (row0 < rows) {
+      let gid = params.row_base + row0;
       let bit = (penalty_map[gid >> 5u] >> (gid & 31u)) & 1u;
       if (bit != 0u) {
-        v = select(v * params.penalty, v / params.penalty, v > 0.0);
+        vA = select(vA * params.penalty, vA / params.penalty, vA > 0.0);
       }
-      cand_v[ry] = v;
+      cand_v[ry] = vA;
       cand_i[ry] = gid;
     } else {
       cand_v[ry] = -1e30;
       cand_i[ry] = 0u;
+    }
+    if (row1 < rows) {
+      let gid = params.row_base + row1;
+      let bit = (penalty_map[gid >> 5u] >> (gid & 31u)) & 1u;
+      if (bit != 0u) {
+        vB = select(vB * params.penalty, vB / params.penalty, vB > 0.0);
+      }
+      cand_v[ry + 8u] = vB;
+      cand_i[ry + 8u] = gid;
+    } else {
+      cand_v[ry + 8u] = -1e30;
+      cand_i[ry + 8u] = 0u;
     }
   }
   workgroupBarrier();
@@ -892,7 +1109,7 @@ ${reduce}
     var b1i: u32 = 0u;
     var b2v: f32 = -1e30;
     var b2i: u32 = 0u;
-    for (var q: u32 = 0u; q < 8u; q = q + 1u) {
+    for (var q: u32 = 0u; q < 16u; q = q + 1u) {
       let cv = cand_v[q];
       let ci = cand_i[q];
       if (cv > b1v) {
@@ -2855,7 +3072,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     mkPipe(buildFullPrepWgsl(true), 'full_prep'),
     mkPipe(buildFullAttnWgsl(true), 'full_attn'),
     mkPipe(WGSL_SWIGLU, 'swiglu'),
-    mkPipe(WGSL_RESIDUAL_ADD, 'res_add'),
     mkPipe(WGSL_RES_ADD_RMSNORM, 'res_add_norm'),
     mkPipe(WGSL_RESIDUAL_POST, 'res_post'),
     mkPipe(WGSL_REPEAT_PENALTY, 'rep_penalty'),
@@ -2900,28 +3116,57 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const TELEM_RMS_OFFSET = TELEM_TOPK_BYTES * 2;
   const TELEM_BYTES = TELEM_RMS_OFFSET + N_LAYER * 4;
 
+  // ---- Allocation audit -----------------------------------------------------
+  // Skip large scratch buffers when the fused/packed paths already cover every
+  // layer that would otherwise consume them. A 16-byte placeholder keeps the
+  // (unused) bind groups valid without paying for the full tensor. This is a
+  // deterministic function of the manifest, so it is computed before any buffer
+  // is created.
+  const SMALL_BYTES = 16;
+  const packedPlanFor = (ml) => {
+    const specs = ml.kind === 'gdn' ? [ml.qkv, ml.gate, ml.beta, ml.alpha] : [ml.q, ml.k, ml.v];
+    return planProjectionFusion(
+      specs.map((w, i) => ({ name: String(i), ty: w.ty, rows: w.rows, cols: w.cols, bytes: w.bytes })),
+      { batchCap: BATCH_CAP, align: minAlign },
+    );
+  };
+  const layerPlans = manifest.layers.map((ml) => {
+    const plan = packedPlanFor(ml);
+    return {
+      ffnFused: ml.ffn_gate.ty === ml.ffn_up.ty && TY_KIND[ml.ffn_gate.ty] !== undefined,
+      projPacked: plan.fused && TY_KIND[plan.ty] !== undefined,
+    };
+  });
+  const gdnIdx = [];
+  const fullIdx = [];
+  manifest.layers.forEach((ml, i) => (ml.kind === 'gdn' ? gdnIdx : fullIdx).push(i));
+  const allFfnFused = layerPlans.every((p) => p.ffnFused);
+  const allGdnPacked = gdnIdx.every((i) => layerPlans[i].projPacked);
+  const allFullPacked = fullIdx.every((i) => layerPlans[i].projPacked);
+  const small = () => createZeroStorage(SMALL_BYTES);
+
   // Shared GPU scratch buffers (token-major layout [M, width]).
   const scratch = {
     x: createZeroStorage(BATCH_CAP * E * 4),
     xn: createZeroStorage(BATCH_CAP * E * 4),
     attnOut: createZeroStorage(BATCH_CAP * E * 4),
-    qkv: createZeroStorage(BATCH_CAP * QKV_DIM * 4),
+    qkv: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * QKV_DIM * 4) : small(),
     convOut: createZeroStorage(BATCH_CAP * QKV_DIM * 4),
-    z: createZeroStorage(BATCH_CAP * VD * 4),
-    alpha: createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4),
-    beta: createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4),
+    z: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * VD * 4) : small(),
+    alpha: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4) : small(),
+    beta: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4) : small(),
     gdnY: createZeroStorage(BATCH_CAP * VD * 4),
     qg: createZeroStorage(BATCH_CAP * QG_DIM * 4),
-    q: createZeroStorage(BATCH_CAP * Q_DIM * 4),
-    k: createZeroStorage(BATCH_CAP * KV_DIM * 4),
-    v: createZeroStorage(BATCH_CAP * KV_DIM * 4),
+    q: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
+    k: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
+    v: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
     att: createZeroStorage(BATCH_CAP * Q_DIM * 4),
     ffnGate: createZeroStorage(BATCH_CAP * FF * 4),
-    ffnUp: createZeroStorage(BATCH_CAP * FF * 4),
+    ffnUp: allFfnFused ? small() : createZeroStorage(BATCH_CAP * FF * 4),
     ffnOut: createZeroStorage(BATCH_CAP * E * 4),
     logitX: createZeroStorage(E * 4),
     logitXn: createZeroStorage(E * 4),
-    logits: createZeroStorage(VOCAB * 4),
+    logits: fusedLmHead ? small() : createZeroStorage(VOCAB * 4),
     controls: createZeroStorage(N_LAYER * 4 * 4),
     refusalDirs: createZeroStorage(N_LAYER * E * 4),
     telemetry: createZeroStorage(TELEM_BYTES),
@@ -2995,7 +3240,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const [
     mvQ4k, mvQ5k, mvQ6k, mvQ80, mvF32,
     pRms, pGdnConv, pGdnStep, pFullPrep, pFullAttn,
-    pSwiglu, pResAdd, pResAddNorm, pResPost, pRepPen, pTopk,
+    pSwiglu, pResAddNorm, pResPost, pRepPen, pTopk,
     fq4k, fq5k, fq6k, fq80, ff32,
     pkQ4k, pkQ5k, pkQ6k, pkQ80, pkF32,
   ] = await corePipesPromise;
@@ -3033,7 +3278,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     fullPrep: pFullPrep,
     fullAttn: pFullAttn,
     swiglu: pSwiglu,
-    resAdd: pResAdd,
     resAddNorm: pResAddNorm,
     resPost: pResPost,
     repPenalty: pRepPen,
@@ -3063,7 +3307,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
         { binding: 4, resource: { buffer: batchBuf } },
       ],
     });
-    return { pipe, bg, wgX: Math.ceil(w.rows / 4), wBuf };
+    return { pipe, bg, wgX: matvecWgCount(w.rows), wBuf };
   }
 
   // Fused ffn_gate + ffn_up + swiglu dispatch object. Both projections stream the
@@ -3447,8 +3691,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   if (fusedLmHead) {
     // Two weight chunks (row_base 0 and halfRows) both feed one shared candidate
     // buffer; each workgroup emits its local top-2 for the final tiny reduce.
-    const wg0 = Math.ceil(halfRows / LMHEAD_ROWS_PER_WG);
-    const wg1 = Math.ceil(remRows / LMHEAD_ROWS_PER_WG);
+    const wg0 = lmHeadWgCount(halfRows);
+    const wg1 = lmHeadWgCount(remRows);
     const candCount = (wg0 + wg1) * 2;
     scratch.candIds = createZeroStorage(candCount * 4);
     scratch.candVals = createZeroStorage(candCount * 4);
@@ -4042,6 +4286,77 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     }
   }
 
+  // ---- Deterministic dispatch-budget / perf summary -------------------------
+  // Pure function of the manifest + active fast paths, so tests and browser
+  // profiling can assert the exact per-token dispatch budget and audit the
+  // shader resource limits without a GPU.
+  let perfAuditCache = null;
+  function perfAudit() {
+    if (perfAuditCache) return perfAuditCache;
+    let maxStorageBindings = 0;
+    let maxSharedBytes = 0;
+    for (const src of Object.values(shaderSources())) {
+      maxStorageBindings = Math.max(maxStorageBindings, countStorageBindings(src));
+      maxSharedBytes = Math.max(maxSharedBytes, sumWorkgroupBytes(src));
+    }
+    perfAuditCache = { maxStorageBindings, maxSharedBytes };
+    return perfAuditCache;
+  }
+  function perTokenWeightBytes() {
+    let bytes = manifest.lm_head.bytes;
+    for (const ml of manifest.layers) {
+      for (const k of ['qkv', 'gate', 'beta', 'alpha', 'out', 'ffn_gate', 'ffn_up', 'ffn_down', 'q', 'k', 'v', 'o']) {
+        if (ml[k]) bytes += ml[k].bytes;
+      }
+    }
+    return bytes;
+  }
+  function perTokenDispatches() {
+    let n = 0;
+    for (const l of gpuLayers) {
+      n += 1; // attnNorm
+      if (l.kind === 'gdn') n += (l.gdnProjOp ? 1 : 4) + 2 + 1; // proj + conv/step + out
+      else n += (l.fullQkvOp ? 1 : 3) + 2 + 1; // qkv + prep/attn + o
+      n += 1; // resAddNorm
+      n += l.ffnFusedOp ? 1 : 3; // fused gate+up+swiglu or 3 passes
+      n += 1; // ffnDown
+      n += 1; // resPost
+    }
+    n += 4; // outputNorm + two head chunks + candidate/topk reduce
+    return n;
+  }
+  function getPerfSummary() {
+    const audit = perfAudit();
+    const remRows = head.rows - halfRows;
+    const wg0 = fusedHead ? lmHeadWgCount(halfRows) : matvecWgCount(halfRows);
+    const wg1 = fusedHead ? lmHeadWgCount(remRows) : matvecWgCount(remRows);
+    const scratchEntries = Object.values(scratch).filter((b) => b && typeof b.size === 'number');
+    const scratchBytes = scratchEntries.reduce((a, b) => a + b.size, 0);
+    const scratchPlaceholders = scratchEntries.filter((b) => b.size === SMALL_BYTES).length;
+    const activeFastPaths = ['rows-per-lane-2', 'f16-kv', 'online-softmax', 'fused-resnorm'];
+    if (BATCH_CAP > 1) activeFastPaths.push('batched-prefill');
+    if (subgroupMode !== 'barrier') activeFastPaths.push('subgroup-reduce');
+    if (gdnVec4) activeFastPaths.push('vec4-gdn');
+    if (fusedLmHead) activeFastPaths.push('fused-lm-head');
+    if (allFfnFused) activeFastPaths.push('fused-swiglu');
+    if (allGdnPacked) activeFastPaths.push('packed-gdn-proj');
+    if (allFullPacked) activeFastPaths.push('packed-full-qkv');
+    return {
+      rowsPerLane: { lmHead: LMHEAD_ROWS_PER_LANE, matvec: MATVEC_ROWS_PER_LANE },
+      lmHeadRowsPerWg: LMHEAD_ROWS_PER_WG,
+      matvecRowsPerWg: MATVEC_ROWS_PER_WG,
+      perTokenDispatches: perTokenDispatches(),
+      perTokenPenaltyDispatches: 1,
+      perTokenWeightBytes: perTokenWeightBytes(),
+      lmHeadWgCounts: { wg0, wg1, total: wg0 + wg1 },
+      maxStorageBindings: audit.maxStorageBindings,
+      maxSharedBytes: audit.maxSharedBytes,
+      scratchBytes,
+      scratchPlaceholders,
+      activeFastPaths,
+    };
+  }
+
   return {
     adapterName: probe.adapterName,
     isLost: () => deviceLost,
@@ -4067,6 +4382,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     syncControlsFromWasm,
     calibrateRefusal,
     generate,
+    getPerfSummary,
     invalidatePrefixCache,
     resetState,
   };
