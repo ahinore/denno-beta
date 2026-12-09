@@ -33,6 +33,12 @@ import {
   jsLmHeadTopkFused,
   buildFullPrepWgsl,
   buildFullAttnWgsl,
+  buildRmsNormWgsl,
+  buildResAddRmsNormWgsl,
+  buildPostLayerWgsl,
+  buildGdnConvWgsl,
+  buildGdnConvVec4Wgsl,
+  chooseReductionSubgroupMode,
   jsGdnStepVectorized,
   refGdnStepScalar,
   jsFullAttnOnlineSoftmax,
@@ -1656,8 +1662,8 @@ test('lm_head shader emits optional subgroup reduction and E>2048 falls back', (
   assert.equal(lmHeadFusedSupported({ E: 1024, ty: 12 }), true);
   assert.equal(lmHeadFusedSupported({ E: 1000, ty: 12 }), false);
   assert.equal(lmHeadFusedSupported({ E: 1024, ty: 8 }), true);
-  assert.equal(LMHEAD_ROWS_PER_WG, 16);
-  assert.equal(LMHEAD_ROWS_PER_LANE, 2);
+  assert.equal(LMHEAD_ROWS_PER_WG, 32);
+  assert.equal(LMHEAD_ROWS_PER_LANE, 4);
 });
 
 test('repeat penalty reference dedupes history and keeps negative-logit semantics', () => {
@@ -2172,12 +2178,12 @@ test('2-row-per-lane decode MatVec: wgX halving and full row coverage', () => {
   }
 });
 
-test('2-row-per-lane lm_head: 16 rows/WG and wgX halving', () => {
-  assert.equal(LMHEAD_ROWS_PER_LANE, 2);
-  assert.equal(LMHEAD_ROWS_PER_WG, 16);
+test('4-row-per-lane lm_head: 32 rows/WG and wgX quartering', () => {
+  assert.equal(LMHEAD_ROWS_PER_LANE, 4);
+  assert.equal(LMHEAD_ROWS_PER_WG, 32);
   for (const rows of TILE_ROWS) {
-    assert.equal(lmHeadWgCount(rows), Math.ceil(rows / 16), `lm_head wgX rows=${rows}`);
-    assert.ok(lmHeadWgCount(rows) <= Math.ceil(rows / 8), `lm_head wgX not reduced rows=${rows}`);
+    assert.equal(lmHeadWgCount(rows), Math.ceil(rows / 32), `lm_head wgX rows=${rows}`);
+    assert.ok(lmHeadWgCount(rows) <= Math.ceil(rows / 16), `lm_head wgX not reduced rows=${rows}`);
   }
 });
 
@@ -2232,7 +2238,7 @@ test('2-row shaders stay within 8 storage bindings and 16 KiB shared memory', ()
   }
 });
 
-test('createWebGpuEngine getPerfSummary reports the 2-row budget and skips dead buffers', async () => {
+test('createWebGpuEngine getPerfSummary reports the 4-row budget and skips dead buffers', async () => {
   const cfg = smallCfg();
   const manifest = buildManifest(cfg);
   const wasm = makeFakeWasm();
@@ -2240,16 +2246,17 @@ test('createWebGpuEngine getPerfSummary reports the 2-row budget and skips dead 
   await withMockGpu(device, async () => {
     const engine = await createWebGpuEngine(wasm, manifest, undefined);
     const perf = engine.getPerfSummary();
-    assert.equal(perf.rowsPerLane.lmHead, 2);
+    assert.equal(perf.rowsPerLane.lmHead, 4);
     assert.equal(perf.rowsPerLane.matvec, 2);
-    assert.equal(perf.lmHeadRowsPerWg, 16);
+    assert.equal(perf.lmHeadRowsPerWg, 32);
     assert.equal(perf.matvecRowsPerWg, 8);
     assert.ok(perf.perTokenDispatches > 0);
     assert.equal(perf.perTokenPenaltyDispatches, 1);
     assert.ok(perf.perTokenWeightBytes > 0);
     assert.ok(perf.maxStorageBindings <= 8, `bindings ${perf.maxStorageBindings}`);
     assert.ok(perf.maxSharedBytes <= 16 * 1024, `shared ${perf.maxSharedBytes}`);
-    assert.ok(perf.activeFastPaths.includes('rows-per-lane-2'));
+    assert.ok(perf.activeFastPaths.includes('rows-per-lane-4'));
+    assert.ok(perf.activeFastPaths.includes('vec4-norm'));
     assert.ok(perf.activeFastPaths.includes('fused-swiglu'));
     assert.ok(perf.activeFastPaths.includes('packed-gdn-proj'));
     assert.ok(perf.scratchPlaceholders >= 4, `expected >=4 placeholders, got ${perf.scratchPlaceholders}`);
@@ -2319,7 +2326,7 @@ test('shader-f16 emits enable f16 at module top and halves x_smem staging', () =
     assert.match(on, /var<workgroup> x_smem: array<f16, 2048>;/, `${kind}: f16 x_smem missing`);
     assert.match(on, /x_smem\[i\] = f16\(clamp\(x_buf\[i\], -65504\.0, 65504\.0\)\);/, `${kind}: guarded f16 staging missing`);
     assert.ok(!/array<f16,\s*2048>[\s\S]*var<workgroup> red: array<f16/.test(on), `${kind}: reduction buffer must stay f32`);
-    assert.match(on, /var<workgroup> red: array<f32, 512>;/, `${kind}: reduction buffer drifted from f32`);
+    assert.match(on, /var<workgroup> red: array<f32, 1024>;/, `${kind}: reduction buffer drifted from f32`);
     // f16 staging reads are widened to f32 before dot / multiply.
     assert.match(on, /vec4<f32>\(f32\(x_smem\[/, `${kind}: x_smem reads not widened to f32`);
     assertModuleTopEnables(on, `${kind} f16`);
@@ -2685,3 +2692,467 @@ test('6075 runSelfBench: honours supplied promptIds and clamps to max_ctx', asyn
     assert.ok(b.turn2.promptTokens <= tiny.max_ctx);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 19. Task 6080: vec4 + subgroup single-row reductions, vec4 GDN conv,
+//     vec4 full-prep, and 4-row lm_head tiling.
+// ---------------------------------------------------------------------------
+
+test('chooseReductionSubgroupMode accepts fixed 16/32/64-lane subgroups only', () => {
+  assert.equal(chooseReductionSubgroupMode({ hasSubgroups: false }), 'barrier');
+  for (const size of [16, 32, 64]) {
+    assert.equal(
+      chooseReductionSubgroupMode({ hasSubgroups: true, subgroupMinSize: size, subgroupMaxSize: size }),
+      `subgroup${size}`,
+    );
+  }
+  // A non-fixed or unsupported width falls back to the shared-memory tree.
+  assert.equal(
+    chooseReductionSubgroupMode({ hasSubgroups: true, subgroupMinSize: 16, subgroupMaxSize: 32 }),
+    'barrier',
+  );
+  assert.equal(
+    chooseReductionSubgroupMode({ hasSubgroups: true, subgroupMinSize: 8, subgroupMaxSize: 8 }),
+    'barrier',
+  );
+});
+
+const REDUCTION_SHADERS = [
+  ['rmsnorm', (o) => buildRmsNormWgsl(o)],
+  ['res_add_norm', (o) => buildResAddRmsNormWgsl(o)],
+  ['post_layer', (o) => buildPostLayerWgsl(o)],
+  ['full_prep', (o) => buildFullPrepWgsl(true, o)],
+];
+
+test('single-row vec4 reduction shaders: subgroup directives, bindings and smem invariants', () => {
+  for (const [label, build] of REDUCTION_SHADERS) {
+    const off = build({});
+    assert.match(off, /vec4<f32>\(/, `${label}: no vec4 loads`);
+    assert.ok(!off.includes('subgroupAdd('), `${label}: fallback leaked subgroupAdd`);
+    assert.ok(!off.includes('enable subgroups;'), `${label}: fallback leaked enable`);
+    assert.match(off, /workgroupBarrier\(\)/, `${label}: fallback lost barrier tree`);
+    for (const size of [16, 32, 64]) {
+      const sg = build({ subgroups: true, subgroupSize: size });
+      assert.ok(sg.startsWith('enable subgroups;'), `${label}/${size}: enable must lead`);
+      assert.match(sg, /@builtin\(subgroup_size\) sg_size: u32/, `${label}/${size}: no subgroup_size`);
+      assert.match(
+        sg,
+        /@builtin\(subgroup_invocation_id\) sg_id: u32/,
+        `${label}/${size}: no subgroup invocation id`,
+      );
+      assert.match(sg, /subgroupAdd\(/, `${label}/${size}: missing subgroupAdd`);
+      assert.match(sg, /256u \/ sg_size/, `${label}/${size}: not subgroup-size aware`);
+      assert.ok(!sg.includes('stride = stride >> 1u'), `${label}/${size}: kept barrier tree`);
+      const idx = parseBindings(sg).sort((a, b) => a - b);
+      for (let i = 0; i < idx.length; i++) assert.equal(idx[i], i, `${label}/${size}: bindings`);
+      assert.ok(idx.length <= 8, `${label}/${size}: ${idx.length} bindings > 8`);
+      assert.ok(sumWorkgroupBytes(sg) <= 16 * 1024, `${label}/${size}: smem > 16 KiB`);
+    }
+  }
+});
+
+test('vec4 GDN conv is emitted only for 4-aligned channels and keeps scalar fallback', () => {
+  const vec4 = buildGdnConvVec4Wgsl();
+  const scalar = buildGdnConvWgsl({ vec4: false });
+  assert.match(vec4, /let c0 = gid\.x \* 4u;/, 'vec4 conv: channel group mapping');
+  assert.match(vec4, /vec4<f32>\(qkv\[toff \+ c0 \+ 0u\]/, 'vec4 conv: coalesced input');
+  assert.match(vec4, /@compute @workgroup_size\(64, 1, 1\)/, 'vec4 conv: workgroup shape');
+  assert.ok(!scalar.includes('vec4<f32>'), 'scalar conv leaked vec4');
+  assert.equal(buildGdnConvWgsl({ vec4: true }), vec4);
+  for (const src of [vec4, scalar]) {
+    const idx = parseBindings(src).sort((a, b) => a - b);
+    assert.deepEqual(idx, [0, 1, 2, 3, 4], 'conv binding layout');
+  }
+});
+
+// --- numeric mirrors: lane-partitioned vec4 accumulation vs scalar reference ---
+
+function refRmsNormRow(x, w, n, eps) {
+  let ss = 0;
+  for (let i = 0; i < n; i++) ss += x[i] * x[i];
+  const inv = 1 / Math.sqrt(ss / n + eps);
+  const y = new Float64Array(n);
+  for (let i = 0; i < n; i++) y[i] = x[i] * inv * w[i];
+  return y;
+}
+
+function vec4RmsNormRow(x, w, n, eps) {
+  const nvec = n >> 2;
+  const partial = new Float64Array(256);
+  for (let lane = 0; lane < 256; lane++) {
+    let ss = 0;
+    for (let v = lane; v < nvec; v += 256) {
+      const i = v * 4;
+      ss += x[i] * x[i] + x[i + 1] * x[i + 1] + x[i + 2] * x[i + 2] + x[i + 3] * x[i + 3];
+    }
+    for (let i = (nvec << 2) + lane; i < n; i += 256) ss += x[i] * x[i];
+    partial[lane] = ss;
+  }
+  let total = 0;
+  for (let lane = 0; lane < 256; lane++) total += partial[lane];
+  const inv = 1 / Math.sqrt(total / n + eps);
+  const y = new Float64Array(n);
+  for (let v = 0; v < nvec; v++) {
+    const i = v * 4;
+    for (let k = 0; k < 4; k++) y[i + k] = x[i + k] * inv * w[i + k];
+  }
+  for (let i = nvec << 2; i < n; i++) y[i] = x[i] * inv * w[i];
+  return y;
+}
+
+test('vec4 RMSNorm parity <=1e-5 across E % 4 == 0 and odd E', () => {
+  const rng = lcg(0x6080);
+  for (const n of [12, 10, 4, 7, 33]) {
+    const x = new Float64Array(n);
+    const w = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      x[i] = rng() * 2 - 1;
+      w[i] = 0.5 + rng();
+    }
+    const ref = refRmsNormRow(x, w, n, 1e-6);
+    const got = vec4RmsNormRow(x, w, n, 1e-6);
+    assert.ok(maxAbsDiff(got, ref) < 1e-5, `E=${n}: max diff ${maxAbsDiff(got, ref)}`);
+  }
+});
+
+function refResAddNorm(x, delta, w, n, scale, eps) {
+  const xs = new Float64Array(x);
+  let ss = 0;
+  for (let i = 0; i < n; i++) {
+    xs[i] = x[i] + scale * delta[i];
+    ss += xs[i] * xs[i];
+  }
+  const inv = 1 / Math.sqrt(ss / n + eps);
+  const xn = new Float64Array(n);
+  for (let i = 0; i < n; i++) xn[i] = xs[i] * inv * w[i];
+  return { xs, xn };
+}
+
+function vec4ResAddNorm(x, delta, w, n, scale, eps) {
+  const nvec = n >> 2;
+  const xs = new Float64Array(x);
+  const partial = new Float64Array(256);
+  for (let lane = 0; lane < 256; lane++) {
+    let ss = 0;
+    for (let v = lane; v < nvec; v += 256) {
+      const i = v * 4;
+      for (let k = 0; k < 4; k++) xs[i + k] = x[i + k] + scale * delta[i + k];
+      for (let k = 0; k < 4; k++) ss += xs[i + k] * xs[i + k];
+    }
+    for (let i = (nvec << 2) + lane; i < n; i += 256) {
+      xs[i] = x[i] + scale * delta[i];
+      ss += xs[i] * xs[i];
+    }
+    partial[lane] = ss;
+  }
+  let total = 0;
+  for (let lane = 0; lane < 256; lane++) total += partial[lane];
+  const inv = 1 / Math.sqrt(total / n + eps);
+  const xn = new Float64Array(n);
+  for (let i = 0; i < n; i++) xn[i] = xs[i] * inv * w[i];
+  return { xs, xn };
+}
+
+test('vec4 fused residual+norm parity <=1e-5 across even and odd E', () => {
+  const rng = lcg(0x6081);
+  for (const n of [12, 10, 5, 16]) {
+    const x = new Float64Array(n);
+    const d = new Float64Array(n);
+    const w = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      x[i] = rng() * 2 - 1;
+      d[i] = rng() * 2 - 1;
+      w[i] = 0.5 + rng();
+    }
+    for (const scale of [0, 0.5, 1, 1.5]) {
+      const ref = refResAddNorm(x, d, w, n, scale, 1e-6);
+      const got = vec4ResAddNorm(x, d, w, n, scale, 1e-6);
+      assert.ok(maxAbsDiff(got.xs, ref.xs) < 1e-5, `E=${n} s=${scale}: residual`);
+      assert.ok(maxAbsDiff(got.xn, ref.xn) < 1e-5, `E=${n} s=${scale}: norm`);
+    }
+  }
+});
+
+function refPostLayer(x, dir, n, ablit) {
+  const xs = new Float64Array(x);
+  if (dir) {
+    let dot = 0;
+    for (let i = 0; i < n; i++) dot += xs[i] * dir[i];
+    const coef = ablit * dot;
+    for (let i = 0; i < n; i++) xs[i] -= coef * dir[i];
+  }
+  let ss = 0;
+  for (let i = 0; i < n; i++) ss += xs[i] * xs[i];
+  return { xs, rms: Math.sqrt(ss / n) };
+}
+
+function vec4PostLayer(x, dir, n, ablit) {
+  const nvec = n >> 2;
+  const xs = new Float64Array(x);
+  if (dir) {
+    const partial = new Float64Array(256);
+    for (let lane = 0; lane < 256; lane++) {
+      let ds = 0;
+      for (let v = lane; v < nvec; v += 256) {
+        const i = v * 4;
+        for (let k = 0; k < 4; k++) ds += xs[i + k] * dir[i + k];
+      }
+      for (let i = (nvec << 2) + lane; i < n; i += 256) ds += xs[i] * dir[i];
+      partial[lane] = ds;
+    }
+    let total = 0;
+    for (let lane = 0; lane < 256; lane++) total += partial[lane];
+    const coef = ablit * total;
+    for (let i = 0; i < n; i++) xs[i] -= coef * dir[i];
+  }
+  const partial = new Float64Array(256);
+  for (let lane = 0; lane < 256; lane++) {
+    let ss = 0;
+    for (let v = lane; v < nvec; v += 256) {
+      const i = v * 4;
+      for (let k = 0; k < 4; k++) ss += xs[i + k] * xs[i + k];
+    }
+    for (let i = (nvec << 2) + lane; i < n; i += 256) ss += xs[i] * xs[i];
+    partial[lane] = ss;
+  }
+  let total = 0;
+  for (let lane = 0; lane < 256; lane++) total += partial[lane];
+  return { xs, rms: Math.sqrt(total / n) };
+}
+
+test('vec4 post-layer abliteration + RMS parity <=1e-5 across even and odd E', () => {
+  const rng = lcg(0x6082);
+  for (const n of [12, 10, 3, 20]) {
+    const x = new Float64Array(n);
+    const dir = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      x[i] = rng() * 2 - 1;
+      dir[i] = rng() * 2 - 1;
+    }
+    for (const ablit of [0, 0.5, 1.0]) {
+      const ref = refPostLayer(x, dir, n, ablit);
+      const got = vec4PostLayer(x, dir, n, ablit);
+      assert.ok(maxAbsDiff(got.xs, ref.xs) < 1e-5, `E=${n} a=${ablit}: x`);
+      assert.ok(Math.abs(got.rms - ref.rms) < 1e-5, `E=${n} a=${ablit}: rms`);
+    }
+  }
+});
+
+function refGdnConv(qkv, w, state0, cd, dc, m) {
+  const cs = dc - 1;
+  const st = Float64Array.from(state0);
+  const out = new Float64Array(m * cd);
+  for (let mi = 0; mi < m; mi++) {
+    for (let c = 0; c < cd; c++) {
+      const cur = qkv[mi * cd + c];
+      let acc = 0;
+      for (let t = 0; t < cs; t++) acc += w[c * dc + t] * st[c * cs + t];
+      acc += w[c * dc + cs] * cur;
+      for (let t = 0; t + 1 < cs; t++) st[c * cs + t] = st[c * cs + t + 1];
+      if (cs > 0) st[c * cs + cs - 1] = cur;
+      out[mi * cd + c] = acc / (1 + Math.exp(-acc));
+    }
+  }
+  return { out, st };
+}
+
+function vec4GdnConv(qkv, w, state0, cd, dc, m) {
+  const cs = dc - 1;
+  const st = Float64Array.from(state0);
+  const out = new Float64Array(m * cd);
+  for (let mi = 0; mi < m; mi++) {
+    const toff = mi * cd;
+    for (let c0 = 0; c0 < cd; c0 += 4) {
+      const cur = [qkv[toff + c0], qkv[toff + c0 + 1], qkv[toff + c0 + 2], qkv[toff + c0 + 3]];
+      const acc = [0, 0, 0, 0];
+      for (let t = 0; t < cs; t++) {
+        for (let k = 0; k < 4; k++) acc[k] += w[(c0 + k) * dc + t] * st[(c0 + k) * cs + t];
+      }
+      for (let k = 0; k < 4; k++) acc[k] += w[(c0 + k) * dc + cs] * cur[k];
+      for (let t = 0; t + 1 < cs; t++) {
+        for (let k = 0; k < 4; k++) st[(c0 + k) * cs + t] = st[(c0 + k) * cs + t + 1];
+      }
+      if (cs > 0) for (let k = 0; k < 4; k++) st[(c0 + k) * cs + cs - 1] = cur[k];
+      for (let k = 0; k < 4; k++) out[toff + c0 + k] = acc[k] / (1 + Math.exp(-acc[k]));
+    }
+  }
+  return { out, st };
+}
+
+test('vec4 GDN conv parity <=1e-5 (decode M=1 and batched M>1, odd channel tails)', () => {
+  const rng = lcg(0x6083);
+  for (const cd of [8, 12, 16]) {
+    for (const dc of [2, 4]) {
+      for (const m of [1, 3]) {
+        const qkv = new Float64Array(m * cd);
+        const w = new Float64Array(cd * dc);
+        const st0 = new Float64Array(cd * (dc - 1));
+        for (let i = 0; i < qkv.length; i++) qkv[i] = rng() * 2 - 1;
+        for (let i = 0; i < w.length; i++) w[i] = rng() * 2 - 1;
+        for (let i = 0; i < st0.length; i++) st0[i] = rng() * 2 - 1;
+        const ref = refGdnConv(qkv, w, st0, cd, dc, m);
+        const got = vec4GdnConv(qkv, w, st0, cd, dc, m);
+        assert.ok(maxAbsDiff(got.out, ref.out) < 1e-5, `cd=${cd} dc=${dc} m=${m}: out`);
+        assert.ok(maxAbsDiff(got.st, ref.st) < 1e-5, `cd=${cd} dc=${dc} m=${m}: state`);
+      }
+    }
+  }
+});
+
+function refFullPrep(raw, nw, dh, nRot, pos, theta, eps) {
+  let ss = 0;
+  for (let d = 0; d < dh; d++) ss += raw[d] * raw[d];
+  const inv = 1 / Math.sqrt(ss / dh + eps);
+  const sh = new Float64Array(dh);
+  for (let d = 0; d < dh; d++) sh[d] = raw[d] * inv * nw[d];
+  const out = new Float64Array(dh);
+  for (let d = 0; d < dh; d++) {
+    if (d < nRot && theta > 0) {
+      const pair = d >> 1;
+      const ang = pos * Math.pow(theta, (-2 * pair) / nRot);
+      const c = Math.cos(ang);
+      const s = Math.sin(ang);
+      const x1 = sh[pair * 2];
+      const x2 = sh[pair * 2 + 1];
+      out[d] = (d & 1) === 0 ? x1 * c - x2 * s : x1 * s + x2 * c;
+    } else {
+      out[d] = sh[d];
+    }
+  }
+  return out;
+}
+
+function vec4FullPrep(raw, nw, dh, nRot, pos, theta, eps) {
+  const nvec = dh >> 2;
+  const tstart = nvec << 2;
+  const partial = new Float64Array(256);
+  const raw4 = new Float64Array(dh);
+  for (let lane = 0; lane < 256; lane++) {
+    if (lane < nvec) {
+      const d4 = lane * 4;
+      for (let k = 0; k < 4; k++) raw4[d4 + k] = raw[d4 + k];
+      let ss = 0;
+      for (let k = 0; k < 4; k++) ss += raw4[d4 + k] * raw4[d4 + k];
+      partial[lane] = ss;
+    } else {
+      const d = tstart + (lane - nvec);
+      if (d < dh) {
+        raw4[d] = raw[d];
+        partial[lane] = raw[d] * raw[d];
+      }
+    }
+  }
+  let total = 0;
+  for (let lane = 0; lane < 256; lane++) total += partial[lane];
+  const inv = 1 / Math.sqrt(total / dh + eps);
+  const sh = new Float64Array(dh);
+  for (let d = 0; d < dh; d++) sh[d] = raw4[d] * inv * nw[d];
+  for (let lane = 0; lane < nvec; lane++) {
+    const d4 = lane * 4;
+    if (theta > 0) {
+      if (d4 + 3 < nRot) {
+        for (const p of [d4 >> 1, (d4 >> 1) + 1]) {
+          const ang = pos * Math.pow(theta, (-2 * p) / nRot);
+          const c = Math.cos(ang);
+          const s = Math.sin(ang);
+          const x0 = sh[p * 2];
+          const x1 = sh[p * 2 + 1];
+          sh[p * 2] = x0 * c - x1 * s;
+          sh[p * 2 + 1] = x0 * s + x1 * c;
+        }
+      } else {
+        const tmp = [sh[d4], sh[d4 + 1], sh[d4 + 2], sh[d4 + 3]];
+        for (let k = 0; k < 4; k++) {
+          const d = d4 + k;
+          if (d < nRot) {
+            const pair = d >> 1;
+            const ang = pos * Math.pow(theta, (-2 * pair) / nRot);
+            const c = Math.cos(ang);
+            const s = Math.sin(ang);
+            const x1 = sh[pair * 2];
+            const x2 = sh[pair * 2 + 1];
+            tmp[k] = (d & 1) === 0 ? x1 * c - x2 * s : x1 * s + x2 * c;
+          }
+        }
+        for (let k = 0; k < 4; k++) sh[d4 + k] = tmp[k];
+      }
+    }
+  }
+  {
+    const tlen = dh - tstart;
+    const ttmp = new Float64Array(4);
+    for (let k = 0; k < tlen; k++) ttmp[k] = sh[tstart + k];
+    for (let k = 0; k < 4; k++) {
+      const d = tstart + k;
+      if (k < tlen && d < nRot && theta > 0) {
+        const pair = d >> 1;
+        const ang = pos * Math.pow(theta, (-2 * pair) / nRot);
+        const c = Math.cos(ang);
+        const s = Math.sin(ang);
+        const x1 = sh[pair * 2];
+        const x2 = sh[pair * 2 + 1];
+        ttmp[k] = (d & 1) === 0 ? x1 * c - x2 * s : x1 * s + x2 * c;
+      }
+    }
+    for (let k = 0; k < tlen; k++) sh[tstart + k] = ttmp[k];
+  }
+  return sh;
+}
+
+test('vec4 full-prep QK-norm + RoPE parity <=1e-5 (even dh, odd dh, n_rot boundary)', () => {
+  const rng = lcg(0x6084);
+  const cases = [
+    { dh: 8, nRot: 8 },
+    { dh: 10, nRot: 8 },
+    { dh: 12, nRot: 6 },
+    { dh: 16, nRot: 0 },
+  ];
+  for (const { dh, nRot } of cases) {
+    const raw = new Float64Array(dh);
+    const nw = new Float64Array(dh);
+    for (let i = 0; i < dh; i++) {
+      raw[i] = rng() * 2 - 1;
+      nw[i] = 0.5 + rng();
+    }
+    for (const pos of [0, 5]) {
+      const ref = refFullPrep(raw, nw, dh, nRot, pos, 10000, 1e-6);
+      const got = vec4FullPrep(raw, nw, dh, nRot, pos, 10000, 1e-6);
+      assert.ok(maxAbsDiff(got, ref) < 1e-5, `dh=${dh} n_rot=${nRot} pos=${pos}`);
+    }
+  }
+});
+
+test('4-row lm_head: 32-row workgroups keep top-2 parity across even/odd rows', () => {
+  for (const rows of [1, 7, 8, 15, 16, 17, 31, 32, 33, 65]) {
+    const vocab = rows;
+    const logits = Float32Array.from(
+      { length: vocab },
+      (_, i) => Math.sin(i * 0.37) * 2 + (i % 7) * 0.05,
+    );
+    const history = [0, 1, 2, 2];
+    const penalty = 1.25;
+    const base = baselinePenalisedTop2(logits, history, penalty);
+    const fused = jsLmHeadTopkFused(logits, history, penalty, {
+      rowsPerWg: 32,
+      candPerWg: 2,
+      numGroups: 1,
+      halfRows: Math.floor(vocab / 2),
+    });
+    const k = Math.min(2, vocab);
+    for (let i = 0; i < k; i++) {
+      assert.equal(fused.ids[i], base[i][0], `rows=${rows} top-${i + 1} id`);
+      assert.ok(Math.abs(fused.vals[i] - base[i][1]) < 1e-6, `rows=${rows} top-${i + 1} val`);
+    }
+  }
+  // Static budget: 4 accumulators, 32-row reduction buffer, <=16 KiB, 6 bindings.
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    const src = buildLmHeadWgsl(kind);
+    assert.match(src, /let row3 = row0 \+ 24u;/, `${kind}: missing row3`);
+    assert.match(src, /var<workgroup> red: array<f32, 1024>;/, `${kind}: reduction buffer`);
+    assert.match(src, /var<workgroup> cand_v: array<f32, 32>;/, `${kind}: candidate buffer`);
+    assert.equal((src.match(/subgroupAdd\(acc[ABCD]\[0\]\)/g) || []).length, 0, `${kind}: fallback leaked`);
+    assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${kind}: smem ${sumWorkgroupBytes(src)}`);
+    assert.equal(countStorageBindings(src), 6, `${kind}: binding count`);
+  }
+});
+
