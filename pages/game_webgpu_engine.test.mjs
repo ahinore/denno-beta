@@ -2595,3 +2595,93 @@ test('mock-WebGPU: requestDevice rejects optional features -> graceful f32/barri
     }, gpuOpts);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 6075. Opt-in reproducible self-benchmark (runSelfBench) on mock WebGPU
+// ---------------------------------------------------------------------------
+
+function benchCfg() {
+  const cfg = smallCfg();
+  cfg.max_ctx = 512;
+  return cfg;
+}
+
+test('6075 runSelfBench: deterministic two-turn bench with Turn 2 prefix reuse and reset', async () => {
+  const cfg = benchCfg();
+  const manifest = buildManifest(cfg);
+  const { device } = makeMockDevice();
+  const wasm = makeFakeWasm({ decodeSteps: 1000 });
+
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+
+    const b1 = await engine.runSelfBench();
+    const b2 = await engine.runSelfBench();
+
+    // Structured JSON contract.
+    assert.equal(typeof b1.adapterName, 'string');
+    assert.equal(typeof b1.capabilities, 'object');
+    assert.equal(typeof b1.perfSummary, 'object');
+    for (const turn of ['turn1', 'turn2']) {
+      for (const k of ['promptTokens', 'reusedTokens', 'prefillTps', 'decodeTps', 'ttftMs']) {
+        assert.equal(typeof b1[turn][k], 'number', `${turn}.${k} must be numeric`);
+      }
+    }
+    assert.equal(b1.turn1.promptTokens, 64, 'Turn 1 cold prefill uses ~64 tokens');
+    assert.equal(b1.turn1.reusedTokens, 0, 'Turn 1 is cold (no prefix reuse)');
+    assert.ok(b1.turn2.reusedTokens > 0, 'Turn 2 must reuse the Turn 1 prefix');
+    assert.ok(b1.turn2.promptTokens > b1.turn2.reusedTokens, 'Turn 2 still prefills its new suffix');
+    assert.ok(b1.turn1.ttftMs >= 0 && b1.turn2.ttftMs >= 0);
+
+    // Determinism: token counts and active fast paths must be identical across runs.
+    const shape = (b) => ({
+      t1: [b.turn1.promptTokens, b.turn1.reusedTokens],
+      t2: [b.turn2.promptTokens, b.turn2.reusedTokens],
+      caps: b.capabilities,
+      perf: b.perfSummary,
+    });
+    assert.deepEqual(shape(b1), shape(b2), 'two bench runs must agree structurally');
+
+    // Post-bench reset: a fresh short prompt must not see a stale prefix.
+    const after = await engine.generate({
+      promptIds: [1, 2, 3, 4],
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    assert.equal(after.reusedTokens, 0, 'resetState() must clear the bench prefix');
+  });
+});
+
+test('6075 runSelfBench: honours supplied promptIds and clamps to max_ctx', async () => {
+  const cfg = benchCfg();
+  const manifest = buildManifest(cfg);
+  const { device } = makeMockDevice();
+  const wasm = makeFakeWasm({ decodeSteps: 1000 });
+
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const supplied = Array.from({ length: 40 }, (_, i) => (i * 7) % cfg.vocab_size);
+    const b = await engine.runSelfBench({ promptIds: supplied, turn1PromptTokens: 40, decodeTokens: 8, turn2NewTokens: 4 });
+    assert.equal(b.turn1.promptTokens, 40, 'supplied prompt length is respected');
+    assert.ok(b.turn2.reusedTokens > 0);
+    // A tiny max_ctx must never overrun: prompt+2*decode+new stays within bounds.
+    assert.ok(b.turn2.promptTokens <= cfg.max_ctx);
+  });
+
+  // Degrades gracefully on a tiny context (smallCfg max_ctx = 64).
+  const tiny = smallCfg();
+  const tinyManifest = buildManifest(tiny);
+  const tinyWasm = makeFakeWasm({ decodeSteps: 1000 });
+  const { device: tinyDevice } = makeMockDevice();
+  await withMockGpu(tinyDevice, async () => {
+    const engine = await createWebGpuEngine(tinyWasm, tinyManifest, undefined);
+    const b = await engine.runSelfBench();
+    assert.ok(b.turn1.promptTokens >= 4 && b.turn1.promptTokens < 64);
+    assert.ok(b.turn2.promptTokens <= tiny.max_ctx);
+  });
+});
