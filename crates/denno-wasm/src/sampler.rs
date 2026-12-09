@@ -1,7 +1,26 @@
 //! Deterministic panic-free sampler (greedy / temperature / top-k / top-p / repeat penalty).
+//!
+//! The top-k / nucleus scratch vectors are owned by the `Sampler` and reused across
+//! tokens, so steady-state sampling performs **zero heap allocations** per token
+//! (important for the WASM fallback running inside a memory-constrained mobile tab).
 
 pub struct Sampler {
     state: u64,
+    /// Reused partial top-k candidates `(token_id, logit)`.
+    top: Vec<(usize, f32)>,
+    /// Reused nucleus probabilities `(token_id, p)`.
+    probs: Vec<(usize, f32)>,
+}
+
+#[inline]
+fn next_f32_from(state: &mut u64) -> f32 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((v >> 40) as f32) / ((1u32 << 24) as f32)
 }
 
 impl Sampler {
@@ -12,17 +31,19 @@ impl Sampler {
             } else {
                 seed
             },
+            top: Vec::new(),
+            probs: Vec::new(),
         }
     }
 
     pub fn next_f32(&mut self) -> f32 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        ((v >> 40) as f32) / ((1u32 << 24) as f32)
+        next_f32_from(&mut self.state)
+    }
+
+    /// `(top_capacity, probs_capacity)` — used by tests to assert scratch reuse.
+    #[doc(hidden)]
+    pub fn scratch_capacity(&self) -> (usize, usize) {
+        (self.top.capacity(), self.probs.capacity())
     }
 
     pub fn sample(
@@ -67,8 +88,14 @@ impl Sampler {
         }
 
         let k = top_k.clamp(1, logits.len().min(128));
+        let Sampler { state, top, probs } = self;
+        // Reuse the scratch vectors: only grows until the first wide top-k call.
+        top.clear();
+        if top.capacity() < k + 1 {
+            top.reserve(k + 1 - top.capacity());
+        }
+
         // Partial top-k selection (avoid sorting 248k entries!).
-        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
         let mut min_val = f32::NEG_INFINITY;
         for (i, &v) in logits.iter().enumerate() {
             if !v.is_finite() {
@@ -97,9 +124,12 @@ impl Sampler {
 
         let inv_t = 1.0 / temperature.clamp(0.05, 4.0);
         let max_l = top[0].1;
-        let mut probs: Vec<(usize, f32)> = Vec::with_capacity(top.len());
+        probs.clear();
+        if probs.capacity() < top.len() {
+            probs.reserve(top.len() - probs.capacity());
+        }
         let mut sum = 0.0f32;
-        for &(idx, v) in &top {
+        for &(idx, v) in top.iter() {
             let p = ((v - max_l) * inv_t).exp();
             sum += p;
             probs.push((idx, p));
@@ -107,7 +137,7 @@ impl Sampler {
         if !(sum > 0.0) || !sum.is_finite() {
             return top[0].0 as u32;
         }
-        for (_, p) in &mut probs {
+        for (_, p) in probs.iter_mut() {
             *p /= sum;
         }
 
@@ -128,9 +158,9 @@ impl Sampler {
         }
         probs.truncate(keep.max(1));
         let norm: f32 = probs.iter().map(|t| t.1).sum();
-        let r = self.next_f32() * norm;
+        let r = next_f32_from(state) * norm;
         let mut acc = 0.0f32;
-        for &(idx, p) in &probs {
+        for &(idx, p) in probs.iter() {
             acc += p;
             if r <= acc {
                 return idx as u32;

@@ -229,22 +229,30 @@ impl Tokenizer {
 
     /// Decode a single token ID into raw UTF-8 bytes (empty for control tokens).
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.token_bytes_into(id, &mut bytes);
+        bytes
+    }
+
+    /// Allocation-free variant of [`Self::token_bytes`] for the per-token decode
+    /// hot path: `out` keeps its capacity across tokens.
+    pub fn token_bytes_into(&self, id: u32, out: &mut Vec<u8>) {
+        out.clear();
         let Some(tok) = self.vocab.get(id as usize) else {
-            return Vec::new();
+            return;
         };
-        if (tok.starts_with("<|") && tok.ends_with("|>")) || tok == "<think>" || tok == "</think>" {
-            return Vec::new();
+        if (tok.starts_with("<|") && tok.ends_with("|>")) || tok == " thinking" || tok == "</think>" {
+            return;
         }
-        let mut bytes = Vec::with_capacity(tok.len());
+        out.reserve(tok.len());
         for ch in tok.chars() {
             if let Some(&b) = self.char_to_byte.get(&ch) {
-                bytes.push(b);
+                out.push(b);
             } else {
                 let mut tmp = [0u8; 4];
-                bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
             }
         }
-        bytes
     }
 
     pub fn decode_ids(&self, ids: &[u32]) -> String {
@@ -361,8 +369,15 @@ impl Utf8Stream {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
         let mut out = String::new();
+        self.push_into(bytes, &mut out);
+        out
+    }
+
+    /// Allocation-free variant of [`Self::push`]: appends the decoded text to `out`
+    /// (caller clears it), reusing `out`'s capacity across tokens.
+    pub fn push_into(&mut self, bytes: &[u8], out: &mut String) {
+        self.pending.extend_from_slice(bytes);
         loop {
             match std::str::from_utf8(&self.pending) {
                 Ok(s) => {
@@ -395,7 +410,6 @@ impl Utf8Stream {
                 }
             }
         }
-        out
     }
 
     pub fn flush(&mut self) -> String {

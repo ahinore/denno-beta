@@ -436,7 +436,9 @@ const backend = createWasmBackend({
     const pct = p.total > 0 ? Math.round((p.loaded / p.total) * 90) : 0;
     const prefix = p.phase === 'cache' ? 'OPFS cache' : p.phase === 'file' ? 'Local GGUF' : 'HuggingFace CDN';
     const speed = p.mbps > 0 ? ` · ${p.mbps} MB/s` : '';
-    setProgress(true, pct, `${prefix}: ${pct}% (${fmtMB(p.loaded)} / ${fmtMB(p.total)}${speed})`);
+    // Unknown Content-Length (chunked CDN response): show bytes streamed so far.
+    const size = p.total > 0 ? `${fmtMB(p.loaded)} / ${fmtMB(p.total)}` : `${fmtMB(p.loaded)} streamed`;
+    setProgress(true, pct, `${prefix}: ${pct}% (${size}${speed})`);
   },
   onPrefill(p) {
     if (!ui.stats) return;

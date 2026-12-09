@@ -271,22 +271,63 @@ export function formatQwen35ChatMl(body, interventionSummary, lang) {
   return prompt;
 }
 
-/** Encode a 24-layer RMS Float32 array into concatenated denno-telemetry LayerAct frames. */
-export function encodeRmsAsTelemetryBytes(rmsArray) {
-  if (!rmsArray || !rmsArray.length) return new Uint8Array(0);
-  const chunks = [];
-  let total = 0;
-  for (let layer = 0; layer < rmsArray.length; layer++) {
-    const v = Math.min(1, Math.max(0, Number(rmsArray[layer]) || 0));
-    const frame = encodeLayerActFrame(layer, v);
-    chunks.push(frame);
-    total += frame.byteLength;
+const EMPTY_TELEMETRY = new Uint8Array(0);
+
+/** Byte length of a varuint32-encoded value. */
+function varU32Len(v) {
+  let n = 1;
+  let x = v >>> 0;
+  while (x >= 0x80) {
+    x >>>= 7;
+    n += 1;
   }
+  return n;
+}
+
+/** Write a varuint32 at `off`; returns the next write offset. */
+function writeVarU32(out, off, v) {
+  let x = v >>> 0;
+  let o = off;
+  while (x >= 0x80) {
+    out[o++] = (x & 0x7f) | 0x80;
+    x >>>= 7;
+  }
+  out[o++] = x;
+  return o;
+}
+
+/**
+ * Encode a per-layer RMS array into concatenated denno-telemetry LayerAct frames.
+ *
+ * Single pass: the exact output size is computed first, then every frame is written
+ * straight into one exactly-sized `Uint8Array`. The previous implementation built a
+ * throwaway `Uint8Array` per layer plus a `chunks` array and copied everything a
+ * second time on every emitted token; this version allocates once and the result
+ * exactly covers its own buffer (so callers can hand `bytes.buffer` to every
+ * socket without a copy).
+ */
+export function encodeRmsAsTelemetryBytes(rmsArray) {
+  const n = rmsArray && rmsArray.length ? rmsArray.length : 0;
+  if (!n) return EMPTY_TELEMETRY;
+  let total = 0;
+  for (let layer = 0; layer < n; layer++) total += 10 + varU32Len(layer);
   const out = new Uint8Array(total);
   let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
+  for (let layer = 0; layer < n; layer++) {
+    const v = Math.min(1, Math.max(0, Number(rmsArray[layer]) || 0));
+    out[off] = 0x44; // 'D'
+    out[off + 1] = 0x4e; // 'N'
+    out[off + 2] = 0x54; // 'T'
+    out[off + 3] = 0x4c; // 'L'
+    out[off + 4] = 1; // version
+    out[off + 5] = 12; // KIND.LAYER_ACT
+    off += 6;
+    off = writeVarU32(out, off, layer);
+    off = writeVarU32(out, off, 1); // count = 1
+    off = writeVarU32(out, off, 0); // idx[0] = 0
+    const h = f32ToF16Bits(v);
+    out[off++] = h & 0xff;
+    out[off++] = (h >>> 8) & 0xff;
   }
   return out;
 }
@@ -357,7 +398,13 @@ function deriveModelLabel(source) {
   function broadcastRms(rms) {
     if (!wsClients.size || !rms || !rms.length) return;
     const bytes = encodeRmsAsTelemetryBytes(rms);
-    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    if (!bytes.byteLength) return;
+    // `encodeRmsAsTelemetryBytes` returns an exactly-sized view, so the same
+    // ArrayBuffer is shared by every socket instead of being copied per socket.
+    const ab =
+      bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength
+        ? bytes.buffer
+        : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
     for (const sock of wsClients) {
       if (sock.readyState === 1 && typeof sock.onmessage === 'function') {
         try {
@@ -390,22 +437,18 @@ function deriveModelLabel(source) {
       if (msg.type === 'gen_prefill') {
         if (typeof o.onPrefill === 'function') o.onPrefill(msg);
       } else if (msg.type === 'gen_token') {
-        state.lastStats = {
-          ...state.lastStats,
-          prefillTps: msg.prefillTps || state.lastStats.prefillTps,
-          decodeTps: msg.decodeTps || state.lastStats.decodeTps,
-        };
+        // Hot path: mutate the live stats object instead of allocating a new one
+        // per streamed token, then hand consumers a single shallow snapshot.
+        if (msg.prefillTps) state.lastStats.prefillTps = msg.prefillTps;
+        if (msg.decodeTps) state.lastStats.decodeTps = msg.decodeTps;
         gen.onToken(msg.text);
         if (typeof o.onStats === 'function') o.onStats({ ...state.lastStats });
       } else if (msg.type === 'gen_done') {
         activeGens.delete(msg.reqId);
         if (msg.prefillTps || msg.decodeTps || msg.reusedTokens) {
-          state.lastStats = {
-            ...state.lastStats,
-            prefillTps: msg.prefillTps || state.lastStats.prefillTps,
-            decodeTps: msg.decodeTps || state.lastStats.decodeTps,
-            reusedTokens: msg.reusedTokens || 0,
-          };
+          if (msg.prefillTps) state.lastStats.prefillTps = msg.prefillTps;
+          if (msg.decodeTps) state.lastStats.decodeTps = msg.decodeTps;
+          state.lastStats.reusedTokens = msg.reusedTokens || 0;
           if (typeof o.onStats === 'function') o.onStats({ ...state.lastStats });
         }
         gen.onDone(msg.outputTokens || 0);
