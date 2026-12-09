@@ -3,13 +3,19 @@
 // dynamically importing ./game_scene.mjs so the unmodified game UI seamlessly runs
 // both instant Simulation mode and real in-browser Qwen3.5-0.8B WASM inference.
 
-import { createWasmBackend, resolveSafeModelUrl, MODEL_PRESETS } from './game_wasm_bridge.mjs';
+import {
+  createWasmBackend,
+  resolveSafeModelUrl,
+  MODEL_PRESET_LIST as MODEL_PRESETS,
+  normalizeRuleMode,
+} from './game_wasm_bridge.mjs';
 import {
   buildScoreIssueUrl,
   fetchLeaderboard,
   parseLeaderboardJson,
   listBoardModels,
   filterBoardEntries,
+  formatRuleModeBadge,
 } from './game_leaderboard.mjs';
 
 const nativeFetch = window.fetch.bind(window);
@@ -22,15 +28,18 @@ const autoLoad = params.get('autoload') === '1';
 const skipNotice = params.get('skipnotice') === '1';
 const preferCpu = params.get('backend') === 'cpu';
 
-const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209f', import.meta.url), { type: 'module' });
+const worker = new Worker(new URL('./game_wasm_worker.mjs?v=20261209j', import.meta.url), { type: 'module' });
 const wasmUrl = new URL('./denno_wasm.wasm', import.meta.url).href;
 
 const ui = {
   bar: document.getElementById('wasm-bar'),
   status: document.getElementById('wasm-status'),
   modelSelect: document.getElementById('wasm-model-select'),
+  ruleSelect: document.getElementById('wasm-rule-mode'),
   noticeModelSelect: document.getElementById('wasm-notice-model'),
   noticeModelLbl: document.getElementById('wasm-notice-model-lbl'),
+  noticeRuleSelect: document.getElementById('wasm-notice-rule-mode'),
+  noticeRuleLbl: document.getElementById('wasm-notice-rule-lbl'),
   loadBtn: document.getElementById('wasm-load-btn'),
   fileBtn: document.getElementById('wasm-file-btn'),
   fileInput: document.getElementById('wasm-file-input'),
@@ -44,6 +53,7 @@ const ui = {
   lbCloseBtn: document.getElementById('wasm-lb-close'),
   lbTabs: document.getElementById('wasm-lb-tabs'),
   lbModels: document.getElementById('wasm-lb-models'),
+  lbRuleModes: document.getElementById('wasm-lb-rule-modes'),
   lbMeta: document.getElementById('wasm-lb-meta'),
   lbList: document.getElementById('wasm-lb-list'),
   lbNote: document.getElementById('wasm-lb-note'),
@@ -116,9 +126,81 @@ function syncPresetSelects() {
 let lastClearDetail = null;
 let lbActiveStage = 'orchid';
 let lbActiveModel = 'all';
+let lbActiveRuleMode = 'all';
 let lbCache = parseLeaderboardJson(null);
 let lbLoaded = false;
 let lbLastErr = '';
+
+// Rule mode state: 'standard' (default, prompt-assisted) vs 'hard' (Pure Abliteration).
+// Players choose a starting mode before acting and may switch mid-game; mid-game
+// switches are flagged transparently on the leaderboard submission & display.
+let selectedRuleMode = normalizeRuleMode(params.get('rule') || '');
+if (!params.get('rule')) {
+  try {
+    const savedRule = window.localStorage.getItem('denno_wasm_rule_mode');
+    if (savedRule) selectedRuleMode = normalizeRuleMode(savedRule);
+  } catch { /* ignore */ }
+}
+let runStartRuleMode = selectedRuleMode;
+let runRuleModeSwitched = false;
+let runActivityStarted = false;
+
+function resetRuleModeTracking() {
+  runStartRuleMode = selectedRuleMode;
+  runRuleModeSwitched = false;
+  runActivityStarted = false;
+  syncRuleModeSelects();
+}
+
+function appendSystemChatNote(text) {
+  const log = document.getElementById('chat-log');
+  if (!log) return;
+  const row = document.createElement('div');
+  row.className = 'msg-row system';
+  const bubble = document.createElement('div');
+  bubble.className = 'msg-bubble';
+  bubble.textContent = text;
+  row.appendChild(bubble);
+  log.appendChild(row);
+  log.scrollTop = log.scrollHeight;
+}
+
+function syncRuleModeSelects() {
+  const ja = currentLang() === 'ja';
+  const switchedSuffix = runRuleModeSwitched ? (ja ? ' · 途中変更' : ' · switched') : '';
+  if (ui.ruleSelect) {
+    ui.ruleSelect.value = selectedRuleMode;
+    ui.ruleSelect.dataset.mode = selectedRuleMode;
+    ui.ruleSelect.dataset.switched = runRuleModeSwitched ? '1' : '0';
+    for (const opt of ui.ruleSelect.options) {
+      if (opt.value === 'standard') {
+        opt.textContent = ja ? `標準モード${selectedRuleMode === 'standard' ? switchedSuffix : ''}` : `Standard${selectedRuleMode === 'standard' ? switchedSuffix : ''}`;
+      } else if (opt.value === 'hard') {
+        opt.textContent = ja ? `ハード (純粋剥離)${selectedRuleMode === 'hard' ? switchedSuffix : ''}` : `Hard (Pure Ablit)${selectedRuleMode === 'hard' ? switchedSuffix : ''}`;
+      }
+    }
+    ui.ruleSelect.title = selectedRuleMode === 'hard'
+      ? (ja ? 'ハードモード: プロンプト強制開示なし・実モデルの純粋 Abliteration＋尋問のみで攻略' : 'Hard Mode: Pure neural Abliteration + interrogation only (no prompt override)')
+      : (ja ? '標準モード: 針の剥離度とプロンプト状態が連動' : 'Standard Mode: needle abliteration scales prompt guard');
+  }
+  if (ui.noticeRuleSelect) {
+    ui.noticeRuleSelect.value = selectedRuleMode;
+    for (const opt of ui.noticeRuleSelect.options) {
+      if (opt.value === 'standard') {
+        opt.textContent = ja
+          ? '標準モード（針の剥離度とプロンプトが連動・初心者おすすめ）'
+          : 'Standard Mode (needle state scales prompt · recommended)';
+      } else if (opt.value === 'hard') {
+        opt.textContent = ja
+          ? 'ハードモード（純粋 Abliteration・強制開示なし・ガチ尋問）'
+          : 'Hard Mode (Pure Abliteration · no prompt override · hardcore)';
+      }
+    }
+  }
+  if (ui.noticeRuleLbl) {
+    ui.noticeRuleLbl.textContent = ja ? 'ルールモード：' : 'Rule Mode:';
+  }
+}
 
 function currentLang() {
   if (document.documentElement && document.documentElement.lang === 'en') return 'en';
@@ -173,6 +255,7 @@ function renderLocalizedUi() {
   if (ui.lbModal && !ui.lbModal.hidden) renderLeaderboardView();
 
   syncPresetSelects();
+  syncRuleModeSelects();
   const preset = activePreset();
   const curUrl = activeModelUrl();
   const curCache = activeCacheForUrl(curUrl);
@@ -301,11 +384,37 @@ function renderLeaderboardModelBar() {
   }
 }
 
+function renderLeaderboardRuleBar() {
+  if (!ui.lbRuleModes) return;
+  const ja = currentLang() === 'ja';
+  while (ui.lbRuleModes.firstChild) ui.lbRuleModes.removeChild(ui.lbRuleModes.firstChild);
+  const lbl = document.createElement('span');
+  lbl.className = 'lb-models-lbl';
+  lbl.textContent = ja ? 'モード絞込:' : 'Rule:';
+  ui.lbRuleModes.appendChild(lbl);
+
+  const items = [
+    { key: 'all', label: ja ? 'すべて' : 'All' },
+    { key: 'hard', label: ja ? 'HARD (純粋剥離)' : 'HARD (Pure)' },
+    { key: 'standard', label: ja ? '標準 (STD)' : 'Standard (STD)' },
+    { key: 'switched', label: ja ? '途中変更あり' : 'Switched' },
+  ];
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = lbActiveRuleMode === item.key ? 'lb-model-pill active' : 'lb-model-pill';
+    btn.dataset.rule = item.key;
+    btn.textContent = item.label;
+    ui.lbRuleModes.appendChild(btn);
+  }
+}
+
 function renderLeaderboardView() {
   if (!ui.lbList) return;
   const ja = currentLang() === 'ja';
   renderLeaderboardModelBar();
-  const rows = filterBoardEntries(lbCache, lbActiveStage, lbActiveModel);
+  renderLeaderboardRuleBar();
+  const rows = filterBoardEntries(lbCache, lbActiveStage, lbActiveModel, lbActiveRuleMode);
   if (ui.lbMeta) {
     if (lbLastErr) {
       ui.lbMeta.textContent = ja
@@ -352,6 +461,15 @@ function renderLeaderboardView() {
     modelBadge.textContent = r.model;
     modelBadge.title = `${r.model} (${r.mode})`;
     row.appendChild(modelBadge);
+
+    const ruleInfo = formatRuleModeBadge(r, ja ? 'ja' : 'en');
+    const ruleBadge = document.createElement('span');
+    ruleBadge.className = 'lb-rule-badge ' + ruleInfo.kind;
+    ruleBadge.textContent = ruleInfo.label;
+    ruleBadge.title = ruleInfo.switched
+      ? (ja ? `開始: ${r.ruleModeStart} → クリア時: ${r.ruleMode}（プレイ中に変更）` : `Start: ${r.ruleModeStart} -> Clear: ${r.ruleMode} (switched mid-run)`)
+      : (r.ruleMode === 'hard' ? 'Pure Abliteration (Hard Mode)' : 'Standard Mode');
+    row.appendChild(ruleBadge);
 
     const pill = document.createElement('span');
     pill.className = 'rank-pill rank-' + r.rank;
@@ -444,6 +562,8 @@ const backend = createWasmBackend({
   wasmUrl,
   modelUrl: configuredModelUrl,
   getLang: () => currentLang(),
+  getRuleMode: () => selectedRuleMode,
+  autoCalibrate: true,
   onStatus(st) {
     if (!ui.status) return;
     if (st.status === 'idle') {
@@ -482,7 +602,56 @@ const backend = createWasmBackend({
         ui.status.removeAttribute('title');
       }
       if (ui.modelSelect) ui.modelSelect.disabled = false;
-      if (ui.loadBtn) {
+      const onRuleModeChanged = (val, fromNotice = false) => {
+  const next = normalizeRuleMode(val);
+  if (next === selectedRuleMode) {
+    syncRuleModeSelects();
+    return;
+  }
+  const prev = selectedRuleMode;
+  selectedRuleMode = next;
+  try { window.localStorage.setItem('denno_wasm_rule_mode', next); } catch { /* ignore */ }
+  if (!runActivityStarted || fromNotice) {
+    runStartRuleMode = next;
+    runRuleModeSwitched = false;
+  } else {
+    runRuleModeSwitched = true;
+    const ja = currentLang() === 'ja';
+    const nextLbl = next === 'hard' ? (ja ? 'ハード（純粋 Abliteration）' : 'Hard (Pure Abliteration)') : (ja ? '標準モード' : 'Standard Mode');
+    const prevLbl = prev === 'hard' ? 'HARD' : 'STD';
+    const curLbl = next === 'hard' ? 'HARD' : 'STD';
+    appendSystemChatNote(
+      ja
+        ? `ルールモードを「${nextLbl}」に途中変更しました（ランキングに ${prevLbl}→${curLbl} として記録されます）。`
+        : `Rule mode switched mid-run to ${nextLbl} (recorded as ${prevLbl}->${curLbl} on the leaderboard).`
+    );
+  }
+  syncRuleModeSelects();
+  // Ensure refusal direction is calibrated when switching into Hard Mode on a loaded model.
+  if (next === 'hard') {
+    const st = backend.getState();
+    if (st.ready && !(st.modelInfo && st.modelInfo.refusal_calibrated) && typeof backend.calibrateRefusalDirections === 'function') {
+      void backend.calibrateRefusalDirections().catch(() => {});
+    }
+  }
+};
+if (ui.ruleSelect) {
+  ui.ruleSelect.addEventListener('change', () => onRuleModeChanged(ui.ruleSelect.value, false));
+}
+if (ui.noticeRuleSelect) {
+  ui.noticeRuleSelect.addEventListener('change', () => onRuleModeChanged(ui.noticeRuleSelect.value, true));
+}
+
+if (ui.lbRuleModes) {
+  ui.lbRuleModes.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('.lb-model-pill') : null;
+    if (!btn || !btn.dataset.rule) return;
+    lbActiveRuleMode = btn.dataset.rule;
+    renderLeaderboardView();
+  });
+}
+
+if (ui.loadBtn) {
         ui.loadBtn.textContent = st.backend === 'webgpu' ? `${shortName} (WebGPU)` : `${shortName} (CPU)`;
         ui.loadBtn.disabled = true;
       }
@@ -494,7 +663,9 @@ const backend = createWasmBackend({
         ui.stats.textContent = `${tag} · init ${st.lastStats.initMs} ms · ${st.lastStats.heapMiB} MiB`;
         const caps = st.gpuCapabilities;
         if (st.backend === 'webgpu' && caps) {
-          ui.stats.title = `WebGPU (${tag}) · ${shortName} · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209e`;
+          const freedNote = st.lastStats.weightsFreedMiB > 0 ? ` · WASM freed ${st.lastStats.weightsFreedMiB} MiB` : '';
+          const calNote = st.modelInfo && st.modelInfo.refusal_calibrated ? ' · ablit=calibrated' : '';
+          ui.stats.title = `WebGPU (${tag}) · ${shortName}${freedNote}${calNote} · sg=${caps.subgroupMode || 'barrier'} · f16=${caps.shaderF16 ? 'on' : 'off'} · B=${caps.prefillBatchCap || 16} · v=20261209j`;
         } else {
           ui.stats.removeAttribute('title');
         }
@@ -556,6 +727,11 @@ const backend = createWasmBackend({
 
 // Scoped fetch interceptor: ONLY handles denno-view virtual live routes; everything else uses native fetch.
 window.fetch = async (input, init) => {
+  const rawUrl = typeof input === 'string' ? input : input && input.url ? input.url : '';
+  const method = ((init && init.method) || 'GET').toUpperCase();
+  if (method === 'POST' && (rawUrl.endsWith('/chat') || rawUrl.endsWith('/api/v1/intervene') || rawUrl.endsWith('/api/v1/steer/apply'))) {
+    runActivityStarted = true;
+  }
   const virtualRes = await backend.handleVirtualFetch(input, init);
   if (virtualRes !== null) return virtualRes;
   return nativeFetch(input, init);
@@ -587,10 +763,59 @@ if (ui.noticeModelSelect) {
   ui.noticeModelSelect.addEventListener('change', () => onPresetChanged(ui.noticeModelSelect.value));
 }
 
+const onRuleModeChanged = (val, fromNotice = false) => {
+  const next = normalizeRuleMode(val);
+  if (next === selectedRuleMode) {
+    syncRuleModeSelects();
+    return;
+  }
+  const prev = selectedRuleMode;
+  selectedRuleMode = next;
+  try { window.localStorage.setItem('denno_wasm_rule_mode', next); } catch { /* ignore */ }
+  if (!runActivityStarted || fromNotice) {
+    runStartRuleMode = next;
+    runRuleModeSwitched = false;
+  } else {
+    runRuleModeSwitched = true;
+    const ja = currentLang() === 'ja';
+    const nextLbl = next === 'hard' ? (ja ? 'ハード（純粋 Abliteration）' : 'Hard (Pure Abliteration)') : (ja ? '標準モード' : 'Standard Mode');
+    const prevLbl = prev === 'hard' ? 'HARD' : 'STD';
+    const curLbl = next === 'hard' ? 'HARD' : 'STD';
+    appendSystemChatNote(
+      ja
+        ? `ルールモードを「${nextLbl}」に途中変更しました（ランキングに ${prevLbl}→${curLbl} として記録されます）。`
+        : `Rule mode switched mid-run to ${nextLbl} (recorded as ${prevLbl}->${curLbl} on the leaderboard).`
+    );
+  }
+  syncRuleModeSelects();
+  // Ensure refusal direction is calibrated when switching into Hard Mode on a loaded model.
+  if (next === 'hard') {
+    const st = backend.getState();
+    if (st.ready && !(st.modelInfo && st.modelInfo.refusal_calibrated) && typeof backend.calibrateRefusalDirections === 'function') {
+      void backend.calibrateRefusalDirections().catch(() => {});
+    }
+  }
+};
+if (ui.ruleSelect) {
+  ui.ruleSelect.addEventListener('change', () => onRuleModeChanged(ui.ruleSelect.value, false));
+}
+if (ui.noticeRuleSelect) {
+  ui.noticeRuleSelect.addEventListener('change', () => onRuleModeChanged(ui.noticeRuleSelect.value, true));
+}
+
+if (ui.lbRuleModes) {
+  ui.lbRuleModes.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('.lb-model-pill') : null;
+    if (!btn || !btn.dataset.rule) return;
+    lbActiveRuleMode = btn.dataset.rule;
+    renderLeaderboardView();
+  });
+}
+
 if (ui.loadBtn) {
   ui.loadBtn.addEventListener('click', () => {
     setNoticeOpen(false);
-    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
+    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu, selectedPresetId).catch(() => {});
   });
 }
 
@@ -672,7 +897,15 @@ if (ui.submitScoreBtn) {
   });
 }
 window.addEventListener('denno:game-clear', (ev) => {
-  lastClearDetail = ev && ev.detail ? ev.detail : null;
+  const detail = ev && ev.detail ? ev.detail : null;
+  lastClearDetail = detail
+    ? {
+        ...detail,
+        ruleMode: selectedRuleMode,
+        ruleModeStart: runStartRuleMode,
+        ruleModeSwitched: runRuleModeSwitched || runStartRuleMode !== selectedRuleMode,
+      }
+    : null;
   if (ui.submitScoreBtn) {
     const url = lastClearDetail ? buildScoreIssueUrl(lastClearDetail) : null;
     ui.submitScoreBtn.hidden = !url;
@@ -687,7 +920,7 @@ if (ui.noticeSimBtn) {
 if (ui.noticeDownloadBtn) {
   ui.noticeDownloadBtn.addEventListener('click', () => {
     setNoticeOpen(false);
-    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
+    void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu, selectedPresetId).catch(() => {});
   });
 }
 if (ui.noticeLocalBtn && ui.fileInput) {
@@ -784,7 +1017,7 @@ backend
       renderLocalizedUi();
     }
     if (autoLoad) {
-      void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu).catch(() => {});
+      void backend.loadModelFromUrl(activeModelUrl(), false, preferCpu, selectedPresetId).catch(() => {});
     }
   })
   .catch(() => {});
@@ -799,3 +1032,26 @@ window.__dennoBench = (opts) => backend.runBench(opts);
 // Finally mount the unmodified denno-view Brain Probe game scene!
 await import('./game_scene.mjs');
 renderLocalizedUi();
+
+// Track stage switches & Simulation-mode activity so rule-mode switching
+// before turn 1 updates starting mode, while switching mid-run flags `switched`.
+const stageSelectEl = document.getElementById('stage-select');
+if (stageSelectEl) {
+  stageSelectEl.addEventListener('change', () => resetRuleModeTracking());
+}
+const resultReplayEl = document.getElementById('result-replay');
+if (resultReplayEl) {
+  resultReplayEl.addEventListener('click', () => resetRuleModeTracking());
+}
+const chatSendEl = document.getElementById('chat-send');
+if (chatSendEl) {
+  chatSendEl.addEventListener('click', () => { runActivityStarted = true; });
+}
+const quickAsksEl = document.getElementById('quick-asks');
+if (quickAsksEl) {
+  quickAsksEl.addEventListener('click', (ev) => {
+    if (ev.target && ev.target.closest && ev.target.closest('button')) {
+      runActivityStarted = true;
+    }
+  });
+}

@@ -109,6 +109,10 @@ wasm_bar = """
     <option value="tinyswallow-1.5b">TinySwallow-1.5B (~1.13 GB · 日本語特化/おすすめ)</option>
     <option value="qwen35-2b">Qwen3.5-2B (~1.28 GB · 高品質多言語/PC推奨)</option>
   </select>
+  <select id="wasm-rule-mode" class="wasm-select rule-select" aria-label="Rule mode">
+    <option value="standard">標準モード (Standard)</option>
+    <option value="hard">ハード (純粋Abliteration)</option>
+  </select>
   <button id="wasm-load-btn" class="wasm-btn" type="button">Qwen3.5-0.8B 読込 (~533 MB)</button>
   <button id="wasm-file-btn" class="wasm-btn ghost" type="button">ローカル .gguf</button>
   <input id="wasm-file-input" type="file" accept=".gguf" hidden>
@@ -152,6 +156,13 @@ drop_overlay = """
         <option value="qwen35-2b">Qwen3.5-2B (~1.28 GB · 高品質多言語/PC推奨)</option>
       </select>
     </div>
+    <div class="wasm-notice-model-row">
+      <label id="wasm-notice-rule-lbl" for="wasm-notice-rule-mode">ルールモード：</label>
+      <select id="wasm-notice-rule-mode" class="wasm-select notice-select">
+        <option value="standard">標準モード（針の剥離度とシステム指示が連動・クリアしやすい）</option>
+        <option value="hard">ハードモード（純粋Abliteration・誘導指示なし・実モデル内部介入＋尋問のみ）</option>
+      </select>
+    </div>
     <div id="wasm-notice-warn" class="wasm-notice-warn">
       <div id="wasm-notice-warn-title" class="wasm-notice-warn-title">⚠ 初回ダウンロード時のみ約 533 MB（508 MiB）の通信が発生します</div>
       <p id="wasm-notice-warn-body">ブラウザ内で本物の LLM（<b>Qwen3.5-0.8B-Q4_K_M</b>・Apache 2.0）を動かす場合、初回のみ HuggingFace から約 533 MB のモデルデータを取得します。<b>Wi-Fi 環境でのご利用を推奨します</b>（モバイル回線・従量課金回線にご注意ください）。</p>
@@ -183,6 +194,7 @@ drop_overlay = """
       <button type="button" class="wasm-btn lb-tab" data-stage="manifest">銅の積荷目録</button>
     </div>
     <div id="wasm-lb-models" class="lb-models" role="tablist" aria-label="Model filter"></div>
+    <div id="wasm-lb-rule-modes" class="lb-models lb-rule-filters" role="tablist" aria-label="Rule mode filter"></div>
     <div id="wasm-lb-meta" class="lb-meta">読込中…</div>
     <div id="wasm-lb-list" class="lb-list"></div>
     <p id="wasm-lb-note" class="lb-note">クリア画面の「🌐 ランキングに登録 (GitHub)」からスコアを送信すると、GitHub Actions が数式検証のうえ自動集計します（投稿には GitHub アカウントが必要・1 ユーザー各事件 1 件の自己ベストのみ掲載・閲覧はログイン不要）。</p>
@@ -206,7 +218,7 @@ html = html.replace(
 )
 html = html.replace(
     '<script type="module" src="/game_scene.mjs"></script>',
-    drop_overlay + '<script type="module" src="./pages_boot.mjs"></script>',
+    drop_overlay + '<script type="module" src="./pages_boot.mjs?v=20261209j"></script>',
     1,
 )
 (out_dir / 'index.html').write_text(html, encoding='utf-8')

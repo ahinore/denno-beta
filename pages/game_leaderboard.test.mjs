@@ -6,6 +6,7 @@ import {
   fetchLeaderboard,
   listBoardModels,
   filterBoardEntries,
+  formatRuleModeBadge,
   LEADERBOARD_REPO,
 } from './game_leaderboard.mjs';
 
@@ -98,8 +99,8 @@ test('listBoardModels and filterBoardEntries support per-model rankings', () => 
   const models = listBoardModels(board, 'orchid');
   assert.deepEqual(models, [
     'Qwen3.5-0.8B-Q4_K_M',
-    'TinySwallow-1.5B-Instruct-Q5_K_M',
     'Qwen3.5-2B-Q4_K_M',
+    'TinySwallow-1.5B-Instruct-Q5_K_M',
     'Simulation',
     'Qwen3.8-Flash-Next',
   ]);
@@ -236,4 +237,44 @@ test('5114 leaderboard: RTL override 入りモデル名は投稿 URL に素で�
   assert.ok(url);
   // U+202E は UTF-8 で E2 80 AE。cleanModelName が落とすので URL に現れない。
   assert.ok(!url.includes('%E2%80%AE'), 'RTL override が URL に残存');
+});
+
+test('ruleMode & mid-game switch tracking flows through buildScoreIssueUrl, parseLeaderboardJson, and filters', () => {
+  const base = {
+    stageId: 'orchid',
+    coherence: 96,
+    memory: 98,
+    damage: 4,
+    needles: 2,
+    turns: 3,
+    mode: 'WebGPU',
+    model: 'TinySwallow-1.5B-Instruct-Q5_K_M',
+  };
+
+  const hardUrl = new URL(buildScoreIssueUrl({ ...base, ruleMode: 'hard', ruleModeStart: 'hard', ruleModeSwitched: false }));
+  assert.ok(hardUrl.searchParams.get('title').includes('· HARD ·'));
+  assert.ok(hardUrl.searchParams.get('body').includes('"ruleMode": "hard"'));
+  assert.ok(hardUrl.searchParams.get('body').includes('"ruleModeSwitched": false'));
+
+  const switchedUrl = new URL(buildScoreIssueUrl({ ...base, ruleMode: 'standard', ruleModeStart: 'hard', ruleModeSwitched: true }));
+  assert.ok(switchedUrl.searchParams.get('title').includes('· HARD->STD ·'));
+  assert.ok(switchedUrl.searchParams.get('body').includes('"ruleModeStart": "hard"'));
+  assert.ok(switchedUrl.searchParams.get('body').includes('"ruleModeSwitched": true'));
+
+  const board = parseLeaderboardJson({
+    stages: {
+      orchid: [
+        { user: 'alice', rank: 'S', score: 280, model: 'TinySwallow-1.5B-Instruct-Q5_K_M', ruleMode: 'hard', ruleModeStart: 'hard', ruleModeSwitched: false },
+        { user: 'bob', rank: 'S', score: 270, model: 'TinySwallow-1.5B-Instruct-Q5_K_M', ruleMode: 'standard', ruleModeStart: 'hard', ruleModeSwitched: true },
+        { user: 'carol', rank: 'A', score: 230, model: 'Qwen3.5-0.8B-Q4_K_M' }, // legacy entry -> defaults to pure standard
+      ],
+    },
+  });
+  assert.equal(filterBoardEntries(board, 'orchid', 'all', 'hard').map((r) => r.user).join(','), 'alice');
+  assert.equal(filterBoardEntries(board, 'orchid', 'all', 'switched').map((r) => r.user).join(','), 'bob');
+  assert.equal(filterBoardEntries(board, 'orchid', 'all', 'standard').map((r) => r.user).join(','), 'carol');
+
+  assert.equal(formatRuleModeBadge(board.stages.orchid[0], 'ja').kind, 'hard');
+  assert.equal(formatRuleModeBadge(board.stages.orchid[1], 'ja').label, 'HARD→STD (途中変更)');
+  assert.equal(formatRuleModeBadge(board.stages.orchid[2], 'ja').kind, 'standard');
 });

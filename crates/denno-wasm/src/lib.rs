@@ -48,6 +48,12 @@ fn set_err(msg: impl Into<String>) -> i32 {
     -1
 }
 
+/// Fail-closed error returned by the CPU inference entry points once the raw
+/// weights have been released for WebGPU (`denno_release_weights_for_gpu`).
+fn cpu_weights_released_err() -> i32 {
+    set_err("CPU weights released for WebGPU; reload to use CPU")
+}
+
 /// Allocate a byte buffer in WASM linear memory for JS to write into.
 #[no_mangle]
 pub extern "C" fn denno_alloc(len: usize) -> *mut u8 {
@@ -70,11 +76,6 @@ pub unsafe extern "C" fn denno_dealloc(ptr: *mut u8, len: usize) {
 /// without duplicating 500 MB in JS memory. Returns pointer to writable buffer or 0 on OOM.
 #[no_mangle]
 pub extern "C" fn denno_model_buf_alloc(total_bytes: usize) -> *mut u8 {
-    // Release any previously loaded runtime before allocating a new GGUF buffer so
-    // switching models (e.g. 0.8B -> 2B) does not hold both models in WASM memory.
-    RUNTIME.with(|rt| {
-        *rt.borrow_mut() = None;
-    });
     STAGING_MODEL.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
@@ -99,11 +100,6 @@ pub extern "C" fn denno_model_buf_alloc(total_bytes: usize) -> *mut u8 {
 pub extern "C" fn denno_model_buf_grow(total_bytes: usize) -> *mut u8 {
     STAGING_MODEL.with(|cell| {
         let mut buf = cell.borrow_mut();
-        if buf.is_empty() {
-            RUNTIME.with(|rt| {
-                *rt.borrow_mut() = None;
-            });
-        }
         if total_bytes > buf.len() {
             let extra = total_bytes - buf.len();
             // Amortized `try_reserve` (not `_exact`) so repeated grows can extend in
@@ -186,6 +182,81 @@ pub extern "C" fn denno_init_from_staged() -> i32 {
     0
 }
 
+/// Initialize a slim WebGPU-companion runtime from `STAGING_MODEL` containing
+/// `[gguf_header (0..hdr_len) | token_embd.weight (hdr_len..)]`.
+///
+/// Called on a freshly re-instantiated `WebAssembly.Instance` right after all
+/// weights have been uploaded to WebGPU VRAM, allowing the browser to GC the
+/// previous full-size `WebAssembly.Memory` (~550–1350 MiB) and reclaim physical
+/// RAM on memory-tight mobile devices (e.g. iOS Safari).
+///
+/// Returns 0 on success, -1 on error (inspect via `denno_last_error`).
+#[no_mangle]
+pub extern "C" fn denno_init_gpu_slim(hdr_len: usize) -> i32 {
+    let mut bytes = STAGING_MODEL.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if hdr_len == 0 || hdr_len >= bytes.len() {
+        return set_err(format!(
+            "slim init: invalid hdr_len {hdr_len} for staged len {}",
+            bytes.len()
+        ));
+    }
+    let (tokenizer, cfg, emb_ty, emb_expected) = {
+        let gguf = match GgufIndex::parse_header_only(&bytes[..hdr_len]) {
+            Ok(g) => g,
+            Err(e) => return set_err(e),
+        };
+        let tokenizer = match Tokenizer::from_gguf(&gguf) {
+            Ok(t) => t,
+            Err(e) => return set_err(e),
+        };
+        let cfg = match qwen35::ModelConfig::from_gguf(&gguf) {
+            Ok(c) => c,
+            Err(e) => return set_err(e),
+        };
+        let emb_t = match gguf.tensor("token_embd.weight") {
+            Ok(t) => t,
+            Err(e) => return set_err(e),
+        };
+        (tokenizer, cfg, emb_t.ty, emb_t.byte_len)
+    };
+    let emb_len = bytes.len() - hdr_len;
+    if emb_len != emb_expected {
+        return set_err(format!(
+            "slim init: embed slice len {emb_len} != tensor byte_len {emb_expected}"
+        ));
+    }
+    // Compact in-place (0 extra allocation) so the header bytes are reused/dropped.
+    bytes.copy_within(hdr_len.., 0);
+    bytes.truncate(emb_len);
+    let engine = match Qwen35Engine::new_gpu_slim(cfg, bytes, emb_ty) {
+        Ok(m) => m,
+        Err(e) => return set_err(e),
+    };
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = Some(Runtime {
+            engine,
+            tokenizer,
+            sampler: Sampler::new(0xDE11_0B01),
+            stream: Utf8Stream::default(),
+            prompt_tokens: Vec::new(),
+            prefill_idx: 0,
+            history: Vec::new(),
+            generated: 0,
+            max_new: 128,
+            temperature: 0.45,
+            top_k: 32,
+            top_p: 0.9,
+            repeat_penalty: 1.12,
+            last_token: 0,
+            done: true,
+            logits_buf: Vec::new(),
+            piece_buf: Vec::new(),
+            piece_text: String::new(),
+        });
+    });
+    0
+}
+
 /// Calibrate per-layer refusal directions using two contrastive prompts (UTF-8).
 /// Returns 0 on success, -1 on error.
 #[no_mangle]
@@ -211,6 +282,9 @@ pub unsafe extern "C" fn denno_calibrate_refusal(
         let Some(r) = guard.as_mut() else {
             return set_err("model not initialized");
         };
+        if r.engine.weights_released_for_gpu() {
+            return cpu_weights_released_err();
+        }
         let r_ids = r.tokenizer.encode(r_str);
         let b_ids = r.tokenizer.encode(b_str);
         r.engine.calibrate_refusal(&r_ids, &b_ids);
@@ -273,6 +347,9 @@ pub unsafe extern "C" fn denno_start_prompt(
         let Some(r) = guard.as_mut() else {
             return set_err("model not initialized");
         };
+        if r.engine.weights_released_for_gpu() {
+            return cpu_weights_released_err();
+        }
         r.engine.state.reset();
         r.stream.clear();
         r.sampler = Sampler::new((seed as u64).wrapping_mul(0x9E37_79B9) ^ 0x51A7);
@@ -311,6 +388,9 @@ pub extern "C" fn denno_prefill_step(chunk: u32) -> i32 {
         let Some(r) = guard.as_mut() else {
             return set_err("model not initialized");
         };
+        if r.engine.weights_released_for_gpu() {
+            return cpu_weights_released_err();
+        }
         let n_prompt = r.prompt_tokens.len();
         let steps = (chunk as usize).clamp(1, 16);
         for _ in 0..steps {
@@ -352,6 +432,9 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
         let Some(r) = guard.as_mut() else {
             return set_err("model not initialized");
         };
+        if r.engine.weights_released_for_gpu() {
+            return cpu_weights_released_err();
+        }
         if r.done {
             return -2;
         }
@@ -429,8 +512,17 @@ pub unsafe extern "C" fn denno_model_info(out_ptr: *mut u8, out_cap: usize) -> i
         };
         let c = &r.engine.cfg;
         let json = format!(
-            "{{\"arch\":\"{}\",\"n_layer\":{},\"n_embd\":{},\"vocab_size\":{},\"max_ctx\":{},\"refusal_calibrated\":{}}}",
-            c.arch, c.n_layer, c.n_embd, c.vocab_size, c.max_ctx, r.engine.refusal_calibrated
+            "{{\"arch\":\"{}\",\"has_attn_gate\":{},\"has_qk_norm\":{},\"rope_neox\":{},\"n_layer\":{},\"n_embd\":{},\"vocab_size\":{},\"max_ctx\":{},\"refusal_calibrated\":{},\"weights_released_for_gpu\":{}}}",
+            c.arch,
+            c.has_attn_gate,
+            c.has_qk_norm,
+            c.rope_neox,
+            c.n_layer,
+            c.n_embd,
+            c.vocab_size,
+            c.max_ctx,
+            r.engine.refusal_calibrated,
+            r.engine.weights_released_for_gpu()
         );
         let n = json.len().min(out_cap);
         if !out_ptr.is_null() && n > 0 {
@@ -451,6 +543,37 @@ pub unsafe extern "C" fn denno_last_error(out_ptr: *mut u8, out_cap: usize) -> i
             std::ptr::copy_nonoverlapping(s.as_ptr(), out_ptr, n);
         }
         n as i32
+    })
+}
+
+/// Drop the loaded engine and any staged GGUF bytes, releasing all model memory.
+///
+/// Called by the worker on model switch so the next `denno_init_from_staged` starts
+/// from an empty `RUNTIME` (no stale KV/GDN state, no duplicated weight bytes).
+#[no_mangle]
+pub extern "C" fn denno_destroy() {
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = None;
+    });
+    STAGING_MODEL.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.shrink_to_fit();
+    });
+}
+
+/// Release the full raw GGUF weight buffer held in WASM linear memory after all
+/// weights have been uploaded to WebGPU VRAM. Keeps a compact copy of
+/// `token_embd.weight` so `denno_embed_row` still works. Returns bytes freed
+/// (0 if no model is loaded or the weights were already released).
+#[no_mangle]
+pub extern "C" fn denno_release_weights_for_gpu() -> usize {
+    RUNTIME.with(|rt| {
+        let mut guard = rt.borrow_mut();
+        match guard.as_mut() {
+            Some(r) => r.engine.release_weights_keep_embed(),
+            None => 0,
+        }
     })
 }
 
@@ -801,5 +924,116 @@ mod tests {
         let mut s2 = Sampler::new(1234);
         let mut b = logits.clone();
         assert_eq!(s2.sample(&mut b, &hist, 0.7, 32, 0.9, 1.12), r1);
+    }
+
+    /// Build a minimal valid GGUF header + token_embd.weight payload for testing
+    /// `GgufIndex::parse_header_only` and `denno_init_gpu_slim` without needing a
+    /// full multi-layer model file.
+    fn build_minimal_slim_gguf() -> (Vec<u8>, usize, usize, usize) {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+            push_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes()); // STR
+            push_str(buf, v);
+        }
+        fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes()); // U32
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_kv_str_arr(buf: &mut Vec<u8>, k: &str, items: &[&str]) {
+            push_str(buf, k);
+            buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            buf.extend_from_slice(&8u32.to_le_bytes()); // STR
+            buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for s in items {
+                push_str(buf, s);
+            }
+        }
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&1u64.to_le_bytes()); // n_tensors = 1
+        buf.extend_from_slice(&10u64.to_le_bytes()); // n_kv = 10
+
+        push_kv_str(&mut buf, "general.architecture", "qwen2");
+        push_kv_u32(&mut buf, "qwen2.block_count", 2);
+        push_kv_u32(&mut buf, "qwen2.embedding_length", 4);
+        push_kv_u32(&mut buf, "qwen2.feed_forward_length", 8);
+        push_kv_u32(&mut buf, "qwen2.attention.head_count", 2);
+        push_kv_u32(&mut buf, "qwen2.attention.head_count_kv", 1);
+        push_kv_u32(&mut buf, "qwen2.attention.key_length", 2);
+        push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &["<unk>", "h", "i", "hi", "<|im_end|>"]);
+        push_kv_str_arr(&mut buf, "tokenizer.ggml.merges", &["h i"]);
+        push_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 4);
+
+        // Tensor 0: token_embd.weight, dims=[4, 5], F32 (ty=0), rel_off=0
+        push_str(&mut buf, "token_embd.weight");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&5u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // rel_off = 0
+
+        // Pad to 32-byte alignment
+        let data_offset = (buf.len() + 31) & !31;
+        buf.resize(data_offset, 0);
+
+        // Append 5 rows of 4 f32s
+        let emb_off = buf.len();
+        let rows: [[f32; 4]; 5] = [
+            [1.0, 2.0, 3.0, 4.0],
+            [-0.5, 0.25, 1.5, -2.0],
+            [0.0, 0.0, 0.0, 9.0],
+            [7.0, -3.5, 0.125, 2.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ];
+        for r in &rows {
+            for &v in r {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let emb_len = buf.len() - emb_off;
+        (buf, data_offset, emb_off, emb_len)
+    }
+
+    #[test]
+    fn denno_init_gpu_slim_parses_header_only_and_serves_embed_and_tokenizer() {
+        let (full, hdr_len, emb_off, emb_len) = build_minimal_slim_gguf();
+        // parse_header_only succeeds on just the header slice (no tensor payload).
+        let hdr_gguf = GgufIndex::parse_header_only(&full[..hdr_len]).expect("parse_header_only");
+        assert_eq!(hdr_gguf.get_str("general.architecture"), Some("qwen2"));
+        assert_eq!(hdr_gguf.tensor("token_embd.weight").unwrap().byte_len, emb_len);
+
+        // Stage [header | embed] into STAGING_MODEL and invoke denno_init_gpu_slim.
+        let mut staged = Vec::with_capacity(hdr_len + emb_len);
+        staged.extend_from_slice(&full[..hdr_len]);
+        staged.extend_from_slice(&full[emb_off..emb_off + emb_len]);
+        STAGING_MODEL.with(|cell| *cell.borrow_mut() = staged);
+
+        assert_eq!(denno_init_gpu_slim(hdr_len), 0, "denno_init_gpu_slim failed");
+
+        // Verify tokenizer + embed row + weights_released_for_gpu + CPU fail-closed.
+        RUNTIME.with(|rt| {
+            let guard = rt.borrow();
+            let r = guard.as_ref().expect("runtime installed");
+            assert!(r.engine.weights_released_for_gpu());
+            assert_eq!(r.engine.cfg.arch, "qwen2");
+            assert_eq!(r.engine.cfg.n_layer, 2);
+            assert_eq!(r.engine.cfg.n_embd, 4);
+            assert_eq!(r.engine.raw_data().len(), emb_len);
+            let mut row = [0.0f32; 4];
+            assert_eq!(r.engine.embed_row_into(3, &mut row), 4);
+            assert_eq!(row, [7.0, -3.5, 0.125, 2.0]);
+            assert!(r.tokenizer.is_stop_id(4));
+            assert_eq!(r.tokenizer.encode("hi"), vec![3]);
+        });
+
+        // Clean up thread-local runtime so sibling tests start fresh.
+        denno_destroy();
     }
 }

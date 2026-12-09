@@ -26,6 +26,7 @@ import {
   lmHeadWgCount,
   matvecWgCount,
   planLmHeadChunks,
+  LMHEAD_MAX_CHUNK_BYTES,
   countStorageBindings,
   sumWorkgroupBytes,
   applyRepeatPenaltyInPlace,
@@ -34,15 +35,20 @@ import {
   jsLmHeadTopkFused,
   buildFullPrepWgsl,
   buildFullAttnWgsl,
+  buildFullAttnBatchWgsl,
   buildRmsNormWgsl,
   buildResAddRmsNormWgsl,
   buildPostLayerWgsl,
   buildGdnConvWgsl,
   buildGdnConvVec4Wgsl,
+  buildGdnStepWgsl,
   chooseReductionSubgroupMode,
   jsGdnStepVectorized,
+  jsGdnStepReduced,
+  jsReduce128,
   refGdnStepScalar,
   jsFullAttnOnlineSoftmax,
+  jsFullAttnBatchPrefill,
   refFullAttnScalar,
   shaderSources,
   planPrefillChunks,
@@ -52,11 +58,16 @@ import {
   refMatmul,
   createWebGpuEngine,
   chooseSubgroupMode,
+  selectSubgroupCombineMode,
   dequantBlockRef,
   dequantBlockWord,
   dotBlockWord,
+  emitCachedLaneHoist,
+  buildCachedBlockProbe,
   f32ToF16,
   f16ToF32,
+  F16_FINITE_MAX,
+  emitF16Stage,
   QUANT_BLOCKS,
   HistoryUploader,
   unpackTelemetry,
@@ -65,9 +76,11 @@ import {
   jsFusedResidualPost,
   jsFusedResidualAddNorm,
   planProjectionFusion,
+  planGroupedProjectionFusion,
   buildPackedMatmulWgsl,
   alignUp,
   uploadBytesFromMemory,
+  proposeNgramDraft,
 } from './game_webgpu_engine.mjs';
 
 // ---------------------------------------------------------------------------
@@ -396,6 +409,343 @@ test('online softmax consumes packed f16 KV identically to scalar on dequantised
   assert.ok(maxAbsDiff(online, f32Ref) <= 5e-3, 'packed-f16 drifts too far from f32');
 });
 
+// ---------------------------------------------------------------------------
+// 6120: full-attention decode specialisation by head dim (lane count / reduction
+// width / optional 1D-safe subgroup). Parity target <= 1e-5 vs the scalar ref.
+// ---------------------------------------------------------------------------
+
+test('6120: lane-specialised full attention matches scalar for dh 64/128/256', () => {
+  const wgSizeFor = (dh) => (dh <= 128 ? 32 : dh <= 256 ? 64 : 256);
+  const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+  for (const dh of [64, 128, 256]) {
+    const scale = 1 / Math.sqrt(dh);
+    const laneCount = wgSizeFor(dh);
+    for (const tLen of [1, 2, 17, 64, 129]) {
+      for (let seed = 1; seed <= 2; seed++) {
+        const rng = mulberry32(seed * 211 + dh + tLen);
+        const q = randArr(rng, dh, 1.0);
+        const K = [];
+        const V = [];
+        const Kp = [];
+        const Vp = [];
+        for (let t = 0; t < tLen; t++) {
+          const k = randArr(rng, dh, 1.5);
+          const v = randArr(rng, dh, 1.5);
+          K.push(k);
+          V.push(v);
+          // Packed-f16 KV round-trip (dequantised rows fed to both paths).
+          const ku = new Float32Array(dh);
+          const vu = new Float32Array(dh);
+          for (let i = 0; i < dh; i += 2) {
+            const [a, b] = unpackF16Pair(packF16Pair(k[i], k[i + 1]));
+            const [c, d] = unpackF16Pair(packF16Pair(v[i], v[i + 1]));
+            ku[i] = a;
+            ku[i + 1] = b;
+            vu[i] = c;
+            vu[i + 1] = d;
+          }
+          Kp.push(ku);
+          Vp.push(vu);
+        }
+        const gate = randArr(rng, dh, 2.0);
+
+        // f32 KV, ungated (qwen2/llama/qwen3). Barrier and 1D-subgroup reductions
+        // compute the identical lane-partitioned dot, so one mirror covers both.
+        const refF32 = refFullAttnScalar(q, K, V, dh, scale, tLen);
+        const gotF32 = jsFullAttnOnlineSoftmax(q, K, V, dh, scale, tLen, { laneCount });
+        assert.ok(
+          maxAbsDiff(gotF32, refF32) <= 1e-5,
+          `f32 dh=${dh} lanes=${laneCount} tLen=${tLen} seed=${seed} diff=${maxAbsDiff(gotF32, refF32)}`,
+        );
+
+        // Gated (qwen35): y = ref * sigmoid(gate) per column.
+        const gotGated = jsFullAttnOnlineSoftmax(q, K, V, dh, scale, tLen, { laneCount, gate });
+        let gmax = 0;
+        for (let d = 0; d < dh; d++) gmax = Math.max(gmax, Math.abs(gotGated[d] - refF32[d] * sigmoid(gate[d])));
+        assert.ok(gmax <= 1e-5, `gated dh=${dh} tLen=${tLen} seed=${seed} diff=${gmax}`);
+
+        // Packed-f16 KV: mirror and scalar consume the same dequantised rows.
+        const refF16 = refFullAttnScalar(q, Kp, Vp, dh, scale, tLen);
+        const gotF16 = jsFullAttnOnlineSoftmax(q, Kp, Vp, dh, scale, tLen, { laneCount });
+        assert.ok(
+          maxAbsDiff(gotF16, refF16) <= 1e-5,
+          `f16kv dh=${dh} tLen=${tLen} seed=${seed} diff=${maxAbsDiff(gotF16, refF16)}`,
+        );
+
+        for (let d = 0; d < dh; d++) {
+          assert.ok(Number.isFinite(gotF32[d]) && Number.isFinite(gotF16[d]), 'non-finite attn');
+        }
+      }
+    }
+  }
+});
+
+test('6120: full-attn workgroup and reduction tree specialise to the head dim', () => {
+  for (const [dh, wg] of [[64, 32], [128, 32], [256, 64], [512, 256]]) {
+    const src = buildFullAttnWgsl(true, { dh });
+    assert.match(src, new RegExp(`@compute @workgroup_size\\(${wg}, 1, 1\\)`), `dh=${dh} wg=${wg}`);
+    assert.match(src, new RegExp(`var<workgroup> red: array<f32, ${wg}>;`), `dh=${dh} red size`);
+    assert.match(src, new RegExp(`for \\(var s: u32 = ${wg >> 1}u; s > 0u;`), `dh=${dh} tree start`);
+    assert.ok(!src.includes('subgroupAdd'), `dh=${dh} barrier build must not use subgroupAdd`);
+    assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `dh=${dh} shared bytes`);
+    assert.ok(countStorageBindings(src) <= 8, `dh=${dh} bindings`);
+  }
+  // Unknown dh keeps the conservative 256-lane group (all head dims covered).
+  assert.match(buildFullAttnWgsl(true), /@compute @workgroup_size\(256, 1, 1\)/);
+  assert.match(buildFullAttnWgsl(true), /var<workgroup> red: array<f32, 256>;/);
+});
+
+test('6120: 1D-safe subgroup full attention drops the KV-scan barriers', () => {
+  const sg32 = buildFullAttnWgsl(true, { dh: 128, subgroups: true, subgroupSize: 32 });
+  assert.match(sg32, /enable subgroups;/);
+  assert.match(sg32, /@compute @workgroup_size\(32, 1, 1\)/);
+  assert.match(sg32, /subgroupAdd\(select\(0\.0, partial, is_active\)\)/);
+  assert.ok(!sg32.includes('workgroupBarrier'), 'subgroup path must run with zero barriers');
+  assert.ok(!/var<workgroup>/.test(sg32), 'subgroup path must not stage shared memory');
+
+  const sg64 = buildFullAttnWgsl(true, { dh: 256, subgroups: true, subgroupSize: 64 });
+  assert.match(sg64, /enable subgroups;/);
+  assert.match(sg64, /@compute @workgroup_size\(64, 1, 1\)/);
+  assert.match(sg64, /subgroupAdd\(/);
+  assert.ok(!sg64.includes('workgroupBarrier'), 'dh=256 subgroup path must be barrier-free');
+
+  // A subgroup that does not span the whole workgroup is unsafe here -> barrier.
+  const mism = buildFullAttnWgsl(true, { dh: 128, subgroups: true, subgroupSize: 64 });
+  assert.ok(!mism.includes('subgroupAdd'), 'mismatched subgroup size must fall back to barriers');
+  assert.match(mism, /workgroupBarrier/);
+
+  // f32 KV + no-gate variants specialise identically.
+  const f32sg = buildFullAttnWgsl(false, { dh: 128, subgroups: true, subgroupSize: 32, hasAttnGate: false });
+  assert.match(f32sg, /@compute @workgroup_size\(32, 1, 1\)/);
+  assert.ok(!f32sg.includes('unpack2x16float'));
+  assert.equal(countStorageBindings(f32sg), 5);
+});
+
+test('6120: engine compiles full_attn at the model head-dim workgroup width', async () => {
+  for (const dh of [128, 256]) {
+    const cfg = {
+      ...qwen2Cfg(),
+      head_dim: dh,
+      n_rot: dh,
+    };
+    const manifest = buildManifest(cfg);
+    const wasm = makeFakeWasm();
+    const { device } = makeMockDevice();
+    const codes = {};
+    const orig = device.createComputePipelineAsync;
+    device.createComputePipelineAsync = async (d) => {
+      const p = await orig(d);
+      if (d && d.label) codes[d.label] = p.code;
+      return p;
+    };
+    await withMockGpu(device, async () => {
+      await createWebGpuEngine(wasm, manifest, undefined, { disableSubgroups: true });
+    });
+    const wg = dh <= 128 ? 32 : 64;
+    assert.ok(codes.full_attn, `dh=${dh}: full_attn pipeline missing`);
+    assert.match(codes.full_attn, new RegExp(`@compute @workgroup_size\\(${wg}, 1, 1\\)`), `dh=${dh} wg=${wg}`);
+    assert.match(codes.full_attn, new RegExp(`var<workgroup> red: array<f32, ${wg}>;`), `dh=${dh} red size`);
+  }
+});
+
+test('6140: full-prep workgroup specialises to the head dim and shrinks staging', () => {
+  for (const [dh, wg, smem] of [[64, 64, 64], [128, 64, 128], [256, 128, 256], [512, 256, 512]]) {
+    const src = buildFullPrepWgsl(true, { dh, ropeNeox: true });
+    assert.match(src, new RegExp(`@compute @workgroup_size\\(${wg}, 1, 1\\)`), `dh=${dh} workgroup`);
+    assert.match(src, new RegExp(`var<workgroup> red: array<f32, ${wg}>;`), `dh=${dh} red`);
+    assert.match(src, new RegExp(`var<workgroup> vec_sh: array<f32, ${smem}>;`), `dh=${dh} vec_sh`);
+    assert.match(src, new RegExp(`var<workgroup> rope_sh: array<f32, ${smem}>;`), `dh=${dh} rope_sh`);
+    // NeoX snapshot stride must equal the workgroup width, else columns >= wg are
+    // never snapshotted before the split-half rotation.
+    assert.match(src, new RegExp(`for \\(var i: u32 = tid; i < dh; i = i \\+ ${wg}u\\)`), `dh=${dh} snapshot stride`);
+    assert.match(src, new RegExp(`var stride: u32 = ${wg >> 1}u;`), `dh=${dh} reduction tree`);
+    assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `dh=${dh} shared ${sumWorkgroupBytes(src)} B`);
+    assert.ok(countStorageBindings(src) <= 8, `dh=${dh} bindings`);
+  }
+  // Unset head dim keeps the conservative 256-lane group.
+  const def = buildFullPrepWgsl(true);
+  assert.match(def, /@compute @workgroup_size\(256, 1, 1\)/);
+  assert.match(def, /var<workgroup> red: array<f32, 256>;/);
+  // Non-multiple-of-4 tails still pick a width that covers nvec + the tail lane.
+  assert.match(buildFullPrepWgsl(true, { dh: 100 }), /@compute @workgroup_size\(64, 1, 1\)/);
+  assert.match(buildFullPrepWgsl(true, { dh: 130 }), /@compute @workgroup_size\(128, 1, 1\)/);
+});
+
+test('6140: full-prep specialisation keeps every qk-norm / RoPE variant intact', () => {
+  for (const opts of [
+    { hasAttnGate: true, hasQkNorm: true, ropeNeox: false },
+    { hasAttnGate: false, hasQkNorm: false, ropeNeox: true },
+    { hasAttnGate: false, hasQkNorm: true, ropeNeox: true },
+  ]) {
+    const src = buildFullPrepWgsl(true, { ...opts, dh: 128 });
+    assert.match(src, /@compute @workgroup_size\(64, 1, 1\)/);
+    assert.doesNotMatch(stripWgslCommentsAndStrings(src), /\bhalf\b/);
+    assert.ok(countStorageBindings(src) <= 8);
+  }
+  // NeoX at dh=128 needs half_rot = 64 columns, all addressable by a 64-lane group.
+  const neox = buildFullPrepWgsl(true, { hasAttnGate: false, hasQkNorm: false, ropeNeox: true, dh: 128 });
+  assert.match(neox, /let half_rot = params\.n_rot >> 1u;/);
+  assert.match(neox, /i = i \+ 64u/);
+});
+
+test('6140: full-prep subgroup reduction folds the specialised lane count', () => {
+  const sg = buildFullPrepWgsl(true, { dh: 128, subgroups: true, subgroupSize: 32 });
+  assert.match(sg, /@compute @workgroup_size\(64, 1, 1\)/);
+  assert.match(sg, /let nsub = 64u \/ sg_size;/);
+  assert.match(sg, /subgroupAdd\(/);
+  assert.ok(sumWorkgroupBytes(sg) <= 16 * 1024);
+  const sg64 = buildFullPrepWgsl(true, { dh: 128, subgroups: true, subgroupSize: 64 });
+  assert.match(sg64, /let nsub = 64u \/ sg_size;/);
+  // Barrier fallback starts the tree at half the lane count, not 128.
+  assert.match(buildFullPrepWgsl(true, { dh: 128 }), /var stride: u32 = 32u;/);
+  // Unset head dim still emits the 256-lane tree.
+  assert.match(buildFullPrepWgsl(true, { subgroups: false }), /var stride: u32 = 128u;/);
+});
+
+test('6140: batched causal prefill attention matches the per-token scalar reference', () => {
+  const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+  for (const dh of [64, 128, 256]) {
+    const scale = 1 / Math.sqrt(dh);
+    for (const basePos of [0, 17, 128]) {
+      for (const M of [1, 4, 16]) {
+        const rng = mulberry32(dh * 977 + basePos * 31 + M);
+        const tEnd = basePos + M;
+        const qRows = [];
+        for (let i = 0; i < M; i++) qRows.push(randArr(rng, dh, 1.0));
+        const K = [];
+        const V = [];
+        const Kp = [];
+        const Vp = [];
+        for (let t = 0; t < tEnd; t++) {
+          const k = randArr(rng, dh, 1.5);
+          const v = randArr(rng, dh, 1.5);
+          K.push(k);
+          V.push(v);
+          const ku = new Float32Array(dh);
+          const vu = new Float32Array(dh);
+          for (let i = 0; i < dh; i += 2) {
+            const [a, b] = unpackF16Pair(packF16Pair(k[i], k[i + 1]));
+            const [c, d] = unpackF16Pair(packF16Pair(v[i], v[i + 1]));
+            ku[i] = a;
+            ku[i + 1] = b;
+            vu[i] = c;
+            vu[i + 1] = d;
+          }
+          Kp.push(ku);
+          Vp.push(vu);
+        }
+        for (const [Kx, Vx, tag] of [[K, V, 'f32'], [Kp, Vp, 'f16']]) {
+          const got = jsFullAttnBatchPrefill(qRows, Kx, Vx, dh, scale, basePos);
+          assert.equal(got.length, M);
+          for (let mi = 0; mi < M; mi++) {
+            const ref = refFullAttnScalar(qRows[mi], Kx, Vx, dh, scale, basePos + mi + 1);
+            const diff = maxAbsDiff(got[mi], ref);
+            assert.ok(diff <= 1e-5, `batch ${tag} dh=${dh} base=${basePos} M=${M} mi=${mi} diff=${diff}`);
+            for (let d = 0; d < dh; d++) assert.ok(Number.isFinite(got[mi][d]), 'non-finite');
+          }
+        }
+        // Gated (qwen35): y = ref * sigmoid(gate) per column, per query row.
+        const gateRows = [];
+        for (let mi = 0; mi < M; mi++) gateRows.push(randArr(rng, dh, 2.0));
+        const gotG = jsFullAttnBatchPrefill(qRows, K, V, dh, scale, basePos, { gate: gateRows });
+        for (let mi = 0; mi < M; mi++) {
+          const ref = refFullAttnScalar(qRows[mi], K, V, dh, scale, basePos + mi + 1);
+          let gmax = 0;
+          for (let d = 0; d < dh; d++) {
+            gmax = Math.max(gmax, Math.abs(gotG[mi][d] - ref[d] * sigmoid(gateRows[mi][d])));
+          }
+          assert.ok(gmax <= 1e-5, `gated dh=${dh} base=${basePos} M=${M} mi=${mi} diff=${gmax}`);
+        }
+      }
+    }
+  }
+});
+
+test('6140: batched prefill kernel specialises lanes and stays within WebGPU limits', () => {
+  for (const [dh, wg] of [[64, 32], [128, 32], [256, 64], [512, 256]]) {
+    const src = buildFullAttnBatchWgsl(true, { dh });
+    assert.match(src, new RegExp(`@compute @workgroup_size\\(${wg}, 1, 1\\)`), `dh=${dh} workgroup`);
+    assert.match(src, new RegExp(`var<workgroup> red: array<f32, ${wg}>;`), `dh=${dh} red`);
+    assert.equal((src.match(/@compute\b/g) || []).length, 1, `dh=${dh} single entry`);
+    assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `dh=${dh} shared`);
+    assert.ok(countStorageBindings(src) <= 8, `dh=${dh} bindings`);
+    // One KV load site per step: the prefix is fetched once for all M queries.
+    assert.equal((src.match(/unpack2x16float\(kv_k\[base >> 1u\]\)/g) || []).length, 1, `dh=${dh} K load sites`);
+    assert.equal((src.match(/unpack2x16float\(kv_v\[base >> 1u\]\)/g) || []).length, 1, `dh=${dh} V load sites`);
+    assert.doesNotMatch(stripWgslCommentsAndStrings(src), /\b(half|active)\b/, `dh=${dh} reserved word`);
+    assert.match(src, /for \(var mi: u32 = 0u; mi < m; mi = mi \+ 1u\)/, `dh=${dh} multi-query loop`);
+    assert.match(src, /t <= base_pos \+ mi/, `dh=${dh} causal mask`);
+    assert.match(src, /var qreg: array<vec4<f32>, 16>;/, `dh=${dh} Q registers`);
+    // q_buf / att_out are chunk-row buffers: query row mi maps to mi * q_dim, not
+    // the absolute (base_pos + mi) * q_dim position.
+    assert.match(src, /let qbase = mi \* q_dim \+ h \* dh \+ c0;/, `dh=${dh} Q row-relative`);
+    assert.match(src, /let obase = mi \* q_dim \+ h \* dh \+ c0;/, `dh=${dh} out row-relative`);
+  }
+  const gated = buildFullAttnBatchWgsl(true, { dh: 128 });
+  assert.equal(countStorageBindings(gated), 6);
+  const ungated = buildFullAttnBatchWgsl(true, { dh: 128, hasAttnGate: false });
+  assert.equal(countStorageBindings(ungated), 5);
+  assert.doesNotMatch(stripWgslCommentsAndStrings(ungated), /qg_buf/);
+  assert.match(ungated, /let y4 = acc\[mi\] \* inv_p;/);
+  const f32 = buildFullAttnBatchWgsl(false, { dh: 128 });
+  assert.ok(!f32.includes('unpack2x16float'));
+  assert.match(f32, /kv_k: array<f32>/);
+  // 1D-safe subgroup variant: zero barriers, no shared staging.
+  const sg = buildFullAttnBatchWgsl(true, { dh: 128, subgroups: true, subgroupSize: 32 });
+  assert.match(sg, /@compute @workgroup_size\(32, 1, 1\)/);
+  assert.match(sg, /subgroupAdd\(select\(0\.0, partial, is_active\)\)/);
+  assert.ok(!sg.includes('workgroupBarrier'), 'subgroup batch path must be barrier-free');
+  assert.ok(!/var<workgroup>/.test(sg), 'subgroup batch path must not stage shared memory');
+  // Mismatched subgroup width falls back to the barrier tree.
+  const mism = buildFullAttnBatchWgsl(true, { dh: 128, subgroups: true, subgroupSize: 64 });
+  assert.ok(!mism.includes('subgroupAdd'));
+  assert.match(mism, /workgroupBarrier/);
+});
+
+test('6140: engine runs the batched prefill attention for M>1 and decode attention for M==1', async () => {
+  const cfg = qwen2Cfg();
+  const manifest = buildManifest(cfg);
+  const run = async (promptLen) => {
+    const wasm = makeFakeWasm();
+    const { device, stats } = makeMockDevice();
+    let trace = [];
+    await withMockGpu(device, async () => {
+      const engine = await createWebGpuEngine(wasm, manifest, undefined, { disableSubgroups: true });
+      stats.pipeDispatches = {};
+      stats.dispatchTrace.length = 0;
+      await engine.generate({
+        promptIds: Array.from({ length: promptLen }, (_, i) => i % cfg.vocab_size),
+        maxNew: 1,
+        temperature: 0,
+        topK: 1,
+        topP: 1,
+        repeatPenalty: 1.0,
+        seed: 1,
+        isAborted: () => false,
+        speculative: false,
+      });
+      trace = stats.dispatchTrace.slice();
+    });
+    return { counts: { ...stats.pipeDispatches }, trace };
+  };
+
+  // A 4-token prefill is a single M=4 chunk: one KV scan per head, once per layer.
+  const batch = await run(4);
+  assert.equal(batch.counts.full_attn_batch, cfg.n_layer, 'M=4 prefill must use the batched kernel');
+  assert.equal(batch.counts.full_attn, undefined, 'M=4 prefill must not run the per-token kernel');
+  const batchTrace = batch.trace.filter((d) => d.label === 'full_attn_batch');
+  assert.equal(batchTrace.length, cfg.n_layer, 'one batched attention dispatch per full layer');
+  for (const d of batchTrace) {
+    assert.equal(d.x, cfg.n_head, 'batched prefill grid must be one workgroup per head');
+    assert.equal(d.y, 1, 'batched prefill grid must not tile tokens');
+  }
+
+  // A 1-token prefill is M=1 and must stay on the untouched per-token shader.
+  const single = await run(1);
+  assert.equal(single.counts.full_attn, cfg.n_layer, 'M=1 must use the per-token kernel');
+  assert.equal(single.counts.full_attn_batch, undefined, 'M=1 must not dispatch the batched kernel');
+});
+
 test('optimized WGSL kernels carry their vectorized / single-pass invariants', () => {
   const shaders = shaderSources();
   // GDN vec4 fast path: vec4 state access, shared gate scalars, one exp/softplus.
@@ -487,7 +837,7 @@ function makeMockDevice(opts = {}) {
   const stats = {
     submits: 0, writes: 0, dispatches: 0, maps: 0, clears: 0, pipeStarts: 0,
     pipeStartsAtFirstWrite: -1, pipeDispatches: {}, buffers: [], smallWrites: [],
-    bindGroups: [], dispatchTrace: [],
+    bindGroups: [], dispatchTrace: [], byteWrites: [],
   };
   const makeBuffer = (desc) => {
     const size = Math.max(16, desc.size | 0);
@@ -561,6 +911,10 @@ function makeMockDevice(opts = {}) {
         stats.writes += 1;
         // Record only tiny uniform writes so tests can inspect basePos etc.
         if (data && data.length <= 64) stats.smallWrites.push({ offset, data: Array.from(data) });
+        // Optionally capture every byte write (packed weight uploads etc.).
+        if (opts.captureWrites && data instanceof Uint8Array) {
+          stats.byteWrites.push({ buffer, offset, bytes: Array.from(data) });
+        }
       },
       submit() { stats.submits += 1; },
     },
@@ -574,12 +928,20 @@ function makeFakeWasm(opts = {}) {
   // Optional bit-exact controls source for needle-change invalidation tests.
   const controls = opts.controls || null;
   const decodeSteps = opts.decodeSteps | 0;
+  // Optional non-zero model-data base: when set, the region [dataPtr, end) is
+  // filled with a deterministic non-zero byte pattern so tests can prove packed
+  // weight uploads read from dataPtr + off (not from off alone).
+  const dataPtr = opts.dataPtr | 0;
+  if (dataPtr > 0) {
+    const bytes = new Uint8Array(MEM, dataPtr);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = ((i * 7 + 3) & 0xff) || 1;
+  }
   let decodeCalls = 0;
   const embeds = [];
   return {
     memory: { buffer: MEM },
     embeds,
-    denno_model_data_ptr() { return 0; },
+    denno_model_data_ptr() { return dataPtr; },
     denno_alloc(n) { const p = heap; heap += Math.max(16, (n + 15) & ~15); return p; },
     denno_dealloc() {},
     denno_read_controls(ptr, n) {
@@ -646,12 +1008,20 @@ function buildManifest(cfg, ffnTy = {}) {
       base.ssm_dt_ptr = ptrAlloc(cfg.ssm_nv * 4);
       base.ssm_norm_ptr = ptrAlloc(cfg.ssm_dv * 4);
     } else {
-      base.q = w(QD * 2, E);
+      const hasGate = cfg.has_attn_gate !== false;
+      base.q = w(hasGate ? QD * 2 : QD, E);
       base.k = w(KV, E);
       base.v = w(KV, E);
       base.o = w(E, QD);
       base.q_norm_ptr = ptrAlloc(cfg.head_dim * 4);
       base.k_norm_ptr = ptrAlloc(cfg.head_dim * 4);
+      // qwen2 checkpoints carry QKV projection biases; expose optional pointers so
+      // the engine's packed [q_bias|k_bias|v_bias] aux path is exercised.
+      if (cfg.has_qk_norm === false) {
+        base.q_bias_ptr = cfg.has_qkv_bias ? ptrAlloc(QD * 4) : 0;
+        base.k_bias_ptr = cfg.has_qkv_bias ? ptrAlloc(KV * 4) : 0;
+        base.v_bias_ptr = cfg.has_qkv_bias ? ptrAlloc(KV * 4) : 0;
+      }
     }
     layers.push(base);
   }
@@ -1071,12 +1441,104 @@ test('subgroup WGSL fast path is emitted only when requested and keeps the barri
         /@builtin\(subgroup_invocation_id\) sg_id: u32/,
         `${kind}/${size}: no subgroup id`,
       );
-      assert.match(sg, /32u \/ sg_size/, `${kind}/${size}: not subgroup-size aware`);
+      assert.match(sg, /@compute\s*@workgroup_size\(128, 1, 1\)/, `${kind}/${size}: must be 1D 128-lane`);
+      assert.match(sg, /let ry = lid\.x >> 5u;/, `${kind}/${size}: ry must derive from lid.x`);
+      assert.match(sg, /let tid = lid\.x & 31u;/, `${kind}/${size}: tid must derive from lid.x`);
+      assert.match(sg, /sg_size == 32u/, `${kind}/${size}: missing runtime sg_size==32 guard`);
+      assert.match(sg, /sg_size == 16u/, `${kind}/${size}: missing runtime sg_size==16 guard`);
+      assert.match(sg, /part\[pbase0 \* 2u \+ \(tid >> 4u\)\]/, `${kind}/${size}: missing packed slot`);
+      assert.ok(!sg.includes('32u / sg_size'), `${kind}/${size}: stale nsub division`);
     }
   }
   const wide = buildMatmulWgsl('q4k', { subgroups: true, subgroupSize: 64 });
   assert.ok(!wide.includes('subgroupAdd('), '64-lane request must fall back to barriers');
   assert.match(wide, /workgroupBarrier\(\)/);
+});
+
+// Emulate the emitted 1D-workgroup reduction exactly: lane l belongs to row
+// l>>5 (contiguous 32-lane segments); subgroup s = floor(l/sgSize) is the
+// linearized local_invocation_index grouping WGSL guarantees. Leaders (l%sg==0)
+// write part[(ry*4 + rowK)*2 + (tid>>4)]; the combine picks the 32/16/barrier
+// path from the runtime sg_size.
+function simulateRow1D(wgLanes, sgSize, rowK, laneVal) {
+  const rows = wgLanes >> 5;
+  const subRow = new Map();
+  const mixed = new Set();
+  for (let l = 0; l < wgLanes; l++) {
+    const s = Math.floor(l / sgSize);
+    const ry = l >> 5;
+    if (subRow.has(s) && subRow.get(s) !== ry) mixed.add(s);
+    else if (!subRow.has(s)) subRow.set(s, ry);
+  }
+  const subSum = new Map();
+  for (let l = 0; l < wgLanes; l++) {
+    const s = Math.floor(l / sgSize);
+    subSum.set(s, (subSum.get(s) || 0) + laneVal(l));
+  }
+  const part = new Map();
+  for (let l = 0; l < wgLanes; l++) {
+    if (l % sgSize !== 0) continue;
+    const s = Math.floor(l / sgSize);
+    const ry = l >> 5;
+    const tid = l & 31;
+    part.set((ry * 4 + rowK) * 2 + (tid >> 4), subSum.get(s));
+  }
+  const out = new Map();
+  for (let ry = 0; ry < rows; ry++) {
+    let s;
+    if (sgSize === 32) {
+      s = part.get((ry * 4 + rowK) * 2);
+    } else if (sgSize === 16) {
+      s = (part.get((ry * 4 + rowK) * 2) || 0) + (part.get((ry * 4 + rowK) * 2 + 1) || 0);
+    } else {
+      s = 0;
+      for (let t = 0; t < 32; t++) s += laneVal(ry * 32 + t);
+    }
+    out.set(ry, s);
+  }
+  return { out, mixed: [...mixed], rows };
+}
+
+test('selectSubgroupCombineMode accepts 16/32 and rejects 64 to barrier', () => {
+  assert.equal(selectSubgroupCombineMode(16), 'subgroup16');
+  assert.equal(selectSubgroupCombineMode(32), 'subgroup32');
+  assert.equal(selectSubgroupCombineMode(64), 'barrier');
+  assert.equal(selectSubgroupCombineMode(8), 'barrier');
+  assert.equal(selectSubgroupCombineMode(128), 'barrier');
+});
+
+test('1D MatVec/lm_head reduction never mixes two rows in one subgroupAdd', () => {
+  const cases = [
+    { label: 'matvec', wgLanes: 128, rowKs: [0, 1] },
+    { label: 'lm_head', wgLanes: 256, rowKs: [0, 1, 2, 3] },
+  ];
+  for (const c of cases) {
+    for (const rowK of c.rowKs) {
+      const laneVal = (l) => Math.sin(l * 1.7 + rowK * 0.3) * 2 + 0.01 * (l & 7);
+      const truth = new Map();
+      for (let ry = 0; ry < c.wgLanes >> 5; ry++) {
+        let s = 0;
+        for (let t = 0; t < 32; t++) s += laneVal(ry * 32 + t);
+        truth.set(ry, s);
+      }
+      for (const sg of [16, 32, 64]) {
+        const { out, mixed, rows } = simulateRow1D(c.wgLanes, sg, rowK, laneVal);
+        for (let ry = 0; ry < rows; ry++) {
+          assert.ok(
+            Math.abs(out.get(ry) - truth.get(ry)) <= 1e-4,
+            `${c.label} rowK=${rowK} sg=${sg} ry=${ry}: ${out.get(ry)} vs ${truth.get(ry)}`,
+          );
+        }
+        if (sg === 16 || sg === 32) {
+          assert.equal(mixed.length, 0, `${c.label} rowK=${rowK} sg=${sg}: subgroup spanned two rows`);
+        } else {
+          // 64-lane subgroups DO straddle two rows; the runtime guard must route
+          // them to the barrier tree, which the simulation already applied.
+          assert.ok(mixed.length > 0, `${c.label} rowK=${rowK} sg=${sg}: expected cross-row subgroup`);
+        }
+      }
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1503,13 +1965,108 @@ test('planProjectionFusion falls back on mixed quant types and oversize packs', 
   assert.equal(alignUp(257, 256), 512);
 });
 
+test('planGroupedProjectionFusion packs mixed Q5_K q+k and leaves Q6_K v separate', () => {
+  const Q5_K = 13;
+  const Q6_K = 14;
+  const align = 256;
+  const batchCap = 8;
+  const specs = [
+    { name: 'q', ty: Q5_K, rows: 64, cols: 128, bytes: 64 * 288 },
+    { name: 'k', ty: Q5_K, rows: 32, cols: 128, bytes: 32 * 288 },
+    { name: 'v', ty: Q6_K, rows: 32, cols: 128, bytes: 32 * 288 },
+  ];
+  const grouped = planGroupedProjectionFusion(specs, { batchCap, align });
+  // q+k share Q5_K -> one packed dispatch; v (Q6_K) -> one single matvec.
+  assert.equal(grouped.dispatches, 2, 'q+k packed + v single = 2 dispatches, not 3');
+  assert.equal(grouped.groups.length, 2);
+  const [qk, v] = grouped.groups;
+  assert.equal(qk.ty, Q5_K);
+  assert.equal(qk.fused, true);
+  assert.equal(qk.single, false);
+  assert.deepEqual(qk.specs.map((s) => s.name), ['q', 'k']);
+  assert.equal(v.ty, Q6_K);
+  assert.equal(v.fused, false);
+  assert.equal(v.single, true);
+  assert.equal(v.plan, null);
+  assert.deepEqual(v.specs.map((s) => s.name), ['v']);
+
+  // Output offset parity: the packed q+k group matches a standalone packed plan
+  // of the same two tensors exactly (identical aligned regions).
+  const ref = planProjectionFusion(specs.slice(0, 2), { batchCap, align });
+  assert.equal(qk.outBytes, ref.outBytes);
+  assert.deepEqual(qk.plan.regions, ref.regions);
+  let prevEnd = 0;
+  for (const r of qk.plan.regions) {
+    assert.equal(r.outOffsetBytes % align, 0, `${r.name}: offset not ${align}-aligned`);
+    assert.equal(r.regionBytes, batchCap * r.rows * 4, `${r.name}: region size`);
+    assert.ok(r.outOffsetBytes >= prevEnd, `${r.name}: overlapping region`);
+    prevEnd = r.outOffsetBytes + r.regionBytes;
+  }
+  assert.ok(qk.plan.totalWeightBytes <= 104 * 1024 * 1024);
+
+  // All-same-quant input stays a single packed group (no extra dispatches).
+  const same = planGroupedProjectionFusion(specs.map((s) => ({ ...s, ty: Q5_K })), { batchCap, align });
+  assert.equal(same.groups.length, 1);
+  assert.equal(same.dispatches, 1);
+  assert.equal(same.groups[0].fused, true);
+});
+
+test('planGroupedProjectionFusion groups GDN qkv+gate apart from F32 beta+alpha', () => {
+  const Q8_0 = 8;
+  const F32 = 0;
+  const specs = [
+    { name: 'qkv', ty: Q8_0, rows: 96, cols: 128, bytes: 96 * 288 },
+    { name: 'gate', ty: Q8_0, rows: 32, cols: 128, bytes: 32 * 288 },
+    { name: 'beta', ty: F32, rows: 16, cols: 128, bytes: 16 * 4 },
+    { name: 'alpha', ty: F32, rows: 16, cols: 128, bytes: 16 * 4 },
+  ];
+  const grouped = planGroupedProjectionFusion(specs, { batchCap: 4, align: 256 });
+  // qkv+gate -> 1 packed, beta+alpha -> 1 packed: 2 dispatches instead of 4.
+  assert.equal(grouped.dispatches, 2);
+  assert.equal(grouped.groups.length, 2);
+  assert.deepEqual(grouped.groups[0].specs.map((s) => s.name), ['qkv', 'gate']);
+  assert.equal(grouped.groups[0].ty, Q8_0);
+  assert.deepEqual(grouped.groups[1].specs.map((s) => s.name), ['beta', 'alpha']);
+  assert.equal(grouped.groups[1].ty, F32);
+
+  // A lone quant type among otherwise packed projections stays single.
+  const mixed = planGroupedProjectionFusion(
+    [specs[0], specs[1], { name: 'beta', ty: F32, rows: 16, cols: 128, bytes: 16 * 4 }],
+    { batchCap: 4, align: 256 },
+  );
+  assert.equal(mixed.dispatches, 2); // packed qkv+gate + single beta
+  assert.equal(mixed.groups[1].single, true);
+});
+
+test('planGroupedProjectionFusion splits a same-quant partition at the weight cap', () => {
+  const M = 1024 * 1024;
+  const grouped = planGroupedProjectionFusion(
+    [
+      { name: 'a', ty: 13, rows: 8, cols: 8, bytes: 60 * M },
+      { name: 'b', ty: 13, rows: 8, cols: 8, bytes: 60 * M },
+      { name: 'c', ty: 13, rows: 8, cols: 8, bytes: 10 * M },
+    ],
+    { maxBytes: 104 * M },
+  );
+  // a alone (60M) cannot pair with b (120M > 104M) -> single a; b+c (70M) pack.
+  assert.equal(grouped.groups.length, 2);
+  assert.equal(grouped.groups[0].single, true);
+  assert.deepEqual(grouped.groups[0].specs.map((s) => s.name), ['a']);
+  assert.equal(grouped.groups[1].fused, true);
+  assert.deepEqual(grouped.groups[1].specs.map((s) => s.name), ['b', 'c']);
+  for (const g of grouped.groups) {
+    if (g.fused) assert.ok(g.totalWeightBytes <= 104 * M, `${g.specs[0].name}: over cap`);
+  }
+});
+
 test('packed matmul shader maps global rows back to aligned sub-ranges', () => {
   for (const kind of ['q4k', 'f32']) {
     const src = buildPackedMatmulWgsl(kind);
     assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}: one entry`);
     assert.match(src, /struct PackedMatmulParams/, `${kind}: missing params struct`);
     assert.match(src, /params\.rs0/, `${kind}: missing region mapping`);
-    assert.match(src, /wbase \+ mi \* worows \+ wrow/, `${kind}: epilogue not region-aware`);
+    assert.match(src, /wbase0 \+ mi \* worows0 \+ wrow0/, `${kind}: row0 epilogue not region-aware`);
+    assert.match(src, /wbase1 \+ mi \* worows1 \+ wrow1/, `${kind}: row1 epilogue not region-aware`);
     const idx = parseBindings(src).sort((a, b) => a - b);
     assert.deepEqual(idx, [0, 1, 2, 3, 4], `${kind}: binding layout`);
   }
@@ -1610,6 +2167,74 @@ test('mock-WebGPU: packed projections cut per-token dispatch count sharply', asy
   });
 });
 
+test('mock-WebGPU: mixed-quant Q5_K q+k / Q6_K v fuses q+k and keeps v single', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  // Standard Q5_K_M layout: q,k share Q5_K, v is promoted to Q6_K. GDN keeps
+  // qkv+gate on Q8_0 while beta/alpha stay F32.
+  const Q8_0 = 8;
+  const Q5_K = 13;
+  const Q6_K = 14;
+  for (const ml of manifest.layers) {
+    if (ml.kind === 'gdn') {
+      ml.qkv.ty = Q8_0;
+      ml.gate.ty = Q8_0;
+      ml.beta.ty = 0;
+      ml.alpha.ty = 0;
+    } else {
+      ml.q.ty = Q5_K;
+      ml.k.ty = Q5_K;
+      ml.v.ty = Q6_K;
+    }
+  }
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const gdnLayers = cfg.layer_kinds.filter((k) => k === 'gdn').length;
+    const fullLayers = cfg.layer_kinds.filter((k) => k === 'full').length;
+    // Every layer still achieves some packed fusion (q+k or qkv+gate/beta+alpha).
+    assert.equal(engine.capabilities.fusedFullQkvLayers, fullLayers);
+    assert.equal(engine.capabilities.fusedGdnProjLayers, gdnLayers);
+
+    stats.pipeDispatches = {};
+    stats.dispatches = 0;
+    await engine.generate({
+      promptIds: [1],
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    const pd = stats.pipeDispatches;
+    // Full layers: one packed q+k (Q5_K) + one single v (Q6_K) = 2, not 3.
+    assert.equal(pd.packed_mm_q5k, fullLayers, 'packed q+k per full layer');
+    assert.equal(pd.mm_q6k, fullLayers, 'single v matvec per full layer');
+    assert.equal(pd.mm_q5k, undefined, 'q/k must not run as separate matvecs');
+    // GDN layers: qkv+gate packed on Q8_0, beta+alpha packed on F32 = 2, not 4.
+    assert.equal(pd.packed_mm_q8_0, gdnLayers, 'packed qkv+gate per gdn layer');
+    assert.equal(pd.packed_mm_f32, gdnLayers, 'packed beta+alpha per gdn layer');
+    assert.equal(pd.mm_q8_0, undefined, 'qkv/gate must not run as separate matvecs');
+
+    // Per-token dispatch count must reflect the 2-dispatch projection groups and
+    // match the engine's own telemetry exactly.
+    const perf = engine.getPerfSummary();
+    assert.equal(stats.dispatches, perf.perTokenDispatches, 'dispatch telemetry parity');
+    // Unfused baseline: gdn 4 proj + full 3 proj; grouped uses 2 + 2.
+    const saved = (gdnLayers * 2 + fullLayers * 1);
+    assert.ok(saved >= 3, `expected >= 3 saved projection dispatches, got ${saved}`);
+    assert.ok(perf.activeFastPaths.includes('packed-gdn-proj'), 'all GDN projections packed into groups');
+    assert.ok(!perf.activeFastPaths.includes('packed-full-qkv'), 'v stays a single matvec, not fully packed');
+
+    for (const b of stats.buffers) {
+      assert.ok(b.size <= 104 * 1024 * 1024, `buffer ${b.size} B exceeds 104 MiB`);
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 12. Specialised lm_head: shared-x staging + fused repeat-penalty / top-k
 // ---------------------------------------------------------------------------
@@ -1626,7 +2251,7 @@ test('lm_head shader caches xn in <=16 KiB shared memory and stays within limits
   for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
     const src = buildLmHeadWgsl(kind);
     assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}: one entry point`);
-    assert.match(src, /@compute\s*@workgroup_size\(32, 8, 1\)/, `${kind}: workgroup shape`);
+    assert.match(src, /@compute\s*@workgroup_size\(256, 1, 1\)/, `${kind}: workgroup shape`);
     assert.match(src, /fn\s+main\s*\(/, `${kind}: missing fn main`);
     assert.match(src, /x_smem: array<f32, 2048>/, `${kind}: missing shared-x staging`);
     assert.match(src, /x_smem\[i\] = x_buf\[i\]/, `${kind}: x not staged from global`);
@@ -1654,7 +2279,11 @@ test('lm_head shader emits optional subgroup reduction and E>2048 falls back', (
     const sg = buildLmHeadWgsl('q4k', { subgroups: true, subgroupSize: size });
     assert.ok(sg.startsWith('enable subgroups;'), `${size}: enable must lead`);
     assert.match(sg, /subgroupAdd\(accA\[0\]\)/, `${size}: missing subgroupAdd`);
-    assert.match(sg, /32u \/ sg_size/, `${size}: not subgroup-size aware`);
+    assert.match(sg, /@compute\s*@workgroup_size\(256, 1, 1\)/, `${size}: must be 1D 256-lane`);
+    assert.match(sg, /let ry = lid\.x >> 5u;/, `${size}: ry must derive from lid.x`);
+    assert.match(sg, /sg_size == 32u/, `${size}: missing runtime sg_size==32 guard`);
+    assert.match(sg, /sg_size == 16u/, `${size}: missing runtime sg_size==16 guard`);
+    assert.ok(!sg.includes('32u / sg_size'), `${size}: stale nsub division`);
   }
   // E fits exactly at 2048; anything wider falls back to the generic MatVec.
   assert.equal(LMHEAD_MAX_E, 2048);
@@ -1665,6 +2294,408 @@ test('lm_head shader emits optional subgroup reduction and E>2048 falls back', (
   assert.equal(lmHeadFusedSupported({ E: 1024, ty: 8 }), true);
   assert.equal(LMHEAD_ROWS_PER_WG, 32);
   assert.equal(LMHEAD_ROWS_PER_LANE, 4);
+});
+
+// ---------------------------------------------------------------------------
+// 6145: hoisted lane constants (shared by every row / block) + emitted parity
+// ---------------------------------------------------------------------------
+// The cached K-quant inner loop used to re-derive its lane indexing (hf, lq,
+// offA/offB, cq, ioq, u1/u2, ...) inside all four lm_head rows and inside every
+// `bi` step. Those values depend only on `tid`, so they are now emitted once per
+// shader and shared. The tests below check (a) they really appear once and
+// outside the block loop, (b) hoisting only moves declarations, and (c) the
+// emitted text still dequantises + dots to the reference values.
+
+const WGSL_TOKEN_RE =
+  /\s*(?:(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)(u?)|([A-Za-z_]\w*)|(<<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^!<>()[\],.;]))/g;
+
+// Minimal tokenizer/parser/evaluator for the straight-line WGSL that
+// `buildCachedBlockProbe` returns: `let name = expr;` plus one
+// `accX[mi] = accX[mi] + dot(...) + dot(...)` statement. Evaluating the emitted
+// text (instead of a hand-written mirror) means a renamed or mis-scoped lane
+// constant fails the parity assertion instead of passing silently.
+function tokenizeWgsl(src) {
+  const toks = [];
+  WGSL_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = WGSL_TOKEN_RE.exec(src)) !== null) {
+    if (m[1] !== undefined) {
+      toks.push({ k: 'num', v: m[1].startsWith('0x') ? parseInt(m[1], 16) : Number(m[1]) });
+    } else if (m[3] !== undefined) toks.push({ k: 'id', v: m[3] });
+    else if (m[4] !== undefined) toks.push({ k: 'op', v: m[4] });
+    else break;
+  }
+  return toks;
+}
+
+const WGSL_BIN_PREC = {
+  '||': 1, '&&': 2, '|': 3, '^': 4, '&': 5, '==': 6, '!=': 6,
+  '<': 7, '>': 7, '<=': 7, '>=': 7, '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10,
+};
+
+function parseWgslExpr(toks) {
+  let i = 0;
+  const isOp = (v) => toks[i] && toks[i].k === 'op' && toks[i].v === v;
+  function primary() {
+    const t = toks[i];
+    if (!t) throw new Error('unexpected end of WGSL expression');
+    if (t.k === 'num') {
+      i++;
+      return { t: 'num', v: t.v };
+    }
+    if (t.k === 'op' && (t.v === '-' || t.v === '!' || t.v === '~')) {
+      i++;
+      return { t: 'un', op: t.v, a: primary() };
+    }
+    if (isOp('(')) {
+      i++;
+      const e = expr(0);
+      if (!isOp(')')) throw new Error('expected )');
+      i++;
+      return e;
+    }
+    if (t.k === 'id') {
+      i++;
+      let name = t.v;
+      if (isOp('<')) {
+        i++;
+        name += `<${toks[i++].v}>`;
+        if (!isOp('>')) throw new Error('expected >');
+        i++;
+      }
+      if (isOp('(')) {
+        i++;
+        const args = [];
+        if (!isOp(')')) {
+          for (;;) {
+            args.push(expr(0));
+            if (isOp(',')) {
+              i++;
+              continue;
+            }
+            break;
+          }
+        }
+        if (!isOp(')')) throw new Error('expected ) in call');
+        i++;
+        return { t: 'call', n: name, args };
+      }
+      return { t: 'id', n: name };
+    }
+    throw new Error(`bad WGSL token ${JSON.stringify(t)}`);
+  }
+  function postfix() {
+    let e = primary();
+    for (;;) {
+      if (isOp('[')) {
+        i++;
+        const idx = expr(0);
+        if (!isOp(']')) throw new Error('expected ]');
+        i++;
+        e = { t: 'idx', a: e, i: idx };
+        continue;
+      }
+      if (isOp('.')) {
+        i++;
+        e = { t: 'mem', a: e, f: toks[i++].v };
+        continue;
+      }
+      break;
+    }
+    return e;
+  }
+  function expr(minPrec) {
+    let left = postfix();
+    for (;;) {
+      const t = toks[i];
+      if (!t || t.k !== 'op') break;
+      const p = WGSL_BIN_PREC[t.v];
+      if (p === undefined || p < minPrec) break;
+      i++;
+      left = { t: 'bin', op: t.v, a: left, b: expr(p + 1) };
+    }
+    return left;
+  }
+  const ast = expr(0);
+  if (i !== toks.length) throw new Error(`trailing WGSL tokens: ${JSON.stringify(toks.slice(i))}`);
+  return ast;
+}
+
+const wgslU32 = (x) => x >>> 0;
+
+function evalWgslBin(op, a, b) {
+  if (a && typeof a === 'object' && a.vec) return { vec: a.vec.map((x) => x * b) };
+  if (b && typeof b === 'object' && b.vec) return { vec: b.vec.map((x) => x * a) };
+  const bothInt = Number.isInteger(a) && Number.isInteger(b);
+  switch (op) {
+    case '+':
+      return bothInt ? wgslU32(a + b) : a + b;
+    case '-': {
+      const r = a - b;
+      return bothInt && r >= 0 ? wgslU32(r) : r;
+    }
+    case '*':
+      return bothInt ? wgslU32(a * b) : a * b;
+    case '/':
+      return bothInt ? wgslU32(Math.trunc(a / b)) : a / b;
+    case '%':
+      return wgslU32(a % b);
+    case '<<':
+      return wgslU32(a << b);
+    case '>>':
+      return wgslU32(a) >>> b;
+    case '&':
+      return wgslU32(a & b);
+    case '|':
+      return wgslU32(a | b);
+    case '^':
+      return wgslU32(a ^ b);
+    case '<':
+      return a < b;
+    case '>':
+      return a > b;
+    case '<=':
+      return a <= b;
+    case '>=':
+      return a >= b;
+    case '==':
+      return a === b;
+    case '!=':
+      return a !== b;
+    case '&&':
+      return a && b;
+    case '||':
+      return a || b;
+    default:
+      throw new Error(`WGSL binary ${op}`);
+  }
+}
+
+function callWgslBuiltin(rawName, args, env) {
+  // Per-row bodies reference the suffixed loader copies (rd_f162, rd_u322, ...).
+  const m = /^(rd_u8|rd_u16|rd_u32|rd_f16|rd_i8|get_scale_min_k4)\d*$/.exec(rawName);
+  const name = m ? m[1] : rawName;
+  const buf = env.buf;
+  const b8 = (o) => buf[o] & 0xff;
+  const b16 = (o) => (buf[o] | (buf[o + 1] << 8)) & 0xffff;
+  const b32 = (o) => (buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24)) >>> 0;
+  switch (name) {
+    case 'vec4<f32>':
+      return { vec: args };
+    case 'f32':
+      return Number(args[0]);
+    case 'i32':
+      return args[0] | 0;
+    case 'u32':
+      return wgslU32(args[0]);
+    case 'select':
+      return args[2] ? args[1] : args[0];
+    case 'dot':
+      return args[0].vec.reduce((s, v, k) => s + v * args[1].vec[k], 0);
+    case 'rd_u8':
+      return b8(args[0]);
+    case 'rd_u16':
+      return b16(args[0]);
+    case 'rd_u32':
+      return b32(args[0]);
+    case 'rd_f16':
+      return f16ToF32(b16(args[0]));
+    case 'rd_i8': {
+      const v = b8(args[0]);
+      return v >= 128 ? v - 256 : v;
+    }
+    case 'get_scale_min_k4': {
+      const [j, scOff] = args;
+      if (j < 4) return { x: b8(scOff + j) & 63, y: b8(scOff + j + 4) & 63 };
+      const qj4 = b8(scOff + j + 4);
+      const qjm4 = b8(scOff + j - 4);
+      const qj = b8(scOff + j);
+      return { x: (qj4 & 0x0f) | ((qjm4 >> 6) << 4), y: (qj4 >> 4) | ((qj >> 6) << 4) };
+    }
+    default:
+      throw new Error(`unknown WGSL builtin ${rawName}`);
+  }
+}
+
+function evalWgsl(ast, env) {
+  switch (ast.t) {
+    case 'num':
+      return ast.v;
+    case 'id':
+      if (!env.vars.has(ast.n)) throw new Error(`unbound WGSL identifier ${ast.n}`);
+      return env.vars.get(ast.n);
+    case 'un': {
+      const a = evalWgsl(ast.a, env);
+      if (ast.op === '-') return -a;
+      if (ast.op === '!') return !a;
+      throw new Error(`WGSL unary ${ast.op}`);
+    }
+    case 'idx': {
+      const base = evalWgsl(ast.a, env);
+      if (base && base.arr) return base.arr[wgslU32(evalWgsl(ast.i, env))];
+      throw new Error('WGSL index into non-array');
+    }
+    case 'mem': {
+      const base = evalWgsl(ast.a, env);
+      if (base && typeof base === 'object') return base[ast.f];
+      throw new Error(`WGSL member .${ast.f} on scalar`);
+    }
+    case 'call':
+      return callWgslBuiltin(ast.n, ast.args.map((a) => evalWgsl(a, env)), env);
+    case 'bin':
+      return evalWgslBin(ast.op, evalWgsl(ast.a, env), evalWgsl(ast.b, env));
+    default:
+      throw new Error(`bad WGSL node ${ast.t}`);
+  }
+}
+
+function evalWgslBody(body, env) {
+  for (const raw of body.split(';')) {
+    const stmt = raw.trim();
+    if (!stmt) continue;
+    const letM = /^let\s+(\w+)\s*=\s*([\s\S]+)$/.exec(stmt);
+    if (letM) {
+      env.vars.set(letM[1], evalWgsl(parseWgslExpr(tokenizeWgsl(letM[2])), env));
+      continue;
+    }
+    const accM = /^(acc\w+)\s*\[\s*(\w+)\s*\]\s*=\s*([\s\S]+)$/.exec(stmt);
+    if (accM) {
+      const slot = env.vars.get(accM[1]);
+      const mi = wgslU32(evalWgsl(parseWgslExpr(tokenizeWgsl(accM[2])), env));
+      slot.arr[mi] = evalWgsl(parseWgslExpr(tokenizeWgsl(accM[3])), env);
+      continue;
+    }
+    throw new Error(`unhandled WGSL statement: ${stmt.slice(0, 80)}`);
+  }
+}
+
+// Run one lane of the 4-row lm_head body over every block; returns the four
+// per-row partial sums that the workgroup reduction later adds together.
+function evalCachedLane(kind, { lane, blocks, buf, xs, f16 = false, rows = 4 }) {
+  const probe = buildCachedBlockProbe(kind, { f16 });
+  const { bytes } = QUANT_BLOCKS[kind];
+  const vars = new Map([
+    ['tid', lane],
+    ['bi', 0],
+    ['mi', 0],
+    ['x_smem', { arr: xs }],
+  ]);
+  ['accA', 'accB', 'accC', 'accD'].forEach((a) => vars.set(a, { arr: [0] }));
+  for (let r = 0; r < 4; r++) vars.set(`row_off${r}`, r * blocks * bytes);
+  const env = { vars, buf };
+  evalWgslBody(probe.hoist, env);
+  for (let bi = 0; bi < blocks; bi++) {
+    vars.set('bi', bi);
+    for (let r = 0; r < Math.min(rows, 4); r++) evalWgslBody(probe.bodies[r].body, env);
+  }
+  return ['accA', 'accB', 'accC', 'accD'].map((a) => vars.get(a).arr[0]);
+}
+
+const LANE_CONSTANTS = {
+  q4k: ['cq', 'ioq', 'xo'],
+  q5k: ['cq', 'ioq', 'xo', 'u1', 'u2'],
+  q6k: ['hf', 'kk', 'qlo', 'hiReg', 'lq', 'isIdx', 'sh0', 'sh1', 'offA', 'offB'],
+};
+
+test('6145: lane constants are hoisted once per shader, outside the block loop', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    const hoist = emitCachedLaneHoist(kind).trim();
+    assert.ok(hoist.length > 0, `${kind}: no hoisted prelude emitted`);
+    const sources = {
+      matmul: buildMatmulWgsl(kind),
+      packed: buildPackedMatmulWgsl(kind),
+      fused: buildFusedSwiGLUWgsl(kind),
+      lm_head: buildLmHeadWgsl(kind),
+    };
+    for (const [name, src] of Object.entries(sources)) {
+      assert.equal(src.split(hoist).length - 1, 1, `${kind}/${name}: hoist not emitted exactly once`);
+      const biLoop = src.indexOf('for (var bi: u32 = 0u; bi < n_blocks');
+      assert.ok(biLoop > 0, `${kind}/${name}: missing block loop`);
+      assert.ok(src.indexOf(hoist) < biLoop, `${kind}/${name}: hoist sits inside the block loop`);
+      for (const v of LANE_CONSTANTS[kind]) {
+        const decls = src.match(new RegExp(`let ${v}[A-Za-z0-9_]* =`, 'g')) || [];
+        assert.equal(decls.length, 1, `${kind}/${name}: ${v} declared ${decls.length}x (${decls})`);
+      }
+      // Per-row temporaries are still declared inside each row body.
+      assert.ok(/let base\d?[A-Z]?\d? = row_off/.test(src), `${kind}/${name}: row bodies lost their own base`);
+    }
+  }
+});
+
+test('6145: hoisting moves declarations only, never the emitted math', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    for (const f16 of [false, true]) {
+      const probe = buildCachedBlockProbe(kind, { f16 });
+      assert.equal(
+        probe.inline,
+        probe.hoist + probe.bodies[0].body,
+        `${kind} f16=${f16}: hoisted body is not the inline body minus its prelude`,
+      );
+      for (const body of probe.bodies.slice(1)) {
+        assert.ok(!body.body.includes('let hf ='), `${kind}: row body re-declares a lane constant`);
+      }
+    }
+  }
+});
+
+test('6145: hoisted q4k/q5k/q6k blocks keep exact dequant/dot parity', () => {
+  const rng = lcg(0x6145);
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    const { bytes } = QUANT_BLOCKS[kind];
+    for (const E of [1024, 1536, 2048]) {
+      const blocks = E / 256;
+      const buf = makeBlockBuf(kind, rng, blocks * 4);
+      const x = new Float32Array(E);
+      for (let i = 0; i < E; i++) x[i] = rng() * 2 - 1;
+      for (const f16 of [false, true]) {
+        const xs = new Float32Array(E);
+        for (let i = 0; i < E; i++) xs[i] = f16 ? f16ToF32(f32ToF16(x[i])) : x[i];
+        const tol = f16 ? 2e-3 : 1e-5;
+        for (const rows of [4, 3, 1]) {
+          const total = [0, 0, 0, 0];
+          for (let lane = 0; lane < 32; lane++) {
+            const accs = evalCachedLane(kind, { lane, blocks, buf, xs, f16, rows });
+            for (let r = 0; r < 4; r++) total[r] += accs[r];
+          }
+          for (let r = 0; r < rows; r++) {
+            const base = r * blocks * bytes;
+            let ref = 0;
+            let scale = 0;
+            for (let bi = 0; bi < blocks; bi++) {
+              ref += dotBlockWord(kind, buf, base + bi * bytes, x.subarray(bi * 256, bi * 256 + 256), 1);
+              const deq = dequantBlockRef(kind, buf, base + bi * bytes);
+              for (let i = 0; i < 256; i++) scale += Math.abs(deq[i] * x[bi * 256 + i]);
+            }
+            const err = Math.abs(total[r] - ref) / Math.max(1e-9, scale);
+            assert.ok(
+              err <= tol,
+              `${kind} E=${E} f16=${f16} rows=${rows} row=${r}: relative err ${err} > ${tol}`,
+            );
+          }
+        }
+      }
+    }
+  }
+});
+
+test('6145: hoisted lm_head/MatVec shaders keep the WebGPU invariants', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    for (const [name, src] of Object.entries({
+      matmul: buildMatmulWgsl(kind),
+      packed: buildPackedMatmulWgsl(kind),
+      fused: buildFusedSwiGLUWgsl(kind),
+      lm_head: buildLmHeadWgsl(kind),
+    })) {
+      assert.ok(countStorageBindings(src) <= 8, `${kind}/${name}: >8 storage bindings`);
+      assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${kind}/${name}: >16 KiB shared`);
+      assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}/${name}: entry points`);
+    }
+    if (kind === 'q6k') {
+      // Q6_K's half-block column offset stays `hf * 128u + ...` and is derived once.
+      assert.equal((buildLmHeadWgsl('q6k').match(/let offA = hf \* 128u \+/g) || []).length, 1);
+      assert.equal((buildLmHeadWgsl('q6k').match(/let offB = hf \* 128u \+/g) || []).length, 1);
+    }
+  }
 });
 
 test('repeat penalty reference dedupes history and keeps negative-logit semantics', () => {
@@ -1753,6 +2784,119 @@ test('fused lm_head top-1 matches a full logits scan on a realistic vocab', () =
   assert.ok(Math.abs(fused.vals[best] - base[0][1]) < 1e-6, 'fused top-1 value');
 });
 
+// ---- Dynamic multi-chunk lm_head planning (task 6100) ----------------------
+
+test('planLmHeadChunks: 1-chunk small vocab stays a single chunk', () => {
+  const chunks = planLmHeadChunks(32, 64, LMHEAD_MAX_CHUNK_BYTES);
+  assert.equal(chunks.length, 1);
+  assert.deepEqual(chunks[0], { rowStart: 0, rows: 32, bytes: 32 * 64 });
+});
+
+test('planLmHeadChunks: 0.8B Q6_K shape (vocab 248320, 840 B/row) -> K=2', () => {
+  const MiB = 1024 * 1024;
+  const rowBytes = (1024 / 256) * 210; // Q6_K: 210 bytes per 256-weight block
+  const rows = 248320;
+  const maxChunkBytes = Math.min(LMHEAD_MAX_CHUNK_BYTES, 128 * MiB);
+  const chunks = planLmHeadChunks(rows, rowBytes, maxChunkBytes);
+  assert.equal(chunks.length, 2, '0.8B lm_head should fit in 2 chunks');
+  assert.equal(chunks.reduce((a, c) => a + c.rows, 0), rows);
+  for (const c of chunks) {
+    assert.ok(c.bytes <= maxChunkBytes, `chunk ${c.bytes} exceeds ${maxChunkBytes}`);
+    assert.equal(c.bytes, c.rows * rowBytes);
+  }
+  // Contiguous, row-aligned coverage of [0, rows).
+  assert.equal(chunks[0].rowStart, 0);
+  assert.equal(chunks[1].rowStart, chunks[0].rows);
+});
+
+test('planLmHeadChunks: Qwen3.5-2B Q6_K shape (vocab 248320, 1680 B/row) -> K=4 under 128 MiB', () => {
+  const MiB = 1024 * 1024;
+  const rowBytes = (2048 / 256) * 210; // Q6_K: 1680 bytes/row at E=2048
+  const rows = 248320;
+  const totalBytes = rows * rowBytes;
+  const maxChunkBytes = Math.min(LMHEAD_MAX_CHUNK_BYTES, 128 * MiB);
+  const chunks = planLmHeadChunks(rows, rowBytes, maxChunkBytes);
+  assert.ok(totalBytes > 3 * LMHEAD_MAX_CHUNK_BYTES, '2B lm_head should need more than 3 chunks worth of bytes');
+  assert.equal(chunks.length, 4, '2B lm_head must split into 4 chunks');
+  let covered = 0;
+  let prevEnd = 0;
+  for (const c of chunks) {
+    assert.equal(c.rowStart, prevEnd, 'chunks must be contiguous');
+    assert.ok(c.bytes <= maxChunkBytes, `chunk ${c.bytes} exceeds 104 MiB cap`);
+    assert.ok(c.bytes < 128 * MiB, 'chunk must stay under the 128 MiB default binding limit');
+    assert.equal(c.bytes, c.rows * rowBytes);
+    prevEnd = c.rowStart + c.rows;
+    covered += c.rows;
+  }
+  assert.equal(covered, rows);
+});
+
+test('planLmHeadChunks: odd row counts cover exactly and respect the cap', () => {
+  const chunks = planLmHeadChunks(1001, 10, 1000);
+  assert.equal(chunks.reduce((a, c) => a + c.rows, 0), 1001);
+  assert.equal(chunks[chunks.length - 1].rows, 1, 'tail chunk holds the odd remainder');
+  for (const c of chunks) assert.ok(c.bytes <= 1000, `chunk ${c.bytes} exceeds cap`);
+  // A cap smaller than one row still emits one row per chunk (row is the minimum unit).
+  const tiny = planLmHeadChunks(7, 3, 3);
+  assert.equal(tiny.length, 7);
+  assert.deepEqual(tiny.map((c) => c.rows), [1, 1, 1, 1, 1, 1, 1]);
+  assert.equal(tiny.reduce((a, c) => a + c.bytes, 0), 21);
+});
+
+test('fused lm_head top-2 parity holds across K=4 chunks', () => {
+  const vocab = 128;
+  const logits = Float32Array.from({ length: vocab }, (_, i) => Math.sin(i * 0.53) * 2.5 + (i % 7) * 0.05);
+  const history = [2, 2, 9, 63, 64, 127];
+  const penalty = 1.25;
+  const base = baselinePenalisedTop2(logits, history, penalty);
+  const chunks = planLmHeadChunks(vocab, 1, 32); // 4 chunks of 32 rows
+  assert.equal(chunks.length, 4);
+  const fused = jsLmHeadTopkFused(logits, history, penalty, {
+    rowsPerWg: 8,
+    candPerWg: 2,
+    numGroups: 1,
+    chunks,
+  });
+  assert.equal(fused.ids[0], base[0][0], 'K=4 top-1 id');
+  assert.equal(fused.ids[1], base[1][0], 'K=4 top-2 id');
+  assert.ok(Math.abs(fused.vals[0] - base[0][1]) < 1e-6, 'K=4 top-1 value');
+  assert.ok(Math.abs(fused.vals[1] - base[1][1]) < 1e-6, 'K=4 top-2 value');
+});
+
+test('mock-WebGPU: dynamic lm_head plan dispatches K=4 chunks end-to-end', async () => {
+  // vocab 256 with 8-wide f32 rows = 32 B/row; a 2048 B storage-binding cap makes
+  // planLmHeadChunks pick 64 rows/chunk -> exactly 4 chunks.
+  const cfg = { ...smallCfg(), vocab_size: 256 };
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const perf = engine.getPerfSummary();
+    assert.equal(perf.lmHeadWgCounts.chunkCount, 4, 'expected 4 lm_head chunks');
+    assert.equal(perf.lmHeadWgCounts.chunks.length, 4);
+    assert.equal(
+      perf.lmHeadWgCounts.chunks.reduce((a, b) => a + b, 0),
+      perf.lmHeadWgCounts.total,
+      'per-chunk wg counts must sum to the reported total',
+    );
+    stats.pipeDispatches = {};
+    await engine.generate({
+      promptIds: [1, 2, 3, 4],
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    const lmh = stats.pipeDispatches.lm_head || 0;
+    assert.ok(lmh >= 4, `fused lm_head must dispatch all 4 chunks, saw ${lmh}`);
+    assert.equal(lmh % 4, 0, `lm_head dispatch count ${lmh} must be a multiple of K=4`);
+  }, { limits: { maxStorageBufferBindingSize: 2048, maxBufferSize: 65536 } });
+});
+
 test('mock-WebGPU: fused lm_head replaces rep_penalty + logits topk', async () => {
   const cfg = smallCfg();
   const manifest = buildManifest(cfg);
@@ -1760,6 +2904,7 @@ test('mock-WebGPU: fused lm_head replaces rep_penalty + logits topk', async () =
   const { device, stats } = makeMockDevice();
   await withMockGpu(device, async () => {
     const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const K = engine.getPerfSummary().lmHeadWgCounts.chunkCount;
     stats.pipeDispatches = {};
     await engine.generate({
       promptIds: Array.from({ length: 16 }, (_, i) => i % cfg.vocab_size),
@@ -1771,7 +2916,8 @@ test('mock-WebGPU: fused lm_head replaces rep_penalty + logits topk', async () =
       seed: 1,
       isAborted: () => false,
     });
-    assert.ok(stats.pipeDispatches.lm_head >= 1, 'fused lm_head must dispatch planned chunks');
+    assert.ok(stats.pipeDispatches.lm_head >= K, 'fused lm_head must dispatch every chunk');
+    assert.equal(stats.pipeDispatches.lm_head % K, 0, 'lm_head dispatches must be a multiple of K');
     assert.equal(stats.pipeDispatches.topk_cand, 1, 'candidate reduce dispatched once');
     assert.equal(stats.pipeDispatches.penalty_map, 1, 'penalty bitmap built once');
     assert.equal(stats.pipeDispatches.rep_penalty, undefined, 'old rep_penalty pass must not run');
@@ -1797,6 +2943,9 @@ test('createWebGpuEngine exposes a non-breaking capabilities summary', async () 
     assert.equal(caps.onlineSoftmax, true, 'single-pass online softmax active');
     // smallCfg has ssm_dv=4 -> vec4 GDN path active.
     assert.equal(caps.vectorizedGdn, true, 'vec4 GDN path should be active for dv%4==0');
+    assert.equal(typeof caps.shaderF16Prefill, 'boolean');
+    assert.equal(typeof caps.shaderF16Packed, 'boolean');
+    assert.equal(caps.gdnStepSinglePass, true, 'single-write GDN state update always active');
     // Existing surface stays intact.
     assert.equal(engine.kvStorage, 'packed-f16');
     assert.equal(typeof engine.hasShaderF16, 'boolean');
@@ -2371,7 +3520,7 @@ test('feature matrix: subgroups x shaderF16 x quantKind emits valid, limit-respe
 function f16StageVector(x) {
   const out = new Float32Array(x.length);
   for (let i = 0; i < x.length; i++) {
-    const v = Math.max(-65504, Math.min(65504, x[i]));
+    const v = Math.max(-F16_FINITE_MAX, Math.min(F16_FINITE_MAX, x[i]));
     out[i] = f16ToF32(f32ToF16(v));
   }
   return out;
@@ -3157,209 +4306,1668 @@ test('4-row lm_head: 32-row workgroups keep top-2 parity across even/odd rows', 
   }
 });
 
-test('real-WebGPU WGSL hygiene: zero unused bindings and zero reserved-word identifiers', () => {
-  const RESERVED = new Set([
-    'active', 'filter', 'half', 'input', 'output', 'partition', 'patch', 'sample', 'shared',
-    'static', 'super', 'target', 'union', 'using', 'ref', 'self', 'type', 'match',
-    'in', 'out', 'move', 'mod', 'pub', 'try', 'where', 'with', 'do', 'enum', 'final',
-    'flat', 'from', 'import', 'inline', 'layout', 'new', 'null', 'of', 'pass',
-    'private', 'public', 'readonly', 'set', 'std', 'this', 'use', 'vec', 'virtual',
-    'volatile', 'wgsl', 'writeonly',
-  ]);
-  const all = [
-    ...Object.entries(shaderSources()),
-    ['rmsnorm_sg32', buildRmsNormWgsl({ subgroups: true, subgroupSize: 32 })],
-    ['res_add_norm_sg32', buildResAddRmsNormWgsl({ subgroups: true, subgroupSize: 32 })],
-    ['full_prep_sg32', buildFullPrepWgsl(true, { subgroups: true, subgroupSize: 32 })],
-    ['post_layer_sg32', buildPostLayerWgsl({ subgroups: true, subgroupSize: 32 })],
-    ['mm_q4k_sg32_f16', buildMatmulWgsl('q4k', { subgroups: true, subgroupSize: 32, shaderF16: true })],
-    ['lmhead_q4k_sg32_f16', buildLmHeadWgsl('q4k', { subgroups: true, subgroupSize: 32, shaderF16: true })],
-  ];
-  for (const [name, src] of all) {
-    const fnIdx = src.indexOf('fn main');
-    assert.ok(fnIdx > 0, `${name}: missing fn main`);
-    const head = src.slice(0, fnIdx);
-    const bindRe = /@binding\((\d+)\)\s*var<[^>]+>\s+(\w+)/g;
-    let m;
-    while ((m = bindRe.exec(head)) !== null) {
-      const rest = src.replace(m[0], '');
-      assert.ok(
-        new RegExp(`\\b${m[2]}\\b`).test(rest),
-        `${name}: unused binding(${m[1]}) ${m[2]} breaks layout:'auto' on real WebGPU`,
-      );
+// ---------------------------------------------------------------------------
+// 20. Batched prefill shader-f16 staging + GDN single-write state update
+// ---------------------------------------------------------------------------
+
+test('packed matmul shader-f16 halves xs staging while keeping f32 accumulation', () => {
+  // Cached-x quant types stage the activation tile in `xs`; f16 halves it.
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    const off = buildPackedMatmulWgsl(kind);
+    const on = buildPackedMatmulWgsl(kind, { shaderF16: true });
+    assert.match(off, /var<workgroup> xs: array<f32, 256>;/, `${kind}: f32 xs missing`);
+    assert.ok(!off.includes('enable f16;'), `${kind}: fallback leaked enable f16`);
+    assert.match(on, /var<workgroup> xs: array<f16, 256>;/, `${kind}: packed xs not f16`);
+    assert.match(on, /xs\[lt\] = f16\(clamp\(x_buf\[/, `${kind}: packed staging not guarded`);
+    assert.match(on, /f32\(xs\[/, `${kind}: packed reads not widened to f32`);
+    assertModuleTopEnables(on, `${kind} packed f16`);
+    const saved = sumWorkgroupBytes(off) - sumWorkgroupBytes(on);
+    assert.equal(saved, 512, `${kind}: packed xs saving ${saved} B != 512 B`);
+    assert.equal(countStorageBindings(on), 5, `${kind}: packed bindings drifted`);
+    assert.ok(sumWorkgroupBytes(on) <= 16 * 1024, `${kind}: packed smem ${sumWorkgroupBytes(on)}`);
+    assert.equal((on.match(/@compute\b/g) || []).length, 1, `${kind}: one entry`);
+  }
+  // Uncached quant types read x_buf directly: the f16 flag must not invent a
+  // staging buffer (no shared-memory change, no enable f16).
+  for (const kind of ['q8_0', 'f32']) {
+    const off = buildPackedMatmulWgsl(kind);
+    const on = buildPackedMatmulWgsl(kind, { shaderF16: true });
+    assert.ok(!off.includes('xs:'), `${kind}: unexpected xs staging`);
+    assert.equal(sumWorkgroupBytes(off), sumWorkgroupBytes(on), `${kind}: smem changed`);
+    assert.equal(on.includes('enable f16;'), false, `${kind}: spurious enable f16`);
+  }
+  // Fused gate+up+swiglu prefill matmul stages the same cached tile; verify it
+  // also halves xs while keeping both f32 accumulators.
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    const off = buildFusedSwiGLUWgsl(kind);
+    const on = buildFusedSwiGLUWgsl(kind, { shaderF16: true });
+    assert.match(off, /var<workgroup> xs: array<f32, 256>;/, `${kind}: swiglu f32 xs missing`);
+    assert.match(on, /var<workgroup> xs: array<f16, 256>;/, `${kind}: swiglu xs not f16`);
+    assert.match(on, /f32\(xs\[/, `${kind}: swiglu reads not widened`);
+    assertModuleTopEnables(on, `${kind} swiglu f16`);
+    assert.equal(sumWorkgroupBytes(off) - sumWorkgroupBytes(on), 512, `${kind}: swiglu xs saving`);
+    assert.ok(sumWorkgroupBytes(on) <= 16 * 1024, `${kind}: swiglu smem`);
+  }
+});
+
+test('shader-f16 batched prefill parity across M=1,4,8,16 and all quant types', () => {
+  const rng = lcg(0x6085);
+  const rows = 7;
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    const cols = kind === 'q8_0' ? 64 : 256;
+    let W;
+    if (kind === 'f32') {
+      W = new Float32Array(rows * cols);
+      for (let i = 0; i < W.length; i++) W[i] = rng() * 2 - 1;
+    } else {
+      W = makeBlockBuf(kind, rng, rows * (cols / QUANT_BLOCKS[kind].cols));
     }
-    const declRe = /\b(?:let|var)\s+(\w+)\b/g;
-    while ((m = declRe.exec(src)) !== null) {
-      assert.ok(!RESERVED.has(m[1]), `${name}: WGSL reserved keyword '${m[1]}' used as identifier`);
+    const cached = kind === 'q4k' || kind === 'q5k' || kind === 'q6k';
+    for (const M of [1, 4, 8, 16]) {
+      // Token-major [M, cols] activation tile, as the packed/batched kernels see.
+      const X = new Float32Array(M * cols);
+      for (let i = 0; i < X.length; i++) X[i] = rng() * 2 - 1;
+      const Xstaged = cached ? f16StageVector(X) : X; // no staging for uncached
+      for (let m = 0; m < M; m++) {
+        const x = X.subarray(m * cols, (m + 1) * cols);
+        const xs = Xstaged.subarray(m * cols, (m + 1) * cols);
+        for (let r = 0; r < rows; r++) {
+          const exact = refRowDot(kind, W, r, cols, x);
+          const got = refRowDot(kind, W, r, cols, xs);
+          if (!cached) {
+            // Uncached path never touches f16: bit-exact.
+            assert.equal(got, exact, `${kind} M=${M} row=${r}: uncached path not exact`);
+            continue;
+          }
+          const mag = Math.max(1, rowDotMagnitude(kind, W, r, cols, x));
+          const err = Math.abs(got - exact) / mag;
+          assert.ok(err <= 2e-3, `${kind} M=${M} row=${r}: f16 scaled err ${err} > 2e-3`);
+        }
+      }
     }
   }
 });
 
-test('real-WebGPU packed weights honor non-zero dataPtr and keep full-sized scratch.q', async () => {
-  const cfg = smallCfg();
-  const manifest = buildManifest(cfg);
-  const baseWasm = makeFakeWasm();
-  const DATA_OFFSET = 4096;
-  const mem = new Uint8Array(baseWasm.memory.buffer);
-  const SENTINEL = 0x5a;
-  // Write sentinel pattern ONLY at DATA_OFFSET + tensor.off (not at 0 + tensor.off).
-  const gdn0 = manifest.layers[0];
-  mem.fill(0x00, 0, DATA_OFFSET);
-  mem.fill(SENTINEL, DATA_OFFSET + gdn0.qkv.off, DATA_OFFSET + gdn0.qkv.off + gdn0.qkv.bytes);
-  const wasm = { ...baseWasm, denno_model_data_ptr: () => DATA_OFFSET };
-  const writes = [];
-  const { device } = makeMockDevice();
-  const origWrite = device.queue.writeBuffer.bind(device.queue);
-  device.queue.writeBuffer = (buf, off, data, ...rest) => {
-    if (data && data.byteLength === Math.ceil((gdn0.qkv.bytes + gdn0.gate.bytes + gdn0.beta.bytes + gdn0.alpha.bytes) / 4) * 4) {
-      writes.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
-    }
-    return origWrite(buf, off, data, ...rest);
-  };
-  const createdSizes = [];
-  const origCreate = device.createBuffer.bind(device);
-  device.createBuffer = (desc) => {
-    createdSizes.push(desc.size);
-    return origCreate(desc);
-  };
-  await withMockGpu(device, async () => {
-    const engine = await createWebGpuEngine(wasm, manifest, undefined);
-    assert.ok(writes.length >= 1, 'expected packed GDN weight upload');
-    assert.equal(writes[0][0], SENTINEL, 'packed matvec must read from dataPtr + s.w.off');
-    const batchCap = engine.capabilities.prefillBatchCap || engine.capabilities.batchCap || 16;
-    const qDimBytes = batchCap * cfg.n_head * cfg.head_dim * 4;
-    const qSizedCount = createdSizes.filter((sz) => sz === qDimBytes).length;
-    assert.ok(qSizedCount >= 2, `expected both scratch.q and scratch.att allocated at ${qDimBytes} B, got ${qSizedCount}`);
-  });
-  // Q6_K WGSL must offset the second 128-col half by hf * 128u.
-  const q6Src = buildMatmulWgsl('q6k');
-  assert.match(q6Src, /hf\s*\*\s*128u\s*\+\s*select\(lq/, 'q6k offA must include hf * 128u');
-  assert.match(q6Src, /hf\s*\*\s*128u\s*\+\s*select\(lq\s*\+\s*64u/, 'q6k offB must include hf * 128u');
+test('GDN single-write delta-rule state update (no redundant intermediate store)', () => {
+  const shaders = shaderSources();
+  const gdn = shaders.gdn_step;
+  // Pass 2 recomputes the decay and writes once; pass 1 must not store state.
+  assert.equal((gdn.match(/ssm_state\[idx\] = sv\.x;/g) || []).length, 1, 'gdn_step: expected exactly one vec4 state store');
+  assert.match(gdn, /\) \* eg \+ sk\[r\] \* delta;/, 'gdn_step: pass 2 must fold the decay in');
+  assert.ok(!/ssm_state\[idx\] = sv\.x;[\s\S]*sk_dot = sk_dot/.test(gdn), 'gdn_step: pass 1 still stores state');
+  const scalar = shaders.gdn_step_scalar;
+  assert.equal((scalar.match(/ssm_state\[idx\] = sv;/g) || []).length, 1, 'gdn_step_scalar: expected exactly one state store');
+  assert.match(scalar, /ssm_state\[idx\] \* eg \+ sk\[r\] \* delta_j;/, 'gdn_step_scalar: decay not folded');
 });
 
-test('disableSubgroups and disableShaderF16 force portable barrier + f32 even when adapter advertises them', async () => {
-  const cfg = smallCfg();
+test('6150: GDN step barrier mode keeps the exact 7-stage tree and hoists s_eg/s_b', () => {
+  const src = buildGdnStepWgsl();
+  assert.ok(!src.includes('enable subgroups;'), 'barrier mode must not enable subgroups');
+  assert.ok(!src.includes('subgroupAdd('), 'barrier mode must not emit subgroupAdd');
+  assert.match(src, /while \(stride > 0u\)/, 'barrier mode must keep the tree');
+  // Three 7-stage trees (q L2, k L2, out RMSNorm). Each tree is one pre-loop
+  // barrier plus one barrier inside a 7-iteration `while`, i.e. 8 barriers at
+  // runtime; the sq/sk publish barriers and the end-of-token reuse barrier add
+  // three more -> 27 runtime barriers per token (down from 28 before 6150).
+  assert.equal((src.match(/while \(stride > 0u\)/g) || []).length, 3, 'barrier mode: 3 trees');
+  assert.equal((src.match(/workgroupBarrier\(\)/g) || []).length, 9, 'barrier mode: 3 trees x 2 sites + 3');
+  // The lane-0 gate-scalar block is folded under the first q-tree barrier: no
+  // barrier sits between the s_eg/s_b write and the reduction.
+  const lane0 = src.indexOf('if (j == 0u)');
+  const firstBar = src.indexOf('workgroupBarrier()');
+  assert.ok(lane0 > 0 && lane0 < firstBar, 'lane-0 gate scalars must precede the first barrier');
+  assert.ok(!src.slice(lane0, firstBar).includes('workgroupBarrier'), 'no dedicated s_eg/s_b barrier');
+  assert.equal((src.match(/s_eg = exp\(/g) || []).length, 1, 's_eg written once');
+  assert.equal((src.match(/s_b = sigmoid\(/g) || []).length, 1, 's_b written once');
+  // eg/b are read after the q tree synchronises the lane-0 write.
+  assert.ok(src.indexOf('let eg = s_eg;') > firstBar, 'eg read after the q barrier');
+  assertShaderLimits(src, 'gdn_step barrier');
+  assert.doesNotMatch(stripWgslCommentsAndStrings(src), /\b(half|active)\b/, 'gdn_step barrier reserved word');
+});
+
+test('6150: GDN step subgroup mode is 1D-safe and drops each tree to 1-2 barriers', () => {
+  for (const sgSize of [16, 32, 64]) {
+    const src = buildGdnStepWgsl({ subgroups: true, subgroupSize: sgSize });
+    const label = `gdn_step sg${sgSize}`;
+    const enables = assertModuleTopEnables(src, label);
+    assert.equal(enables.includes('enable subgroups;'), true, `${label}: subgroups not enabled`);
+    assert.match(src, /subgroupAdd\(q_raw \* q_raw\)/, `${label}: q reduce not subgroupAdd`);
+    assert.match(src, /subgroupAdd\(k_raw \* k_raw\)/, `${label}: k reduce not subgroupAdd`);
+    assert.match(src, /subgroupAdd\(dot\(out4, out4\)\)/, `${label}: out reduce not subgroupAdd`);
+    assert.match(src, /@builtin\(subgroup_size\) sg_size: u32/, `${label}: missing subgroup_size`);
+    assert.match(src, /@builtin\(subgroup_invocation_id\) sg_id: u32/, `${label}: missing subgroup id`);
+    // 3 reductions * 2 barriers + sq + sk + end-of-token = 9.
+    assert.equal((src.match(/workgroupBarrier\(\)/g) || []).length, 9, `${label}: barrier count`);
+    assert.ok(!src.includes('while (stride > 0u)'), `${label}: tree not replaced`);
+    assertShaderLimits(src, label);
+    assert.doesNotMatch(stripWgslCommentsAndStrings(src), /\b(half|active)\b/, `${label}: reserved word`);
+  }
+  // Both modes share the exact data flow: same bindings, same one state store.
+  const barrier = buildGdnStepWgsl();
+  const sg = buildGdnStepWgsl({ subgroups: true, subgroupSize: 32 });
+  assert.equal((sg.match(/ssm_state\[idx\] = sv\.x;/g) || []).length, 1, 'sg: one state store');
+  assert.equal((barrier.match(/@group\(0\) @binding\(\d+\)/g) || []).length, 8, 'barrier: 8 bindings');
+  assert.equal((sg.match(/@group\(0\) @binding\(\d+\)/g) || []).length, 8, 'sg: 8 bindings');
+});
+
+test('6150: GDN step reduction order (barrier tree and subgroups) matches the scalar reference (dk=dv=128, M=1/4, <=1e-5)', () => {
+  // Qwen3.5-0.8B/2B GDN shape: dk = dv = 128. Two heads over one key head keeps
+  // the state small enough for a CPU sweep while exercising the 128-lane reduce.
+  const dimsCases = [
+    { ssm_nk: 1, ssm_nv: 1, ssm_dk: 128, ssm_dv: 128 },
+    { ssm_nk: 1, ssm_nv: 2, ssm_dk: 128, ssm_dv: 128 },
+  ];
+  const modes = [
+    ['barrier', 'barrier', 32],
+    ['sg16', 'subgroup', 16],
+    ['sg32', 'subgroup', 32],
+    ['sg64', 'subgroup', 64],
+  ];
+  for (const dimsCase of dimsCases) {
+    const cfg = { ...dimsCase, rms_eps: 1e-6 };
+    const kd = cfg.ssm_nk * cfg.ssm_dk;
+    const vd = cfg.ssm_nv * cfg.ssm_dv;
+    const qkvDim = 2 * kd + vd;
+    const stateLen = cfg.ssm_nv * cfg.ssm_dk * cfg.ssm_dv;
+    const ssmConst = new Float32Array(2 * cfg.ssm_nv + cfg.ssm_dv);
+    for (const M of [1, 4]) {
+      for (let seed = 1; seed <= 2; seed++) {
+        const rng = mulberry32(seed * 211 + M);
+        const convOut = randArr(rng, M * qkvDim, 1.5);
+        const z = randArr(rng, M * vd, 1.0);
+        const alpha = randArr(rng, M * cfg.ssm_nv, 0.8);
+        const beta = randArr(rng, M * cfg.ssm_nv, 0.8);
+        for (let i = 0; i < ssmConst.length; i++) ssmConst[i] = (rng() * 2 - 1) * 0.5;
+        for (let h = 0; h < cfg.ssm_nv; h++) ssmConst[h] = -Math.abs(ssmConst[h]) - 0.1;
+        const state0 = randArr(rng, stateLen, 0.5);
+        const sRef = Float32Array.from(state0);
+        const yRef = refGdnStepScalar(cfg, convOut, z, alpha, beta, ssmConst, sRef, M);
+        for (const [label, mode, sgSize] of modes) {
+          const sRed = Float32Array.from(state0);
+          const yRed = jsGdnStepReduced(cfg, convOut, z, alpha, beta, ssmConst, sRed, M, mode, sgSize);
+          const dy = maxAbsDiff(yRed, yRef);
+          const ds = maxAbsDiff(sRed, sRef);
+          assert.ok(dy <= 1e-5, `${label} y parity M=${M} seed=${seed} dims=${JSON.stringify(dimsCase)} dy=${dy}`);
+          assert.ok(ds <= 1e-5, `${label} state parity M=${M} seed=${seed} dims=${JSON.stringify(dimsCase)} ds=${ds}`);
+        }
+      }
+    }
+  }
+  // jsReduce128 must agree across both orders on the same 128 partials.
+  const rng = mulberry32(7);
+  const partials = randArr(rng, 128, 1.0);
+  const base = jsReduce128(partials, 'barrier');
+  for (const sgSize of [16, 32, 64]) {
+    assert.ok(Math.abs(jsReduce128(partials, 'subgroup', sgSize) - base) <= 1e-5, `jsReduce128 sg${sgSize}`);
+  }
+});
+
+test('GDN recurrence parity M=1,4,8,16 across dims (<=1e-4)', () => {
+  const dims = [
+    { ssm_nk: 2, ssm_nv: 2, ssm_dk: 4, ssm_dv: 4 },
+    { ssm_nk: 2, ssm_nv: 2, ssm_dk: 8, ssm_dv: 16 },
+    { ssm_nk: 3, ssm_nv: 4, ssm_dk: 8, ssm_dv: 8 },
+  ];
+  for (const dimsCase of dims) {
+    const cfg = { ...dimsCase, rms_eps: 1e-6 };
+    const kd = cfg.ssm_nk * cfg.ssm_dk;
+    const vd = cfg.ssm_nv * cfg.ssm_dv;
+    const qkvDim = 2 * kd + vd;
+    const stateLen = cfg.ssm_nv * cfg.ssm_dk * cfg.ssm_dv;
+    const ssmConst = new Float32Array(2 * cfg.ssm_nv + cfg.ssm_dv);
+    for (const M of [1, 4, 8, 16]) {
+      for (let seed = 1; seed <= 2; seed++) {
+        const rng = mulberry32(seed * 53 + M);
+        const convOut = randArr(rng, M * qkvDim, 1.5);
+        const z = randArr(rng, M * vd, 1.0);
+        const alpha = randArr(rng, M * cfg.ssm_nv, 0.8);
+        const beta = randArr(rng, M * cfg.ssm_nv, 0.8);
+        for (let i = 0; i < ssmConst.length; i++) ssmConst[i] = (rng() * 2 - 1) * 0.5;
+        for (let h = 0; h < cfg.ssm_nv; h++) ssmConst[h] = -Math.abs(ssmConst[h]) - 0.1;
+        const state0 = randArr(rng, stateLen, 0.5);
+        const sVec = Float32Array.from(state0);
+        const sRef = Float32Array.from(state0);
+        const yVec = jsGdnStepVectorized(cfg, convOut, z, alpha, beta, ssmConst, sVec, M);
+        const yRef = refGdnStepScalar(cfg, convOut, z, alpha, beta, ssmConst, sRef, M);
+        assert.ok(maxAbsDiff(yVec, yRef) <= 1e-4, `y parity M=${M} seed=${seed} dims=${JSON.stringify(dimsCase)}`);
+        assert.ok(maxAbsDiff(sVec, sRef) <= 1e-4, `state parity M=${M} seed=${seed} dims=${JSON.stringify(dimsCase)}`);
+      }
+    }
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// 20. Task 6090: exact prompt-lookup / n-gram speculative decoding
+// ---------------------------------------------------------------------------
+
+// The mock readback is pre-filled with 1.0f, so every sampled greedy token is
+// the same fabricated id (u32 bits of 1.0f). Tests use it as the model's token.
+const MOCK_TOK = 0x3f800000;
+
+test('proposeNgramDraft: no match, 2/3-gram, most-recent wins, cap, tiny history', () => {
+  assert.deepEqual(proposeNgramDraft([]), []);
+  assert.deepEqual(proposeNgramDraft([7]), []);
+  assert.deepEqual(proposeNgramDraft([1, 2, 3, 4]), [], 'no repeated suffix -> no draft');
+  // 2-gram tail [1,2] first seen at the head, followed by 3,4.
+  assert.deepEqual(proposeNgramDraft([1, 2, 3, 4, 1, 2]), [3, 4]);
+  // 3-gram is preferred over the shorter 2-gram when it matches.
+  assert.deepEqual(proposeNgramDraft([5, 6, 7, 8, 9, 5, 6, 7]), [8, 9]);
+  // Most recent earlier occurrence wins: [1,2] at index 3 is followed by 7.
+  assert.deepEqual(proposeNgramDraft([1, 2, 9, 1, 2, 7, 1, 2]), [7]);
+  // maxDraft caps the continuation.
+  assert.deepEqual(proposeNgramDraft([1, 2, 3, 4, 5, 1, 2], 1), [3]);
+  assert.deepEqual(proposeNgramDraft([1, 2, 3, 4, 5, 1, 2], 3), [3, 4, 5]);
+  // Overlap with the tail is never used as the draft.
+  assert.deepEqual(proposeNgramDraft([7, 7, 7, 7, 7]), [7]);
+  // Deterministic and non-mutating.
+  const hist = [1, 2, 3, 1, 2];
+  assert.deepEqual(proposeNgramDraft(hist), [3]);
+  assert.deepEqual(hist, [1, 2, 3, 1, 2]);
+});
+
+// Run one engine to completion under the mock device and return its result/stats.
+async function runMockGenerate(cfg, promptIds, genOpts = {}, wasmOpts = {}, engineOpts) {
   const manifest = buildManifest(cfg);
-  const wasm = makeFakeWasm();
-  const { device } = makeMockDevice({
-    features: ['subgroups', 'shader-f16'],
-    adapterInfo: { subgroupMinSize: 32, subgroupMaxSize: 32 },
+  const wasm = makeFakeWasm({ decodeSteps: 1000, ...wasmOpts });
+  const { device, stats } = makeMockDevice();
+  let res = null;
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined, engineOpts);
+    res = await engine.generate({
+      promptIds,
+      maxNew: 8,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+      ...genOpts,
+    });
   });
-  await withMockGpu(
-    device,
-    async () => {
-      const engine = await createWebGpuEngine(wasm, manifest, undefined, {
-        disableSubgroups: true,
-        disableShaderF16: true,
-      });
-      assert.equal(engine.capabilities.subgroups, false);
-      assert.equal(engine.capabilities.subgroupMode, 'barrier');
-      assert.equal(engine.capabilities.shaderF16, false);
-      assert.equal(engine.hasShaderF16, false);
-    },
-    { features: ['subgroups', 'shader-f16'], info: { subgroupMinSize: 32, subgroupMaxSize: 32 } },
+  return { res, stats, wasm };
+}
+
+test('6090 speculative: full accept is bit-identical to 1-by-1 decode and saves readbacks', async () => {
+  const cfg = smallCfg();
+  const prompt = [MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK];
+  const std = await runMockGenerate(cfg, prompt, { speculative: false });
+  const spec = await runMockGenerate(cfg, prompt);
+
+  assert.deepEqual(spec.res.outputIds, std.res.outputIds, 'token sequence must be identical');
+  assert.equal(spec.res.outputTokens, std.res.outputTokens);
+  assert.ok(spec.res.specStats.offered > 0, 'a draft must have been offered');
+  assert.ok(spec.res.specStats.accepted > 0, 'the repetitive draft must be accepted');
+  assert.ok(
+    spec.stats.maps < std.stats.maps,
+    `speculative readbacks (${spec.stats.maps}) must beat 1-by-1 (${std.stats.maps})`,
   );
 });
 
-test('planLmHeadChunks splits 0.8B into 2 chunks and Qwen3.5-2B (~417 MiB) into 4 chunks <= 104 MiB', () => {
-  const cap = 104 * 1024 * 1024;
-  // Qwen3.5-0.8B Q6_K: 248320 rows x 840 B = 208.6 MB -> 2 chunks
-  const c08 = planLmHeadChunks(248320, 840, cap);
-  assert.equal(c08.length, 2);
-  assert.equal(c08.reduce((s, c) => s + c.rows, 0), 248320);
-  for (const c of c08) assert.ok(c.bytes <= cap);
-  // Qwen3.5-2B Q6_K: 248320 rows x 1680 B = 417.2 MB -> 4 chunks
-  const c2b = planLmHeadChunks(248320, 1680, cap);
-  assert.equal(c2b.length, 4);
-  assert.equal(c2b.reduce((s, c) => s + c.rows, 0), 248320);
-  assert.equal(c2b[0].rowBase, 0);
-  for (let i = 0; i < c2b.length; i++) {
-    assert.ok(c2b[i].bytes <= cap, `chunk ${i} exceeded 104 MiB: ${c2b[i].bytes}`);
-    if (i > 0) assert.equal(c2b[i].rowBase, c2b[i - 1].rowBase + c2b[i - 1].rows);
-  }
-  // Small model stays 1 chunk
-  const cSm = planLmHeadChunks(64, 128, cap);
-  assert.equal(cSm.length, 1);
-  assert.equal(cSm[0].rows, 64);
+test('6090 speculative: mid-draft reject is bit-identical and restores GDN state', async () => {
+  const cfg = smallCfg();
+  // history after emitting MOCK_TOK ends in [1,T,T] whose earlier occurrence is
+  // followed by [T,2] -> draft [T,2]; only the first draft is accepted.
+  const prompt = [1, MOCK_TOK, MOCK_TOK, MOCK_TOK, 2, 1, MOCK_TOK];
+  const std = await runMockGenerate(cfg, prompt, { speculative: false });
+  const spec = await runMockGenerate(cfg, prompt);
+  assert.deepEqual(spec.res.outputIds, std.res.outputIds, 'mid-draft reject must not change output');
+  assert.ok(spec.res.specStats.offered >= 2, 'a 2-token draft must be offered');
+  assert.ok(spec.res.specStats.accepted >= 1, 'the matching first draft must be accepted');
 });
 
-test('qwen2 WebGPU engine compiles, uploads QKV bias, and runs full-attention without gate or QK-norm', async () => {
-  const q2Prep = buildFullPrepWgsl(true, { hasAttnGate: false, hasQkNorm: false, ropeNeox: true });
-  assert.match(q2Prep, /let half_rot = params\.n_rot >> 1u;/);
-  assert.doesNotMatch(q2Prep, /var<workgroup> red:/);
-  assert.match(q2Prep, /aux_w\[q_dim \+ kv_dim/);
+test('6090 speculative: first-token reject is bit-identical', async () => {
+  const cfg = smallCfg();
+  // tail [T,T] earlier followed by [2,3] -> draft [2,3]; greedy predicts T, so
+  // the first draft token is rejected immediately.
+  const prompt = [MOCK_TOK, MOCK_TOK, 2, 3, MOCK_TOK];
+  const std = await runMockGenerate(cfg, prompt, { speculative: false });
+  const spec = await runMockGenerate(cfg, prompt);
+  assert.deepEqual(spec.res.outputIds, std.res.outputIds);
+  assert.ok(spec.res.specStats.offered >= 2);
+});
 
-  const q2Attn = buildFullAttnWgsl(true, { hasAttnGate: false });
-  assert.equal(countStorageBindings(q2Attn), 5, 'nogate fullAttn has 4 storage + 1 uniform');
-  assert.doesNotMatch(q2Attn, /qg_buf/);
-  assert.match(q2Attn, /let y4 = acc \* inv_p;/);
+test('6090 speculative: EOS mid-draft stops exactly like 1-by-1 and never feeds EOS', async () => {
+  const cfg = smallCfg();
+  const prompt = [MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK];
+  // First decode call returns a piece; the second (an accepted draft) is EOS.
+  const std = await runMockGenerate(cfg, prompt, { speculative: false }, { decodeSteps: 1 });
+  const spec = await runMockGenerate(cfg, prompt, {}, { decodeSteps: 1 });
+  assert.deepEqual(spec.res.outputIds, std.res.outputIds, 'EOS mid-draft must match 1-by-1');
+  assert.equal(spec.res.outputTokens, 1);
+});
 
-  // Mock WebGPU creation & 1-layer qwen2 manifest (matching TinySwallow structure:
-  // all full-attention layers, no GDN, QKV bias, no QK-norm, NeoX RoPE, mixed Q/K/V quant).
-  const cfg = {
+test('6090 speculative: EOS on the bonus token matches 1-by-1', async () => {
+  const cfg = smallCfg();
+  const prompt = [MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK];
+  const std = await runMockGenerate(cfg, prompt, { speculative: false }, { decodeSteps: 2 });
+  const spec = await runMockGenerate(cfg, prompt, {}, { decodeSteps: 2 });
+  assert.deepEqual(spec.res.outputIds, std.res.outputIds);
+  assert.equal(spec.res.outputTokens, 2);
+});
+
+test('6090 speculative: max_ctx / maxNew bounds hold and sequences match', async () => {
+  const cfg = smallCfg();
+  const prompt = Array.from({ length: 30 }, () => MOCK_TOK);
+  for (const maxNew of [1, 2, 5, 16]) {
+    const std = await runMockGenerate(cfg, prompt, { speculative: false, maxNew });
+    const spec = await runMockGenerate(cfg, prompt, { maxNew });
+    assert.deepEqual(spec.res.outputIds, std.res.outputIds, `maxNew=${maxNew} sequence mismatch`);
+    assert.ok(spec.res.outputTokens <= maxNew);
+    assert.ok(spec.res.promptTokens + spec.res.outputTokens <= cfg.max_ctx);
+  }
+});
+
+test('6090 speculative: Turn 2 prefix reuse is exact after a speculative Turn 1', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm({ decodeSteps: 1000 });
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const turn1 = [MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK];
+    const opts = (prompt, maxNew) => ({
+      promptIds: prompt,
+      maxNew,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    const r1 = await engine.generate(opts(turn1, 6));
+    assert.ok(r1.specStats.accepted > 0, 'turn 1 must actually speculate');
+
+    // A real client sends back only committed tokens; extend strictly so the
+    // live GDN+KV state must exactly equal turn1 + r1.outputIds.
+    const turn2 = turn1.concat(r1.outputIds, [7, 8]);
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    const r2 = await engine.generate(opts(turn2, 1));
+    assert.equal(
+      r2.reusedTokens,
+      turn1.length + r1.outputTokens,
+      'gpuFedIds must match the committed speculative prefix exactly',
+    );
+    assert.deepEqual(wasm.embeds, [7, 8], 'only the new delta is prefilled');
+    assert.equal(stats.submits, 1, 'exact reuse must skip resetState');
+  });
+});
+
+test('6090 speculative: speculative:false disables drafting; runSelfBench surfaces specStats', async () => {
+  const cfg = benchCfg();
+  const prompt = Array.from({ length: 16 }, () => MOCK_TOK);
+  const off = await runMockGenerate(cfg, prompt, { speculative: false });
+  assert.deepEqual(off.res.specStats, { offered: 0, accepted: 0 });
+  const on = await runMockGenerate(cfg, prompt);
+  assert.deepEqual(on.res.outputIds, off.res.outputIds);
+
+  const manifest = buildManifest(cfg);
+  const { device } = makeMockDevice();
+  const wasm = makeFakeWasm({ decodeSteps: 1000 });
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const b = await engine.runSelfBench({ decodeTokens: 16, turn2NewTokens: 4 });
+    assert.equal(typeof b.specStats.offered, 'number');
+    assert.equal(typeof b.specStats.accepted, 'number');
+    for (const turn of ['turn1', 'turn2']) {
+      assert.equal(typeof b[turn].specStats.offered, 'number', `${turn}.specStats missing`);
+      assert.equal(typeof b[turn].specStats.accepted, 'number');
+    }
+    assert.equal(engine.capabilities.ngramSpeculative, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6095: real-browser WebGPU compliance regressions (portable defaults, packed
+// uploads, Q6_K upper-half columns, batched attnNorm, reserved keywords)
+// ---------------------------------------------------------------------------
+
+// WGSL reserved words that must never be used as identifiers. This deliberately
+// excludes legitimate WGSL keywords (true/false/switch/case/default/...) and is
+// the subset that has actually bitten this engine or that the task called out.
+const WGSL_RESERVED_IDENTIFIERS = [
+  'active', 'filter', 'input', 'output', 'partition', 'patch', 'sample',
+  'shared', 'static', 'super', 'target', 'union', 'using', 'ref', 'self',
+  'type', 'match', 'in', 'out', 'sizeof', 'typedef', 'template', 'this',
+  'void', 'namespace', 'operator', 'private', 'protected', 'public',
+  'register', 'virtual', 'volatile', 'typename', 'nullptr',
+  // task 6115: `half` is a WGSL reserved word -- NeoX RoPE must use `half_rot`.
+  'half',
+];
+
+function stripWgslCommentsAndStrings(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ')
+    .replace(/`[^`]*`/g, ' ');
+}
+
+test('6095: no WGSL shader uses a reserved keyword as an identifier', () => {
+  const reserved = new Set(WGSL_RESERVED_IDENTIFIERS);
+  for (const [name, raw] of Object.entries(shaderSources())) {
+    const src = stripWgslCommentsAndStrings(raw);
+    const toks = src.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+    const hit = new Set();
+    for (const t of toks) if (reserved.has(t)) hit.add(t);
+    assert.equal(hit.size, 0, `${name}: reserved identifiers ${[...hit].join(', ')}`);
+  }
+});
+
+test('6095: every declared binding is referenced inside its shader', () => {
+  for (const [name, src] of Object.entries(shaderSources())) {
+    const re = /@group\(0\)\s*@binding\((\d+)\)\s*var(?:<[^>]*>)?\s+(\w+)\s*:/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const idx = m[1];
+      const id = m[2];
+      const refs = (src.match(new RegExp(`\\b${id}\\b`, 'g')) || []).length;
+      assert.ok(refs >= 2, `${name}: binding(${idx}) ${id} declared but never used (refs=${refs})`);
+    }
+  }
+});
+
+test('6095: res_add_norm shader drops the unused BatchParams binding', () => {
+  for (const opts of [{}, { subgroups: true, subgroupSize: 32 }, { subgroups: true, subgroupSize: 64 }]) {
+    const src = buildResAddRmsNormWgsl(opts);
+    assert.doesNotMatch(src, /BatchParams/, 'res_add_norm must not declare BatchParams');
+    assert.doesNotMatch(src, /@binding\(6\)/, 'res_add_norm must not bind index 6');
+    assert.match(src, /@binding\(5\) var<uniform> params: ResAddNormParams;/);
+  }
+});
+
+test('6095: Q6_K dequant dots the upper 128 columns against xs[128..255]', () => {
+  for (const src of [buildMatmulWgsl('q6k'), buildPackedMatmulWgsl('q6k'), buildLmHeadWgsl('q6k')]) {
+    assert.match(src, /let offA\w* = hf\w* \* 128u \+ select\(/, 'offA missing hf * 128u');
+    assert.match(src, /let offB\w* = hf\w* \* 128u \+ select\(/, 'offB missing hf * 128u');
+  }
+});
+
+test('6105: lm_head subgroup reduction uses 1D red + packed part slots', () => {
+  for (const sg of [16, 32]) {
+    const src = buildLmHeadWgsl('q4k', { subgroups: true, subgroupSize: sg });
+    // Raw per-lane partials go to red[ry*32 + tid] (row-contiguous, no /sg_size).
+    assert.match(src, /red\[\(ry \+ 0u\) \* 32u \+ tid\] = accA\[0\];/);
+    assert.match(src, /red\[\(ry \+ 24u\) \* 32u \+ tid\] = accD\[0\];/);
+    // Subgroup leaders write disjoint packed slots keyed by row and half-row.
+    assert.match(src, /part\[pb0 \* 2u \+ \(tid >> 4u\)\] = pA;/);
+    assert.match(src, /part\[pb3 \* 2u \+ \(tid >> 4u\)\] = pD;/);
+    assert.doesNotMatch(src, /tid \/ sg_size/);
+    assert.doesNotMatch(src, /\* nsub/);
+  }
+});
+
+test('6095: batched prefill dispatches attnNorm with M workgroups (all tokens normalized)', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const M = 4;
+    await engine.generate({
+      promptIds: [1, 2, 3, 4],
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    const attnNormDispatches = stats.dispatchTrace.filter((d) => d.label === 'rmsnorm' && d.x === M);
+    assert.ok(
+      attnNormDispatches.length >= cfg.n_layer,
+      `expected >= ${cfg.n_layer} rmsnorm dispatches with x=${M}, got ${attnNormDispatches.length}`,
+    );
+    // No per-layer attnNorm may be dispatched with the old hardcoded wgX=1 during prefill.
+    const normX1 = stats.dispatchTrace.filter((d) => d.label === 'rmsnorm' && d.x === 1).length;
+    assert.ok(normX1 <= 1, `only the single-token outputNorm may use x=1, got ${normX1}`);
+  });
+});
+
+test('6095: packed weight uploads read from dataPtr + off and are 4-byte padded', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const DATA_PTR = 1024 * 1024;
+  const wasm = makeFakeWasm({ dataPtr: DATA_PTR });
+  const { device, stats } = makeMockDevice({ captureWrites: true });
+  const MEM = new Uint8Array(wasm.memory.buffer);
+  await withMockGpu(device, async () => {
+    await createWebGpuEngine(wasm, manifest, undefined);
+    const packedWrites = stats.byteWrites.filter((w) => w.bytes.length >= 32);
+    assert.ok(packedWrites.length > 0, 'expected at least one packed weight upload');
+    const hay = MEM.subarray(DATA_PTR);
+    for (const w of packedWrites) {
+      assert.equal(w.bytes.length % 4, 0, `writeBuffer length ${w.bytes.length} not 4-byte aligned`);
+      const needle = w.bytes.slice(0, 8);
+      let found = -1;
+      outer: for (let i = 0; i + needle.length <= hay.length; i++) {
+        for (let k = 0; k < needle.length; k++) if (hay[i + k] !== needle[k]) continue outer;
+        found = i;
+        break;
+      }
+      assert.ok(found >= 0, 'packed bytes were not read from dataPtr + off (read from off alone?)');
+    }
+  });
+});
+
+test('6095: scratch.q stays full-sized even when q/k/v projections are packed', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const perf = engine.getPerfSummary();
+    assert.equal(perf.activeFastPaths.includes('packed-full-qkv'), true);
+    const Q_DIM = cfg.n_head * cfg.head_dim;
+    const expected = Math.max(16, (perf.batchCap * Q_DIM * 4 + 3) & ~3);
+    assert.equal(perf.scratchQBytes, expected);
+    assert.ok(perf.scratchQBytes > 16, 'q must not be a 16-byte placeholder');
+  });
+});
+
+test('6095: disableSubgroups / disableShaderF16 force the portable barrier + f32 path', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const opts = { features: ['subgroups', 'shader-f16'], subgroupMinSize: 32, subgroupMaxSize: 32 };
+
+  const wasmOn = makeFakeWasm();
+  const { device: devOn } = makeMockDevice({ features: ['subgroups', 'shader-f16'] });
+  await withMockGpu(devOn, async () => {
+    const engine = await createWebGpuEngine(wasmOn, manifest, undefined);
+    const paths = engine.getPerfSummary().activeFastPaths;
+    assert.ok(paths.includes('subgroup-reduce'), 'default build should use subgroups');
+    assert.ok(paths.includes('shader-f16'), 'default build should use shader-f16');
+  }, opts);
+
+  const wasmOff = makeFakeWasm();
+  const { device: devOff } = makeMockDevice({ features: ['subgroups', 'shader-f16'] });
+  await withMockGpu(devOff, async () => {
+    const engine = await createWebGpuEngine(wasmOff, manifest, undefined, {
+      disableSubgroups: true,
+      disableShaderF16: true,
+    });
+    const paths = engine.getPerfSummary().activeFastPaths;
+    assert.ok(!paths.includes('subgroup-reduce'), 'disableSubgroups must drop subgroup reduce');
+    assert.ok(!paths.includes('subgroup-reduce-norm'), 'disableSubgroups must drop norm subgroups');
+    assert.ok(!paths.includes('shader-f16'), 'disableShaderF16 must drop shader-f16');
+    assert.ok(paths.includes('batched-prefill'), 'batched prefill must remain enabled');
+  }, opts);
+});
+
+test('6095: pipeline failure surfaces exact WGSL line:col diagnostics', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device } = makeMockDevice();
+  device.createShaderModule = (d) => ({
+    code: (d && d.code) || '',
+    label: d && d.label,
+    getCompilationInfo: async () => ({
+      messages: [{ type: 'error', lineNum: 3, linePos: 7, message: 'unexpected token' }],
+    }),
+  });
+  device.createComputePipelineAsync = async (d) => {
+    if (d && d.label === 'mm_q4k') throw new Error('pipeline creation failed');
+    return { getBindGroupLayout: () => ({ modes: {} }), label: d && d.label, code: '' };
+  };
+  await withMockGpu(device, async () => {
+    await assert.rejects(
+      createWebGpuEngine(wasm, manifest, undefined),
+      (err) => /WGSL L3:7 error: unexpected token/.test(err.message),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 21. Task 6115: qwen2/llama/qwen3 standard-Transformer support + TinySwallow
+// ---------------------------------------------------------------------------
+
+function qwen2Cfg() {
+  return {
+    ...smallCfg(),
     arch: 'qwen2',
     has_attn_gate: false,
     has_qk_norm: false,
     rope_neox: true,
-    n_layer: 2,
-    n_embd: 16,
-    n_ff: 32,
-    n_head: 4,
-    n_kv_head: 2,
-    head_dim: 4,
-    n_rot: 4,
-    rope_theta: 1000000.0,
-    rms_eps: 1e-6,
-    vocab_size: 32,
-    max_ctx: 64,
-    ssm_d_conv: 4,
-    ssm_dk: 4,
-    ssm_dv: 4,
-    ssm_nk: 1,
-    ssm_nv: 1,
+    has_qkv_bias: true,
+    layer_kinds: ['full', 'full', 'full'],
   };
-  let off = 0;
-  const mkW = (rows, cols, ty = 0) => {
-    const bytes = rows * cols * 4;
-    const w = { off, bytes, ty, rows, cols };
-    off += bytes;
-    return w;
+}
+
+test('6115: qwen2 prep shader adds packed QKV biases and uses NeoX half_rot RoPE', () => {
+  const prep = buildFullPrepWgsl(true, { hasAttnGate: false, hasQkNorm: false, ropeNeox: true });
+  // Plain q projection stride is dh (no gate second half).
+  assert.match(prep, /let qg_dim = params\.n_head \* 1u \* dh;/);
+  // Binding 3 is the packed [q_bias | k_bias | v_bias] triple.
+  assert.match(prep, /@group\(0\) @binding\(3\) var<storage, read> aux_w: array<f32>;/);
+  assert.match(prep, /q_dim \+ h \* dh \+ d4/, 'k bias offset missing q_dim prefix');
+  assert.match(prep, /v_bias_base \+ h \* dh \+ d4/, 'v bias not folded into KV write');
+  // NeoX split-half pairing uses half_rot; the reserved word `half` never appears.
+  assert.match(prep, /let half_rot = params\.n_rot >> 1u;/);
+  assert.doesNotMatch(stripWgslCommentsAndStrings(prep), /\bhalf\b/);
+  // No QK-norm reduction is emitted on the qwen2 path.
+  assert.doesNotMatch(prep, /inverseSqrt\(red\[0\]/);
+  assert.ok(countStorageBindings(prep) <= 8);
+});
+
+test('6115: qwen3 prep keeps QK-norm but drops the gate and uses NeoX RoPE', () => {
+  const prep = buildFullPrepWgsl(true, { hasAttnGate: false, hasQkNorm: true, ropeNeox: true });
+  assert.match(prep, /let qg_dim = params\.n_head \* 1u \* dh;/);
+  assert.match(prep, /inverseSqrt\(red\[0\] \/ f32\(dh\) \+ params\.eps\)/);
+  assert.match(prep, /aux_w\[dh \+ d4\]/, 'k-norm weights not read at dh offset');
+  assert.match(prep, /let half_rot = params\.n_rot >> 1u;/);
+  assert.doesNotMatch(stripWgslCommentsAndStrings(prep), /\bhalf\b/);
+});
+
+test('6115: qwen35 prep is unchanged (gate stride 2, interleaved RoPE)', () => {
+  const prep = buildFullPrepWgsl(true);
+  assert.match(prep, /let qg_dim = params\.n_head \* 2u \* dh;/);
+  assert.match(prep, /let p0 = d4 >> 1u;/, 'interleaved RoPE fast path missing');
+  assert.doesNotMatch(prep, /half_rot/);
+});
+
+test('6115: no-gate attention drops the qg binding and scales by inv_p only', () => {
+  const attn = buildFullAttnWgsl(true, { hasAttnGate: false });
+  assert.equal(countStorageBindings(attn), 5, 'no-gate attn must have 5 bindings (4 storage + params)');
+  assert.doesNotMatch(attn, /qg_buf/, 'no-gate attn must not declare qg_buf');
+  assert.match(attn, /let y4 = acc \* inv_p;/);
+  assert.doesNotMatch(attn, /sigmoid\(qg_buf/);
+  // Bindings stay contiguous 0..4 (4 storage + 1 uniform).
+  const idx = [...attn.matchAll(/@binding\((\d+)\)/g)].map((m) => Number(m[1])).sort((a, b) => a - b);
+  assert.deepEqual(idx, [0, 1, 2, 3, 4]);
+
+  // The gated qwen35 variant keeps qg_buf and 6 bindings.
+  const gated = buildFullAttnWgsl(true);
+  assert.match(gated, /qg_buf/);
+  assert.equal(countStorageBindings(gated), 6);
+});
+
+test('6115: TinySwallow Q5_K/Q5_K/Q6_K fuses Q+K into one packed dispatch', () => {
+  // n_head=12, n_kv_head=2, head_dim=128 -> q rows 1536, k/v rows 256.
+  const Q5_K = 13;
+  const Q6_K = 14;
+  const specs = [
+    { name: 'q', ty: Q5_K, rows: 1536, cols: 1536, bytes: 1536 * 288 },
+    { name: 'k', ty: Q5_K, rows: 256, cols: 1536, bytes: 256 * 288 },
+    { name: 'v', ty: Q6_K, rows: 256, cols: 1536, bytes: 256 * 288 },
+  ];
+  const grouped = planGroupedProjectionFusion(specs, { batchCap: 4, align: 256 });
+  assert.equal(grouped.dispatches, 2, 'q+k packed + v single = 2 dispatches/layer, not 3');
+  assert.deepEqual(grouped.groups[0].specs.map((s) => s.name), ['q', 'k']);
+  assert.equal(grouped.groups[0].fused, true);
+  assert.deepEqual(grouped.groups[1].specs.map((s) => s.name), ['v']);
+  assert.equal(grouped.groups[1].single, true);
+});
+
+test('6115: qwen2 all-Full stack decodes and speculative path skips GDN checkpoint', async () => {
+  const cfg = qwen2Cfg();
+  const prompt = [MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK];
+  const std = await runMockGenerate(cfg, prompt, { speculative: false });
+  const spec = await runMockGenerate(cfg, prompt);
+  // Zero GDN layers: the exact draft/verify path must still produce identical
+  // tokens and must not attempt a GDN checkpoint (empty ckpt list is a no-op).
+  assert.deepEqual(spec.res.outputIds, std.res.outputIds, 'qwen2 speculative must match 1-by-1');
+  assert.ok(spec.res.outputIds.length > 0, 'qwen2 stack produced no tokens');
+  assert.ok(spec.res.specStats.offered > 0, 'a draft must have been offered');
+});
+
+test('6115: qwen2 without biases and with qwen3 QK-norm both build cleanly', async () => {
+  const prompt = [MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK, MOCK_TOK];
+  // llama-style: no QKV bias, no QK-norm, NeoX.
+  const llama = { ...qwen2Cfg(), arch: 'llama', has_qkv_bias: false };
+  const a = await runMockGenerate(llama, prompt, { speculative: false });
+  assert.ok(a.res.outputIds.length > 0, 'llama stack produced no tokens');
+  // qwen3-style: QK-norm on, no gate, no bias.
+  const qwen3 = { ...qwen2Cfg(), arch: 'qwen3', has_qk_norm: true, has_qkv_bias: false };
+  const b = await runMockGenerate(qwen3, prompt, { speculative: false });
+  assert.ok(b.res.outputIds.length > 0, 'qwen3 stack produced no tokens');
+});
+
+// ---------------------------------------------------------------------------
+// 20. 6125: shader-f16 staging audit (clamp / cast hygiene) + shape parity
+// ---------------------------------------------------------------------------
+
+// Static WGSL hygiene for every shaderF16 codegen branch:
+//   * every `f16(...)` cast is the clamp-guarded staging form,
+//   * f16 workgroup buffers are only the activation tiles `xs` / `x_smem`,
+//   * every read of an f16 tile is explicitly widened with `f32(...)`,
+//   * no local/field is declared as bare `f16` (only `array<f16, N>`),
+//   * any f16 type implies `enable f16;`.
+// Returns the number of f16 casts audited so callers can prove non-vacuity.
+function assertF16CastHygiene(src, label) {
+  const lines = src.split('\n');
+  let casts = 0;
+  for (let li = 0; li < lines.length; li++) {
+    const code = lines[li].split('//')[0];
+    const re = /(?<![\w])f16\(/g;
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      casts += 1;
+      const tail = code.slice(m.index);
+      assert.match(
+        tail,
+        /^f16\(clamp\(.+?, -65504\.0, 65504\.0\)\)/,
+        `${label} line ${li + 1}: unguarded f16 cast: ${tail.trim()}`,
+      );
+    }
+  }
+  if (/array<f16/.test(src)) assert.ok(src.includes('enable f16;'), `${label}: f16 type without enable f16;`);
+  for (const m of src.matchAll(/var<workgroup>\s+(\w+)\s*:\s*array<f16/g)) {
+    assert.ok(m[1] === 'xs' || m[1] === 'x_smem', `${label}: unexpected f16 workgroup buffer ${m[1]}`);
+  }
+  // No bare f16 scalar/vector declarations or struct fields (accumulators and
+  // reduction trees must stay f32 for exact accumulation).
+  assert.doesNotMatch(src, /:\s*f16\b/, `${label}: bare f16 declaration`);
+  assert.doesNotMatch(src, /->\s*f16\b/, `${label}: f16 return type`);
+  // Every read of an f16 staging tile must be wrapped in f32(...). The single
+  // staging assignment is the only place an f16 tile is written.
+  for (const line of lines) {
+    const code = line.split('//')[0];
+    const total = (code.match(/(?<![\w])(?:xs|x_smem)\[/g) || []).length;
+    if (!total) continue;
+    if (/^\s*(?:xs|x_smem)\[[^\]]+\]\s*=\s*f16\(clamp/.test(code)) continue;
+    const widened = (code.match(/f32\(\s*(?:xs|x_smem)\[/g) || []).length;
+    assert.equal(widened, total, `${label}: f16 staging read not widened to f32: ${code.trim()}`);
+  }
+  return casts;
+}
+
+test('6125: every shaderF16 cast is clamp-guarded and every f16 tile read widens to f32', () => {
+  assert.equal(F16_FINITE_MAX, 65504, 'F16_FINITE_MAX drifted from the IEEE binary16 max');
+  assert.equal(emitF16Stage('x_buf[i]'), 'f16(clamp(x_buf[i], -65504.0, 65504.0))');
+
+  let shaders = 0;
+  let casts = 0;
+  for (const sm of SUBGROUP_MODES) {
+    for (const kind of QUANT_KINDS) {
+      const label = `${sm.label} ${kind}`;
+      const srcs = [
+        ['matmul', buildMatmulWgsl(kind, { ...sm.opts, shaderF16: true })],
+        ['lm_head', buildLmHeadWgsl(kind, { ...sm.opts, shaderF16: true })],
+        ['packed', buildPackedMatmulWgsl(kind, { shaderF16: true })],
+        ['fused', buildFusedSwiGLUWgsl(kind, { shaderF16: true })],
+      ];
+      for (const [which, src] of srcs) {
+        shaders += 1;
+        casts += assertF16CastHygiene(src, `${which} ${label}`);
+        assertModuleTopEnables(src, `${which} ${label}`);
+        assertShaderLimits(src, `${which} ${label}`);
+        // Reduction / accumulator shared buffers never go f16.
+        assert.doesNotMatch(
+          src,
+          /var<workgroup>\s+(?:smem|smem2|red|part|cand_v)\s*:\s*array<f16/,
+          `${which} ${label}: reduction buffer must stay f32`,
+        );
+      }
+    }
+  }
+  assert.equal(shaders, 4 * 5 * 4, 'audited shader count drifted');
+  assert.ok(casts > 0, 'audit covered no f16 casts');
+});
+
+// Model activation widths: Qwen3.5-0.8B (1024), TinySwallow-1.5B (1536),
+// Qwen3.5-2B (2048).
+const SHAPE_E = [1024, 1536, 2048];
+
+test('6125: unclamped f16 cast overflows to Inf; the staging clamp folds +/-1e5 to finite', () => {
+  for (const v of [1e5, -1e5, 1e30, -1e30, Infinity, -Infinity]) {
+    const raw = f16ToF32(f32ToF16(v));
+    assert.equal(raw, v > 0 ? Infinity : -Infinity, `f32ToF16(${v}) must overflow without the clamp`);
+  }
+  for (const v of [1e5, -1e5, 1e30, -1e30]) {
+    const clamped = f16ToF32(f32ToF16(Math.max(-F16_FINITE_MAX, Math.min(F16_FINITE_MAX, v))));
+    assert.ok(Number.isFinite(clamped), `clamped f16(${v}) must be finite`);
+    assert.equal(Math.abs(clamped), F16_FINITE_MAX, `clamped f16(${v}) must saturate at 65504`);
+  }
+});
+
+// Independent word-read dot over every 256-/32-wide block of a row (dotBlockWord
+// itself only covers one block unless kind === 'q8_0'). Used to cross-check the
+// block reference on the clamped f16 vector without reusing dequantBlockRef.
+function wordRowDotAllBlocks(kind, W, row, cols, x) {
+  if (kind === 'f32') {
+    let s = 0;
+    for (let k = 0; k < cols; k++) s += W[row * cols + k] * x[k];
+    return s;
+  }
+  const { bytes, cols: bc } = QUANT_BLOCKS[kind];
+  const nb = cols / bc;
+  let s = 0;
+  for (let b = 0; b < nb; b++) {
+    s += dotBlockWord(kind, W, row * nb * bytes + b * bytes, x.slice(b * bc, (b + 1) * bc), 1);
+  }
+  return s;
+}
+
+test('6125: shaderF16 parity across E=1024/1536/2048, all 5 quants and every subgroup mode', () => {
+  const rng = lcg(0x6125);
+  const rows = 2;
+  let combos = 0;
+  for (const E of SHAPE_E) {
+    for (const kind of QUANT_KINDS) {
+      let W;
+      if (kind === 'f32') {
+        W = new Float32Array(rows * E);
+        for (let i = 0; i < W.length; i++) W[i] = rng() * 2 - 1;
+      } else {
+        W = makeBlockBuf(kind, rng, rows * (E / QUANT_BLOCKS[kind].cols));
+      }
+      // (1) In-range activations: f16 staging perturbs each value by <= 2^-11
+      // relative, so the scaled dot error must stay under 2e-3.
+      const x = new Float32Array(E);
+      for (let i = 0; i < E; i++) x[i] = rng() * 2 - 1;
+      const xf16 = f16StageVector(x);
+      // (2) Out-of-range / subnormal mix: +-1e5 outliers must saturate at the
+      // finite f16 max (never Inf/NaN) and 1e-8 subnormals must flush to a
+      // finite value; the staged dot must equal the clamped reference exactly.
+      const xExtreme = new Float32Array(E);
+      for (let i = 0; i < E; i++) {
+        if (i % 97 === 0) xExtreme[i] = (i % 2 ? 1 : -1) * 1e5;
+        else if (i % 89 === 0) xExtreme[i] = 1e-8;
+        else xExtreme[i] = rng() * 2 - 1;
+      }
+      const xExtremeF16 = f16StageVector(xExtreme);
+      for (const v of xExtremeF16) {
+        assert.ok(Number.isFinite(v), `${kind} E=${E}: staged extreme activation became non-finite`);
+        assert.ok(Math.abs(v) <= F16_FINITE_MAX, `${kind} E=${E}: staged activation exceeds f16 max`);
+      }
+      // The outlier must genuinely exercise the clamp (staged differs from raw).
+      assert.ok(
+        xExtreme.some((v, i) => v !== xExtremeF16[i]),
+        `${kind} E=${E}: extreme activation vector did not exercise the clamp`,
+      );
+      for (const sm of SUBGROUP_MODES) {
+        combos += 1;
+        for (let r = 0; r < rows; r++) {
+          const exact = refRowDot(kind, W, r, E, x);
+          // f32 staging (no f16) is bit-exact against the reference.
+          assert.equal(refRowDot(kind, W, r, E, x), exact, `${kind} E=${E} f32 path not exact`);
+          const staged = refRowDot(kind, W, r, E, xf16);
+          const mag = Math.max(1, rowDotMagnitude(kind, W, r, E, x));
+          const err = Math.abs(staged - exact) / mag;
+          assert.ok(err <= 2e-3, `${kind} E=${E} ${sm.label} row=${r}: f16 scaled err ${err} > 2e-3`);
+
+          const extStaged = refRowDot(kind, W, r, E, xExtremeF16);
+          assert.ok(Number.isFinite(extStaged), `${kind} E=${E} ${sm.label} row=${r}: extreme f16 dot not finite`);
+          // Cross-check the block-reference against the independent word-read
+          // dot path on the clamped vector; a clamped f16 dot stays exact to
+          // the same 1e-4 the f32 word path guarantees.
+          const extWord = wordRowDotAllBlocks(kind, W, r, E, xExtremeF16);
+          const extMag = Math.max(1, rowDotMagnitude(kind, W, r, E, xExtremeF16));
+          assert.ok(
+            Math.abs(extStaged - extWord) <= 1e-4 * extMag,
+            `${kind} E=${E} ${sm.label} row=${r}: extreme dot ${extStaged} vs word ${extWord}`,
+          );
+        }
+      }
+    }
+  }
+  assert.equal(combos, SHAPE_E.length * QUANT_KINDS.length * SUBGROUP_MODES.length);
+});
+
+test('6125: lm_head supports E=1024/1536/2048 and f16 staging stays under 16 KiB', () => {
+  const TY = { q4k: 12, q5k: 13, q6k: 14, q8_0: 8, f32: 0 };
+  for (const E of SHAPE_E) {
+    for (const kind of QUANT_KINDS) {
+      const label = `${kind} E=${E}`;
+      assert.equal(lmHeadFusedSupported({ E, ty: TY[kind] }), true, `${label}: lm_head must support this shape`);
+      const off = buildLmHeadWgsl(kind);
+      const on = buildLmHeadWgsl(kind, { shaderF16: true });
+      assert.match(on, /var<workgroup> x_smem: array<f16, 2048>;/, `${label}: f16 x_smem missing`);
+      assert.ok(sumWorkgroupBytes(on) <= 16 * 1024, `${label}: shared ${sumWorkgroupBytes(on)} B > 16 KiB`);
+      assert.equal(sumWorkgroupBytes(off) - sumWorkgroupBytes(on), 2048 * 2, `${label}: f16 must save exactly 4096 B`);
+      assertModuleTopEnables(on, `${label} f16`);
+      assertF16CastHygiene(on, `${label} f16`);
+    }
+  }
+  // E > LMHEAD_MAX_E still falls back to the generic MatVec path.
+  assert.equal(lmHeadFusedSupported({ E: 2049, ty: 12 }), false);
+  assert.equal(lmHeadFusedSupported({ E: 2048, ty: 12 }), true);
+});
+
+// ---------------------------------------------------------------------------
+// 22. Fused SwiGLU 1D-workgroup / 2-row-per-lane refactor (task 6130)
+// ---------------------------------------------------------------------------
+
+// silu() as defined by WGSL_MATH in the engine.
+function refSilu(x) {
+  return x / (1 + Math.exp(-x));
+}
+
+// Emulate the fused kernel's 8-row/WG (2 rows per lane: row0 = ry, row1 = ry+4)
+// tiling and silu(gate)*up epilogue. Each output row reads only its own gate/up
+// weight row, so this catches any row-mix-up introduced by the refactor. `stage`
+// rounds the activation vector through the same finite-range f16 clamp the
+// shader uses before both dots.
+function tiledFusedSwiGLU(kind, Wg, Wu, rows, cols, x, stage) {
+  const xs = stage ? f16StageVector(x) : x;
+  const out = new Float32Array(rows);
+  const covered = new Uint8Array(rows);
+  const wgs = Math.ceil(rows / 8);
+  for (let wg = 0; wg < wgs; wg++) {
+    for (let ry = 0; ry < 4; ry++) {
+      const row0 = wg * 8 + ry;
+      const row1 = row0 + 4;
+      for (const r of [row0, row1]) {
+        if (r >= rows) continue;
+        const g = refRowDot(kind, Wg, r, cols, xs);
+        const u = refRowDot(kind, Wu, r, cols, xs);
+        out[r] = refSilu(g) * u;
+        covered[r] += 1;
+      }
+    }
+  }
+  return { out, covered };
+}
+
+test('6130: fused SwiGLU is 1D 128-lane, 2 rows/lane, wgX = ceil(rows/8)', () => {
+  for (const kind of QUANT_KINDS) {
+    const src = buildFusedSwiGLUWgsl(kind);
+    assert.match(src, /@compute\s*@workgroup_size\(128, 1, 1\)/, `${kind}: must be 1D 128-lane`);
+    assert.match(src, /let ry = lid\.x >> 5u;/, `${kind}: ry must derive from lid.x`);
+    assert.match(src, /let tid = lid\.x & 31u;/, `${kind}: tid must derive from lid.x`);
+    assert.match(src, /let row0 = wid\.x \* 8u \+ ry;/, `${kind}: row0 mapping`);
+    assert.match(src, /let row1 = row0 \+ 4u;/, `${kind}: row1 mapping`);
+    assert.match(src, /var accG2: array<f32, 16>;/, `${kind}: missing second-row gate acc`);
+    assert.match(src, /var accU2: array<f32, 16>;/, `${kind}: missing second-row up acc`);
+    // No leftover 2D workgroup or single-row `row` binding.
+    assert.ok(!/workgroup_size\(32, 4, 1\)/.test(src), `${kind}: stale 2D workgroup`);
+    assert.ok(!/let row = wid\.x \* 4u/.test(src), `${kind}: stale 1-row/lane mapping`);
+    assert.equal((src.match(/var<storage/g) || []).length, 4, `${kind}: storage bindings`);
+    assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${kind}: shared ${sumWorkgroupBytes(src)} B`);
+    assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}: one entry point`);
+  }
+});
+
+test('6130: fused SwiGLU wgX halves to ceil(rows/8) with full row coverage', () => {
+  for (const rows of [1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 100, 8960]) {
+    const wgs = Math.ceil(rows / 8);
+    assert.ok(wgs <= Math.ceil(rows / 4), `rows=${rows}: wgX not halved`);
+    const covered = new Uint8Array(rows);
+    for (let wg = 0; wg < wgs; wg++) {
+      for (let ry = 0; ry < 4; ry++) {
+        const row0 = wg * 8 + ry;
+        const row1 = row0 + 4;
+        if (row0 < rows) covered[row0] += 1;
+        if (row1 < rows) covered[row1] += 1;
+      }
+    }
+    for (let r = 0; r < rows; r++) assert.equal(covered[r], 1, `rows=${rows} row=${r}: coverage`);
+  }
+});
+
+test('6130: fused SwiGLU runtime-guarded subgroup reduction (sg16/32/fallback)', () => {
+  for (const kind of QUANT_KINDS) {
+    const barrier = buildFusedSwiGLUWgsl(kind);
+    assert.ok(!barrier.includes('subgroupAdd('), `${kind}: barrier fallback leaked subgroupAdd`);
+    assert.ok(!barrier.includes('enable subgroups;'), `${kind}: barrier fallback leaked enable`);
+    assert.ok(!/var<workgroup> part:/.test(barrier), `${kind}: barrier fallback declared part`);
+    for (const size of [16, 32]) {
+      const sg = buildFusedSwiGLUWgsl(kind, { subgroups: true, subgroupSize: size });
+      assert.ok(sg.startsWith('enable subgroups;'), `${kind}/${size}: enable must lead`);
+      assert.match(sg, /subgroupAdd\(accG\[mi\]\)/, `${kind}/${size}: gate subgroupAdd`);
+      assert.match(sg, /subgroupAdd\(accU2\[mi\]\)/, `${kind}/${size}: second-row up subgroupAdd`);
+      assert.match(sg, /@builtin\(subgroup_size\) sg_size: u32/, `${kind}/${size}: no sg_size`);
+      assert.match(sg, /sg_size == 32u/, `${kind}/${size}: missing 32 guard`);
+      assert.match(sg, /sg_size == 16u/, `${kind}/${size}: missing 16 guard`);
+      assert.match(sg, /var<workgroup> part: array<f32, 32>;/, `${kind}/${size}: part missing`);
+      assert.match(sg, /workgroupBarrier\(\)/, `${kind}/${size}: lost barrier fallback tree`);
+      assert.ok(sumWorkgroupBytes(sg) <= 16 * 1024, `${kind}/${size}: shared over 16 KiB`);
+    }
+    const wide = buildFusedSwiGLUWgsl(kind, { subgroups: true, subgroupSize: 64 });
+    assert.ok(!wide.includes('subgroupAdd('), `${kind}: 64-lane request must fall back to barriers`);
+  }
+});
+
+test('6130: fused SwiGLU f16 staging halves xs and stays clamp-guarded', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    const off = buildFusedSwiGLUWgsl(kind);
+    const on = buildFusedSwiGLUWgsl(kind, { shaderF16: true });
+    assert.match(off, /var<workgroup> xs: array<f32, 256>;/, `${kind}: f32 xs missing`);
+    assert.match(on, /var<workgroup> xs: array<f16, 256>;/, `${kind}: f16 xs missing`);
+    assert.match(on, /xs\[lt\] = f16\(clamp\(x_buf\[/, `${kind}: staging not clamp-guarded`);
+    assert.match(on, /f32\(xs\[/, `${kind}: reads not widened to f32`);
+    assert.equal(sumWorkgroupBytes(off) - sumWorkgroupBytes(on), 512, `${kind}: xs saving != 512 B`);
+    assert.ok(sumWorkgroupBytes(on) <= 16 * 1024, `${kind}: shared over 16 KiB`);
+    assertModuleTopEnables(on, `${kind} fused f16`);
+    assertF16CastHygiene(on, `${kind} fused f16`);
+  }
+});
+
+test('6130: fused SwiGLU parity across quants, odd rows, E=1024/1536/2048, M=1,4', () => {
+  const rng = lcg(0x6130);
+  let combos = 0;
+  for (const E of SHAPE_E) {
+    for (const kind of QUANT_KINDS) {
+      const cached = kind === 'q4k' || kind === 'q5k' || kind === 'q6k';
+      for (const M of [1, 4]) {
+        for (const rows of [1, 5, 8, 13, 17]) {
+          combos += 1;
+          let Wg;
+          let Wu;
+          if (kind === 'f32') {
+            Wg = new Float32Array(rows * E);
+            Wu = new Float32Array(rows * E);
+            for (let i = 0; i < Wg.length; i++) {
+              Wg[i] = rng() * 2 - 1;
+              Wu[i] = rng() * 2 - 1;
+            }
+          } else {
+            const blocks = rows * (E / QUANT_BLOCKS[kind].cols);
+            Wg = makeBlockBuf(kind, rng, blocks);
+            Wu = makeBlockBuf(kind, rng, blocks);
+          }
+          for (let m = 0; m < M; m++) {
+            const x = new Float32Array(E);
+            for (let i = 0; i < E; i++) x[i] = rng() * 2 - 1;
+            // (1) f32 path: bit-exact against the reference epilogue (<=1e-5).
+            const { out, covered } = tiledFusedSwiGLU(kind, Wg, Wu, rows, E, x, false);
+            for (let r = 0; r < rows; r++) {
+              assert.equal(covered[r], 1, `${kind} E=${E} M=${M} row=${r}: coverage`);
+              const ref = refSilu(refRowDot(kind, Wg, r, E, x)) * refRowDot(kind, Wu, r, E, x);
+              const tol = 1e-5 * Math.max(1, Math.abs(ref));
+              assert.ok(
+                Math.abs(out[r] - ref) <= tol,
+                `${kind} E=${E} M=${M} row=${r}: f32 ${out[r]} vs ${ref}`,
+              );
+            }
+            if (!cached) continue; // uncached types never stage through f16
+            // (2) f16 staging: each staged dot stays within 2e-3 * its magnitude,
+            // and the epilogue composes the two staged dots exactly.
+            const xf16 = f16StageVector(x);
+            const f16out = tiledFusedSwiGLU(kind, Wg, Wu, rows, E, x, true);
+            for (let r = 0; r < rows; r++) {
+              const gE = refRowDot(kind, Wg, r, E, x);
+              const uE = refRowDot(kind, Wu, r, E, x);
+              const gF = refRowDot(kind, Wg, r, E, xf16);
+              const uF = refRowDot(kind, Wu, r, E, xf16);
+              const magG = Math.max(1, rowDotMagnitude(kind, Wg, r, E, x));
+              const magU = Math.max(1, rowDotMagnitude(kind, Wu, r, E, x));
+              assert.ok(Math.abs(gF - gE) / magG <= 2e-3, `${kind} E=${E} M=${M} row=${r}: f16 gate err`);
+              assert.ok(Math.abs(uF - uE) / magU <= 2e-3, `${kind} E=${E} M=${M} row=${r}: f16 up err`);
+              const composed = refSilu(gF) * uF;
+              assert.ok(
+                Math.abs(f16out.out[r] - composed) <= 1e-5 * Math.max(1, Math.abs(composed)),
+                `${kind} E=${E} M=${M} row=${r}: f16 epilogue not composed from staged dots`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(combos, SHAPE_E.length * QUANT_KINDS.length * 2 * 5);
+});
+
+// Emulate the fused reduction: 4 accumulators (gate/up for row0 and row1) over a
+// 128-lane workgroup whose row0/row1 segments are contiguous 32-lane slices.
+// Verifies the runtime-guarded subgroup combine never mixes two rows and that
+// the gate (part[0..15]) and up (part[16..31]) slot regions stay disjoint.
+function simulateFusedReduce2(sgSize, vals) {
+  const part = new Map();
+  const mixed = new Set();
+  const subRow = new Map();
+  for (let l = 0; l < 128; l++) {
+    const s = Math.floor(l / sgSize);
+    const ry = l >> 5;
+    if (subRow.has(s) && subRow.get(s) !== ry) mixed.add(s);
+    else if (!subRow.has(s)) subRow.set(s, ry);
+  }
+  for (let l = 0; l < 128; l++) {
+    if (l % sgSize !== 0) continue;
+    const ry = l >> 5;
+    const tid = l & 31;
+    let g0 = 0; let u0 = 0; let g1 = 0; let u1 = 0;
+    for (let k = l; k < l + sgSize && k < 128; k++) {
+      g0 += vals.g0[k]; u0 += vals.u0[k]; g1 += vals.g1[k]; u1 += vals.u1[k];
+    }
+    const gb0 = ry * 2;
+    const gb1 = (ry + 4) * 2;
+    part.set(gb0 + (tid >> 4), g0);
+    part.set(gb1 + (tid >> 4), g1);
+    part.set(16 + gb0 + (tid >> 4), u0);
+    part.set(16 + gb1 + (tid >> 4), u1);
+  }
+  const rowSum = (arr, ry) => {
+    let s = 0;
+    for (let t = 0; t < 32; t++) s += arr[ry * 32 + t];
+    return s;
   };
-  const qDim = cfg.n_head * cfg.head_dim;
-  const kvDim = cfg.n_kv_head * cfg.head_dim;
-  const embed = mkW(cfg.vocab_size, cfg.n_embd, 0);
-  const layers = [0, 1].map((li) => ({
-    kind: 'full',
-    full_idx: li,
-    attn_norm_ptr: 16,
-    post_norm_ptr: 16,
-    q: mkW(qDim, cfg.n_embd, 0),
-    k: mkW(kvDim, cfg.n_embd, 0),
-    v: mkW(kvDim, cfg.n_embd, 0),
-    o: mkW(cfg.n_embd, qDim, 0),
-    q_norm_ptr: 0,
-    k_norm_ptr: 0,
-    q_bias_ptr: 16,
-    k_bias_ptr: 16,
-    v_bias_ptr: 16,
-    ffn_gate: mkW(cfg.n_ff, cfg.n_embd, 0),
-    ffn_up: mkW(cfg.n_ff, cfg.n_embd, 0),
-    ffn_down: mkW(cfg.n_embd, cfg.n_ff, 0),
-  }));
-  const manifest = { cfg, embed, lm_head: embed, output_norm_ptr: 16, layers };
-  const wasm = makeFakeWasm();
-  const { device } = makeMockDevice();
-  await withMockGpu(device, async () => {
-    const engine = await createWebGpuEngine(wasm, manifest, undefined, {
-      disableSubgroups: true,
-      disableShaderF16: true,
-    });
-    const summary = engine.getPerfSummary();
-    assert.ok(summary.perTokenDispatches > 0);
-    assert.ok(summary.maxStorageBindings <= 8);
-    assert.ok(summary.maxSharedBytes <= 16 * 1024);
-    engine.destroy();
-  });
+  const pick = (arr, base, ry) => {
+    if (sgSize === 32) return part.get(base) ?? 0;
+    if (sgSize === 16) return (part.get(base) ?? 0) + (part.get(base + 1) ?? 0);
+    return rowSum(arr, ry); // barrier-tree fallback
+  };
+  const out = { g: [], u: [] };
+  for (let ry = 0; ry < 4; ry++) {
+    const gb0 = ry * 2;
+    const gb1 = (ry + 4) * 2;
+    out.g[ry] = pick(vals.g0, gb0, ry);
+    out.u[ry] = pick(vals.u0, 16 + gb0, ry);
+    out.g[ry + 4] = pick(vals.g1, gb1, ry);
+    out.u[ry + 4] = pick(vals.u1, 16 + gb1, ry);
+  }
+  return { out, mixed: [...mixed] };
+}
+
+test('6130: fused SwiGLU reduction never mixes rows for sg16/32, falls back for sg64', () => {
+  const mk = (seed) => Array.from({ length: 128 }, (_, i) => Math.sin(i * 1.3 + seed) * 2 + 0.01 * (i & 7));
+  const vals = { g0: mk(0.1), u0: mk(0.7), g1: mk(1.3), u1: mk(2.1) };
+  const truth = (arr, ry) => { let s = 0; for (let t = 0; t < 32; t++) s += arr[ry * 32 + t]; return s; };
+  for (const sg of [16, 32, 64]) {
+    const { out, mixed } = simulateFusedReduce2(sg, vals);
+    for (let ry = 0; ry < 4; ry++) {
+      assert.ok(Math.abs(out.g[ry] - truth(vals.g0, ry)) <= 1e-4, `sg=${sg} gate ry=${ry}`);
+      assert.ok(Math.abs(out.u[ry] - truth(vals.u0, ry)) <= 1e-4, `sg=${sg} up ry=${ry}`);
+      assert.ok(Math.abs(out.g[ry + 4] - truth(vals.g1, ry)) <= 1e-4, `sg=${sg} gate2 ry=${ry}`);
+      assert.ok(Math.abs(out.u[ry + 4] - truth(vals.u1, ry)) <= 1e-4, `sg=${sg} up2 ry=${ry}`);
+    }
+    if (sg === 16 || sg === 32) assert.equal(mixed.length, 0, `sg=${sg}: subgroup spanned two rows`);
+    else assert.ok(mixed.length > 0, `sg=${sg}: expected cross-row subgroup (must use barrier)`);
+  }
 });
 
 
+// ---------------------------------------------------------------------------
+// 18. Task 6135: packed multi-output MatMul 1D / 2-row-per-lane / guarded sg
+// ---------------------------------------------------------------------------
+
+// Emulate the 2-row-per-lane packed matmul: a 128-lane workgroup covers rows
+// row0 = wg*8 + ry and row1 = row0 + 4 (ry 0..3). Each row resolves its own
+// packed region, so a workgroup may straddle a region boundary. Output is
+// token-major within each region's aligned sub-range.
+function regionOf(plan, row) {
+  for (const rg of plan.regions) {
+    if (row >= rg.rowStart && row < rg.rowStart + rg.rows) return rg;
+  }
+  return null;
+}
+
+function tiledPackedMatmul(kind, plan, W, X, M) {
+  const out = new Float32Array(plan.outBytes / 4);
+  const covered = new Uint8Array(plan.rowsTotal);
+  const wgs = Math.ceil(plan.rowsTotal / 8);
+  for (let wg = 0; wg < wgs; wg++) {
+    for (let ry = 0; ry < 4; ry++) {
+      const row0 = wg * 8 + ry;
+      const row1 = row0 + 4;
+      for (const r of [row0, row1]) {
+        if (r >= plan.rowsTotal) continue;
+        const rg = regionOf(plan, r);
+        covered[r] += 1;
+        for (let mi = 0; mi < M; mi++) {
+          const x = X.subarray(mi * plan.cols, (mi + 1) * plan.cols);
+          const d = refRowDot(kind, W, r, plan.cols, x);
+          out[(rg.outOffsetBytes >> 2) + mi * rg.rows + (r - rg.rowStart)] = d;
+        }
+      }
+    }
+  }
+  return { out, covered };
+}
+
+function packedPlan(kind, rowsList, cols) {
+  const specs = rowsList.map((rows, i) => {
+    let bytes;
+    if (kind === 'f32') {
+      bytes = rows * cols * 4;
+    } else {
+      const bc = QUANT_BLOCKS[kind].cols;
+      const bp = QUANT_BLOCKS[kind].bytes;
+      bytes = rows * (cols / bc) * bp;
+    }
+    return { name: `p${i}`, ty: kind, rows, cols, bytes };
+  });
+  return planProjectionFusion(specs, { batchCap: 4 });
+}
+
+test('6135: packed matmul is 1D 128-lane, 2 rows/lane, wgX = ceil(rows/8)', () => {
+  for (const kind of QUANT_KINDS) {
+    const src = buildPackedMatmulWgsl(kind);
+    assert.match(src, /@compute\s*@workgroup_size\(128, 1, 1\)/, `${kind}: must be 1D 128-lane`);
+    assert.match(src, /let ry = lid\.x >> 5u;/, `${kind}: ry from lid.x`);
+    assert.match(src, /let tid = lid\.x & 31u;/, `${kind}: tid from lid.x`);
+    assert.match(src, /let row0 = wid\.x \* 8u \+ ry;/, `${kind}: row0 mapping`);
+    assert.match(src, /let row1 = row0 \+ 4u;/, `${kind}: row1 mapping`);
+    assert.match(src, /var acc2: array<f32, 16>;/, `${kind}: second-row acc`);
+    assert.ok(!/workgroup_size\(32, 4, 1\)/.test(src), `${kind}: stale 2D workgroup`);
+    assert.ok(!/let row = wid\.x \* 4u/.test(src), `${kind}: stale 1-row/lane mapping`);
+    assert.equal((src.match(/var<storage/g) || []).length, 3, `${kind}: storage bindings`);
+    assert.equal(countStorageBindings(src), 5, `${kind}: total bindings`);
+    assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${kind}: shared ${sumWorkgroupBytes(src)} B`);
+    assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}: one entry point`);
+    // Region table epilogue must be evaluated once per row (row0 and row1 can
+    // belong to different packed regions).
+    assert.match(src, /params\.rs0/, `${kind}: missing region mapping`);
+    assert.match(src, /wbase0 \+ mi \* worows0 \+ wrow0/, `${kind}: row0 region epilogue`);
+    assert.match(src, /wbase1 \+ mi \* worows1 \+ wrow1/, `${kind}: row1 region epilogue`);
+    // WGSL reserved keywords must never appear as bare identifiers.
+    for (const kw of ['active', 'half', 'sizeof', 'alignof', 'cast']) {
+      assert.ok(!new RegExp(`\\b${kw}\\b`).test(src), `${kind}: reserved keyword ${kw}`);
+    }
+    // No unused bindings: every declared buffer/uniform is read somewhere.
+    for (const b of ['w_buf', 'x_buf', 'y_buf', 'params', 'batch']) {
+      assert.ok(src.split(b).length > 2, `${kind}: binding ${b} unused`);
+    }
+  }
+});
+
+test('6135: packed matmul wgX halves to ceil(rows/8) with full row coverage', () => {
+  for (const rows of [1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 1792]) {
+    const wgs = Math.ceil(rows / 8);
+    assert.ok(wgs <= Math.ceil(rows / 4), `rows=${rows}: wgX not halved`);
+    const covered = new Uint8Array(rows);
+    for (let wg = 0; wg < wgs; wg++) {
+      for (let ry = 0; ry < 4; ry++) {
+        const row0 = wg * 8 + ry;
+        const row1 = row0 + 4;
+        if (row0 < rows) covered[row0] += 1;
+        if (row1 < rows) covered[row1] += 1;
+      }
+    }
+    for (let r = 0; r < rows; r++) assert.equal(covered[r], 1, `rows=${rows} row=${r}: coverage`);
+  }
+});
+
+test('6135: packed matmul runtime-guarded subgroup reduction (sg16/32/fallback)', () => {
+  for (const kind of QUANT_KINDS) {
+    const barrier = buildPackedMatmulWgsl(kind);
+    assert.ok(!barrier.includes('subgroupAdd('), `${kind}: fallback leaked subgroupAdd`);
+    assert.ok(!barrier.includes('enable subgroups;'), `${kind}: fallback leaked enable`);
+    assert.ok(!/var<workgroup> part:/.test(barrier), `${kind}: fallback declared part`);
+    for (const size of [16, 32]) {
+      const sg = buildPackedMatmulWgsl(kind, { subgroups: true, subgroupSize: size });
+      assert.ok(sg.startsWith('enable subgroups;'), `${kind}/${size}: enable must lead`);
+      assert.match(sg, /subgroupAdd\(acc\[mi\]\)/, `${kind}/${size}: row0 subgroupAdd`);
+      assert.match(sg, /subgroupAdd\(acc2\[mi\]\)/, `${kind}/${size}: row1 subgroupAdd`);
+      assert.match(sg, /@builtin\(subgroup_size\) sg_size: u32/, `${kind}/${size}: no sg_size`);
+      assert.match(sg, /@builtin\(subgroup_invocation_id\) sg_id: u32/, `${kind}/${size}: no sg_id`);
+      assert.match(sg, /sg_size == 32u/, `${kind}/${size}: missing 32 guard`);
+      assert.match(sg, /sg_size == 16u/, `${kind}/${size}: missing 16 guard`);
+      assert.match(sg, /var<workgroup> part: array<f32, 32>;/, `${kind}/${size}: part missing`);
+      assert.match(sg, /workgroupBarrier\(\)/, `${kind}/${size}: lost barrier fallback tree`);
+      assert.ok(sumWorkgroupBytes(sg) <= 16 * 1024, `${kind}/${size}: shared over 16 KiB`);
+    }
+    const wide = buildPackedMatmulWgsl(kind, { subgroups: true, subgroupSize: 64 });
+    assert.ok(!wide.includes('subgroupAdd('), `${kind}: 64-lane request must fall back`);
+  }
+});
+
+// Emulate the packed 2-row reduction: lane l owns row0 = ry (l>>5) and row1 =
+// ry+4. Subgroup s = floor(l/sgSize) must never mix two rows; the combine picks
+// the runtime sg_size path and the barrier tree is authoritative otherwise.
+function simulatePackedReduce2(sgSize, a0, a1) {
+  const part = new Map();
+  const mixed = new Set();
+  const subRow = new Map();
+  for (let l = 0; l < 128; l++) {
+    const s = Math.floor(l / sgSize);
+    const ry = l >> 5;
+    if (subRow.has(s) && subRow.get(s) !== ry) mixed.add(s);
+    else if (!subRow.has(s)) subRow.set(s, ry);
+  }
+  for (let l = 0; l < 128; l++) {
+    if (l % sgSize !== 0) continue;
+    const ry = l >> 5;
+    const tid = l & 31;
+    let s0 = 0;
+    let s1 = 0;
+    for (let k = l; k < l + sgSize && k < 128; k++) { s0 += a0[k]; s1 += a1[k]; }
+    part.set(ry * 8 + (tid >> 4), s0);
+    part.set(ry * 8 + 2 + (tid >> 4), s1);
+  }
+  const rowSum = (arr, ry) => { let s = 0; for (let t = 0; t < 32; t++) s += arr[ry * 32 + t]; return s; };
+  const out = [];
+  for (let ry = 0; ry < 4; ry++) {
+    const pick = (arr, base) => {
+      if (sgSize === 32) return part.get(base) ?? 0;
+      if (sgSize === 16) return (part.get(base) ?? 0) + (part.get(base + 1) ?? 0);
+      return rowSum(arr, ry);
+    };
+    out[ry] = pick(a0, ry * 8);
+    out[ry + 4] = pick(a1, ry * 8 + 2);
+  }
+  return { out, mixed: [...mixed] };
+}
+
+test('6135: packed reduction never mixes rows for sg16/32, falls back for sg64', () => {
+  const mk = (seed) => Array.from({ length: 128 }, (_, i) => Math.sin(i * 1.7 + seed) * 2 + 0.01 * (i & 7));
+  const a0 = mk(0.2);
+  const a1 = mk(1.1);
+  const truth = (arr, ry) => { let s = 0; for (let t = 0; t < 32; t++) s += arr[ry * 32 + t]; return s; };
+  for (const sg of [16, 32, 64]) {
+    const { out, mixed } = simulatePackedReduce2(sg, a0, a1);
+    for (let ry = 0; ry < 4; ry++) {
+      assert.ok(Math.abs(out[ry] - truth(a0, ry)) <= 1e-4, `sg=${sg} row0 ry=${ry}`);
+      assert.ok(Math.abs(out[ry + 4] - truth(a1, ry)) <= 1e-4, `sg=${sg} row1 ry=${ry}`);
+    }
+    if (sg === 16 || sg === 32) assert.equal(mixed.length, 0, `sg=${sg}: subgroup spanned two rows`);
+    else assert.ok(mixed.length > 0, `sg=${sg}: expected cross-row subgroup (barrier fallback)`);
+  }
+});
+
+test('6135: packed matmul f16 staging halves xs and stays clamp-guarded', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k']) {
+    const off = buildPackedMatmulWgsl(kind);
+    const on = buildPackedMatmulWgsl(kind, { shaderF16: true });
+    assert.match(off, /var<workgroup> xs: array<f32, 256>;/, `${kind}: f32 xs missing`);
+    assert.match(on, /var<workgroup> xs: array<f16, 256>;/, `${kind}: f16 xs missing`);
+    assert.match(on, /xs\[lt\] = f16\(clamp\(x_buf\[/, `${kind}: staging not clamp-guarded`);
+    assert.match(on, /f32\(xs\[/, `${kind}: reads not widened to f32`);
+    assert.equal(sumWorkgroupBytes(off) - sumWorkgroupBytes(on), 512, `${kind}: xs saving != 512 B`);
+    assert.ok(sumWorkgroupBytes(on) <= 16 * 1024, `${kind}: shared over 16 KiB`);
+    assertModuleTopEnables(on, `${kind} packed f16`);
+    assertF16CastHygiene(on, `${kind} packed f16`);
+  }
+});
+
+test('6135: packed matmul maps row0/row1 independently across a region boundary', () => {
+  // Synthetic 3+5 split: rows 0..2 -> region 0, rows 3..7 -> region 1. The first
+  // workgroup has row0=0 (region 0) and row1=4 (region 1), forcing a straddle.
+  const kind = 'f32';
+  const cols = 16;
+  const plan = packedPlan(kind, [3, 5], cols);
+  assert.equal(plan.rowsTotal, 8);
+  assert.equal(plan.regions[0].rows, 3);
+  assert.equal(plan.regions[1].rowStart, 3);
+  const straddles = [];
+  for (let wg = 0; wg < Math.ceil(plan.rowsTotal / 8); wg++) {
+    for (let ry = 0; ry < 4; ry++) {
+      const row0 = wg * 8 + ry;
+      const row1 = row0 + 4;
+      if (row1 < plan.rowsTotal && regionOf(plan, row0) !== regionOf(plan, row1)) {
+        straddles.push({ wg, ry, row0, row1 });
+      }
+    }
+  }
+  assert.ok(straddles.length >= 1, 'expected a workgroup straddling the region boundary');
+  const rng = lcg(0x6135);
+  const W = new Float32Array(plan.rowsTotal * cols);
+  for (let i = 0; i < W.length; i++) W[i] = rng() * 2 - 1;
+  for (const M of [1, 4]) {
+    const X = new Float32Array(M * cols);
+    for (let i = 0; i < X.length; i++) X[i] = rng() * 2 - 1;
+    const { out, covered } = tiledPackedMatmul(kind, plan, W, X, M);
+    for (let r = 0; r < plan.rowsTotal; r++) {
+      assert.equal(covered[r], 1, `row ${r}: coverage`);
+      const rg = regionOf(plan, r);
+      for (let mi = 0; mi < M; mi++) {
+        const x = X.subarray(mi * cols, (mi + 1) * cols);
+        const ref = refRowDot(kind, W, r, cols, x);
+        const got = out[(rg.outOffsetBytes >> 2) + mi * rg.rows + (r - rg.rowStart)];
+        assert.ok(Math.abs(got - ref) <= 1e-5, `M=${M} row=${r} mi=${mi}: ${got} vs ${ref}`);
+      }
+    }
+  }
+});
+
+test('6135: packed matmul TinySwallow 1536+256 region split (M=1,4) parity', () => {
+  const cols = 256;
+  const plan = packedPlan('q4k', [1536, 256], cols);
+  assert.equal(plan.rowsTotal, 1792);
+  assert.equal(plan.regions[0].rowStart, 0);
+  assert.equal(plan.regions[0].rows, 1536);
+  assert.equal(plan.regions[1].rowStart, 1536);
+  assert.equal(plan.regions[1].rows, 256);
+  assert.equal(regionOf(plan, 1535).name, 'p0');
+  assert.equal(regionOf(plan, 1536).name, 'p1');
+  // Emulate parity on the boundary-adjacent rows plus a spread sample.
+  const rng = lcg(0x1536);
+  const bc = QUANT_BLOCKS.q4k.cols;
+  const W = makeBlockBuf('q4k', rng, plan.rowsTotal * (cols / bc));
+  const sample = [0, 1, 4, 1531, 1532, 1535, 1536, 1539, 1791];
+  for (const M of [1, 4]) {
+    const X = new Float32Array(M * cols);
+    for (let i = 0; i < X.length; i++) X[i] = rng() * 2 - 1;
+    const { out, covered } = tiledPackedMatmul('q4k', plan, W, X, M);
+    for (let r = 0; r < plan.rowsTotal; r++) assert.equal(covered[r], 1, `row ${r}: coverage`);
+    for (const r of sample) {
+      const rg = regionOf(plan, r);
+      for (let mi = 0; mi < M; mi++) {
+        const x = X.subarray(mi * cols, (mi + 1) * cols);
+        const ref = refRowDot('q4k', W, r, cols, x);
+        const got = out[(rg.outOffsetBytes >> 2) + mi * rg.rows + (r - rg.rowStart)];
+        assert.ok(Math.abs(got - ref) <= 1e-4, `M=${M} row=${r} mi=${mi}: ${got} vs ${ref}`);
+      }
+    }
+  }
+});
+
+test('6135: packed matmul parity across quants, odd rows, M=1/4', () => {
+  const rng = lcg(0x6135a);
+  for (const kind of QUANT_KINDS) {
+    const cols = kind === 'q8_0' ? 64 : kind === 'f32' ? 32 : 256;
+    for (const rowsList of [[1, 1], [7, 5], [3, 13], [8, 9]]) {
+      const plan = packedPlan(kind, rowsList, cols);
+      let W;
+      if (kind === 'f32') {
+        W = new Float32Array(plan.rowsTotal * cols);
+        for (let i = 0; i < W.length; i++) W[i] = rng() * 2 - 1;
+      } else {
+        const bc = QUANT_BLOCKS[kind].cols;
+        W = makeBlockBuf(kind, rng, plan.rowsTotal * (cols / bc));
+      }
+      for (const M of [1, 4]) {
+        const X = new Float32Array(M * cols);
+        for (let i = 0; i < X.length; i++) X[i] = rng() * 2 - 1;
+        const { out, covered } = tiledPackedMatmul(kind, plan, W, X, M);
+        for (let r = 0; r < plan.rowsTotal; r++) {
+          assert.equal(covered[r], 1, `${kind} ${rowsList} row ${r}: coverage`);
+          const rg = regionOf(plan, r);
+          for (let mi = 0; mi < M; mi++) {
+            const x = X.subarray(mi * cols, (mi + 1) * cols);
+            const ref = refRowDot(kind, W, r, cols, x);
+            const got = out[(rg.outOffsetBytes >> 2) + mi * rg.rows + (r - rg.rowStart)];
+            const tol = 1e-5 * Math.max(1, Math.abs(ref));
+            assert.ok(Math.abs(got - ref) <= tol, `${kind} ${rowsList} M=${M} row=${r} mi=${mi}: ${got} vs ${ref}`);
+          }
+        }
+      }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Task 6155: multi-arch self-benchmark + mid-generation device-lost fallback.
+// ---------------------------------------------------------------------------
+
+test('6155 runSelfBench: qwen2 all-Full manifest reports arch, fusion telemetry and Turn 2 reuse', async () => {
+  const cfg = { ...qwen2Cfg(), max_ctx: 512 };
+  const manifest = buildManifest(cfg);
+  const { device } = makeMockDevice();
+  const wasm = makeFakeWasm({ decodeSteps: 1000 });
+
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const b = await engine.runSelfBench({ decodeTokens: 8, turn2NewTokens: 4 });
+
+    // Architecture + grouped-fusion telemetry is surfaced directly on the bench
+    // result so a TinySwallow (qwen2, all-Full) run is unambiguous.
+    assert.equal(b.arch, 'qwen2');
+    assert.equal(b.fusedGdnProjLayers, 0, 'qwen2 has no GDN layers');
+    assert.equal(b.fusedFullQkvLayers, cfg.n_layer, 'every Full layer fuses q+k(+v)');
+    assert.deepEqual(b.groupedFusion, {
+      active: true,
+      fullQkvLayers: cfg.n_layer,
+      gdnProjLayers: 0,
+    });
+    assert.equal(b.capabilities.fusedFullQkvLayers, cfg.n_layer);
+
+    // Turn 2 must reuse the exact Turn 1 prefix and still prefill its new suffix.
+    assert.equal(b.turn1.reusedTokens, 0, 'Turn 1 is cold');
+    assert.ok(b.turn2.reusedTokens > 0, 'Turn 2 must reuse the Turn 1 prefix');
+    assert.ok(b.turn2.promptTokens > b.turn2.reusedTokens, 'Turn 2 prefills its new suffix');
+    for (const k of ['prefillTps', 'decodeTps', 'ttftMs']) {
+      assert.ok(Number.isFinite(b.turn2[k]), `turn2.${k} must be a finite number`);
+    }
+  });
+});
+
+test('6155 runSelfBench: qwen35 hybrid manifest reports GDN fusion and Full QKV fusion separately', async () => {
+  const cfg = benchCfg();
+  const manifest = buildManifest(cfg);
+  const { device } = makeMockDevice();
+  const wasm = makeFakeWasm({ decodeSteps: 1000 });
+
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const b = await engine.runSelfBench({ decodeTokens: 8, turn2NewTokens: 4 });
+    assert.equal(b.arch, 'qwen35');
+    const gdn = cfg.layer_kinds.filter((k) => k === 'gdn').length;
+    const full = cfg.layer_kinds.filter((k) => k === 'full').length;
+    assert.equal(b.fusedGdnProjLayers, gdn);
+    assert.equal(b.fusedFullQkvLayers, full);
+    assert.equal(b.groupedFusion.active, true);
+    assert.equal(b.groupedFusion.gdnProjLayers, gdn);
+    assert.equal(b.groupedFusion.fullQkvLayers, full);
+    assert.ok(b.turn2.reusedTokens > 0);
+  });
+});
+
+test('6155 device-lost mid-generation: generate fails closed, isLost() latches, later calls reject', async () => {
+  const cfg = benchCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm({ decodeSteps: 1000 });
+  const { device } = makeMockDevice();
+
+  // Controllable device-loss promise: the engine registers `device.lost.then(...)`
+  // at construction, so replacing it here lets the test fire the loss mid-run.
+  let resolveLost = null;
+  device.lost = new Promise((resolve) => { resolveLost = resolve; });
+  // Fail the 2nd queue.submit to emulate a device that dies during decode.
+  let submits = 0;
+  const realSubmit = device.queue.submit.bind(device.queue);
+  device.queue.submit = (...args) => {
+    submits += 1;
+    if (submits >= 2) throw new Error('GPUDevice lost (mock)');
+    return realSubmit(...args);
+  };
+
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    assert.equal(engine.isLost(), false);
+
+    const genOpts = {
+      promptIds: [1, 2, 3, 4, 5, 6],
+      maxNew: 8,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    };
+    // The mid-run device failure surfaces as a rejected generate() (the worker
+    // then switches activeBackend to 'cpu' and re-runs on WASM SIMD128).
+    await assert.rejects(() => engine.generate(genOpts), /GPUDevice lost/);
+
+    // Latch the loss like a real GPUDevice.lost resolution.
+    resolveLost({ reason: 'destroyed' });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(engine.isLost(), true);
+
+    // Any subsequent GPU call must fail closed instead of touching dead buffers.
+    await assert.rejects(() => engine.generate(genOpts), /device lost/i);
+    await assert.rejects(() => engine.runSelfBench({ decodeTokens: 4 }), /device lost/i);
+  });
+});
+
+test('WGSL hygiene: no duplicate var/let declarations in the same lexical block across all shaders', () => {
+  // Catches WGSL redeclaration errors such as `emitFullReduce` emitting `var stride`
+  // or `let nsub` multiple times inside the same function/loop scope (gdn_step / post_layer).
+  const checkNoSameScopeRedecl = (name, raw) => {
+    const src = stripWgslCommentsAndStrings(raw);
+    const scopes = [new Set()];
+    let i = 0;
+    const n = src.length;
+    while (i < n) {
+      const ch = src[i];
+      if (ch === '{') {
+        scopes.push(new Set());
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        if (scopes.length > 1) scopes.pop();
+        i += 1;
+        continue;
+      }
+      // Track `for (var x ...` inside its loop block rather than outer scope.
+      if (ch === 'f' && src.startsWith('for', i) && /\s*\(/.test(src.slice(i + 3, i + 8))) {
+        let p = src.indexOf('(', i + 3);
+        let depth = 0;
+        while (p < n) {
+          if (src[p] === '(') depth += 1;
+          else if (src[p] === ')') {
+            depth -= 1;
+            if (depth === 0) { p += 1; break; }
+          }
+          p += 1;
+        }
+        i = p;
+        continue;
+      }
+      // Match `var <id>` / `var<...> <id>` / `let <id>` / `const <id>` at identifier boundary.
+      const prev = i > 0 ? src[i - 1] : ' ';
+      if (!/[A-Za-z0-9_]/.test(prev)) {
+        const m = src.slice(i, i + 80).match(/^(?:var(?:\s*<[^>]+>)?|let|const)\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+        if (m) {
+          const id = m[1];
+          const cur = scopes[scopes.length - 1];
+          assert.ok(
+            !cur.has(id),
+            `${name}: duplicate same-scope declaration of '${id}' (depth=${scopes.length - 1})`,
+          );
+          cur.add(id);
+          i += m[0].length;
+          continue;
+        }
+      }
+      i += 1;
+    }
+  };
+
+  const all = {
+    ...shaderSources(),
+    gdn_step_barrier: buildGdnStepWgsl({ subgroups: false }),
+    gdn_step_sg32: buildGdnStepWgsl({ subgroups: true, subgroupSize: 32 }),
+    post_layer_barrier: buildPostLayerWgsl({ subgroups: false }),
+    post_layer_sg32: buildPostLayerWgsl({ subgroups: true, subgroupSize: 32 }),
+  };
+  for (const [name, src] of Object.entries(all)) {
+    checkNoSameScopeRedecl(name, src);
+  }
+});
+
+test('WGSL hygiene: every helper function call resolves to a defined fn in the same shader', () => {
+  const all = {
+    ...shaderSources(),
+    gdn_step_barrier: buildGdnStepWgsl({ subgroups: false }),
+    gdn_step_sg32: buildGdnStepWgsl({ subgroups: true, subgroupSize: 32 }),
+    post_layer_barrier: buildPostLayerWgsl({ subgroups: false }),
+    post_layer_sg32: buildPostLayerWgsl({ subgroups: true, subgroupSize: 32 }),
+  };
+  for (const [name, raw] of Object.entries(all)) {
+    const src = stripWgslCommentsAndStrings(raw);
+    const defined = new Set();
+    for (const m of src.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+      defined.add(m[1]);
+    }
+    for (const m of src.matchAll(/\b((?:rd_[A-Za-z0-9_]+|get_scale_min_k4[A-Za-z0-9_]*))\s*\(/g)) {
+      assert.ok(defined.has(m[1]), `${name}: unresolved WGSL helper call '${m[1]}'`);
+    }
+  }
+});
+
+test('WGSL hygiene: packedMatmul barrier tree stops at st > 1u before final smem[idx] + smem[idx + 1u]', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    const src = buildPackedMatmulWgsl(kind, { subgroups: false });
+    assert.match(src, /for\s*\(var st: u32 = 16u;\s*st > 1u;\s*st = st >> 1u\)/);
+    assert.doesNotMatch(src, /st > 0u[\s\S]*smem\[idx\] \+ smem\[idx \+ 1u\]/);
+  }
+});

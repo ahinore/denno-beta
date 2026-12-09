@@ -19,6 +19,7 @@ from typing import Any
 STAGES = ("orchid", "witness", "manifest")
 MODES = ("WebGPU", "WASM", "Sim", "Live")
 DIFFICULTIES = ("easy", "normal", "hard", "nightmare")
+RULE_MODES = ("standard", "hard")
 RANK_WEIGHT = {"S": 4, "A": 3, "B": 2, "C": 1}
 TOP_N = 50
 MAX_MODELS_PER_USER_STAGE = 5
@@ -203,6 +204,25 @@ def validate_submission(payload: dict[str, Any]) -> tuple[bool, str, dict[str, A
     if rank != expected_rank:
         return False, f"Rank mismatch ({rank} != {expected_rank})", None
 
+    raw_rule_mode = payload.get("ruleMode", payload.get("rule_mode", "standard"))
+    if raw_rule_mode is None:
+        raw_rule_mode = "standard"
+    if not isinstance(raw_rule_mode, str) or raw_rule_mode not in RULE_MODES:
+        return False, f"Invalid ruleMode: {raw_rule_mode!r}", None
+    rule_mode = raw_rule_mode
+
+    raw_rule_start = payload.get("ruleModeStart", payload.get("rule_mode_start", rule_mode))
+    if raw_rule_start is None:
+        raw_rule_start = rule_mode
+    if not isinstance(raw_rule_start, str) or raw_rule_start not in RULE_MODES:
+        return False, f"Invalid ruleModeStart: {raw_rule_start!r}", None
+    rule_mode_start = raw_rule_start
+
+    raw_switched = payload.get("ruleModeSwitched", payload.get("rule_mode_switched", False))
+    if not isinstance(raw_switched, bool):
+        return False, f"Invalid ruleModeSwitched: {raw_switched!r}", None
+    rule_mode_switched = raw_switched or (rule_mode_start != rule_mode)
+
     clean = {
         "stage": stage,
         "rank": rank,
@@ -216,6 +236,9 @@ def validate_submission(payload: dict[str, Any]) -> tuple[bool, str, dict[str, A
         "mode": mode,
         "model": model,
         "difficulty": difficulty,
+        "ruleMode": rule_mode,
+        "ruleModeStart": rule_mode_start,
+        "ruleModeSwitched": rule_mode_switched,
     }
     return True, "ok", clean
 
@@ -259,6 +282,10 @@ def merge_leaderboard(
             rr["model"] = default_model_for_mode(str(rr.get("mode", "Sim")))
         rows.append(rr)
 
+    rule_mode = str(entry.get("ruleMode", "standard"))
+    rule_mode_start = str(entry.get("ruleModeStart", rule_mode))
+    rule_mode_switched = bool(entry.get("ruleModeSwitched", False)) or (rule_mode_start != rule_mode)
+
     candidate = {
         "user": user,
         "rank": entry["rank"],
@@ -269,6 +296,9 @@ def merge_leaderboard(
         "mode": entry["mode"],
         "model": model,
         "difficulty": entry["difficulty"],
+        "ruleMode": rule_mode,
+        "ruleModeStart": rule_mode_start,
+        "ruleModeSwitched": rule_mode_switched,
         "issue": int(issue_number),
         "submitted_at": ts,
     }
@@ -279,6 +309,8 @@ def merge_leaderboard(
             for i, r in enumerate(rows)
             if str(r.get("user", "")).lower() == user.lower()
             and str(r.get("model", "")).lower() == model.lower()
+            and str(r.get("ruleMode", "standard")) == rule_mode
+            and bool(r.get("ruleModeSwitched", False)) == rule_mode_switched
         ),
         None,
     )

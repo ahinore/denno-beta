@@ -7,11 +7,44 @@ export const LEADERBOARD_URL =
 export const RANKED_STAGES = Object.freeze(['orchid', 'witness', 'manifest']);
 export const DEFAULT_MODEL_FILTERS = Object.freeze([
   'Qwen3.5-0.8B-Q4_K_M',
-  'TinySwallow-1.5B-Instruct-Q5_K_M',
+  // task 6115: standard-Transformer presets are now selectable, so surface their
+  // GGUF labels as first-class leaderboard filters (order = featured first).
   'Qwen3.5-2B-Q4_K_M',
+  'TinySwallow-1.5B-Instruct-Q5_K_M',
   'Simulation',
 ]);
 const VALID_RANKS = new Set(['S', 'A', 'B', 'C']);
+export const VALID_RULE_MODES = Object.freeze(['standard', 'hard']);
+
+export function normalizeRuleMode(raw) {
+  return String(raw || '').toLowerCase() === 'hard' ? 'hard' : 'standard';
+}
+
+/**
+ * Format a compact human-readable rule-mode badge for leaderboard rows and issue titles.
+ * Clearly distinguishes Pure Hard, Pure Standard, and runs where the player switched modes mid-game.
+ */
+export function formatRuleModeBadge(entry, lang = 'ja') {
+  const ja = lang === 'ja';
+  const cur = normalizeRuleMode(entry && entry.ruleMode);
+  const start = entry && entry.ruleModeStart ? normalizeRuleMode(entry.ruleModeStart) : cur;
+  const switched = Boolean(entry && entry.ruleModeSwitched);
+  if (!switched) {
+    return cur === 'hard'
+      ? { code: 'HARD', label: ja ? 'HARD (純粋剥離)' : 'HARD (Pure)', kind: 'hard', switched: false }
+      : { code: 'STD', label: 'STD', kind: 'standard', switched: false };
+  }
+  const sTag = start === 'hard' ? 'HARD' : 'STD';
+  const eTag = cur === 'hard' ? 'HARD' : 'STD';
+  const arrow = start !== cur ? `${sTag}→${eTag}` : `${eTag}*`;
+  const ascii = start !== cur ? `${sTag}->${eTag}` : `${eTag}*`;
+  return {
+    code: ascii,
+    label: ja ? `${arrow} (途中変更)` : `${arrow} (switched)`,
+    kind: 'switched',
+    switched: true,
+  };
+}
 
 // task 5114: 制御文字だけでなく bidi 制御 (RTL override/isolate, LTR mark,
 // zero-width/BOM) も空白化する。これらは textContent でも視覚的にユーザー名や
@@ -87,6 +120,9 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
   const difficulty = ['easy', 'normal', 'hard', 'nightmare'].includes(entry.difficulty)
     ? entry.difficulty
     : 'normal';
+  const ruleMode = normalizeRuleMode(entry.ruleMode);
+  const ruleModeStart = entry.ruleModeStart ? normalizeRuleMode(entry.ruleModeStart) : ruleMode;
+  const ruleModeSwitched = Boolean(entry.ruleModeSwitched) || ruleModeStart !== ruleMode;
 
   const payload = {
     stage,
@@ -101,9 +137,13 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
     mode,
     model,
     difficulty,
+    ruleMode,
+    ruleModeStart,
+    ruleModeSwitched,
   };
 
-  const title = `[SCORE] ${stage} · ${model} · Rank ${rank} · ${score} pts (${mode})`;
+  const ruleTag = formatRuleModeBadge(payload, 'en').code;
+  const title = `[SCORE] ${stage} · ${model} · ${ruleTag} · Rank ${rank} · ${score} pts (${mode})`;
   const body = [
     'Brain Probe Leaderboard Score Submission (auto-validated & auto-closed by GitHub Actions).',
     'Please click **Create / Submit new issue** without editing the JSON block below:',
@@ -132,6 +172,11 @@ export function parseLeaderboardJson(data) {
       .filter((r) => r && typeof r === 'object' && VALID_RANKS.has(String(r.rank || '')))
       .map((r) => {
         const mode = cleanStr(r.mode || 'Sim', 16) || 'Sim';
+        const ruleMode = normalizeRuleMode(r.ruleMode || r.rule_mode);
+        const ruleModeStart = r.ruleModeStart || r.rule_mode_start
+          ? normalizeRuleMode(r.ruleModeStart || r.rule_mode_start)
+          : ruleMode;
+        const ruleModeSwitched = Boolean(r.ruleModeSwitched || r.rule_mode_switched) || ruleModeStart !== ruleMode;
         return {
           user: cleanStr(r.user || 'anonymous', 40) || 'anonymous',
           rank: String(r.rank),
@@ -142,6 +187,9 @@ export function parseLeaderboardJson(data) {
           mode,
           model: cleanModelName(r.model, mode),
           difficulty: cleanStr(r.difficulty || 'normal', 16) || 'normal',
+          ruleMode,
+          ruleModeStart,
+          ruleModeSwitched,
           submittedAt: cleanStr(r.submitted_at || '', 32),
         };
       })
@@ -186,12 +234,25 @@ export function listBoardModels(board, stage) {
   return out;
 }
 
-/** Filter and return ranked rows for a stage (modelFilter='all' returns all models). */
-export function filterBoardEntries(board, stage, modelFilter = 'all') {
-  const rows = stageRows(board, stage);
-  if (!modelFilter || modelFilter === 'all') return rows.slice(0, 50);
-  const key = String(modelFilter).toLowerCase();
-  return rows.filter((r) => String(r.model || '').toLowerCase() === key).slice(0, 50);
+/**
+ * Filter and return ranked rows for a stage.
+ * `modelFilter`: `'all'` or model name.
+ * `ruleFilter`: `'all'` | `'hard'` (pure hard only) | `'standard'` (pure standard only) | `'switched'` (mid-game switched).
+ */
+export function filterBoardEntries(board, stage, modelFilter = 'all', ruleFilter = 'all') {
+  let rows = stageRows(board, stage);
+  if (modelFilter && modelFilter !== 'all') {
+    const key = String(modelFilter).toLowerCase();
+    rows = rows.filter((r) => String(r.model || '').toLowerCase() === key);
+  }
+  if (ruleFilter === 'hard') {
+    rows = rows.filter((r) => normalizeRuleMode(r.ruleMode) === 'hard' && !r.ruleModeSwitched);
+  } else if (ruleFilter === 'standard') {
+    rows = rows.filter((r) => normalizeRuleMode(r.ruleMode) === 'standard' && !r.ruleModeSwitched);
+  } else if (ruleFilter === 'switched') {
+    rows = rows.filter((r) => Boolean(r.ruleModeSwitched));
+  }
+  return rows.slice(0, 50);
 }
 
 /** Fetch live leaderboard.json from raw.githubusercontent.com (no API rate limit). */

@@ -251,6 +251,18 @@ impl<'a> Cursor<'a> {
 
 impl GgufIndex {
     pub fn parse(buf: &[u8]) -> Result<Self, String> {
+        Self::parse_impl(buf, true)
+    }
+
+    /// Parse only the GGUF header (KV metadata + tensor descriptors) without
+    /// requiring the tensor data payload to be present in `buf`. Used by
+    /// `denno_init_gpu_slim` when re-instantiating a slim WASM instance after
+    /// WebGPU upload so the browser can reclaim the full GGUF linear memory.
+    pub fn parse_header_only(buf: &[u8]) -> Result<Self, String> {
+        Self::parse_impl(buf, false)
+    }
+
+    fn parse_impl(buf: &[u8], check_payload_bounds: bool) -> Result<Self, String> {
         let mut c = Cursor::new(buf);
         let magic = c.take(4)?;
         if magic != b"GGUF" {
@@ -306,7 +318,7 @@ impl GgufIndex {
             .checked_add(alignment - 1)
             .map(|v| v & !(alignment - 1))
             .ok_or_else(|| "gguf: data offset overflow".to_string())?;
-        if data_offset > buf.len() {
+        if check_payload_bounds && data_offset > buf.len() {
             return Err(format!(
                 "gguf: data_offset {data_offset} exceeds file len {}",
                 buf.len()
@@ -334,7 +346,7 @@ impl GgufIndex {
             let end = byte_offset
                 .checked_add(byte_len)
                 .ok_or_else(|| format!("gguf: tensor end overflow on {name}"))?;
-            if end > buf.len() {
+            if check_payload_bounds && end > buf.len() {
                 return Err(format!(
                     "gguf: tensor {name} [{byte_offset}..{end}] exceeds file len {}",
                     buf.len()
