@@ -16,6 +16,14 @@ import {
   MAX_PREFILL_B,
   buildMatmulWgsl,
   buildFusedSwiGLUWgsl,
+  buildLmHeadWgsl,
+  lmHeadFusedSupported,
+  LMHEAD_MAX_E,
+  LMHEAD_ROWS_PER_WG,
+  applyRepeatPenaltyInPlace,
+  jsLmHeadCandidates,
+  jsFinalTopk,
+  jsLmHeadTopkFused,
   buildFullPrepWgsl,
   buildFullAttnWgsl,
   shaderSources,
@@ -879,5 +887,172 @@ test('fused residual-2 + post emits one dispatch per layer and drops post_layer'
     assert.equal(stats.pipeDispatches.res_add, layers * chunks, 'res_add count');
     assert.equal(stats.pipeDispatches.res_post, layers * chunks, 'res_post count');
     assert.equal(stats.pipeDispatches.post_layer, undefined, 'post_layer must not run');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. Specialised lm_head: shared-x staging + fused repeat-penalty / top-k
+// ---------------------------------------------------------------------------
+
+function wgslSharedBytes(src) {
+  let total = 0;
+  const re = /var<workgroup>\s+\w+\s*:\s*array<(f32|u32),\s*(\d+)>/g;
+  let m;
+  while ((m = re.exec(src)) !== null) total += Number(m[2]) * 4;
+  return total;
+}
+
+test('lm_head shader caches xn in <=16 KiB shared memory and stays within limits', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    const src = buildLmHeadWgsl(kind);
+    assert.equal((src.match(/@compute\b/g) || []).length, 1, `${kind}: one entry point`);
+    assert.match(src, /@compute\s*@workgroup_size\(32, 8, 1\)/, `${kind}: workgroup shape`);
+    assert.match(src, /fn\s+main\s*\(/, `${kind}: missing fn main`);
+    assert.match(src, /x_smem: array<f32, 2048>/, `${kind}: missing shared-x staging`);
+    assert.match(src, /x_smem\[i\] = x_buf\[i\]/, `${kind}: x not staged from global`);
+    assert.match(
+      src,
+      /select\(v \* params\.penalty, v \/ params\.penalty, v > 0\.0\)/,
+      `${kind}: repeat-penalty semantics drifted`,
+    );
+    assert.match(src, /penalty_map\[gid >> 5u\]/, `${kind}: missing bitmap membership test`);
+    const idx = parseBindings(src).sort((a, b) => a - b);
+    assert.deepEqual(idx, [0, 1, 2, 3, 4, 5], `${kind}: binding layout`);
+    const storage = (src.match(/var<storage/g) || []).length;
+    assert.ok(storage <= 8, `${kind}: ${storage} storage bindings > 8`);
+    const shared = wgslSharedBytes(src);
+    assert.ok(shared <= 16 * 1024, `${kind}: shared memory ${shared} B > 16 KiB`);
+  }
+});
+
+test('lm_head shader emits optional subgroup reduction and E>2048 falls back', () => {
+  const fallback = buildLmHeadWgsl('q4k');
+  assert.ok(!fallback.includes('subgroupAdd('), 'fallback leaked subgroupAdd');
+  assert.ok(!fallback.includes('enable subgroups;'), 'fallback leaked enable');
+  assert.match(fallback, /workgroupBarrier\(\)/, 'fallback lost barrier reduction');
+  for (const size of [16, 32]) {
+    const sg = buildLmHeadWgsl('q4k', { subgroups: true, subgroupSize: size });
+    assert.ok(sg.startsWith('enable subgroups;'), `${size}: enable must lead`);
+    assert.match(sg, /subgroupAdd\(accA\[0\]\)/, `${size}: missing subgroupAdd`);
+    assert.match(sg, /32u \/ sg_size/, `${size}: not subgroup-size aware`);
+  }
+  // E fits exactly at 2048; anything wider falls back to the generic MatVec.
+  assert.equal(LMHEAD_MAX_E, 2048);
+  assert.equal(lmHeadFusedSupported({ E: 2048, ty: 0 }), true);
+  assert.equal(lmHeadFusedSupported({ E: 2049, ty: 0 }), false);
+  assert.equal(lmHeadFusedSupported({ E: 1024, ty: 12 }), true);
+  assert.equal(lmHeadFusedSupported({ E: 1000, ty: 12 }), false);
+  assert.equal(lmHeadFusedSupported({ E: 1024, ty: 8 }), true);
+  assert.equal(LMHEAD_ROWS_PER_WG, 8);
+});
+
+test('repeat penalty reference dedupes history and keeps negative-logit semantics', () => {
+  const logits = Float32Array.from([1, -1, 2, -2, 0]);
+  // Duplicate tokens (0 and 3) must only be penalised once.
+  applyRepeatPenaltyInPlace(logits, [0, 0, 1, 3, 3, 2], 1.5);
+  assert.ok(Math.abs(logits[0] - 1 / 1.5) < 1e-6, 'positive token must divide once');
+  assert.ok(Math.abs(logits[1] - -1 * 1.5) < 1e-6, 'negative token must multiply');
+  assert.ok(Math.abs(logits[2] - 2 / 1.5) < 1e-6, 'positive token 2');
+  assert.ok(Math.abs(logits[3] - -2 * 1.5) < 1e-6, 'negative token 3');
+  assert.equal(logits[4], 0, 'untouched token');
+  // penalty <= 1.001 is a no-op, matching the engine guard.
+  const same = Float32Array.from([3, 4]);
+  applyRepeatPenaltyInPlace(same, [0, 1], 1.0);
+  assert.deepEqual(Array.from(same), [3, 4]);
+});
+
+function baselinePenalisedTop2(logits, history, penalty) {
+  const pen = Float32Array.from(logits);
+  applyRepeatPenaltyInPlace(pen, history, penalty);
+  const order = Array.from(pen.keys()).sort((a, b) => (pen[b] - pen[a]) || (a - b));
+  return order.slice(0, 2).map((i) => [i, pen[i]]);
+}
+
+test('fused lm_head top-k matches baseline penalised top-k (ties, negatives, repeats)', () => {
+  const logits = Float32Array.from({ length: 32 }, (_, i) => ((i * 7) % 11) - 5);
+  logits[4] = 4;
+  logits[9] = 4; // exact tie
+  const history = [3, 3, 7, 7, 7, 20, 31];
+  const penalty = 1.3;
+  const base = baselinePenalisedTop2(logits, history, penalty);
+  // One block over the whole vocab keeps every row, so the fused pipeline is exact.
+  const fused = jsLmHeadTopkFused(logits, history, penalty, {
+    rowsPerWg: 32,
+    candPerWg: 32,
+    numGroups: 1,
+    halfRows: 16,
+  });
+  assert.equal(fused.ids[0], base[0][0], 'top-1 id');
+  assert.equal(fused.ids[1], base[1][0], 'top-2 id');
+  assert.ok(Math.abs(fused.vals[0] - base[0][1]) < 1e-6, 'top-1 value');
+  assert.ok(Math.abs(fused.vals[1] - base[1][1]) < 1e-6, 'top-2 value');
+});
+
+test('fused lm_head keeps global vocab ids across the two weight chunks', () => {
+  const vocab = 64;
+  const halfRows = 32;
+  const logits = Float32Array.from({ length: vocab }, (_, i) => ((i * 13) % 17) - 8);
+  const history = [5, 5, 40, 40, 41];
+  const penalty = 1.2;
+  const pen = Float32Array.from(logits);
+  applyRepeatPenaltyInPlace(pen, history, penalty);
+  const c0 = jsLmHeadCandidates(pen, 0, halfRows, { rowsPerWg: 8, candPerWg: 8 });
+  const c1 = jsLmHeadCandidates(pen, halfRows, vocab, { rowsPerWg: 8, candPerWg: 8 });
+  assert.ok(c1.ids.every((id) => id >= halfRows), 'second chunk must use global ids');
+  const split = jsFinalTopk(c0.ids.concat(c1.ids), c0.vals.concat(c1.vals), 8);
+  const fused = jsLmHeadTopkFused(logits, history, penalty, {
+    rowsPerWg: 8,
+    candPerWg: 8,
+    numGroups: 8,
+    halfRows,
+  });
+  assert.deepEqual(Array.from(fused.ids), Array.from(split.ids));
+  assert.deepEqual(Array.from(fused.vals), Array.from(split.vals));
+  // A single 64-row extraction (32 is a multiple of 8) yields the same candidate
+  // order, proving the split only changes the id base, not the values.
+  const whole = jsLmHeadCandidates(pen, 0, vocab, { rowsPerWg: 8, candPerWg: 8 });
+  assert.deepEqual(whole.ids, c0.ids.concat(c1.ids));
+});
+
+test('fused lm_head top-1 matches a full logits scan on a realistic vocab', () => {
+  const vocab = 2048;
+  const logits = Float32Array.from({ length: vocab }, (_, i) => Math.sin(i * 0.37) * 3 + Math.cos(i * 0.11));
+  const history = [1, 2, 3, 3, 100, 777, 1500, 1500];
+  const penalty = 1.25;
+  const base = baselinePenalisedTop2(logits, history, penalty);
+  const fused = jsLmHeadTopkFused(logits, history, penalty, {
+    rowsPerWg: LMHEAD_ROWS_PER_WG,
+    candPerWg: 2,
+    numGroups: 256,
+    halfRows: vocab / 2,
+  });
+  let best = 0;
+  for (let i = 1; i < fused.vals.length; i++) if (fused.vals[i] > fused.vals[best]) best = i;
+  assert.equal(fused.ids[best], base[0][0], 'fused top-1 id must be the global argmax');
+  assert.ok(Math.abs(fused.vals[best] - base[0][1]) < 1e-6, 'fused top-1 value');
+});
+
+test('mock-WebGPU: fused lm_head replaces rep_penalty + logits topk', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    stats.pipeDispatches = {};
+    await engine.generate({
+      promptIds: Array.from({ length: 16 }, (_, i) => i % cfg.vocab_size),
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.2,
+      seed: 1,
+      isAborted: () => false,
+    });
+    assert.ok(stats.pipeDispatches.lm_head >= 2, 'fused lm_head must dispatch both chunks');
+    assert.equal(stats.pipeDispatches.topk_cand, 1, 'candidate reduce dispatched once');
+    assert.equal(stats.pipeDispatches.penalty_map, 1, 'penalty bitmap built once');
+    assert.equal(stats.pipeDispatches.rep_penalty, undefined, 'old rep_penalty pass must not run');
   });
 });
