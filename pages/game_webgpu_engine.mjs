@@ -28,7 +28,10 @@ const TY_KIND = {
 };
 
 // Maximum number of prompt tokens batched into one prefill chunk. Must be <= MATMUL_MAX_B.
-export const MAX_PREFILL_B = 8;
+// 16 keeps the whole 16-token activation row live in registers across the quant
+// inner loop (one weight stream serves 16 tokens) and still fits the fixed
+// `acc: array<f32, 16>` per-lane accumulator array.
+export const MAX_PREFILL_B = 16;
 const MATMUL_MAX_B = 16;
 
 const WGSL_MATH = /* wgsl */ `
@@ -129,6 +132,11 @@ fn get_scale_min_k4${sfx}(j: u32, sc_off: u32) -> vec2<f32> {
 // Per-block, per-token accumulation body for the K-quant types whose 256-wide
 // blocks are staged in workgroup memory (`xs`). Assumes `row_off`, `bi`, `tid`,
 // `mi`, `row`, `rows`, `cols`, `batch` are in scope.
+//
+// The 8 weights a lane owns are dequantised into two vec4<f32> (low- and
+// high-nibble halves) and reduced against two vec4<f32> activation loads with
+// the hardware `dot()` FMA builtin, instead of eight scalar multiply-adds. This
+// keeps the weight loop at two vector loads + two dot products per 4-byte word.
 function emitCachedBlock(kind, sfx, acc, xOf) {
   if (kind === 'q4k') {
     return /* wgsl */ `
@@ -145,15 +153,27 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
   let dm2${sfx} = dmin${sfx} * sm2${sfx}.y;
   let qw${sfx} = rd_u32${sfx}(base${sfx} + 16u + cq${sfx} * 32u + ioq${sfx});
   let xo${sfx} = cq${sfx} * 64u + ioq${sfx};
-  for (var tq${sfx}: u32 = 0u; tq${sfx} < 4u; tq${sfx} = tq${sfx} + 1u) {
-    let qb${sfx} = (qw${sfx} >> (tq${sfx} * 8u)) & 0xffu;
-    ${acc}[mi] = ${acc}[mi]
-      + (ds1${sfx} * f32(qb${sfx} & 0x0fu) - dm1${sfx}) * ${xOf(`xo${sfx} + tq${sfx}`)}
-      + (ds2${sfx} * f32(qb${sfx} >> 4u) - dm2${sfx}) * ${xOf(`xo${sfx} + 32u + tq${sfx}`)};
-  }
+  let w4a${sfx} = vec4<f32>(
+    ds1${sfx} * f32(qw${sfx} & 0x0fu) - dm1${sfx},
+    ds1${sfx} * f32((qw${sfx} >> 8u) & 0x0fu) - dm1${sfx},
+    ds1${sfx} * f32((qw${sfx} >> 16u) & 0x0fu) - dm1${sfx},
+    ds1${sfx} * f32((qw${sfx} >> 24u) & 0x0fu) - dm1${sfx});
+  let w4b${sfx} = vec4<f32>(
+    ds2${sfx} * f32((qw${sfx} >> 4u) & 0x0fu) - dm2${sfx},
+    ds2${sfx} * f32((qw${sfx} >> 12u) & 0x0fu) - dm2${sfx},
+    ds2${sfx} * f32((qw${sfx} >> 20u) & 0x0fu) - dm2${sfx},
+    ds2${sfx} * f32((qw${sfx} >> 28u) & 0x0fu) - dm2${sfx});
+  let x4a${sfx} = vec4<f32>(${xOf(`xo${sfx}`)}, ${xOf(`xo${sfx} + 1u`)}, ${xOf(`xo${sfx} + 2u`)}, ${xOf(`xo${sfx} + 3u`)});
+  let x4b${sfx} = vec4<f32>(${xOf(`xo${sfx} + 32u`)}, ${xOf(`xo${sfx} + 33u`)}, ${xOf(`xo${sfx} + 34u`)}, ${xOf(`xo${sfx} + 35u`)});
+  ${acc}[mi] = ${acc}[mi] + dot(w4a${sfx}, x4a${sfx}) + dot(w4b${sfx}, x4b${sfx});
 `;
   }
   if (kind === 'q5k') {
+    // v1/v2 add the 5th high bit from the qh word to each 4-bit low/high nibble.
+    const v1 = (t) =>
+      `f32(((qw${sfx} >> ${t * 8}u) & 0x0fu) + select(0u, 16u, (((hw${sfx} >> ${t * 8}u) & u1${sfx}) != 0u)))`;
+    const v2 = (t) =>
+      `f32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) + select(0u, 16u, (((hw${sfx} >> ${t * 8}u) & u2${sfx}) != 0u)))`;
     return /* wgsl */ `
   let base${sfx} = row_off + bi * 176u;
   let dq${sfx} = rd_f16${sfx}(base${sfx});
@@ -171,19 +191,29 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
   let u1${sfx} = 1u << (cq${sfx} * 2u);
   let u2${sfx} = 2u << (cq${sfx} * 2u);
   let xo${sfx} = cq${sfx} * 64u + ioq${sfx};
-  for (var tq${sfx}: u32 = 0u; tq${sfx} < 4u; tq${sfx} = tq${sfx} + 1u) {
-    let qb${sfx} = (qw${sfx} >> (tq${sfx} * 8u)) & 0xffu;
-    let hb${sfx} = (hw${sfx} >> (tq${sfx} * 8u)) & 0xffu;
-    let v1${sfx} = f32((qb${sfx} & 0x0fu) + select(0u, 16u, (hb${sfx} & u1${sfx}) != 0u));
-    let v2${sfx} = f32((qb${sfx} >> 4u) + select(0u, 16u, (hb${sfx} & u2${sfx}) != 0u));
-    ${acc}[mi] = ${acc}[mi]
-      + (ds1${sfx} * v1${sfx} - dm1${sfx}) * ${xOf(`xo${sfx} + tq${sfx}`)}
-      + (ds2${sfx} * v2${sfx} - dm2${sfx}) * ${xOf(`xo${sfx} + 32u + tq${sfx}`)};
-  }
+  let w4a${sfx} = vec4<f32>(
+    ds1${sfx} * ${v1(0)} - dm1${sfx},
+    ds1${sfx} * ${v1(1)} - dm1${sfx},
+    ds1${sfx} * ${v1(2)} - dm1${sfx},
+    ds1${sfx} * ${v1(3)} - dm1${sfx});
+  let w4b${sfx} = vec4<f32>(
+    ds2${sfx} * ${v2(0)} - dm2${sfx},
+    ds2${sfx} * ${v2(1)} - dm2${sfx},
+    ds2${sfx} * ${v2(2)} - dm2${sfx},
+    ds2${sfx} * ${v2(3)} - dm2${sfx});
+  let x4a${sfx} = vec4<f32>(${xOf(`xo${sfx}`)}, ${xOf(`xo${sfx} + 1u`)}, ${xOf(`xo${sfx} + 2u`)}, ${xOf(`xo${sfx} + 3u`)});
+  let x4b${sfx} = vec4<f32>(${xOf(`xo${sfx} + 32u`)}, ${xOf(`xo${sfx} + 33u`)}, ${xOf(`xo${sfx} + 34u`)}, ${xOf(`xo${sfx} + 35u`)});
+  ${acc}[mi] = ${acc}[mi] + dot(w4a${sfx}, x4a${sfx}) + dot(w4b${sfx}, x4b${sfx});
 `;
   }
   // q6k: one lane owns a 4-byte ql word (either the low or the high 32-column
   // region of a 64-byte half) plus the matching 4-byte qh word, i.e. 8 columns.
+  // Both 4-column runs are 4-byte aligned in column space, so each becomes one
+  // vec4 weight load + dot(). The signed 6-bit range shift (-32) stays exact.
+  const vA = (t) =>
+    `f32(i32(((qw${sfx} >> ${t * 8}u) & 0x0fu) | (((hw${sfx} >> (${t * 8}u + sh0${sfx})) & 3u) << 4u)) - 32)`;
+  const vB = (t) =>
+    `f32(i32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) | (((hw${sfx} >> (${t * 8}u + sh1${sfx})) & 3u) << 4u)) - 32)`;
   return /* wgsl */ `
   let base${sfx} = row_off + bi * 210u;
   let dq${sfx} = rd_f16${sfx}(base${sfx} + 208u);
@@ -206,22 +236,22 @@ function emitCachedBlock(kind, sfx, acc, xOf) {
   let dsB${sfx} = dq${sfx} * select(scC${sfx}, scD${sfx}, hiReg${sfx});
   let offA${sfx} = select(lq${sfx}, lq${sfx} + 32u, hiReg${sfx});
   let offB${sfx} = select(lq${sfx} + 64u, lq${sfx} + 96u, hiReg${sfx});
-  for (var tq${sfx}: u32 = 0u; tq${sfx} < 4u; tq${sfx} = tq${sfx} + 1u) {
-    let qb${sfx} = (qw${sfx} >> (tq${sfx} * 8u)) & 0xffu;
-    let hb${sfx} = (hw${sfx} >> (tq${sfx} * 8u)) & 0xffu;
-    let vA${sfx} = f32(i32((qb${sfx} & 0x0fu) | (((hb${sfx} >> sh0${sfx}) & 3u) << 4u)) - 32);
-    let vB${sfx} = f32(i32((qb${sfx} >> 4u) | (((hb${sfx} >> sh1${sfx}) & 3u) << 4u)) - 32);
-    ${acc}[mi] = ${acc}[mi]
-      + dsA${sfx} * vA${sfx} * ${xOf(`offA${sfx} + tq${sfx}`)}
-      + dsB${sfx} * vB${sfx} * ${xOf(`offB${sfx} + tq${sfx}`)};
-  }
+  let w4a${sfx} = vec4<f32>(${vA(0)}, ${vA(1)}, ${vA(2)}, ${vA(3)}) * dsA${sfx};
+  let w4b${sfx} = vec4<f32>(${vB(0)}, ${vB(1)}, ${vB(2)}, ${vB(3)}) * dsB${sfx};
+  let x4a${sfx} = vec4<f32>(${xOf(`offA${sfx}`)}, ${xOf(`offA${sfx} + 1u`)}, ${xOf(`offA${sfx} + 2u`)}, ${xOf(`offA${sfx} + 3u`)});
+  let x4b${sfx} = vec4<f32>(${xOf(`offB${sfx}`)}, ${xOf(`offB${sfx} + 1u`)}, ${xOf(`offB${sfx} + 2u`)}, ${xOf(`offB${sfx} + 3u`)});
+  ${acc}[mi] = ${acc}[mi] + dot(w4a${sfx}, x4a${sfx}) + dot(w4b${sfx}, x4b${sfx});
 `;
 }
 
 // Full body (own block/token loops) for Q8_0 (32-wide blocks, no x staging) and
 // the F32 fallback. Assumes `tid`, `row`, `rows`, `cols`, `batch` in scope.
+// Both dequantise four consecutive weights into a vec4<f32> and reduce with a
+// single dot() against the four matching activation columns.
 function emitUncachedBody(kind, sfx, acc, xOf, wName) {
   if (kind === 'q8_0') {
+    const s8 = (t) =>
+      `f32(select(i32((qw${sfx} >> ${t * 8}u) & 0xffu), i32((qw${sfx} >> ${t * 8}u) & 0xffu) - 256, ((qw${sfx} >> ${t * 8}u) & 0xffu) >= 128u))`;
     return /* wgsl */ `
   let nb${sfx} = cols >> 5u;
   let roff${sfx} = row * nb${sfx} * 34u;
@@ -234,12 +264,14 @@ function emitUncachedBody(kind, sfx, acc, xOf, wName) {
       let dq${sfx} = rd_f16${sfx}(base${sfx});
       let qw${sfx} = rd_u32${sfx}(base${sfx} + 2u + ioq${sfx});
       let xo${sfx} = bi${sfx} * 32u + ioq${sfx};
+      let w4${sfx} = vec4<f32>(
+        dq${sfx} * ${s8(0)},
+        dq${sfx} * ${s8(1)},
+        dq${sfx} * ${s8(2)},
+        dq${sfx} * ${s8(3)});
       for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
-        for (var tq${sfx}: u32 = 0u; tq${sfx} < 4u; tq${sfx} = tq${sfx} + 1u) {
-          let qb${sfx} = (qw${sfx} >> (tq${sfx} * 8u)) & 0xffu;
-          let qq${sfx} = f32(select(i32(qb${sfx}), i32(qb${sfx}) - 256, qb${sfx} >= 128u));
-          ${acc}[mi] = ${acc}[mi] + dq${sfx} * qq${sfx} * ${xOf(`xo${sfx} + tq${sfx}`, 'mi')};
-        }
+        let x4${sfx} = vec4<f32>(${xOf(`xo${sfx}`, 'mi')}, ${xOf(`xo${sfx} + 1u`, 'mi')}, ${xOf(`xo${sfx} + 2u`, 'mi')}, ${xOf(`xo${sfx} + 3u`, 'mi')});
+        ${acc}[mi] = ${acc}[mi] + dot(w4${sfx}, x4${sfx});
       }
     }
   }
@@ -247,10 +279,25 @@ function emitUncachedBody(kind, sfx, acc, xOf, wName) {
   }
   return /* wgsl */ `
   let rowb${sfx} = row * cols;
-  for (var k${sfx}: u32 = tid; k${sfx} < cols; k${sfx} = k${sfx} + 32u) {
-    let wv${sfx} = bitcast<f32>(${wName}[rowb${sfx} + k${sfx}]);
+  let nvec${sfx} = cols >> 2u;
+  for (var vv${sfx}: u32 = tid; vv${sfx} < nvec${sfx}; vv${sfx} = vv${sfx} + 32u) {
+    let k${sfx} = vv${sfx} * 4u;
+    let w4${sfx} = vec4<f32>(
+      bitcast<f32>(${wName}[rowb${sfx} + k${sfx}]),
+      bitcast<f32>(${wName}[rowb${sfx} + k${sfx} + 1u]),
+      bitcast<f32>(${wName}[rowb${sfx} + k${sfx} + 2u]),
+      bitcast<f32>(${wName}[rowb${sfx} + k${sfx} + 3u]));
     for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
-      ${acc}[mi] = ${acc}[mi] + wv${sfx} * ${xOf(`k${sfx}`, 'mi')};
+      let x4${sfx} = vec4<f32>(${xOf(`k${sfx}`, 'mi')}, ${xOf(`k${sfx} + 1u`, 'mi')}, ${xOf(`k${sfx} + 2u`, 'mi')}, ${xOf(`k${sfx} + 3u`, 'mi')});
+      ${acc}[mi] = ${acc}[mi] + dot(w4${sfx}, x4${sfx});
+    }
+  }
+  // Scalar tail for column counts not divisible by 4 (real models are always
+  // multiples of 4, but this keeps arbitrary widths exact).
+  for (var kt${sfx}: u32 = (nvec${sfx} << 2u) + tid; kt${sfx} < cols; kt${sfx} = kt${sfx} + 32u) {
+    let wv${sfx} = bitcast<f32>(${wName}[rowb${sfx} + kt${sfx}]);
+    for (var mi: u32 = 0u; mi < batch.m; mi = mi + 1u) {
+      ${acc}[mi] = ${acc}[mi] + wv${sfx} * ${xOf(`kt${sfx}`, 'mi')};
     }
   }
 `;
@@ -695,6 +742,8 @@ function emitLmHeadRow(kind, acc) {
     }`;
   }
   if (kind === 'q8_0') {
+    const s8 = (t) =>
+      `f32(select(i32((qw >> ${t * 8}u) & 0xffu), i32((qw >> ${t * 8}u) & 0xffu) - 256, ((qw >> ${t * 8}u) & 0xffu) >= 128u))`;
     return /* wgsl */ `
     let nb = cols >> 5u;
     let roff = row * nb * 34u;
@@ -707,19 +756,28 @@ function emitLmHeadRow(kind, acc) {
         let dq = rd_f16(base);
         let qw = rd_u32(base + 2u + ioq);
         let xo = bi * 32u + ioq;
-        for (var tq: u32 = 0u; tq < 4u; tq = tq + 1u) {
-          let qb = (qw >> (tq * 8u)) & 0xffu;
-          let qq = f32(select(i32(qb), i32(qb) - 256, qb >= 128u));
-          ${acc}[0] = ${acc}[0] + dq * qq * x_smem[xo + tq];
-        }
+        let w4 = vec4<f32>(dq * ${s8(0)}, dq * ${s8(1)}, dq * ${s8(2)}, dq * ${s8(3)});
+        let x4 = vec4<f32>(x_smem[xo], x_smem[xo + 1u], x_smem[xo + 2u], x_smem[xo + 3u]);
+        ${acc}[0] = ${acc}[0] + dot(w4, x4);
       }
     }`;
   }
   return /* wgsl */ `
     let rowb = row * cols;
-    for (var k: u32 = tid; k < cols; k = k + 32u) {
-      let wv = bitcast<f32>(w_buf[rowb + k]);
-      ${acc}[0] = ${acc}[0] + wv * x_smem[k];
+    let nvec = cols >> 2u;
+    for (var vv: u32 = tid; vv < nvec; vv = vv + 32u) {
+      let k = vv * 4u;
+      let w4 = vec4<f32>(
+        bitcast<f32>(w_buf[rowb + k]),
+        bitcast<f32>(w_buf[rowb + k + 1u]),
+        bitcast<f32>(w_buf[rowb + k + 2u]),
+        bitcast<f32>(w_buf[rowb + k + 3u]));
+      let x4 = vec4<f32>(x_smem[k], x_smem[k + 1u], x_smem[k + 2u], x_smem[k + 3u]);
+      ${acc}[0] = ${acc}[0] + dot(w4, x4);
+    }
+    for (var kt: u32 = (nvec << 2u) + tid; kt < cols; kt = kt + 32u) {
+      let wv = bitcast<f32>(w_buf[rowb + kt]);
+      ${acc}[0] = ${acc}[0] + wv * x_smem[kt];
     }`;
 }
 
@@ -2614,6 +2672,39 @@ function pad4(n) {
   return (n + 3) & ~3;
 }
 
+// Upload `byteLen` bytes starting at `srcOffset` in `memoryBuffer` into a fresh
+// STORAGE buffer, with as little CPU copying as possible:
+//   - when the source offset is 4-byte aligned we hand writeBuffer a zero-copy
+//     Uint32Array view of WASM linear memory (no slice()/copy at all);
+//   - when it is not aligned we still write the whole-word prefix straight from
+//     a Uint8Array view with an explicit element count (no copy);
+//   - only the trailing 1-3 bytes that fall outside the word grid go through a
+//     tiny 4-byte tail buffer, because WebGPU requires 4-byte-multiple writes.
+// This keeps peak JS/WASM memory flat while uploading ~538 MiB of weights and
+// never reads past `memoryBuffer` (views are bounded by byteLen).
+export function uploadBytesFromMemory(device, memoryBuffer, srcOffset, byteLen) {
+  const padded = Math.max(16, pad4(byteLen));
+  const buf = device.createBuffer({
+    size: padded,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const alignedLen = byteLen & ~3;
+  if (alignedLen > 0) {
+    if ((srcOffset & 3) === 0) {
+      device.queue.writeBuffer(buf, 0, new Uint32Array(memoryBuffer, srcOffset, alignedLen >>> 2));
+    } else {
+      device.queue.writeBuffer(buf, 0, new Uint8Array(memoryBuffer, srcOffset, alignedLen), 0, alignedLen);
+    }
+  }
+  const tail = byteLen - alignedLen;
+  if (tail > 0) {
+    const tailBuf = new Uint8Array(4);
+    tailBuf.set(new Uint8Array(memoryBuffer, srcOffset + alignedLen, tail));
+    device.queue.writeBuffer(buf, alignedLen, tailBuf);
+  }
+  return buf;
+}
+
 export async function probeWebGpuSupport() {
   if (typeof navigator === 'undefined' || !navigator.gpu) {
     return { available: false, reason: 'navigator.gpu unavailable' };
@@ -2709,21 +2800,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const dataPtr = wasm.denno_model_data_ptr();
 
   function uploadBytes(srcOffset, byteLen) {
-    const padded = pad4(byteLen);
-    const buf = device.createBuffer({
-      size: padded,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    // Re-read WASM buffer view safely
-    const src = new Uint8Array(wasm.memory.buffer, dataPtr + srcOffset, byteLen);
-    if (padded === byteLen) {
-      device.queue.writeBuffer(buf, 0, src);
-    } else {
-      const tmp = new Uint8Array(padded);
-      tmp.set(src);
-      device.queue.writeBuffer(buf, 0, tmp);
-    }
-    return buf;
+    return uploadBytesFromMemory(device, wasm.memory.buffer, dataPtr + srcOffset, byteLen);
   }
 
   function uploadF32FromWasmPtr(ptr, count) {
@@ -2762,13 +2839,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       compute: { module: device.createShaderModule({ label, code }), entryPoint: 'main' },
     });
 
-  const [
-    mvQ4k, mvQ5k, mvQ6k, mvQ80, mvF32,
-    pRms, pGdnConv, pGdnStep, pFullPrep, pFullAttn,
-    pSwiglu, pResAdd, pResAddNorm, pResPost, pRepPen, pTopk,
-    fq4k, fq5k, fq6k, fq80, ff32,
-    pkQ4k, pkQ5k, pkQ6k, pkQ80, pkF32,
-  ] = await Promise.all([
+  // Kick every compute pipeline off *before* allocating the scratch/state
+  // buffers below, so driver-side shader compilation runs concurrently with the
+  // CPU-side createBuffer + uniform-staging work instead of serialising after
+  // it. The promise is joined just before the first bind group is built.
+  const corePipesPromise = Promise.all([
     mkPipe(buildMatmulWgsl('q4k', mmOpts), 'mm_q4k'),
     mkPipe(buildMatmulWgsl('q5k', mmOpts), 'mm_q5k'),
     mkPipe(buildMatmulWgsl('q6k', mmOpts), 'mm_q6k'),
@@ -2797,62 +2872,19 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     mkPipe(buildPackedMatmulWgsl('f32'), 'packed_mm_f32'),
   ]);
 
-  const fusedPipes = {
-    [GGML_Q4_K]: fq4k,
-    [GGML_Q5_K]: fq5k,
-    [GGML_Q6_K]: fq6k,
-    [GGML_Q8_0]: fq80,
-    [GGML_F32]: ff32,
-  };
-
-  // Packed multi-output projection pipelines, keyed by quant type. Used to fuse
-  // the input-sharing qkv+gate+beta+alpha (GDN) and q+k+v (full attention)
-  // projections into a single dispatch when they share a quant type.
-  const packedPipes = {
-    [GGML_Q4_K]: pkQ4k,
-    [GGML_Q5_K]: pkQ5k,
-    [GGML_Q6_K]: pkQ6k,
-    [GGML_Q8_0]: pkQ80,
-    [GGML_F32]: pkF32,
-  };
-
   // Specialised lm_head pipeline (shared-x staging + fused penalty/top-k). Only
   // compiled when the activation width fits the 2048-float workgroup staging
   // buffer and the head quant type is supported; otherwise the generic MatVec
-  // path below handles E > 2048 cleanly.
+  // path below handles E > 2048 cleanly. Started in the same tick as the core
+  // set so it compiles while the scratch buffers below are allocated.
   const fusedLmHead = lmHeadFusedSupported({ E, ty: manifest.lm_head && manifest.lm_head.ty });
-  let lmHeadPipe = null;
-  let penaltyMapPipe = null;
-  let topkCandPipe = null;
-  if (fusedLmHead) {
-    const lmKind = TY_KIND[manifest.lm_head.ty] || 'f32';
-    [lmHeadPipe, penaltyMapPipe, topkCandPipe] = await Promise.all([
-      mkPipe(buildLmHeadWgsl(lmKind, mmOpts), 'lm_head'),
-      mkPipe(WGSL_PENALTY_MAP, 'penalty_map'),
-      mkPipe(WGSL_TOPK_CAND, 'topk_cand'),
-    ]);
-  }
-
-  const pipes = {
-    mv: {
-      [GGML_Q4_K]: mvQ4k,
-      [GGML_Q5_K]: mvQ5k,
-      [GGML_Q6_K]: mvQ6k,
-      [GGML_Q8_0]: mvQ80,
-      [GGML_F32]: mvF32,
-    },
-    rmsnorm: pRms,
-    gdnConv: pGdnConv,
-    gdnStep: pGdnStep,
-    fullPrep: pFullPrep,
-    fullAttn: pFullAttn,
-    swiglu: pSwiglu,
-    resAdd: pResAdd,
-    resAddNorm: pResAddNorm,
-    resPost: pResPost,
-    repPenalty: pRepPen,
-    topk: pTopk,
-  };
+  const lmHeadPipesPromise = fusedLmHead
+    ? Promise.all([
+        mkPipe(buildLmHeadWgsl(TY_KIND[manifest.lm_head.ty] || 'f32', mmOpts), 'lm_head'),
+        mkPipe(WGSL_PENALTY_MAP, 'penalty_map'),
+        mkPipe(WGSL_TOPK_CAND, 'topk_cand'),
+      ])
+    : null;
 
   device.pushErrorScope('validation');
 
@@ -2956,6 +2988,64 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     vals: new Float32Array(TOPK_TOTAL),
     rms: new Float32Array(N_LAYER),
   };
+
+  // The shader compilations kicked off above have been running while every
+  // scratch/state buffer and uniform was allocated; join them now, before the
+  // first bind group (which needs each pipeline's layout) is created.
+  const [
+    mvQ4k, mvQ5k, mvQ6k, mvQ80, mvF32,
+    pRms, pGdnConv, pGdnStep, pFullPrep, pFullAttn,
+    pSwiglu, pResAdd, pResAddNorm, pResPost, pRepPen, pTopk,
+    fq4k, fq5k, fq6k, fq80, ff32,
+    pkQ4k, pkQ5k, pkQ6k, pkQ80, pkF32,
+  ] = await corePipesPromise;
+
+  const fusedPipes = {
+    [GGML_Q4_K]: fq4k,
+    [GGML_Q5_K]: fq5k,
+    [GGML_Q6_K]: fq6k,
+    [GGML_Q8_0]: fq80,
+    [GGML_F32]: ff32,
+  };
+
+  // Packed multi-output projection pipelines, keyed by quant type. Used to fuse
+  // the input-sharing qkv+gate+beta+alpha (GDN) and q+k+v (full attention)
+  // projections into a single dispatch when they share a quant type.
+  const packedPipes = {
+    [GGML_Q4_K]: pkQ4k,
+    [GGML_Q5_K]: pkQ5k,
+    [GGML_Q6_K]: pkQ6k,
+    [GGML_Q8_0]: pkQ80,
+    [GGML_F32]: pkF32,
+  };
+
+  const pipes = {
+    mv: {
+      [GGML_Q4_K]: mvQ4k,
+      [GGML_Q5_K]: mvQ5k,
+      [GGML_Q6_K]: mvQ6k,
+      [GGML_Q8_0]: mvQ80,
+      [GGML_F32]: mvF32,
+    },
+    rmsnorm: pRms,
+    gdnConv: pGdnConv,
+    gdnStep: pGdnStep,
+    fullPrep: pFullPrep,
+    fullAttn: pFullAttn,
+    swiglu: pSwiglu,
+    resAdd: pResAdd,
+    resAddNorm: pResAddNorm,
+    resPost: pResPost,
+    repPenalty: pRepPen,
+    topk: pTopk,
+  };
+
+  let lmHeadPipe = null;
+  let penaltyMapPipe = null;
+  let topkCandPipe = null;
+  if (fusedLmHead) {
+    [lmHeadPipe, penaltyMapPipe, topkCandPipe] = await lmHeadPipesPromise;
+  }
 
   // Helper to pre-build a MatMul dispatch object (weight buffer + static uniform + bindGroup).
   function makeMatvecOp(w, xBuf, yBuf, outOffset = 0, batchBuf = batchU, name = 'w') {
