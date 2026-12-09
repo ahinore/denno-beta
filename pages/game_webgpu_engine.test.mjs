@@ -20,6 +20,13 @@ import {
   lmHeadFusedSupported,
   LMHEAD_MAX_E,
   LMHEAD_ROWS_PER_WG,
+  LMHEAD_ROWS_PER_LANE,
+  MATVEC_ROWS_PER_WG,
+  MATVEC_ROWS_PER_LANE,
+  lmHeadWgCount,
+  matvecWgCount,
+  countStorageBindings,
+  sumWorkgroupBytes,
   applyRepeatPenaltyInPlace,
   jsLmHeadCandidates,
   jsFinalTopk,
@@ -1406,7 +1413,7 @@ test('lm_head shader caches xn in <=16 KiB shared memory and stays within limits
     assert.match(src, /x_smem\[i\] = x_buf\[i\]/, `${kind}: x not staged from global`);
     assert.match(
       src,
-      /select\(v \* params\.penalty, v \/ params\.penalty, v > 0\.0\)/,
+      /select\(v[AB]? \* params\.penalty, v[AB]? \/ params\.penalty, v[AB]? > 0\.0\)/,
       `${kind}: repeat-penalty semantics drifted`,
     );
     assert.match(src, /penalty_map\[gid >> 5u\]/, `${kind}: missing bitmap membership test`);
@@ -1437,7 +1444,8 @@ test('lm_head shader emits optional subgroup reduction and E>2048 falls back', (
   assert.equal(lmHeadFusedSupported({ E: 1024, ty: 12 }), true);
   assert.equal(lmHeadFusedSupported({ E: 1000, ty: 12 }), false);
   assert.equal(lmHeadFusedSupported({ E: 1024, ty: 8 }), true);
-  assert.equal(LMHEAD_ROWS_PER_WG, 8);
+  assert.equal(LMHEAD_ROWS_PER_WG, 16);
+  assert.equal(LMHEAD_ROWS_PER_LANE, 2);
 });
 
 test('repeat penalty reference dedupes history and keeps negative-logit semantics', () => {
@@ -1888,5 +1896,155 @@ test('mock-WebGPU: invalidatePrefixCache forces the next turn to full-prefill', 
     assert.equal(r.reusedTokens, 0);
     assert.ok(stats.submits >= 2, 'invalidated cache must resetState');
     assert.deepEqual(wasm.embeds, turn2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 17. 2-row-per-lane register tiling: parity, wgX halving, resource budget
+// ---------------------------------------------------------------------------
+
+const TILE_ROWS = [1, 7, 8, 15, 16, 17, 33];
+
+function refRowDot(kind, W, row, cols, x) {
+  if (kind === 'f32') {
+    let s = 0;
+    for (let k = 0; k < cols; k++) s += W[row * cols + k] * x[k];
+    return s;
+  }
+  const { bytes, cols: bc } = QUANT_BLOCKS[kind];
+  const nb = cols / bc;
+  let s = 0;
+  for (let b = 0; b < nb; b++) {
+    const deq = dequantBlockRef(kind, W, row * nb * bytes + b * bytes);
+    for (let i = 0; i < bc; i++) s += deq[i] * x[b * bc + i];
+  }
+  return s;
+}
+
+function wordRowDot(kind, W, row, cols, x) {
+  if (kind === 'f32') {
+    let s = 0;
+    for (let k = 0; k < cols; k++) s += W[row * cols + k] * x[k];
+    return s;
+  }
+  const { bytes, cols: bc } = QUANT_BLOCKS[kind];
+  const nb = cols / bc;
+  return dotBlockWord(kind, W, row * nb * bytes, x, nb);
+}
+
+// Emulate the (32,4) 2-row-per-lane workgroup mapping: 8 rows per WG, rows ry and
+// ry+4 per lane, each row bounds-checked independently.
+function tiledMatvec(kind, W, rows, cols, x) {
+  const out = new Float32Array(rows);
+  const covered = new Uint8Array(rows);
+  const wgs = matvecWgCount(rows);
+  for (let wg = 0; wg < wgs; wg++) {
+    for (let ry = 0; ry < 4; ry++) {
+      const row0 = wg * 8 + ry;
+      const row1 = row0 + 4;
+      if (row0 < rows) { out[row0] = wordRowDot(kind, W, row0, cols, x); covered[row0] += 1; }
+      if (row1 < rows) { out[row1] = wordRowDot(kind, W, row1, cols, x); covered[row1] += 1; }
+    }
+  }
+  return { out, covered };
+}
+
+test('2-row-per-lane decode MatVec: wgX halving and full row coverage', () => {
+  assert.equal(MATVEC_ROWS_PER_LANE, 2);
+  assert.equal(MATVEC_ROWS_PER_WG, 8);
+  for (const rows of TILE_ROWS) {
+    assert.equal(matvecWgCount(rows), Math.ceil(rows / 8), `matvec wgX rows=${rows}`);
+    assert.ok(matvecWgCount(rows) <= Math.ceil(rows / 4), `matvec wgX not reduced rows=${rows}`);
+    const { covered } = tiledMatvec('f32', new Float32Array(rows * 8), rows, 8, new Float32Array(8));
+    for (let r = 0; r < rows; r++) assert.equal(covered[r], 1, `row ${r} coverage rows=${rows}`);
+  }
+});
+
+test('2-row-per-lane lm_head: 16 rows/WG and wgX halving', () => {
+  assert.equal(LMHEAD_ROWS_PER_LANE, 2);
+  assert.equal(LMHEAD_ROWS_PER_WG, 16);
+  for (const rows of TILE_ROWS) {
+    assert.equal(lmHeadWgCount(rows), Math.ceil(rows / 16), `lm_head wgX rows=${rows}`);
+    assert.ok(lmHeadWgCount(rows) <= Math.ceil(rows / 8), `lm_head wgX not reduced rows=${rows}`);
+  }
+});
+
+test('2-row-per-lane decode MatVec parity across quant types and odd rows (<=1e-4)', () => {
+  const rng = lcg(0x6055);
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    for (const rows of TILE_ROWS) {
+      const cols = kind === 'q8_0' ? 64 : 256;
+      let W;
+      if (kind === 'f32') {
+        W = new Float32Array(rows * cols);
+        for (let i = 0; i < W.length; i++) W[i] = rng() * 2 - 1;
+      } else {
+        const { cols: bc } = QUANT_BLOCKS[kind];
+        W = makeBlockBuf(kind, rng, rows * (cols / bc));
+      }
+      const x = new Float32Array(cols);
+      for (let i = 0; i < cols; i++) x[i] = rng() * 2 - 1;
+      const { out } = tiledMatvec(kind, W, rows, cols, x);
+      for (let r = 0; r < rows; r++) {
+        const ref = refRowDot(kind, W, r, cols, x);
+        assert.ok(Math.abs(out[r] - ref) <= 1e-4, `${kind} rows=${rows} row=${r}: ${out[r]} vs ${ref}`);
+      }
+    }
+  }
+});
+
+test('2-row-per-lane lm_head top-k parity across even/odd row counts', () => {
+  for (const rows of TILE_ROWS) {
+    const vocab = rows;
+    const logits = Float32Array.from({ length: vocab }, (_, i) => Math.sin(i * 0.7) * 2 + (i % 5) * 0.1);
+    const history = [0, 1, 1, 3];
+    const penalty = 1.3;
+    const base = baselinePenalisedTop2(logits, history, penalty);
+    const fused = jsLmHeadTopkFused(logits, history, penalty, {
+      rowsPerWg: LMHEAD_ROWS_PER_WG,
+      candPerWg: 2,
+      numGroups: 1,
+      halfRows: Math.floor(vocab / 2),
+    });
+    const k = Math.min(2, vocab);
+    for (let i = 0; i < k; i++) assert.equal(fused.ids[i], base[i][0], `rows=${rows} top-${i + 1} id`);
+  }
+});
+
+test('2-row shaders stay within 8 storage bindings and 16 KiB shared memory', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    for (const src of [buildMatmulWgsl(kind), buildLmHeadWgsl(kind)]) {
+      assert.ok(countStorageBindings(src) <= 8, `${kind}: storage bindings`);
+      assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${kind}: shared bytes ${sumWorkgroupBytes(src)}`);
+    }
+  }
+});
+
+test('createWebGpuEngine getPerfSummary reports the 2-row budget and skips dead buffers', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const perf = engine.getPerfSummary();
+    assert.equal(perf.rowsPerLane.lmHead, 2);
+    assert.equal(perf.rowsPerLane.matvec, 2);
+    assert.equal(perf.lmHeadRowsPerWg, 16);
+    assert.equal(perf.matvecRowsPerWg, 8);
+    assert.ok(perf.perTokenDispatches > 0);
+    assert.equal(perf.perTokenPenaltyDispatches, 1);
+    assert.ok(perf.perTokenWeightBytes > 0);
+    assert.ok(perf.maxStorageBindings <= 8, `bindings ${perf.maxStorageBindings}`);
+    assert.ok(perf.maxSharedBytes <= 16 * 1024, `shared ${perf.maxSharedBytes}`);
+    assert.ok(perf.activeFastPaths.includes('rows-per-lane-2'));
+    assert.ok(perf.activeFastPaths.includes('fused-swiglu'));
+    assert.ok(perf.activeFastPaths.includes('packed-gdn-proj'));
+    assert.ok(perf.scratchPlaceholders >= 4, `expected >=4 placeholders, got ${perf.scratchPlaceholders}`);
+
+    // The deterministic budget must equal the real dispatch count of one decode step.
+    stats.dispatches = 0;
+    await engine.generate({ promptIds: [1], maxNew: 1, temperature: 0, topK: 1, topP: 1, repeatPenalty: 1.0, seed: 1, isAborted: () => false });
+    assert.equal(stats.dispatches, perf.perTokenDispatches, 'perTokenDispatches mismatch');
   });
 });
