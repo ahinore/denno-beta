@@ -18,6 +18,10 @@ let gpuEngine = null;
 let activeBackend = 'cpu'; // 'webgpu' | 'cpu'
 let gpuFallbackReason = null;
 let activeAbortReqId = null;
+// Reused WASM-heap scratch for per-layer RMS telemetry: allocated once per model
+// instead of once per emitted token (see `readLayerRms`).
+let rmsScratchPtr = 0;
+let rmsScratchCap = 0;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -89,6 +93,9 @@ async function ensureWasm(wasmUrl) {
     instance = res.instance;
   }
   wasm = instance.exports;
+  // A fresh instance invalidates every pointer handed out by the old one.
+  rmsScratchPtr = 0;
+  rmsScratchCap = 0;
   return wasm;
 }
 
@@ -177,6 +184,65 @@ async function loadFromFileObject(file, phaseLabel, postProgress) {
   }
 }
 
+async function streamUnknownLengthIntoStaging(resp, postProgress) {
+  const reader = resp.body && typeof resp.body.getReader === 'function' ? resp.body.getReader() : null;
+  if (!reader) {
+    // No streaming body at all: fall back to a single arrayBuffer (small models only).
+    const ab = await resp.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    const basePtr = wasm.denno_model_buf_alloc(bytes.byteLength);
+    if (!basePtr) throw new Error('WASM OOM: ' + getLastError());
+    writeModelChunk(basePtr, 0, bytes);
+    postProgress('download', bytes.byteLength, bytes.byteLength, 0);
+    return { total: bytes.byteLength, savedToOpfs: false };
+  }
+
+  let cap = STREAM_CHUNK_BYTES * 2;
+  let basePtr = wasm.denno_model_buf_grow(cap);
+  if (!basePtr) throw new Error('WASM OOM allocating staging buffer: ' + getLastError());
+  let offset = 0;
+  const t0 = performance.now();
+  let lastEmit = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      const need = offset + value.byteLength;
+      if (need > cap) {
+        // 1.5x growth: bounded slack (<= 50%) with few reallocations. The WASM
+        // allocator can usually extend the newest large allocation in place.
+        let next = Math.ceil(cap * 1.5);
+        while (next < need) next = Math.ceil(next * 1.5);
+        const grown = wasm.denno_model_buf_grow(next);
+        if (!grown) throw new Error('WASM OOM growing staging buffer to ' + next + ' bytes: ' + getLastError());
+        basePtr = grown;
+        cap = next;
+      }
+      writeModelChunk(basePtr, offset, value);
+      offset += value.byteLength;
+      const now = performance.now();
+      if (now - lastEmit >= 120) {
+        lastEmit = now;
+        const elapsed = Math.max(0.001, (now - t0) / 1000);
+        postProgress('download', offset, 0, offset / 1048576 / elapsed);
+      }
+    }
+  } catch (err) {
+    try { await reader.cancel(); } catch (_) {}
+    throw err;
+  }
+  if (offset === 0) throw new Error('Model download returned 0 bytes');
+  // Fix the length so `denno_init_from_staged` sees exactly the GGUF (length only:
+  // no realloc/copy while the tab is already near its memory ceiling).
+  if (wasm.denno_model_buf_truncate(offset) !== 0) {
+    throw new Error('WASM OOM trimming staging buffer: ' + getLastError());
+  }
+  const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+  postProgress('download', offset, offset, offset / 1048576 / elapsed);
+  return { total: offset, savedToOpfs: false };
+}
+
 async function downloadAndStageUrl(url, postProgress) {
   const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
   if (!resp.ok) {
@@ -185,13 +251,11 @@ async function downloadAndStageUrl(url, postProgress) {
   const clHeader = resp.headers.get('content-length');
   const total = clHeader ? Number(clHeader) : 0;
   if (!Number.isFinite(total) || total < 1024) {
-    const ab = await resp.arrayBuffer();
-    const bytes = new Uint8Array(ab);
-    const basePtr = wasm.denno_model_buf_alloc(bytes.byteLength);
-    if (!basePtr) throw new Error('WASM OOM: ' + getLastError());
-    writeModelChunk(basePtr, 0, bytes);
-    postProgress('download', bytes.byteLength, bytes.byteLength, 0);
-    return { total: bytes.byteLength, savedToOpfs: false };
+    // Content-Length missing/bogus: never call `resp.arrayBuffer()` here — that
+    // would materialise the whole 538 MiB GGUF in the JS heap, which is what blows
+    // iOS Safari's per-tab memory budget. Stream straight into the WASM staging
+    // buffer, growing it in amortized-doubling steps.
+    return streamUnknownLengthIntoStaging(resp, postProgress);
   }
 
   const basePtr = wasm.denno_model_buf_alloc(total);
@@ -377,15 +441,42 @@ function setNeedlesInWasm(needles) {
   }
 }
 
-function readLayerRms() {
-  if (!wasm || !modelReady) return [];
-  const nLayers = (modelInfo && modelInfo.n_layer) || 24;
+/**
+ * Copy `count` f32 RMS values out of WASM linear memory into a compact
+ * `Float32Array` (one allocation, structured-clone friendly, no per-element
+ * boxing through `Array.from`). Exported for the memory-hygiene unit tests.
+ */
+export function copyRmsOut(buffer, ptr, count) {
+  // `count` is an element count; the view is 4-byte aligned because `ptr` comes
+  // from `denno_alloc`, and `.slice()` yields one compact, detachable copy.
+  return new Float32Array(buffer, ptr, count).slice();
+}
+
+function ensureRmsScratch(nLayers) {
+  if (!wasm || nLayers <= 0) return 0;
+  if (rmsScratchPtr && rmsScratchCap >= nLayers) return rmsScratchPtr;
+  if (rmsScratchPtr) {
+    try {
+      wasm.denno_dealloc(rmsScratchPtr, rmsScratchCap * 4);
+    } catch (_) {}
+    rmsScratchPtr = 0;
+    rmsScratchCap = 0;
+  }
   const ptr = wasm.denno_alloc(nLayers * 4);
-  if (!ptr) return [];
+  if (!ptr) return 0;
+  rmsScratchPtr = ptr;
+  rmsScratchCap = nLayers;
+  return ptr;
+}
+
+function readLayerRms() {
+  if (!wasm || !modelReady) return null;
+  const nLayers = (modelInfo && modelInfo.n_layer) || 24;
+  const ptr = ensureRmsScratch(nLayers);
+  if (!ptr) return null;
   const count = wasm.denno_read_layer_rms(ptr, nLayers);
-  const arr = Array.from(new Float32Array(wasm.memory.buffer, ptr, count));
-  wasm.denno_dealloc(ptr, nLayers * 4);
-  return arr;
+  if (!(count > 0)) return null;
+  return copyRmsOut(wasm.memory.buffer, ptr, count);
 }
 
 function runGenerateCpu(msg) {
@@ -428,7 +519,8 @@ function runGenerateCpu(msg) {
   }
   const preMs = Math.max(1, performance.now() - tPre0);
   const prefillTps = +(nPrompt / (preMs / 1000)).toFixed(2);
-  self.postMessage({ type: 'gen_rms', reqId, rms: readLayerRms() });
+  const prefillRms = readLayerRms();
+  if (prefillRms) self.postMessage({ type: 'gen_rms', reqId, rms: prefillRms });
 
   const outCap = 512;
   const outPtr = wasm.denno_alloc(outCap);
@@ -452,7 +544,8 @@ function runGenerateCpu(msg) {
         self.postMessage({ type: 'gen_token', reqId, text: piece, steps, decodeTps, prefillTps, backend: 'cpu' });
       }
       if (steps === 1 || steps % 2 === 0) {
-        self.postMessage({ type: 'gen_rms', reqId, rms: readLayerRms() });
+        const rms = readLayerRms();
+        if (rms) self.postMessage({ type: 'gen_rms', reqId, rms });
       }
     }
   } finally {

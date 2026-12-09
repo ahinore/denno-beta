@@ -353,3 +353,129 @@ test('5114 bridge: キャッシュ由来でない失敗は再試行しない', a
   assert.equal(loadCalls, 1);
   assert.equal(backend.getState().status, 'error');
 });
+
+test('6060 bridge: telemetry encoding is one exact-size allocation (no chunk array, no second copy)', () => {
+  const rms = new Float32Array(24);
+  for (let i = 0; i < rms.length; i++) rms[i] = i / 32;
+  const bytes = encodeRmsAsTelemetryBytes(rms);
+  assert.equal(bytes.byteOffset, 0, 'view must start at the buffer origin');
+  assert.equal(bytes.byteLength, bytes.buffer.byteLength, 'view must exactly cover its buffer');
+  // 6-byte DNTL header + varuint(layer) + varuint(count=1) + varuint(idx=0) + 2 value bytes
+  let expected = 0;
+  for (let i = 0; i < rms.length; i++) expected += 10 + (i < 128 ? 1 : i < 16384 ? 2 : 3);
+  assert.equal(bytes.byteLength, expected);
+  const frames = decodeFrames(bytes);
+  assert.equal(frames.length, 24);
+  assert.equal(frames[23].layer, 23);
+  assert.ok(Math.abs(frames[23].val[0] - 23 / 32) < 0.01);
+
+  // Multi-byte layer varints (>= 128 layers) must still be sized exactly.
+  const big = new Float32Array(300).fill(0.5);
+  const b2 = encodeRmsAsTelemetryBytes(big);
+  let expected2 = 0;
+  for (let i = 0; i < 300; i++) expected2 += 10 + (i < 128 ? 1 : 2);
+  assert.equal(b2.byteLength, expected2);
+  const f2 = decodeFrames(b2);
+  assert.equal(f2.length, 300);
+  assert.equal(f2[299].layer, 299);
+
+  // Empty / missing input never allocates a fresh buffer.
+  assert.equal(encodeRmsAsTelemetryBytes(null).byteLength, 0);
+  assert.equal(encodeRmsAsTelemetryBytes([]).byteLength, 0);
+  assert.equal(encodeRmsAsTelemetryBytes([]), encodeRmsAsTelemetryBytes(null), 'empty encoding is shared');
+
+  // Values are clamped into [0, 1] before f16 packing.
+  const clamped = decodeFrames(encodeRmsAsTelemetryBytes([-3, 7]));
+  assert.equal(clamped[0].val[0], 0);
+  assert.ok(Math.abs(clamped[1].val[0] - 1) < 1e-3);
+});
+
+test('6060 bridge: gen_rms broadcast hands every socket the same ArrayBuffer (zero per-socket copy)', async () => {
+  const listeners = [];
+  let emit = null;
+  const mockWorker = {
+    addEventListener(type, fn) {
+      if (type === 'message') listeners.push(fn);
+    },
+    postMessage(msg) {
+      const fire = (data) => listeners.forEach((fn) => fn({ data }));
+      emit = fire;
+      if (msg.type === 'load_url') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true, info: { n_layer: 24, n_embd: 1024 } }));
+      } else if (msg.type === 'set_needles') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true }));
+      }
+    },
+  };
+  const backend = createWasmBackend({ worker: mockWorker });
+  await backend.loadModelFromUrl();
+  const got = [];
+  const a = backend.createVirtualWebSocket('/ws');
+  const b = backend.createVirtualWebSocket('/ws');
+  a.onmessage = (ev) => got.push(['a', ev.data]);
+  b.onmessage = (ev) => got.push(['b', ev.data]);
+
+  const rms = new Float32Array(24).fill(0.25);
+  emit({ type: 'gen_rms', reqId: 1, rms });
+  assert.equal(got.length, 2);
+  assert.equal(got[0][1], got[1][1], 'sockets must share one ArrayBuffer instance');
+  assert.equal(got[0][1].byteLength, 24 * 11, 'exactly sized payload, no slack');
+  assert.equal(decodeFrames(new Uint8Array(got[0][1])).length, 24);
+});
+
+test('6060 bridge: per-token stats mutate in place instead of allocating a new object per token', async () => {
+  const listeners = [];
+  const mockWorker = {
+    addEventListener(type, fn) {
+      if (type === 'message') listeners.push(fn);
+    },
+    postMessage(msg) {
+      const fire = (data) => listeners.forEach((fn) => fn({ data }));
+      if (msg.type === 'load_url') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true, info: { n_layer: 24, n_embd: 1024 } }));
+      } else if (msg.type === 'set_needles') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true }));
+      } else if (msg.type === 'generate') {
+        queueMicrotask(() => {
+          for (let i = 0; i < 4; i++) {
+            fire({ type: 'gen_token', reqId: msg.reqId, text: 't' + i, steps: i + 1, decodeTps: 5 + i / 10, prefillTps: 6.7 });
+          }
+          fire({ type: 'gen_done', reqId: msg.reqId, outputTokens: 4, decodeTps: 5.4, prefillTps: 6.7, reusedTokens: 3 });
+        });
+      }
+    },
+  };
+  const snapshots = [];
+  const backend = createWasmBackend({ worker: mockWorker, onStats: (s) => snapshots.push(s) });
+  await backend.loadModelFromUrl();
+  const statsRef = backend.getState().lastStats;
+
+  const res = await backend.handleVirtualFetch('/chat', {
+    method: 'POST',
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  await res.text();
+
+  assert.equal(backend.getState().lastStats, statsRef, 'lastStats identity must stay stable across tokens');
+  assert.ok(snapshots.length >= 4, `expected >= 4 stat snapshots, got ${snapshots.length}`);
+  assert.notEqual(snapshots[0], snapshots[1], 'each snapshot is a fresh object');
+  assert.notEqual(snapshots[0], statsRef, 'snapshots must not alias the live stats object');
+  assert.equal(statsRef.decodeTps, 5.4);
+  assert.equal(statsRef.reusedTokens, 3);
+});
+
+test('6060 worker: copyRmsOut makes one compact copy that does not alias WASM memory', async () => {
+  const { copyRmsOut } = await import('./game_wasm_worker.mjs');
+  const buf = new ArrayBuffer(64);
+  const src = new Float32Array(buf);
+  src.set([0.1, 0.2, 0.3, 0.4], 2); // 4 f32 values at byte offset 8
+  const out = copyRmsOut(buf, 8, 4);
+  assert.ok(out instanceof Float32Array);
+  assert.equal(out.length, 4);
+  assert.notEqual(out.buffer, buf, 'copy must not alias WASM linear memory');
+  assert.equal(out.buffer.byteLength, 16, 'copy is exactly sized');
+  assert.ok(Math.abs(out[0] - 0.1) < 1e-6);
+  // Reusing the WASM scratch slot must not corrupt an already-emitted payload.
+  src[2] = 9;
+  assert.ok(Math.abs(out[0] - 0.1) < 1e-6);
+});

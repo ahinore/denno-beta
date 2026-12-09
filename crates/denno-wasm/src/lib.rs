@@ -30,6 +30,11 @@ struct Runtime {
     repeat_penalty: f32,
     last_token: u32,
     done: bool,
+    /// Reused logits copy handed to the sampler (avoids a per-token vocab-sized alloc).
+    logits_buf: Vec<f32>,
+    /// Reused raw token bytes + decoded text (avoids per-token Vec/String allocs).
+    piece_buf: Vec<u8>,
+    piece_text: String,
 }
 
 thread_local! {
@@ -78,6 +83,54 @@ pub extern "C" fn denno_model_buf_alloc(total_bytes: usize) -> *mut u8 {
     })
 }
 
+/// Ensure the streaming GGUF staging buffer holds at least `total_bytes` bytes,
+/// preserving the already-staged prefix, and return its (possibly moved) pointer.
+///
+/// This lets the JS worker stream a model whose `Content-Length` is unknown
+/// straight into WASM linear memory in amortized-doubling steps, instead of
+/// buffering the whole 538 MiB in the JS heap (`Response.arrayBuffer()`), which
+/// blows the per-tab memory budget on iOS Safari.
+#[no_mangle]
+pub extern "C" fn denno_model_buf_grow(total_bytes: usize) -> *mut u8 {
+    STAGING_MODEL.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if total_bytes > buf.len() {
+            let extra = total_bytes - buf.len();
+            // Amortized `try_reserve` (not `_exact`) so repeated grows can extend in
+            // place instead of forcing an exact-size reallocation every chunk.
+            if buf.try_reserve(extra).is_err() {
+                set_err(format!("oom growing GGUF staging buffer to {total_bytes} bytes"));
+                return std::ptr::null_mut();
+            }
+            // Only the freshly appended tail is zeroed by `resize`.
+            buf.resize(total_bytes, 0);
+        }
+        buf.as_mut_ptr()
+    })
+}
+
+/// Set the streaming GGUF staging buffer length to exactly `total_bytes` after an
+/// unknown-length download, so `denno_init_from_staged` sees only the GGUF bytes.
+///
+/// Deliberately does **not** shrink the allocation: a `shrink_to_fit` here would
+/// copy the whole ~538 MiB buffer (transient 2x peak) right when the browser tab is
+/// already at its memory limit. The retained slack is bounded by the worker's
+/// growth factor. Returns 0 on success, -1 if `total_bytes` exceeds the staged length.
+#[no_mangle]
+pub extern "C" fn denno_model_buf_truncate(total_bytes: usize) -> i32 {
+    STAGING_MODEL.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if total_bytes > buf.len() {
+            return set_err(format!(
+                "cannot truncate GGUF staging buffer to {total_bytes} bytes (only {} staged)",
+                buf.len()
+            ));
+        }
+        buf.truncate(total_bytes);
+        0
+    })
+}
+
 /// Parse and initialize Qwen3.5-0.8B directly from the staged GGUF buffer (takes ownership, 0 copy).
 /// Returns 0 on success, -1 on error (inspect via `denno_last_error`).
 #[no_mangle]
@@ -115,6 +168,9 @@ pub extern "C" fn denno_init_from_staged() -> i32 {
             repeat_penalty: 1.12,
             last_token: 0,
             done: true,
+            logits_buf: Vec::new(),
+            piece_buf: Vec::new(),
+            piece_text: String::new(),
         });
     });
     0
@@ -227,6 +283,8 @@ pub unsafe extern "C" fn denno_start_prompt(
         r.prompt_tokens = ids;
         r.prefill_idx = 0;
         r.history.clear();
+        r.logits_buf.clear();
+        r.logits_buf.reserve(r.engine.cfg.vocab_size);
         r.generated = 0;
         r.max_new = max_new_us;
         r.temperature = temperature;
@@ -255,9 +313,10 @@ pub extern "C" fn denno_prefill_step(chunk: u32) -> i32 {
             r.history.push(tok);
             let logits = r.engine.step_token(tok, is_last);
             if is_last {
-                let mut lbuf = logits.to_vec();
+                r.logits_buf.clear();
+                r.logits_buf.extend_from_slice(logits);
                 r.last_token = r.sampler.sample(
-                    &mut lbuf,
+                    &mut r.logits_buf,
                     &r.history,
                     r.temperature,
                     r.top_k,
@@ -297,11 +356,14 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
             return -2;
         }
 
-        let piece_bytes = r.tokenizer.token_bytes(tok);
-        let piece = r.stream.push(&piece_bytes);
-        let written = if !piece.is_empty() && !out_ptr.is_null() && out_cap > 0 {
-            let n = piece.len().min(out_cap);
-            std::ptr::copy_nonoverlapping(piece.as_ptr(), out_ptr, n);
+        // Reuse the tokenizer/stream scratch buffers: no Vec or String allocation
+        // per decoded token (only the first token of a run grows the capacity).
+        r.tokenizer.token_bytes_into(tok, &mut r.piece_buf);
+        r.piece_text.clear();
+        r.stream.push_into(&r.piece_buf, &mut r.piece_text);
+        let written = if !r.piece_text.is_empty() && !out_ptr.is_null() && out_cap > 0 {
+            let n = r.piece_text.len().min(out_cap);
+            std::ptr::copy_nonoverlapping(r.piece_text.as_ptr(), out_ptr, n);
             n
         } else {
             0
@@ -314,9 +376,10 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
             r.done = true;
         } else {
             let logits = r.engine.step_token(tok, true);
-            let mut lbuf = logits.to_vec();
+            r.logits_buf.clear();
+            r.logits_buf.extend_from_slice(logits);
             r.last_token = r.sampler.sample(
-                &mut lbuf,
+                &mut r.logits_buf,
                 &r.history,
                 r.temperature,
                 r.top_k,
@@ -604,6 +667,31 @@ mod tests {
     }
 
     #[test]
+    fn utf8_stream_push_into_matches_push_byte_for_byte() {
+        let jp = "念能力の秘密と㍿A".as_bytes();
+        let mut a = Utf8Stream::default();
+        let mut b = Utf8Stream::default();
+        let mut want = String::new();
+        let mut got = String::new();
+        for &byte in jp {
+            want.push_str(&a.push(&[byte]));
+            b.push_into(&[byte], &mut got);
+        }
+        want.push_str(&a.flush());
+        got.push_str(&b.flush());
+        assert_eq!(want, got);
+        assert!(got.contains("念能力の秘密"));
+        // Reusing the same output buffer across tokens must not accumulate.
+        let mut reused = String::new();
+        let mut c = Utf8Stream::default();
+        for &byte in b"ok".iter() {
+            reused.clear();
+            c.push_into(&[byte], &mut reused);
+        }
+        assert_eq!(reused, "k");
+    }
+
+    #[test]
     fn gguf_parser_rejects_bad_magic_and_truncated() {
         assert!(GgufIndex::parse(b"NOPE").is_err());
         assert!(GgufIndex::parse(b"GGUF\x03\x00\x00\x00").is_err());
@@ -678,5 +766,30 @@ mod tests {
             .fold(0.0, f32::max);
         println!("NEEDLE LOGIT MAX DIFF: {max_diff:.4}");
         assert!(max_diff > 0.05, "expected needle to perturb logits, diff={max_diff}");
+    }
+
+    #[test]
+    fn sampler_reuses_scratch_and_stays_deterministic() {
+        let logits: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let hist = [1u32, 5, 9];
+        let mut s = Sampler::new(1234);
+        let mut a = logits.clone();
+        let r1 = s.sample(&mut a, &hist, 0.7, 32, 0.9, 1.12);
+        let cap_after_first = s.scratch_capacity();
+        assert!(cap_after_first.0 >= 33, "top-k scratch not sized: {cap_after_first:?}");
+        assert!(cap_after_first.1 > 0, "nucleus scratch not sized: {cap_after_first:?}");
+        for _ in 0..32 {
+            let mut l = logits.clone();
+            let _ = s.sample(&mut l, &hist, 0.7, 32, 0.9, 1.12);
+        }
+        assert_eq!(
+            s.scratch_capacity(),
+            cap_after_first,
+            "sampler scratch must not reallocate per token"
+        );
+        // Same seed and inputs on a fresh sampler reproduce the first draw.
+        let mut s2 = Sampler::new(1234);
+        let mut b = logits.clone();
+        assert_eq!(s2.sample(&mut b, &hist, 0.7, 32, 0.9, 1.12), r1);
     }
 }

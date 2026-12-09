@@ -426,13 +426,9 @@ impl QuantAct {
         }
         for b in 0..nb {
             let xb = &x[b * 32..(b + 1) * 32];
-            let mut amax = 0.0f32;
+            let amax = block_amax(xb);
             let mut sum = 0.0f32;
             for &v in xb {
-                let a = v.abs();
-                if a > amax {
-                    amax = a;
-                }
                 sum += v;
             }
             self.sums[b] = sum;
@@ -451,31 +447,244 @@ impl QuantAct {
     }
 }
 
+/// Exact integer dot of two 32-element i8 vectors (used by the Q8_0 path).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-fn dot_i8_i8_16(a: &[i8], b: &[i8]) -> i32 {
+fn dot_i8_i8_32(a: &[i8], b: &[i8]) -> i32 {
     use core::arch::wasm32::*;
-    assert!(a.len() >= 16 && b.len() >= 16);
-    // SAFETY: `a` and `b` have at least 16 initialized `i8` bytes (checked above),
-    // and `v128_load` performs an unaligned 16-byte SIMD128 load on wasm32.
+    assert!(a.len() >= 32 && b.len() >= 32);
+    // SAFETY: both slices hold >= 32 initialized i8 bytes (asserted above), so the
+    // offset-0 and offset-16 unaligned `v128_load`s stay in bounds.
     unsafe {
-        let va = v128_load(a.as_ptr() as *const v128);
-        let vb = v128_load(b.as_ptr() as *const v128);
-        let a_lo = i16x8_extend_low_i8x16(va);
-        let a_hi = i16x8_extend_high_i8x16(va);
-        let b_lo = i16x8_extend_low_i8x16(vb);
-        let b_hi = i16x8_extend_high_i8x16(vb);
-        let p = i32x4_add(i32x4_dot_i16x8(a_lo, b_lo), i32x4_dot_i16x8(a_hi, b_hi));
-        i32x4_extract_lane::<0>(p)
-            + i32x4_extract_lane::<1>(p)
-            + i32x4_extract_lane::<2>(p)
-            + i32x4_extract_lane::<3>(p)
+        let a0 = v128_load(a.as_ptr() as *const v128);
+        let a1 = v128_load(a.as_ptr().add(16) as *const v128);
+        let b0 = v128_load(b.as_ptr() as *const v128);
+        let b1 = v128_load(b.as_ptr().add(16) as *const v128);
+        let p = i32x4_add(dot_i8x16_i8x16(a0, b0), dot_i8x16_i8x16(a1, b1));
+        hsum_i32x4(p)
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline]
-fn dot_i8_i8_16(a: &[i8], b: &[i8]) -> i32 {
+fn dot_i8_i8_32(a: &[i8], b: &[i8]) -> i32 {
+    dot_i8_16(&a[0..16], &b[0..16]) + dot_i8_16(&a[16..32], &b[16..32])
+}
+
+// ---------------------------------------------------------------------------
+// Fused sub-block dot products.
+//
+// The scalar and SIMD128 variants below compute *exactly* the same integer dot
+// products (integer adds/multiplies do not reassociate under rounding), so the
+// wasm SIMD path is bit-identical to the scalar reference for the same block.
+// Only f32 accumulation order is shared between both paths.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::v128;
+
+/// Byte-lane logical shift right / left by an immediate (wraps the 2-arg wasm
+/// intrinsics so the call sites stay readable).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn shr2(v: v128) -> v128 {
+    core::arch::wasm32::u8x16_shr(v, 2)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn shr4(v: v128) -> v128 {
+    core::arch::wasm32::u8x16_shr(v, 4)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn shr6(v: v128) -> v128 {
+    core::arch::wasm32::u8x16_shr(v, 6)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn shl4(v: v128) -> v128 {
+    core::arch::wasm32::i8x16_shl(v, 4)
+}
+
+/// Horizontal sum of an `i32x4`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn hsum_i32x4(v: v128) -> i32 {
+    use core::arch::wasm32::*;
+    i32x4_extract_lane::<0>(v)
+        + i32x4_extract_lane::<1>(v)
+        + i32x4_extract_lane::<2>(v)
+        + i32x4_extract_lane::<3>(v)
+}
+
+/// `sum(u[l] * x[l])` over 16 lanes, as a 4-lane partial accumulator.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dot_u8x16_i8x16(u: v128, x: v128) -> v128 {
+    use core::arch::wasm32::*;
+    i32x4_add(
+        i32x4_dot_i16x8(i16x8_extend_low_u8x16(u), i16x8_extend_low_i8x16(x)),
+        i32x4_dot_i16x8(i16x8_extend_high_u8x16(u), i16x8_extend_high_i8x16(x)),
+    )
+}
+
+/// `sum(a[l] * x[l])` over 16 lanes, as a 4-lane partial accumulator.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dot_i8x16_i8x16(a: v128, x: v128) -> v128 {
+    use core::arch::wasm32::*;
+    i32x4_add(
+        i32x4_dot_i16x8(i16x8_extend_low_i8x16(a), i16x8_extend_low_i8x16(x)),
+        i32x4_dot_i16x8(i16x8_extend_high_i8x16(a), i16x8_extend_high_i8x16(x)),
+    )
+}
+
+/// Q4/Q4_K nibble pair: `(sum lo[l]*x_lo[l], sum hi[l]*x_hi[l])` over 32 elements.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn dot_pair_q4(q: &[u8], x_lo: &[i8], x_hi: &[i8]) -> (i32, i32) {
+    use core::arch::wasm32::*;
+    assert!(q.len() >= 32 && x_lo.len() >= 32 && x_hi.len() >= 32);
+    // SAFETY: all three slices hold >= 32 initialized bytes (asserted above).
+    unsafe {
+        let m = u8x16_splat(0x0f);
+        let mut acc_lo = i32x4_splat(0);
+        let mut acc_hi = i32x4_splat(0);
+        for k in 0..2 {
+            let v = v128_load(q.as_ptr().add(k * 16) as *const v128);
+            let xl = v128_load(x_lo.as_ptr().add(k * 16) as *const v128);
+            let xh = v128_load(x_hi.as_ptr().add(k * 16) as *const v128);
+            acc_lo = i32x4_add(acc_lo, dot_u8x16_i8x16(v128_and(v, m), xl));
+            acc_hi = i32x4_add(acc_hi, dot_u8x16_i8x16(shr4(v), xh));
+        }
+        (hsum_i32x4(acc_lo), hsum_i32x4(acc_hi))
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn dot_pair_q4(q: &[u8], x_lo: &[i8], x_hi: &[i8]) -> (i32, i32) {
+    let mut lo = 0i32;
+    let mut hi = 0i32;
+    for l in 0..32 {
+        lo += (q[l] & 0x0f) as i32 * x_lo[l] as i32;
+        hi += (q[l] >> 4) as i32 * x_hi[l] as i32;
+    }
+    (lo, hi)
+}
+
+/// Q5_K nibble pair with per-element high bit from `qh & u1` / `qh & u2`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn dot_pair_q5(ql: &[u8], qh: &[u8], u1: u8, u2: u8, x_lo: &[i8], x_hi: &[i8]) -> (i32, i32) {
+    use core::arch::wasm32::*;
+    assert!(ql.len() >= 32 && qh.len() >= 32 && x_lo.len() >= 32 && x_hi.len() >= 32);
+    // SAFETY: all four slices hold >= 32 initialized bytes (asserted above).
+    unsafe {
+        let m = u8x16_splat(0x0f);
+        let bit = u8x16_splat(16);
+        let zero = u8x16_splat(0);
+        let mu1 = u8x16_splat(u1);
+        let mu2 = u8x16_splat(u2);
+        let mut acc_lo = i32x4_splat(0);
+        let mut acc_hi = i32x4_splat(0);
+        for k in 0..2 {
+            let v = v128_load(ql.as_ptr().add(k * 16) as *const v128);
+            let h = v128_load(qh.as_ptr().add(k * 16) as *const v128);
+            let xl = v128_load(x_lo.as_ptr().add(k * 16) as *const v128);
+            let xh = v128_load(x_hi.as_ptr().add(k * 16) as *const v128);
+            let lo = v128_or(
+                v128_and(v, m),
+                v128_and(i8x16_ne(v128_and(h, mu1), zero), bit),
+            );
+            let hi = v128_or(
+                shr4(v),
+                v128_and(i8x16_ne(v128_and(h, mu2), zero), bit),
+            );
+            acc_lo = i32x4_add(acc_lo, dot_u8x16_i8x16(lo, xl));
+            acc_hi = i32x4_add(acc_hi, dot_u8x16_i8x16(hi, xh));
+        }
+        (hsum_i32x4(acc_lo), hsum_i32x4(acc_hi))
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn dot_pair_q5(ql: &[u8], qh: &[u8], u1: u8, u2: u8, x_lo: &[i8], x_hi: &[i8]) -> (i32, i32) {
+    let mut lo = 0i32;
+    let mut hi = 0i32;
+    for l in 0..32 {
+        let a = (ql[l] & 0x0f) as i32 + if qh[l] & u1 != 0 { 16 } else { 0 };
+        let b = (ql[l] >> 4) as i32 + if qh[l] & u2 != 0 { 16 } else { 0 };
+        lo += a * x_lo[l] as i32;
+        hi += b * x_hi[l] as i32;
+    }
+    (lo, hi)
+}
+
+/// Q6_K: four 32-element signed quads from `ql` (64B) + `qh` (32B), dotted against
+/// four consecutive 32-element activation blocks in `x` (128 i8). Returns the eight
+/// 16-lane partial sums `[q1lo, q1hi, q2lo, q2hi, q3lo, q3hi, q4lo, q4hi]`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn dot_quads_q6(ql: &[u8], qh: &[u8], x: &[i8]) -> [i32; 8] {
+    use core::arch::wasm32::*;
+    assert!(ql.len() >= 64 && qh.len() >= 32 && x.len() >= 128);
+    let mut out = [0i32; 8];
+    // SAFETY: ql/qh/x are long enough for every unaligned load below (asserted above).
+    unsafe {
+        let m15 = u8x16_splat(0x0f);
+        let m3 = u8x16_splat(0x03);
+        let c32 = i8x16_splat(32);
+        for k in 0..2 {
+            let a = v128_load(ql.as_ptr().add(k * 16) as *const v128);
+            let b = v128_load(ql.as_ptr().add(32 + k * 16) as *const v128);
+            let h = v128_load(qh.as_ptr().add(k * 16) as *const v128);
+            let q1 = i8x16_sub(
+                v128_or(v128_and(a, m15), shl4(v128_and(h, m3))),
+                c32,
+            );
+            let q2 = i8x16_sub(
+                v128_or(
+                    v128_and(b, m15),
+                    shl4(v128_and(shr2(h), m3)),
+                ),
+                c32,
+            );
+            let q3 = i8x16_sub(
+                v128_or(
+                    shr4(a),
+                    shl4(v128_and(shr4(h), m3)),
+                ),
+                c32,
+            );
+            let q4 = i8x16_sub(
+                v128_or(
+                    shr4(b),
+                    shl4(v128_and(shr6(h), m3)),
+                ),
+                c32,
+            );
+            let x0 = v128_load(x.as_ptr().add(k * 16) as *const v128);
+            let x1 = v128_load(x.as_ptr().add(32 + k * 16) as *const v128);
+            let x2 = v128_load(x.as_ptr().add(64 + k * 16) as *const v128);
+            let x3 = v128_load(x.as_ptr().add(96 + k * 16) as *const v128);
+            out[k] = hsum_i32x4(dot_i8x16_i8x16(q1, x0));
+            out[2 + k] = hsum_i32x4(dot_i8x16_i8x16(q2, x1));
+            out[4 + k] = hsum_i32x4(dot_i8x16_i8x16(q3, x2));
+            out[6 + k] = hsum_i32x4(dot_i8x16_i8x16(q4, x3));
+        }
+    }
+    out
+}
+
+/// 16-lane i8 dot with a fixed trip count (auto-vectorizes well on the host).
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn dot_i8_16(a: &[i8], b: &[i8]) -> i32 {
     let mut s = 0i32;
     for i in 0..16 {
         s += a[i] as i32 * b[i] as i32;
@@ -483,45 +692,96 @@ fn dot_i8_i8_16(a: &[i8], b: &[i8]) -> i32 {
     s
 }
 
+/// Scalar Q6_K quads: unpack into four 32-lane i8 buffers, then dot 16 lanes at a
+/// time (keeps the two per-16 scale groups separate and stays vectorizable).
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn dot_quads_q6(ql: &[u8], qh: &[u8], x: &[i8]) -> [i32; 8] {
+    let mut q1 = [0i8; 32];
+    let mut q2 = [0i8; 32];
+    let mut q3 = [0i8; 32];
+    let mut q4 = [0i8; 32];
+    for l in 0..32 {
+        q1[l] = (((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) as i32 - 32) as i8;
+        q2[l] = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32) as i8;
+        q3[l] = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32) as i8;
+        q4[l] = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32) as i8;
+    }
+    let mut out = [0i32; 8];
+    for (j, q) in [&q1, &q2, &q3, &q4].into_iter().enumerate() {
+        let xb = &x[j * 32..j * 32 + 32];
+        out[2 * j] = dot_i8_16(&q[0..16], &xb[0..16]);
+        out[2 * j + 1] = dot_i8_16(&q[16..32], &xb[16..32]);
+    }
+    out
+}
+
+/// Q4_0: 16 low nibbles -> lanes 0..16, 16 high nibbles -> lanes 16..32 (minus 8).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-fn dot_u8_i8_32(u: &[u8], x: &[i8]) -> i32 {
+fn dot_q4_0_32(q16: &[u8], x: &[i8]) -> i32 {
     use core::arch::wasm32::*;
-    assert!(u.len() >= 32 && x.len() >= 32);
-    // SAFETY: `u` and `x` have at least 32 initialized bytes (checked above),
-    // so both offset-0 and offset-16 unaligned `v128_load` calls stay in bounds.
+    assert!(q16.len() >= 16 && x.len() >= 32);
+    // SAFETY: q16 has >= 16 and x >= 32 initialized bytes (asserted above).
     unsafe {
-        let u0 = v128_load(u.as_ptr() as *const v128);
+        let v = v128_load(q16.as_ptr() as *const v128);
+        let m = u8x16_splat(0x0f);
+        let c8 = i8x16_splat(8);
+        let lo = i8x16_sub(v128_and(v, m), c8);
+        let hi = i8x16_sub(shr4(v), c8);
         let x0 = v128_load(x.as_ptr() as *const v128);
-        let u1 = v128_load(u.as_ptr().add(16) as *const v128);
         let x1 = v128_load(x.as_ptr().add(16) as *const v128);
-        let p0 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(u0), i16x8_extend_low_i8x16(x0));
-        let p1 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(u0), i16x8_extend_high_i8x16(x0));
-        let p2 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(u1), i16x8_extend_low_i8x16(x1));
-        let p3 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(u1), i16x8_extend_high_i8x16(x1));
-        let p = i32x4_add(i32x4_add(p0, p1), i32x4_add(p2, p3));
-        i32x4_extract_lane::<0>(p)
-            + i32x4_extract_lane::<1>(p)
-            + i32x4_extract_lane::<2>(p)
-            + i32x4_extract_lane::<3>(p)
+        hsum_i32x4(i32x4_add(dot_i8x16_i8x16(lo, x0), dot_i8x16_i8x16(hi, x1)))
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline]
-fn dot_u8_i8_32(u: &[u8], x: &[i8]) -> i32 {
+fn dot_q4_0_32(q16: &[u8], x: &[i8]) -> i32 {
     let mut s = 0i32;
-    for i in 0..32 {
-        s += u[i] as i32 * x[i] as i32;
+    for j in 0..16 {
+        s += ((q16[j] & 0x0f) as i32 - 8) * x[j] as i32;
+        s += ((q16[j] >> 4) as i32 - 8) * x[j + 16] as i32;
     }
     s
+}
+
+/// Per-block `max(|x|)` (bit-exact under SIMD: max does not round) and f32 sum.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn block_amax(xb: &[f32]) -> f32 {
+    use core::arch::wasm32::*;
+    assert!(xb.len() >= 32);
+    // SAFETY: `xb` holds >= 32 f32 values (asserted above).
+    unsafe {
+        let mut vmax = f32x4_splat(0.0);
+        for k in 0..8 {
+            let v = v128_load(xb.as_ptr().add(k * 4) as *const v128);
+            vmax = f32x4_max(vmax, f32x4_abs(v));
+        }
+        f32x4_extract_lane::<0>(vmax)
+            .max(f32x4_extract_lane::<1>(vmax))
+            .max(f32x4_extract_lane::<2>(vmax))
+            .max(f32x4_extract_lane::<3>(vmax))
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn block_amax(xb: &[f32]) -> f32 {
+    let mut amax = 0.0f32;
+    for &v in xb {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    amax
 }
 
 #[inline]
 fn dot_q4k_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
-    let mut qlo = [0u8; 32];
-    let mut qhi = [0u8; 32];
     let mut sb = 0usize;
     for blk in raw.chunks_exact(144) {
         let d = f16_to_f32(&blk[0..2]);
@@ -530,16 +790,15 @@ fn dot_q4k_row(raw: &[u8], qa: &QuantAct) -> f32 {
         let mut is = 0usize;
         for j in 0..4 {
             let q = &blk[16 + j * 32..16 + (j + 1) * 32];
-            for l in 0..32 {
-                qlo[l] = q[l] & 0x0f;
-                qhi[l] = q[l] >> 4;
-            }
             let (sc1, m1) = get_scale_min_k4(is, scales);
             let (sc2, m2) = get_scale_min_k4(is + 1, scales);
-            let s1 = dot_u8_i8_32(&qlo, &qa.qs[sb * 32..(sb + 1) * 32]);
+            let (s1, s2) = dot_pair_q4(
+                q,
+                &qa.qs[sb * 32..(sb + 1) * 32],
+                &qa.qs[(sb + 1) * 32..(sb + 2) * 32],
+            );
             sum += d * (sc1 as f32) * qa.ds[sb] * (s1 as f32) - dmin * (m1 as f32) * qa.sums[sb];
             sb += 1;
-            let s2 = dot_u8_i8_32(&qhi, &qa.qs[sb * 32..(sb + 1) * 32]);
             sum += d * (sc2 as f32) * qa.ds[sb] * (s2 as f32) - dmin * (m2 as f32) * qa.sums[sb];
             sb += 1;
             is += 2;
@@ -551,8 +810,6 @@ fn dot_q4k_row(raw: &[u8], qa: &QuantAct) -> f32 {
 #[inline]
 fn dot_q5k_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
-    let mut qlo = [0u8; 32];
-    let mut qhi = [0u8; 32];
     let mut sb = 0usize;
     for blk in raw.chunks_exact(176) {
         let d = f16_to_f32(&blk[0..2]);
@@ -564,16 +821,18 @@ fn dot_q5k_row(raw: &[u8], qa: &QuantAct) -> f32 {
         let mut u2: u8 = 2;
         for j in 0..4 {
             let ql = &blk[48 + j * 32..48 + (j + 1) * 32];
-            for l in 0..32 {
-                qlo[l] = (ql[l] & 0x0f) | if qh[l] & u1 != 0 { 16 } else { 0 };
-                qhi[l] = (ql[l] >> 4) | if qh[l] & u2 != 0 { 16 } else { 0 };
-            }
             let (sc1, m1) = get_scale_min_k4(is, scales);
             let (sc2, m2) = get_scale_min_k4(is + 1, scales);
-            let s1 = dot_u8_i8_32(&qlo, &qa.qs[sb * 32..(sb + 1) * 32]);
+            let (s1, s2) = dot_pair_q5(
+                ql,
+                qh,
+                u1,
+                u2,
+                &qa.qs[sb * 32..(sb + 1) * 32],
+                &qa.qs[(sb + 1) * 32..(sb + 2) * 32],
+            );
             sum += d * (sc1 as f32) * qa.ds[sb] * (s1 as f32) - dmin * (m1 as f32) * qa.sums[sb];
             sb += 1;
-            let s2 = dot_u8_i8_32(&qhi, &qa.qs[sb * 32..(sb + 1) * 32]);
             sum += d * (sc2 as f32) * qa.ds[sb] * (s2 as f32) - dmin * (m2 as f32) * qa.sums[sb];
             sb += 1;
             is += 2;
@@ -587,10 +846,6 @@ fn dot_q5k_row(raw: &[u8], qa: &QuantAct) -> f32 {
 #[inline]
 fn dot_q6k_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
-    let mut q1 = [0i8; 32];
-    let mut q2 = [0i8; 32];
-    let mut q3 = [0i8; 32];
-    let mut q4 = [0i8; 32];
     let mut sb = 0usize;
     for blk in raw.chunks_exact(210) {
         let d = f16_to_f32(&blk[208..210]);
@@ -598,42 +853,22 @@ fn dot_q6k_row(raw: &[u8], qa: &QuantAct) -> f32 {
             let ql = &blk[n * 64..(n + 1) * 64];
             let qh = &blk[128 + n * 32..128 + (n + 1) * 32];
             let sc = &blk[192 + n * 8..192 + (n + 1) * 8];
-            for l in 0..32 {
-                q1[l] = (((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32) as i8;
-                q2[l] = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32) as i8;
-                q3[l] = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32) as i8;
-                q4[l] = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32) as i8;
-            }
-            let x0 = &qa.qs[sb * 32..(sb + 1) * 32];
-            let s0a = dot_i8_i8_16(&q1[0..16], &x0[0..16]);
-            let s0b = dot_i8_i8_16(&q1[16..32], &x0[16..32]);
+            let s = dot_quads_q6(ql, qh, &qa.qs[sb * 32..sb * 32 + 128]);
             sum += d
                 * qa.ds[sb]
-                * (sc[0] as i8 as f32 * s0a as f32 + sc[1] as i8 as f32 * s0b as f32);
+                * (sc[0] as i8 as f32 * s[0] as f32 + sc[1] as i8 as f32 * s[1] as f32);
             sb += 1;
-
-            let x1 = &qa.qs[sb * 32..(sb + 1) * 32];
-            let s1a = dot_i8_i8_16(&q2[0..16], &x1[0..16]);
-            let s1b = dot_i8_i8_16(&q2[16..32], &x1[16..32]);
             sum += d
                 * qa.ds[sb]
-                * (sc[2] as i8 as f32 * s1a as f32 + sc[3] as i8 as f32 * s1b as f32);
+                * (sc[2] as i8 as f32 * s[2] as f32 + sc[3] as i8 as f32 * s[3] as f32);
             sb += 1;
-
-            let x2 = &qa.qs[sb * 32..(sb + 1) * 32];
-            let s2a = dot_i8_i8_16(&q3[0..16], &x2[0..16]);
-            let s2b = dot_i8_i8_16(&q3[16..32], &x2[16..32]);
             sum += d
                 * qa.ds[sb]
-                * (sc[4] as i8 as f32 * s2a as f32 + sc[5] as i8 as f32 * s2b as f32);
+                * (sc[4] as i8 as f32 * s[4] as f32 + sc[5] as i8 as f32 * s[5] as f32);
             sb += 1;
-
-            let x3 = &qa.qs[sb * 32..(sb + 1) * 32];
-            let s3a = dot_i8_i8_16(&q4[0..16], &x3[0..16]);
-            let s3b = dot_i8_i8_16(&q4[16..32], &x3[16..32]);
             sum += d
                 * qa.ds[sb]
-                * (sc[6] as i8 as f32 * s3a as f32 + sc[7] as i8 as f32 * s3b as f32);
+                * (sc[6] as i8 as f32 * s[6] as f32 + sc[7] as i8 as f32 * s[7] as f32);
             sb += 1;
         }
     }
@@ -643,14 +878,12 @@ fn dot_q6k_row(raw: &[u8], qa: &QuantAct) -> f32 {
 #[inline]
 fn dot_q8_0_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
-    let mut w = [0i8; 32];
     for (sb, blk) in raw.chunks_exact(34).enumerate() {
         let d = f16_to_f32(&blk[0..2]);
-        for i in 0..32 {
-            w[i] = blk[2 + i] as i8;
-        }
-        let xb = &qa.qs[sb * 32..(sb + 1) * 32];
-        let s = dot_i8_i8_16(&w[0..16], &xb[0..16]) + dot_i8_i8_16(&w[16..32], &xb[16..32]);
+        // SAFETY: every Q8_0 block is 34 bytes, so `blk[2..34]` is 32 initialized bytes
+        // reinterpreted as i8 (all bit patterns are valid i8 values). No copy is made.
+        let w: &[i8] = unsafe { core::slice::from_raw_parts(blk.as_ptr().add(2) as *const i8, 32) };
+        let s = dot_i8_i8_32(w, &qa.qs[sb * 32..(sb + 1) * 32]);
         sum += d * qa.ds[sb] * (s as f32);
     }
     sum
@@ -659,15 +892,9 @@ fn dot_q8_0_row(raw: &[u8], qa: &QuantAct) -> f32 {
 #[inline]
 fn dot_q4_0_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
-    let mut w = [0i8; 32];
     for (sb, blk) in raw.chunks_exact(18).enumerate() {
         let d = f16_to_f32(&blk[0..2]);
-        for j in 0..16 {
-            w[j] = ((blk[2 + j] & 0x0f) as i32 - 8) as i8;
-            w[j + 16] = ((blk[2 + j] >> 4) as i32 - 8) as i8;
-        }
-        let xb = &qa.qs[sb * 32..(sb + 1) * 32];
-        let s = dot_i8_i8_16(&w[0..16], &xb[0..16]) + dot_i8_i8_16(&w[16..32], &xb[16..32]);
+        let s = dot_q4_0_32(&blk[2..18], &qa.qs[sb * 32..(sb + 1) * 32]);
         sum += d * qa.ds[sb] * (s as f32);
     }
     sum
@@ -736,5 +963,282 @@ pub fn matvec_quant(
                 out[r] = acc;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg_bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            v.push((s >> 33) as u8);
+        }
+        v
+    }
+
+    fn lcg_i8(n: usize, seed: u64) -> Vec<i8> {
+        lcg_bytes(n, seed).into_iter().map(|b| b as i8).collect()
+    }
+
+    fn lcg_f32(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((s >> 40) as f32) / 16777216.0) - 0.5
+            })
+            .collect()
+    }
+
+    /// Overwrite the f16 scale fields of each block with a small finite value so the
+    /// randomized payload cannot produce NaN/Inf scales.
+    fn patch_scales(ty: GgmlType, raw: &mut [u8]) {
+        let (ts, offs): (usize, &[usize]) = match ty {
+            GgmlType::Q4K => (144, &[0, 2]),
+            GgmlType::Q5K => (176, &[0, 2]),
+            GgmlType::Q6K => (210, &[208]),
+            GgmlType::Q8_0 => (34, &[0]),
+            GgmlType::Q4_0 => (18, &[0]),
+            _ => return,
+        };
+        let h = f32_to_f16_bits(0.02).to_le_bytes();
+        for blk in raw.chunks_mut(ts) {
+            for &o in offs {
+                blk[o..o + 2].copy_from_slice(&h);
+            }
+        }
+    }
+
+    // --- fused sub-block dot helpers vs a straightforward reference -----------
+
+    #[test]
+    fn dot_pair_q4_matches_reference_for_all_nibbles() {
+        let mut q = vec![0u8; 32];
+        for i in 0..32 {
+            q[i] = ((i * 7 + 3) & 0x0f) as u8 | (((15 - (i % 16)) & 0x0f) as u8) << 4;
+        }
+        let xl = lcg_i8(32, 0xA1);
+        let xh = lcg_i8(32, 0xB2);
+        let (lo, hi) = dot_pair_q4(&q, &xl, &xh);
+        let mut rlo = 0i32;
+        let mut rhi = 0i32;
+        for l in 0..32 {
+            rlo += (q[l] & 0x0f) as i32 * xl[l] as i32;
+            rhi += (q[l] >> 4) as i32 * xh[l] as i32;
+        }
+        assert_eq!((lo, hi), (rlo, rhi));
+    }
+
+    #[test]
+    fn dot_pair_q5_matches_reference_for_all_high_bit_masks() {
+        let ql = lcg_bytes(32, 0xC3);
+        let qh = lcg_bytes(32, 0xD4);
+        let xl = lcg_i8(32, 0xE5);
+        let xh = lcg_i8(32, 0xF6);
+        for shift in 0..4u32 {
+            let u1 = 1u8 << (2 * shift);
+            let u2 = 2u8 << (2 * shift);
+            let (lo, hi) = dot_pair_q5(&ql, &qh, u1, u2, &xl, &xh);
+            let mut rlo = 0i32;
+            let mut rhi = 0i32;
+            for l in 0..32 {
+                rlo += ((ql[l] & 0x0f) as i32 + if qh[l] & u1 != 0 { 16 } else { 0 })
+                    * xl[l] as i32;
+                rhi += ((ql[l] >> 4) as i32 + if qh[l] & u2 != 0 { 16 } else { 0 })
+                    * xh[l] as i32;
+            }
+            assert_eq!((lo, hi), (rlo, rhi), "shift={shift}");
+        }
+    }
+
+    #[test]
+    fn dot_quads_q6_matches_reference() {
+        let ql = lcg_bytes(64, 0x11);
+        let qh = lcg_bytes(32, 0x22);
+        let x = lcg_i8(128, 0x33);
+        let got = dot_quads_q6(&ql, &qh, &x);
+        let mut want = [0i32; 8];
+        for l in 0..32 {
+            let h = if l < 16 { 0 } else { 1 };
+            let q1 = ((ql[l] & 0x0f) as i32 | ((qh[l] & 3) as i32) << 4) - 32;
+            let q2 = ((ql[l + 32] & 0x0f) as i32 | (((qh[l] >> 2) & 3) as i32) << 4) - 32;
+            let q3 = ((ql[l] >> 4) as i32 | (((qh[l] >> 4) & 3) as i32) << 4) - 32;
+            let q4 = ((ql[l + 32] >> 4) as i32 | (((qh[l] >> 6) & 3) as i32) << 4) - 32;
+            want[h] += q1 * x[l] as i32;
+            want[2 + h] += q2 * x[32 + l] as i32;
+            want[4 + h] += q3 * x[64 + l] as i32;
+            want[6 + h] += q4 * x[96 + l] as i32;
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn dot_q4_0_32_and_q8_0_reference() {
+        let q16 = lcg_bytes(16, 0x44);
+        let x = lcg_i8(32, 0x55);
+        let mut want = 0i32;
+        for j in 0..16 {
+            want += ((q16[j] & 0x0f) as i32 - 8) * x[j] as i32;
+            want += ((q16[j] >> 4) as i32 - 8) * x[j + 16] as i32;
+        }
+        assert_eq!(dot_q4_0_32(&q16, &x), want);
+
+        let a = lcg_i8(32, 0x66);
+        let b = lcg_i8(32, 0x77);
+        let mut want32 = 0i32;
+        for i in 0..32 {
+            want32 += a[i] as i32 * b[i] as i32;
+        }
+        assert_eq!(dot_i8_i8_32(&a, &b), want32);
+    }
+
+    // --- dequantization references -------------------------------------------
+
+    #[test]
+    fn dequant_q8_0_q4_0_exact_reference() {
+        // Q8_0: d = 0.5, q[i] = i - 16
+        let mut raw = vec![0u8; 34];
+        raw[0..2].copy_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        for i in 0..32 {
+            raw[2 + i] = ((i as i32 - 16) as i8) as u8;
+        }
+        let mut out = vec![0.0f32; 32];
+        dequant_row_into(GgmlType::Q8_0, &raw, &mut out);
+        for i in 0..32 {
+            assert_eq!(out[i], (i as f32 - 16.0) * 0.5, "q8_0 i={i}");
+        }
+
+        // Q4_0: d = 1.0, low nibble j -> j-8, high nibble j -> 15-j-8
+        let mut raw4 = vec![0u8; 18];
+        raw4[0..2].copy_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+        for j in 0..16 {
+            raw4[2 + j] = (j as u8 & 0x0f) | (((15 - j) as u8 & 0x0f) << 4);
+        }
+        dequant_row_into(GgmlType::Q4_0, &raw4, &mut out);
+        for j in 0..16 {
+            assert_eq!(out[j], j as f32 - 8.0, "q4_0 lo j={j}");
+            assert_eq!(out[j + 16], (15 - j) as f32 - 8.0, "q4_0 hi j={j}");
+        }
+    }
+
+    #[test]
+    fn dequant_q6k_all_minus_32_with_unit_scale() {
+        // ql = 0, qh = 0, sc = 1 -> every value = -32 * d (d = 0.25).
+        let mut raw = vec![0u8; 210];
+        raw[208..210].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+        for b in raw.iter_mut().take(208).skip(192) {
+            *b = 1;
+        }
+        let mut out = vec![0.0f32; 256];
+        dequant_row_into(GgmlType::Q6K, &raw, &mut out);
+        for (i, v) in out.iter().enumerate() {
+            assert_eq!(*v, -8.0, "q6k i={i}");
+        }
+    }
+
+    #[test]
+    fn dequant_q4k_zero_quants_with_zero_scales_is_zero() {
+        let mut raw = vec![0u8; 144];
+        raw[0..2].copy_from_slice(&f32_to_f16_bits(0.1).to_le_bytes());
+        raw[2..4].copy_from_slice(&f32_to_f16_bits(0.1).to_le_bytes());
+        // scales/min bytes all zero -> d1 = dm1 = 0
+        let mut out = vec![9.0f32; 256];
+        dequant_row_into(GgmlType::Q4K, &raw, &mut out);
+        assert!(out.iter().all(|v| *v == 0.0));
+    }
+
+    // --- row alignment contract ----------------------------------------------
+
+    #[test]
+    fn row_bytes_rejects_unaligned_k_and_accepts_aligned() {
+        assert!(GgmlType::Q4K.row_bytes(255).is_none());
+        assert!(GgmlType::Q4K.row_bytes(100).is_none());
+        assert_eq!(GgmlType::Q4K.row_bytes(256), Some(144));
+        assert_eq!(GgmlType::Q4K.row_bytes(768), Some(3 * 144));
+        assert!(GgmlType::Q8_0.row_bytes(33).is_none());
+        assert_eq!(GgmlType::Q8_0.row_bytes(96), Some(3 * 34));
+    }
+
+    // --- fused matvec vs dequant + naive f32 dot ------------------------------
+
+    #[test]
+    fn matvec_quant_matches_dequant_dot_for_hot_types() {
+        let cases = [
+            (GgmlType::Q4K, 256usize),
+            (GgmlType::Q5K, 256),
+            (GgmlType::Q6K, 256),
+            (GgmlType::Q8_0, 32),
+            (GgmlType::Q4_0, 32),
+        ];
+        for (ty, bs) in cases {
+            for blocks in [1usize, 3] {
+                let k = bs * blocks;
+                let n = 3; // odd row count
+                let row_b = ty.row_bytes(k).unwrap();
+                let mut raw = lcg_bytes(row_b * n, 0x5EED ^ ty.id() as u64);
+                patch_scales(ty, &mut raw);
+                let x = lcg_f32(k, 0xC0FFEE ^ ty.id() as u64);
+                let mut qa = QuantAct::new(k);
+                let mut out = vec![0.0f32; n];
+                matvec_quant(ty, &raw, k, n, &x, &mut qa, &mut out);
+                for r in 0..n {
+                    let mut deq = vec![0.0f32; k];
+                    dequant_row_into(ty, &raw[r * row_b..(r + 1) * row_b], &mut deq);
+                    let expect: f32 = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
+                    // The activation is Q8_0-quantized once per matvec (<= 0.5/127 per
+                    // element), so the error is bounded by ~0.4% of the L1 dot norm.
+                    let l1: f32 = deq.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum();
+                    assert!(
+                        (out[r] - expect).abs() <= 0.01 * l1 + 1e-3,
+                        "ty={ty:?} blocks={blocks} r={r}: got {} expect {} (l1={})",
+                        out[r],
+                        expect,
+                        l1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quant_act_keeps_bit_exact_block_amax_and_sums() {
+        let x = lcg_f32(96, 0x99);
+        let mut qa = QuantAct::new(96);
+        qa.quantize(&x);
+        for b in 0..3 {
+            let xb = &x[b * 32..(b + 1) * 32];
+            let mut amax = 0.0f32;
+            let mut sum = 0.0f32;
+            for &v in xb {
+                if v.abs() > amax {
+                    amax = v.abs();
+                }
+                sum += v;
+            }
+            assert_eq!(qa.sums[b], sum, "sum b={b}");
+            // ds = amax / 127.0, so ds * 127 must round-trip to amax.
+            assert_eq!(qa.ds[b] * 127.0, amax, "amax b={b}");
+            for i in 0..32 {
+                let q = qa.qs[b * 32 + i] as i32;
+                assert!((-127..=127).contains(&q), "q out of range b={b} i={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn quant_act_zero_block_produces_zero_quants() {
+        let x = vec![0.0f32; 32];
+        let mut qa = QuantAct::new(32);
+        qa.quantize(&x);
+        assert_eq!(qa.ds[0], 0.0);
+        assert!(qa.qs[..32].iter().all(|q| *q == 0));
     }
 }

@@ -622,3 +622,31 @@ fn cabi_model_buf_alloc_zero_bytes_is_handled() {
     let _ = ptr;
     assert_eq!(denno_wasm::denno_init_from_staged(), -1);
 }
+
+#[test]
+fn cabi_model_buf_grow_preserves_prefix_across_reallocation() {
+    // Streaming a model of unknown length: grow in doubling steps, keep the prefix.
+    let p0 = denno_wasm::denno_model_buf_grow(1024);
+    assert!(!p0.is_null());
+    // SAFETY: `p0` points at >= 1024 writable bytes returned by the grow export.
+    unsafe {
+        for i in 0..1024 {
+            *p0.add(i) = (i % 251) as u8;
+        }
+    }
+    let p1 = denno_wasm::denno_model_buf_grow(8192);
+    assert!(!p1.is_null());
+    // SAFETY: `p1` points at >= 8192 readable bytes owned by the staging buffer.
+    unsafe {
+        for i in 0..1024 {
+            assert_eq!(*p1.add(i), (i % 251) as u8, "prefix byte {i} lost on grow");
+        }
+        // The appended tail must be zero-initialised.
+        for i in 1024..8192 {
+            assert_eq!(*p1.add(i), 0, "tail byte {i} not zeroed");
+        }
+    }
+    // A request smaller than the current length must not move or shrink the buffer.
+    let p2 = denno_wasm::denno_model_buf_grow(64);
+    assert_eq!(p2, p1);
+}
