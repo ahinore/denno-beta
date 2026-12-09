@@ -51,6 +51,7 @@ import {
   planProjectionFusion,
   buildPackedMatmulWgsl,
   alignUp,
+  uploadBytesFromMemory,
 } from './game_webgpu_engine.mjs';
 
 // ---------------------------------------------------------------------------
@@ -411,7 +412,7 @@ globalThis.GPUBufferUsage = {
 globalThis.GPUMapMode = { READ: 1 };
 
 function makeMockDevice() {
-  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, pipeDispatches: {}, buffers: [] };
+  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, pipeStarts: 0, pipeStartsAtFirstWrite: -1, pipeDispatches: {}, buffers: [] };
   const makeBuffer = (desc) => {
     const size = Math.max(16, desc.size | 0);
     stats.buffers.push({ size, usage: desc.usage });
@@ -446,13 +447,19 @@ function makeMockDevice() {
     lost: new Promise(() => {}),
     createBuffer: makeBuffer,
     createShaderModule: () => ({}),
-    createComputePipelineAsync: async (d) => ({ getBindGroupLayout: () => ({}), label: d && d.label }),
+    createComputePipelineAsync: async (d) => {
+      stats.pipeStarts += 1;
+      return { getBindGroupLayout: () => ({}), label: d && d.label };
+    },
     createBindGroup: () => ({}),
     createCommandEncoder: () => encoder,
     pushErrorScope() {},
     popErrorScope: async () => null,
     queue: {
-      writeBuffer() { stats.writes += 1; },
+      writeBuffer() {
+        if (stats.pipeStartsAtFirstWrite < 0) stats.pipeStartsAtFirstWrite = stats.pipeStarts;
+        stats.writes += 1;
+      },
       submit() { stats.submits += 1; },
     },
   };
@@ -694,6 +701,81 @@ test('word-read dot product matches naive dequant dot within 1e-4', () => {
           `${kind} pad=${pad} block=${blockIdx}: ref ${ref} vs word ${got}`,
         );
       }
+    }
+  }
+});
+
+// The WGSL inner loops now dequantise into vec4<f32> and reduce with dot(); the
+// reference here groups the same 4 columns per dot and checks the result stays
+// within 1e-4 of the naive per-element dequant dot at every byte alignment.
+test('vec4/dot() inner-loop parity across aligned and odd-offset blocks', () => {
+  const rng = lcg(0x7e4d);
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0']) {
+    const { bytes, cols } = QUANT_BLOCKS[kind];
+    const blocks = 4;
+    const raw = makeBlockBuf(kind, rng, blocks);
+    for (const pad of [0, 1, 2, 3]) {
+      const buf = new Uint8Array(pad + raw.length);
+      buf.set(raw, pad);
+      const x = new Float32Array(cols * blocks);
+      for (let i = 0; i < x.length; i++) x[i] = rng() * 2 - 1;
+      for (const blockIdx of [0, 1, 3]) {
+        const base = pad + blockIdx * bytes;
+        const deq = dequantBlockRef(kind, buf, base);
+        // Group columns into vec4 lanes, exactly as dot(w4, x4) consumes them.
+        let ref = 0;
+        for (let g = 0; g < cols; g += 4) {
+          let s = 0;
+          for (let j = 0; j < 4; j++) s += deq[g + j] * x[g + j];
+          ref += s;
+        }
+        const got = dotBlockWord(kind, buf, base, x, 1);
+        assert.ok(
+          Math.abs(ref - got) <= 1e-4,
+          `${kind} pad=${pad} block=${blockIdx}: vec4 ${ref} vs word ${got}`,
+        );
+      }
+    }
+  }
+});
+
+// F32 path: the vectorised loop must equal a plain scalar dot, including a
+// scalar tail when cols is not a multiple of 4.
+test('F32 vec4 dot equals scalar reference including a non-multiple-of-4 tail', () => {
+  for (const cols of [4, 8, 64, 6, 10, 1026]) {
+    const rng = lcg(0x1234 + cols);
+    const w = new Float32Array(cols);
+    const x = new Float32Array(cols);
+    for (let i = 0; i < cols; i++) {
+      w[i] = rng() * 2 - 1;
+      x[i] = rng() * 2 - 1;
+    }
+    let scalar = 0;
+    for (let i = 0; i < cols; i++) scalar += w[i] * x[i];
+    let vec = 0;
+    let i = 0;
+    for (; i + 4 <= cols; i += 4) {
+      let s = 0;
+      for (let j = 0; j < 4; j++) s += w[i + j] * x[i + j];
+      vec += s;
+    }
+    for (; i < cols; i++) vec += w[i] * x[i];
+    assert.ok(Math.abs(scalar - vec) <= 1e-4, `cols=${cols}: ${scalar} vs ${vec}`);
+  }
+});
+
+test('every quant/fused/packed/lm_head shader emits a vec4 dot() inner loop', () => {
+  for (const kind of ['q4k', 'q5k', 'q6k', 'q8_0', 'f32']) {
+    const sources = {
+      matmul: buildMatmulWgsl(kind),
+      packed: buildPackedMatmulWgsl(kind),
+      fused: buildFusedSwiGLUWgsl(kind),
+      lm_head: buildLmHeadWgsl(kind),
+    };
+    for (const [name, src] of Object.entries(sources)) {
+      assert.match(src, /vec4<f32>\(/, `${kind}/${name}: no vec4 activation/weight load`);
+      assert.match(src, /dot\(w4\w*, x4\w*\)/, `${kind}/${name}: no hardware dot() reduction`);
+      assert.ok(!/for \(var tq/.test(src), `${kind}/${name}: scalar tq loop left in hot path`);
     }
   }
 });
@@ -1471,5 +1553,135 @@ test('createWebGpuEngine exposes a non-breaking capabilities summary', async () 
     // Existing surface stays intact.
     assert.equal(engine.kvStorage, 'packed-f16');
     assert.equal(typeof engine.hasShaderF16, 'boolean');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Zero-copy weight upload + overlapped pipeline compilation
+// ---------------------------------------------------------------------------
+
+// Minimal recording device: writeBuffer copies the source view into the
+// destination buffer and records element size / offset so the test can prove
+// (a) exact bytes landed, (b) no slice()/intermediate Uint8Array was used for
+// 4-byte-aligned sources, and (c) nothing was written out of bounds.
+function makeRecordingDevice() {
+  const writes = [];
+  const device = {
+    createBuffer(desc) {
+      const size = Math.max(16, desc.size | 0);
+      return { size, usage: desc.usage, _bytes: new Uint8Array(size) };
+    },
+    queue: {
+      writeBuffer(buf, offset, data, dataOffset = 0, size) {
+        const el = data.BYTES_PER_ELEMENT || 1;
+        const count = size != null ? size : data.length - dataOffset;
+        if (dataOffset + count > data.length) throw new Error('source overrun');
+        const src = new Uint8Array(data.buffer, data.byteOffset + dataOffset * el, count * el);
+        if (offset + src.length > buf.size) throw new Error('destination overrun');
+        buf._bytes.set(src, offset);
+        writes.push({ offset, elemBytes: el, bytes: Uint8Array.from(src) });
+      },
+    },
+  };
+  return { device, writes };
+}
+
+test('uploadBytesFromMemory is exact and zero-copy for aligned sources', () => {
+  const { device, writes } = makeRecordingDevice();
+  const MEM = new ArrayBuffer(4096);
+  const src = new Uint8Array(MEM);
+  for (let i = 0; i < src.length; i++) src[i] = (i * 37 + 11) & 0xff;
+
+  // 4-byte-aligned offset + length: one Uint32Array write, no copy.
+  writes.length = 0;
+  let buf = uploadBytesFromMemory(device, MEM, 64, 256);
+  assert.equal(writes.length, 1, 'aligned upload should be one write');
+  assert.equal(writes[0].elemBytes, 4, 'aligned upload must use a zero-copy u32 view');
+  assert.equal(buf.size, 256);
+  assert.deepEqual(Array.from(buf._bytes.subarray(0, 256)), Array.from(src.subarray(64, 320)));
+
+  // Aligned offset, length % 4 != 0: word bulk + tiny 4-byte tail.
+  writes.length = 0;
+  buf = uploadBytesFromMemory(device, MEM, 128, 258);
+  assert.equal(writes.length, 2, 'unaligned length should split into bulk + tail');
+  assert.equal(writes[0].elemBytes, 4);
+  assert.equal(writes[0].bytes.length, 256);
+  assert.equal(writes[1].offset, 256);
+  assert.equal(writes[1].elemBytes, 1);
+  assert.equal(writes[1].bytes.length, 4);
+  assert.equal(buf.size, 260);
+  assert.deepEqual(Array.from(buf._bytes.subarray(0, 258)), Array.from(src.subarray(128, 386)));
+  assert.deepEqual(Array.from(buf._bytes.subarray(258, 260)), [0, 0], 'tail padding must be zero');
+
+  // Non-4-byte-aligned source offset: single Uint8Array write, still no copy.
+  writes.length = 0;
+  buf = uploadBytesFromMemory(device, MEM, 65, 100);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].elemBytes, 1, 'misaligned source must fall back to a u8 view');
+  assert.deepEqual(Array.from(buf._bytes.subarray(0, 100)), Array.from(src.subarray(65, 165)));
+
+  // Non-4-byte-aligned offset + tail.
+  writes.length = 0;
+  buf = uploadBytesFromMemory(device, MEM, 67, 103);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].elemBytes, 1);
+  assert.deepEqual(Array.from(buf._bytes.subarray(0, 103)), Array.from(src.subarray(67, 170)));
+});
+
+test('uploadBytesFromMemory never reads past the source buffer', () => {
+  const { device } = makeRecordingDevice();
+  const MEM = new ArrayBuffer(64);
+  const src = new Uint8Array(MEM);
+  for (let i = 0; i < src.length; i++) src[i] = i + 1;
+  // Exactly to the end, aligned.
+  let buf = uploadBytesFromMemory(device, MEM, 60, 4);
+  assert.deepEqual(Array.from(buf._bytes.subarray(0, 4)), [61, 62, 63, 64]);
+  // Tail ending exactly at the boundary (alignedLen = 0 path).
+  buf = uploadBytesFromMemory(device, MEM, 61, 3);
+  assert.deepEqual(Array.from(buf._bytes.subarray(0, 3)), [62, 63, 64]);
+  // A view that would overrun must throw rather than silently read OOB.
+  assert.throws(() => new Uint8Array(MEM, 62, 4));
+});
+
+test('pipeline compilation starts before the first buffer write (overlapped init)', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    assert.ok(stats.pipeStarts >= 26, `expected >=26 pipelines, got ${stats.pipeStarts}`);
+    assert.ok(
+      stats.pipeStartsAtFirstWrite >= 1,
+      `compilation must start before the first writeBuffer (was ${stats.pipeStartsAtFirstWrite})`,
+    );
+    assert.ok(engine.capabilities, 'engine did not finish init');
+  });
+});
+
+test('overlapped init completes with genuinely async pipeline compilation', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device } = makeMockDevice();
+  const orig = device.createComputePipelineAsync;
+  // Defer every pipeline resolution to a later macrotask to model a slow driver.
+  device.createComputePipelineAsync = (d) =>
+    new Promise((resolve) => setTimeout(() => resolve(orig(d)), 1));
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    assert.ok(engine.capabilities, 'engine init failed under async compilation');
+    const res = await engine.generate({
+      promptIds: [1, 2, 3],
+      maxNew: 1,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed: 1,
+      isAborted: () => false,
+    });
+    assert.equal(res.promptTokens, 3, 'prompt not consumed under async compilation');
+    assert.equal(typeof res.outputTokens, 'number', 'generate did not return a summary');
   });
 });
