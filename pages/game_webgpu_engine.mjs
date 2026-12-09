@@ -88,6 +88,47 @@ export function chooseSubgroupMode({ hasSubgroups, subgroupMinSize, subgroupMaxS
   return 'barrier';
 }
 
+// Reduction mode for shaders whose workgroup reduces a single row across all 256
+// lanes (RMSNorm / post-layer / full-prep). Unlike the 2-row MatVec, no subgroup
+// straddles two output rows here, so a fixed 64-lane subgroup is also safe and
+// enabled: subgroupAdd covers 64 lanes, then only 256/64 = 4 leaders combine.
+export function chooseReductionSubgroupMode({ hasSubgroups, subgroupMinSize, subgroupMaxSize } = {}) {
+  if (!hasSubgroups) return 'barrier';
+  if (subgroupMinSize !== subgroupMaxSize) return 'barrier';
+  if (subgroupMinSize === 16 || subgroupMinSize === 32 || subgroupMinSize === 64) {
+    return `subgroup${subgroupMinSize}`;
+  }
+  return 'barrier';
+}
+
+// Emit a full 256-lane workgroup reduction of `expr` (a per-lane f32 partial
+// sum) into `arr[0]`. `useSg` selects subgroupAdd + leader combine; otherwise a
+// 8-stage shared-memory tree. Every barrier stays in uniform control flow.
+function emitFullReduce(expr, useSg, arr = 'red') {
+  if (useSg) {
+    return /* wgsl */ `
+  let nsub = 256u / sg_size;
+  let part = subgroupAdd(${expr});
+  if (sg_id == 0u) { ${arr}[tid / sg_size] = part; }
+  workgroupBarrier();
+  if (tid == 0u) {
+    var total: f32 = 0.0;
+    for (var q: u32 = 0u; q < nsub; q = q + 1u) { total = total + ${arr}[q]; }
+    ${arr}[0] = total;
+  }
+  workgroupBarrier();`;
+  }
+  return /* wgsl */ `
+  ${arr}[tid] = ${expr};
+  workgroupBarrier();
+  var stride: u32 = 128u;
+  while (stride > 0u) {
+    if (tid < stride) { ${arr}[tid] = ${arr}[tid] + ${arr}[tid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }`;
+}
+
 // Emit the optional WGSL `enable` directives strictly at module top, before any
 // declaration (struct, binding, function). `enable subgroups;` must precede
 // `enable f16;` when both are active; order among directives is otherwise free.
@@ -810,7 +851,7 @@ ${reduce}
 // The lm_head projection dominates decode bandwidth: VOCAB (248,320) rows read
 // against an E-wide activation. Because E (1024) fits entirely in workgroup
 // shared memory, each workgroup cooperatively stages the whole `xn` vector once
-// (x_smem, 8 KiB for E <= 2048) and reuses it across 8 output rows, so the
+// (x_smem, 8 KiB for E <= 2048) and reuses it across 32 output rows, so the
 // activation is read from global memory exactly once per workgroup instead of
 // once per row. Each workgroup also fuses the repeat penalty (via a compact
 // token bitmap, preserving baseline semantics exactly) and a per-workgroup
@@ -819,14 +860,15 @@ ${reduce}
 // generic MatVec path.
 
 export const LMHEAD_MAX_E = 2048;
-// Two rows per lane: the (32,8) workgroup covers 16 output rows (ry and ry+8),
-// so every activation vec4 staged in x_smem is reused across two weight rows and
-// wgX halves to ceil(rows/16).
-export const LMHEAD_ROWS_PER_LANE = 2;
+// Four rows per lane: the (32,8) workgroup covers 32 output rows (ry, ry+8,
+// ry+16, ry+24), so every activation vec4 staged in x_smem is reused across four
+// weight rows in registers and wgX drops to ceil(rows/32). Shared memory stays
+// under 16 KiB (x_smem 8 KiB + 32x32 red 4 KiB + 32 candidate pairs 0.25 KiB).
+export const LMHEAD_ROWS_PER_LANE = 4;
 export const LMHEAD_ROWS_PER_WG = 8 * LMHEAD_ROWS_PER_LANE;
 
-// Workgroup counts for the 2-row-per-lane paths (exported for the dispatch-budget
-// audit and tests). lm_head: 16 rows/WG, MatVec: 8 rows/WG.
+// Workgroup counts for the 4-row-per-lane paths (exported for the dispatch-budget
+// audit and tests). lm_head: 32 rows/WG, MatVec: 8 rows/WG.
 export function lmHeadWgCount(rows) {
   return Math.ceil(rows / LMHEAD_ROWS_PER_WG);
 }
@@ -911,32 +953,55 @@ function emitLmHeadRow(kind, acc, rowVar = 'row', f16 = false) {
     }`;
 }
 
-// Two-row-per-lane dot-product body: row0 and row1 share each x_smem vec4 load,
-// so the activation staging traffic is halved. row1 is guarded for the odd tail.
-function emitLmHeadRows2(kind, accA, accB, f16 = false) {
+// Four-row-per-lane dot-product body: rows row0..row3 share each x_smem vec4
+// load, so one staged activation is reused across four weight rows in registers
+// and wgX drops to ceil(rows/32). row1..row3 are guarded for the odd tail.
+function emitLmHeadRows4(kind, accs, f16 = false) {
+  const [accA, accB, accC, accD] = accs;
   const xr = (e) => (f16 ? `f32(${e})` : e);
   if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k') {
     const layout = QUANT_LAYOUT[kind];
     const xOf = (e) => xr(`x_smem[bi * 256u + (${e})]`);
+    const blocks = [
+      `      ${emitCachedBlock(kind, '', accA, xOf, { rowOff: 'row_off0' })}`,
+      `      if (row1 < rows) {\n${emitCachedBlock(kind, '2', accB, xOf, { rowOff: 'row_off1', xNames: { a: 'x4a', b: 'x4b' } })}\n      }`,
+      `      if (row2 < rows) {\n${emitCachedBlock(kind, '3', accC, xOf, { rowOff: 'row_off2', xNames: { a: 'x4a', b: 'x4b' } })}\n      }`,
+      `      if (row3 < rows) {\n${emitCachedBlock(kind, '4', accD, xOf, { rowOff: 'row_off3', xNames: { a: 'x4a', b: 'x4b' } })}\n      }`,
+    ].join('\n');
     return /* wgsl */ `
     let mi = 0u;
     let n_blocks = cols >> 8u;
-    let row_off = row0 * n_blocks * ${layout.blockBytes}u;
-    let row_off2 = row1 * n_blocks * ${layout.blockBytes}u;
+    let row_off0 = row0 * n_blocks * ${layout.blockBytes}u;
+    let row_off1 = row1 * n_blocks * ${layout.blockBytes}u;
+    let row_off2 = row2 * n_blocks * ${layout.blockBytes}u;
+    let row_off3 = row3 * n_blocks * ${layout.blockBytes}u;
     for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
-      ${emitCachedBlock(kind, '', accA, xOf, { rowOff: 'row_off' })}
-      if (row1 < rows) {
-        ${emitCachedBlock(kind, '2', accB, xOf, { rowOff: 'row_off2', xNames: { a: 'x4a', b: 'x4b' } })}
-      }
+${blocks}
     }`;
   }
   if (kind === 'q8_0') {
     const s8 = (t, q = 'qw') =>
       `f32(select(i32((${q} >> ${t * 8}u) & 0xffu), i32((${q} >> ${t * 8}u) & 0xffu) - 256, ((${q} >> ${t * 8}u) & 0xffu) >= 128u))`;
+    const extra = [1, 2, 3]
+      .map((k) => {
+        const acc = [accA, accB, accC, accD][k];
+        const roff = ['roff', 'roff1', 'roff2', 'roff3'][k];
+        const suf = ['', '2', '3', '4'][k];
+        return `        if (row${k} < rows) {
+          let base${suf} = ${roff} + bi * 34u;
+          let dq${suf} = rd_f16(base${suf});
+          let qw${suf} = rd_u32(base${suf} + 2u + ioq);
+          let w4${suf} = vec4<f32>(dq${suf} * ${s8(0, `qw${suf}`)}, dq${suf} * ${s8(1, `qw${suf}`)}, dq${suf} * ${s8(2, `qw${suf}`)}, dq${suf} * ${s8(3, `qw${suf}`)});
+          ${acc}[0] = ${acc}[0] + dot(w4${suf}, x4);
+        }`;
+      })
+      .join('\n');
     return /* wgsl */ `
     let nb = cols >> 5u;
     let roff = row0 * nb * 34u;
-    let roff2 = row1 * nb * 34u;
+    let roff1 = row1 * nb * 34u;
+    let roff2 = row2 * nb * 34u;
+    let roff3 = row3 * nb * 34u;
     let subq = tid >> 3u;
     let ioq = (tid & 7u) * 4u;
     for (var b0: u32 = 0u; b0 < nb; b0 = b0 + 4u) {
@@ -949,46 +1014,50 @@ function emitLmHeadRows2(kind, accA, accB, f16 = false) {
         let w4 = vec4<f32>(dq * ${s8(0)}, dq * ${s8(1)}, dq * ${s8(2)}, dq * ${s8(3)});
         let x4 = vec4<f32>(${xr('x_smem[xo]')}, ${xr('x_smem[xo + 1u]')}, ${xr('x_smem[xo + 2u]')}, ${xr('x_smem[xo + 3u]')});
         ${accA}[0] = ${accA}[0] + dot(w4, x4);
-        if (row1 < rows) {
-          let base2 = roff2 + bi * 34u;
-          let dq2 = rd_f16(base2);
-          let qw2 = rd_u32(base2 + 2u + ioq);
-          let w42 = vec4<f32>(dq2 * ${s8(0, 'qw2')}, dq2 * ${s8(1, 'qw2')}, dq2 * ${s8(2, 'qw2')}, dq2 * ${s8(3, 'qw2')});
-          ${accB}[0] = ${accB}[0] + dot(w42, x4);
-        }
+${extra}
       }
     }`;
   }
+  // f32 / generic: one loop, four weight vec4 loads reusing the staged x vec4.
+  const rowb = ['rowb', 'rowb1', 'rowb2', 'rowb3'];
+  const accList = [accA, accB, accC, accD];
+  const mainLoop = accList
+    .map((acc, k) => {
+      const guard = k === 0 ? '' : `if (row${k} < rows) {`;
+      const close = k === 0 ? '' : '}';
+      return `      ${guard}
+        let w4${k} = vec4<f32>(
+          bitcast<f32>(w_buf[${rowb[k]} + kk]),
+          bitcast<f32>(w_buf[${rowb[k]} + kk + 1u]),
+          bitcast<f32>(w_buf[${rowb[k]} + kk + 2u]),
+          bitcast<f32>(w_buf[${rowb[k]} + kk + 3u]));
+        ${acc}[0] = ${acc}[0] + dot(w4${k}, x4);
+      ${close}`;
+    })
+    .join('\n');
+  const tailLoop = accList
+    .map((acc, k) => {
+      const guard = k === 0 ? '' : `if (row${k} < rows) {`;
+      const close = k === 0 ? '' : '}';
+      return `      ${guard}
+        ${acc}[0] = ${acc}[0] + bitcast<f32>(w_buf[${rowb[k]} + kt]) * xv;
+      ${close}`;
+    })
+    .join('\n');
   return /* wgsl */ `
     let rowb = row0 * cols;
-    let rowb2 = row1 * cols;
+    let rowb1 = row1 * cols;
+    let rowb2 = row2 * cols;
+    let rowb3 = row3 * cols;
     let nvec = cols >> 2u;
     for (var vv: u32 = tid; vv < nvec; vv = vv + 32u) {
-      let k = vv * 4u;
-      let w4 = vec4<f32>(
-        bitcast<f32>(w_buf[rowb + k]),
-        bitcast<f32>(w_buf[rowb + k + 1u]),
-        bitcast<f32>(w_buf[rowb + k + 2u]),
-        bitcast<f32>(w_buf[rowb + k + 3u]));
-      let x4 = vec4<f32>(${xr('x_smem[k]')}, ${xr('x_smem[k + 1u]')}, ${xr('x_smem[k + 2u]')}, ${xr('x_smem[k + 3u]')});
-      ${accA}[0] = ${accA}[0] + dot(w4, x4);
-      if (row1 < rows) {
-        let w42 = vec4<f32>(
-          bitcast<f32>(w_buf[rowb2 + k]),
-          bitcast<f32>(w_buf[rowb2 + k + 1u]),
-          bitcast<f32>(w_buf[rowb2 + k + 2u]),
-          bitcast<f32>(w_buf[rowb2 + k + 3u]));
-        ${accB}[0] = ${accB}[0] + dot(w42, x4);
-      }
+      let kk = vv * 4u;
+      let x4 = vec4<f32>(${xr('x_smem[kk]')}, ${xr('x_smem[kk + 1u]')}, ${xr('x_smem[kk + 2u]')}, ${xr('x_smem[kk + 3u]')});
+${mainLoop}
     }
     for (var kt: u32 = (nvec << 2u) + tid; kt < cols; kt = kt + 32u) {
-      let wv = bitcast<f32>(w_buf[rowb + kt]);
       let xv = ${xr('x_smem[kt]')};
-      ${accA}[0] = ${accA}[0] + wv * xv;
-      if (row1 < rows) {
-        let wv2 = bitcast<f32>(w_buf[rowb2 + kt]);
-        ${accB}[0] = ${accB}[0] + wv2 * xv;
-      }
+${tailLoop}
     }`;
 }
 
@@ -1008,39 +1077,77 @@ export function buildLmHeadWgsl(quantKind, opts = {}) {
     : '';
   const enable = emitEnableDirectives(useSg, !!opts.shaderF16);
   const f16 = !!opts.shaderF16;
-  const rowBody = emitLmHeadRows2(quantKind, 'accA', 'accB', f16);
+  const accs = ['accA', 'accB', 'accC', 'accD'];
+  const rowBody = emitLmHeadRows4(quantKind, accs, f16);
+  const rowOffs = [0, 8, 16, 24];
+  const rowVars = ['row0', 'row1', 'row2', 'row3'];
   const reduce = useSg
     ? /* wgsl */ `
   let nsub = 32u / sg_size;
   let partA = subgroupAdd(accA[0]);
   let partB = subgroupAdd(accB[0]);
+  let partC = subgroupAdd(accC[0]);
+  let partD = subgroupAdd(accD[0]);
   if (sg_id == 0u) {
-    red[ry * nsub + (tid / sg_size)] = partA;
+    red[(ry + 0u) * nsub + (tid / sg_size)] = partA;
     red[(ry + 8u) * nsub + (tid / sg_size)] = partB;
+    red[(ry + 16u) * nsub + (tid / sg_size)] = partC;
+    red[(ry + 24u) * nsub + (tid / sg_size)] = partD;
   }
   workgroupBarrier();
   if (tid == 0u) {
     var sA: f32 = 0.0;
     var sB: f32 = 0.0;
+    var sC: f32 = 0.0;
+    var sD: f32 = 0.0;
     for (var q: u32 = 0u; q < nsub; q = q + 1u) {
-      sA = sA + red[ry * nsub + q];
+      sA = sA + red[(ry + 0u) * nsub + q];
       sB = sB + red[(ry + 8u) * nsub + q];
+      sC = sC + red[(ry + 16u) * nsub + q];
+      sD = sD + red[(ry + 24u) * nsub + q];
     }
-    red[ry * 32u] = sA;
+    red[(ry + 0u) * 32u] = sA;
     red[(ry + 8u) * 32u] = sB;
+    red[(ry + 16u) * 32u] = sC;
+    red[(ry + 24u) * 32u] = sD;
   }
   workgroupBarrier();`
     : /* wgsl */ `
-  red[ry * 32u + tid] = accA[0];
+  red[(ry + 0u) * 32u + tid] = accA[0];
   red[(ry + 8u) * 32u + tid] = accB[0];
+  red[(ry + 16u) * 32u + tid] = accC[0];
+  red[(ry + 24u) * 32u + tid] = accD[0];
   workgroupBarrier();
   for (var s: u32 = 16u; s > 0u; s = s >> 1u) {
     if (tid < s) {
-      red[ry * 32u + tid] = red[ry * 32u + tid] + red[ry * 32u + tid + s];
+      red[(ry + 0u) * 32u + tid] = red[(ry + 0u) * 32u + tid] + red[(ry + 0u) * 32u + tid + s];
       red[(ry + 8u) * 32u + tid] = red[(ry + 8u) * 32u + tid] + red[(ry + 8u) * 32u + tid + s];
+      red[(ry + 16u) * 32u + tid] = red[(ry + 16u) * 32u + tid] + red[(ry + 16u) * 32u + tid + s];
+      red[(ry + 24u) * 32u + tid] = red[(ry + 24u) * 32u + tid] + red[(ry + 24u) * 32u + tid + s];
     }
     workgroupBarrier();
   }`;
+
+  // Penalty + per-row candidate staging, one branch per row (all guarded).
+  const candBlocks = rowVars
+    .map((rv, k) => {
+      const v = ['vA', 'vB', 'vC', 'vD'][k];
+      const off = rowOffs[k];
+      const idx = off === 0 ? 'ry' : `ry + ${off}u`;
+      return `    if (${rv} < rows) {
+      let gid = params.row_base + ${rv};
+      let bit = (penalty_map[gid >> 5u] >> (gid & 31u)) & 1u;
+      if (bit != 0u) {
+        ${v} = select(${v} * params.penalty, ${v} / params.penalty, ${v} > 0.0);
+      }
+      cand_v[${idx}] = ${v};
+      cand_i[${idx}] = gid;
+    } else {
+      cand_v[${idx}] = -1e30;
+      cand_i[${idx}] = 0u;
+    }`;
+    })
+    .join('\n');
 
   return /* wgsl */ `${enable}${matmulStructs()}
 struct LmHeadParams {
@@ -1059,12 +1166,12 @@ struct LmHeadParams {
 @group(0) @binding(3) var<storage, read_write> out_ids: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out_vals: array<f32>;
 @group(0) @binding(5) var<uniform> params: LmHeadParams;
-${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}
+${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}${emitLoaders('3', 'w_buf')}${emitLoaders('4', 'w_buf')}
 
 var<workgroup> x_smem: array<${f16 ? 'f16' : 'f32'}, 2048>;
-var<workgroup> red: array<f32, 512>;
-var<workgroup> cand_v: array<f32, 16>;
-var<workgroup> cand_i: array<u32, 16>;
+var<workgroup> red: array<f32, 1024>;
+var<workgroup> cand_v: array<f32, 32>;
+var<workgroup> cand_i: array<u32, 32>;
 
 @compute @workgroup_size(32, 8, 1)
 fn main(
@@ -1076,10 +1183,12 @@ fn main(
   let lin = ry * 32u + tid;
   let cols = params.cols;
   let rows = params.rows;
-  let row0 = wid.x * 16u + ry;
+  let row0 = wid.x * 32u + ry;
   let row1 = row0 + 8u;
+  let row2 = row0 + 16u;
+  let row3 = row0 + 24u;
 
-  // Stage the entire activation vector once per workgroup; all 16 rows reuse it.
+  // Stage the entire activation vector once per workgroup; all 32 rows reuse it.
   for (var i: u32 = lin; i < cols; i = i + 256u) {
     x_smem[i] = ${f16 ? 'f16(clamp(x_buf[i], -65504.0, 65504.0))' : 'x_buf[i]'};
   }
@@ -1087,39 +1196,22 @@ fn main(
 
   var accA: array<f32, 1>;
   var accB: array<f32, 1>;
+  var accC: array<f32, 1>;
+  var accD: array<f32, 1>;
   accA[0] = 0.0;
   accB[0] = 0.0;
+  accC[0] = 0.0;
+  accD[0] = 0.0;
   if (row0 < rows) {
 ${rowBody}
   }
 ${reduce}
   if (tid == 0u) {
-    var vA = red[ry * 32u];
+    var vA = red[(ry + 0u) * 32u];
     var vB = red[(ry + 8u) * 32u];
-    if (row0 < rows) {
-      let gid = params.row_base + row0;
-      let bit = (penalty_map[gid >> 5u] >> (gid & 31u)) & 1u;
-      if (bit != 0u) {
-        vA = select(vA * params.penalty, vA / params.penalty, vA > 0.0);
-      }
-      cand_v[ry] = vA;
-      cand_i[ry] = gid;
-    } else {
-      cand_v[ry] = -1e30;
-      cand_i[ry] = 0u;
-    }
-    if (row1 < rows) {
-      let gid = params.row_base + row1;
-      let bit = (penalty_map[gid >> 5u] >> (gid & 31u)) & 1u;
-      if (bit != 0u) {
-        vB = select(vB * params.penalty, vB / params.penalty, vB > 0.0);
-      }
-      cand_v[ry + 8u] = vB;
-      cand_i[ry + 8u] = gid;
-    } else {
-      cand_v[ry + 8u] = -1e30;
-      cand_i[ry + 8u] = 0u;
-    }
+    var vC = red[(ry + 16u) * 32u];
+    var vD = red[(ry + 24u) * 32u];
+${candBlocks}
   }
   workgroupBarrier();
   if (lin == 0u) {
@@ -1127,7 +1219,7 @@ ${reduce}
     var b1i: u32 = 0u;
     var b2v: f32 = -1e30;
     var b2i: u32 = 0u;
-    for (var q: u32 = 0u; q < 16u; q = q + 1u) {
+    for (var q: u32 = 0u; q < 32u; q = q + 1u) {
       let cv = cand_v[q];
       let ci = cand_i[q];
       if (cv > b1v) {
@@ -1467,7 +1559,27 @@ export function dotBlockWord(kind, buf, base, x, blocks = 1) {
 
 // ---- 2. RMSNorm Shader (@workgroup_size(256)) — one workgroup per token ---------
 
-const WGSL_RMSNORM = /* wgsl */ `
+// RMSNorm over one row of E elements. Each lane accumulates `vec4<f32>` column
+// groups (coalesced 16-byte reads) plus an exact scalar tail when E % 4 != 0, and
+// the row sum uses subgroupAdd when a 16/32/64-lane subgroup is available,
+// otherwise the 8-stage shared-memory tree. The second (write) pass reuses the
+// same vec4 grouping for x and the per-column norm weight.
+export function buildRmsNormWgsl(opts = {}) {
+  const sgMode = opts.subgroups
+    ? chooseReductionSubgroupMode({
+        hasSubgroups: true,
+        subgroupMinSize: opts.subgroupSize,
+        subgroupMaxSize: opts.subgroupSize,
+      })
+    : 'barrier';
+  const useSg = sgMode !== 'barrier';
+  const sgParams = useSg
+    ? `,
+  @builtin(subgroup_size) sg_size: u32,
+  @builtin(subgroup_invocation_id) sg_id: u32`
+    : '';
+  const enable = emitEnableDirectives(useSg, false);
+  return /* wgsl */ `${enable}
 struct NormParams {
   n: u32,
   eps: f32,
@@ -1484,30 +1596,45 @@ var<workgroup> smem: array<f32, 256>;
 @compute @workgroup_size(256, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>${sgParams},
 ) {
   let tid = lid.x;
   let n = params.n;
   let base = wid.x * n;
+  let nvec = n >> 2u;
   var ss: f32 = 0.0;
-  for (var i: u32 = tid; i < n; i = i + 256u) {
-    let v = x_in[base + i];
-    ss = ss + v * v;
+  for (var v: u32 = tid; v < nvec; v = v + 256u) {
+    let i = v << 2u;
+    let v4 = vec4<f32>(
+      x_in[base + i], x_in[base + i + 1u],
+      x_in[base + i + 2u], x_in[base + i + 3u]);
+    ss = ss + dot(v4, v4);
   }
-  smem[tid] = ss;
-  workgroupBarrier();
-  var stride: u32 = 128u;
-  while (stride > 0u) {
-    if (tid < stride) { smem[tid] = smem[tid] + smem[tid + stride]; }
-    workgroupBarrier();
-    stride = stride >> 1u;
+  for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
+    let x = x_in[base + i];
+    ss = ss + x * x;
   }
+${emitFullReduce('ss', useSg, 'smem')}
   let inv = inverseSqrt(smem[0] / f32(n) + params.eps);
-  for (var i: u32 = tid; i < n; i = i + 256u) {
+  for (var v: u32 = tid; v < nvec; v = v + 256u) {
+    let i = v << 2u;
+    let x4 = vec4<f32>(
+      x_in[base + i], x_in[base + i + 1u],
+      x_in[base + i + 2u], x_in[base + i + 3u]);
+    let w4 = vec4<f32>(
+      w_norm[i], w_norm[i + 1u], w_norm[i + 2u], w_norm[i + 3u]);
+    let y4 = x4 * inv * w4;
+    y_out[base + i] = y4.x;
+    y_out[base + i + 1u] = y4.y;
+    y_out[base + i + 2u] = y4.z;
+    y_out[base + i + 3u] = y4.w;
+  }
+  for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
     y_out[base + i] = x_in[base + i] * inv * w_norm[i];
   }
 }
 `;
+}
 
 // ---- 3. GDN Depthwise Causal Conv1D + SiLU (sequential over M tokens) -----------
 
@@ -1551,6 +1678,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 `;
+
+// Vectorized depthwise causal conv1d: one lane owns four contiguous channels of
+// the row-major QKV stream, so the per-token input and SiLU output move as
+// `vec4<f32>` (coalesced 16-byte transactions). The per-channel conv weight and
+// ring-buffer state remain strided scalar reads/writes because their layouts are
+// channel-major (c*d_conv + t / c*(d_conv-1) + t), but the four channels are
+// advanced independently in one pass. Only valid when cd % 4 == 0; the engine
+// keeps WGSL_GDN_CONV as the arbitrary-width scalar fallback.
+export function buildGdnConvVec4Wgsl() {
+  const curLoads = [0, 1, 2, 3].map((k) => `qkv[toff + c0 + ${k}u]`).join(', ');
+  const wLoads = [0, 1, 2, 3]
+    .map((k) => `conv_w[(c0 + ${k}u) * dc + t]`)
+    .join(', ');
+  const sLoads = [0, 1, 2, 3]
+    .map((k) => `conv_state[(c0 + ${k}u) * cs + t]`)
+    .join(', ');
+  const shift = [0, 1, 2, 3]
+    .map(
+      (k) =>
+        `conv_state[(c0 + ${k}u) * cs + t] = conv_state[(c0 + ${k}u) * cs + t + 1u];`,
+    )
+    .join('\n      ');
+  const wTail = [0, 1, 2, 3].map((k) => `conv_w[(c0 + ${k}u) * dc + cs]`).join(', ');
+  const sTail = [0, 1, 2, 3]
+    .map((k) => `conv_state[(c0 + ${k}u) * cs + cs - 1u] = cur[${k}];`)
+    .join('\n      ');
+  const outStores = [0, 1, 2, 3]
+    .map((k) => `conv_out[toff + c0 + ${k}u] = out4[${k}];`)
+    .join('\n    ');
+  return /* wgsl */ `
+${WGSL_MATH}
+struct ConvParams {
+  cd: u32,
+  d_conv: u32,
+  m: u32,
+  _p0: u32,
+}
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read> conv_w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> conv_state: array<f32>;
+@group(0) @binding(3) var<storage, read_write> conv_out: array<f32>;
+@group(0) @binding(4) var<uniform> params: ConvParams;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let c0 = gid.x * 4u;
+  if (c0 >= params.cd) { return; }
+  let dc = params.d_conv;
+  let cs = dc - 1u;
+  for (var mi: u32 = 0u; mi < params.m; mi = mi + 1u) {
+    let toff = mi * params.cd;
+    let cur = vec4<f32>(${curLoads});
+    var acc = vec4<f32>(0.0);
+    for (var t: u32 = 0u; t < cs; t = t + 1u) {
+      acc = acc + vec4<f32>(${wLoads}) * vec4<f32>(${sLoads});
+    }
+    acc = acc + vec4<f32>(${wTail}) * cur;
+    for (var t: u32 = 0u; t + 1u < cs; t = t + 1u) {
+      ${shift}
+    }
+    if (cs > 0u) {
+      ${sTail}
+    }
+    let out4 = vec4<f32>(silu(acc.x), silu(acc.y), silu(acc.z), silu(acc.w));
+    ${outStores}
+  }
+}
+`;
+}
+
+// Select the vec4 conv when the channel count is 4-aligned, else the scalar path.
+export function buildGdnConvWgsl(opts = {}) {
+  return opts.vec4 ? buildGdnConvVec4Wgsl() : WGSL_GDN_CONV;
+}
 
 // ---- 4. GDN Recurrence + L2-Norm + Gated RMSNorm (16 workgroups x 128 threads) -
 // Sequential over M tokens (causal state); 7 storage bindings + 1 uniform (<= 8).
@@ -1835,11 +2036,44 @@ fn main(
 // `pack2x16float`/`unpack2x16float`, which are CORE WGSL builtins (no `shader-f16`
 // feature required) and halve KV bandwidth + VRAM on every WebGPU device. The
 // `packKv=false` variant keeps f32 KV as a plain fallback for introspection.
-export function buildFullPrepWgsl(packKv = true) {
+export function buildFullPrepWgsl(packKv = true, opts = {}) {
   const kvType = packKv ? 'array<u32>' : 'array<f32>';
-  const kvWrite = packKv
+  const sgMode = opts.subgroups
+    ? chooseReductionSubgroupMode({
+        hasSubgroups: true,
+        subgroupMinSize: opts.subgroupSize,
+        subgroupMaxSize: opts.subgroupSize,
+      })
+    : 'barrier';
+  const useSg = sgMode !== 'barrier';
+  const sgParams = useSg
+    ? `,
+  @builtin(subgroup_size) sg_size: u32,
+  @builtin(subgroup_invocation_id) sg_id: u32`
+    : '';
+  const enable = emitEnableDirectives(useSg, false);
+  // KV write for one vec4 column group (packed f16: two u32 words, f32: four
+  // scalars). d4 is 4-aligned so the packed word offset stays word-aligned.
+  const kvWriteVec4 = packKv
     ? /* wgsl */ `
-      // Only even lanes pack, combining columns d and d+1 into one u32 word.
+      let off_u = (pos * kv_dim + h * dh + d4) >> 1u;
+      kv_k[off_u] = pack2x16float(vec2<f32>(v0, v1));
+      kv_k[off_u + 1u] = pack2x16float(vec2<f32>(v2, v3));
+      let vv4 = vec4<f32>(
+        v_in[mi * kv_dim + h * dh + d4], v_in[mi * kv_dim + h * dh + d4 + 1u],
+        v_in[mi * kv_dim + h * dh + d4 + 2u], v_in[mi * kv_dim + h * dh + d4 + 3u]);
+      kv_v[off_u] = pack2x16float(vec2<f32>(vv4.x, vv4.y));
+      kv_v[off_u + 1u] = pack2x16float(vec2<f32>(vv4.z, vv4.w));`
+    : /* wgsl */ `
+      let off = pos * kv_dim + h * dh + d4;
+      kv_k[off] = v0; kv_k[off + 1u] = v1; kv_k[off + 2u] = v2; kv_k[off + 3u] = v3;
+      kv_v[off] = v_in[mi * kv_dim + h * dh + d4];
+      kv_v[off + 1u] = v_in[mi * kv_dim + h * dh + d4 + 1u];
+      kv_v[off + 2u] = v_in[mi * kv_dim + h * dh + d4 + 2u];
+      kv_v[off + 3u] = v_in[mi * kv_dim + h * dh + d4 + 3u];`;
+  // Tail (dh % 4 != 0) scalar KV write; packed path keeps the even-lane pairing.
+  const kvWriteTail = packKv
+    ? /* wgsl */ `
       if ((d & 1u) == 0u) {
         let lo = vec_sh[d];
         let hi = vec_sh[d + 1u];
@@ -1848,14 +2082,12 @@ export function buildFullPrepWgsl(packKv = true) {
         let vlo = v_in[mi * kv_dim + h * dh + d];
         let vhi = v_in[mi * kv_dim + h * dh + d + 1u];
         kv_v[off_u] = pack2x16float(vec2<f32>(vlo, vhi));
-      }
-`
+      }`
     : /* wgsl */ `
       let off = pos * kv_dim + h * dh + d;
-      kv_k[off] = val;
-      kv_v[off] = v_in[mi * kv_dim + h * dh + d];
-`;
-  return /* wgsl */ `
+      kv_k[off] = vec_sh[d];
+      kv_v[off] = v_in[mi * kv_dim + h * dh + d];`;
+  return /* wgsl */ `${enable}
 struct FullPrepParams {
   n_head: u32,
   n_kv_head: u32,
@@ -1881,57 +2113,169 @@ var<workgroup> red: array<f32, 256>;
 @compute @workgroup_size(256, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>${sgParams},
 ) {
   let w = wid.x;
   let mi = wid.y;
   let pos = params.base_pos + mi;
-  let d = lid.x;
+  let tid = lid.x;
   let dh = params.dh;
   let qg_dim = params.n_head * 2u * dh;
   let q_dim = params.n_head * dh;
   let kv_dim = params.n_kv_head * dh;
   let is_q = w < params.n_head;
   let h = select(w - params.n_head, w, is_q);
+  let d4 = tid << 2u;
+  let nvec = dh >> 2u;
+  let tstart = nvec << 2u;
 
-  var raw: f32 = 0.0;
-  if (d < dh) {
+  // 1. QK-norm: each lane owns a vec4 column group (scalar tail for dh % 4).
+  var raw4 = vec4<f32>(0.0);
+  var rawT: f32 = 0.0;
+  var ss: f32 = 0.0;
+  if (tid < nvec) {
     if (is_q) {
-      raw = qg_buf[mi * qg_dim + h * 2u * dh + d];
+      let o = mi * qg_dim + h * 2u * dh + d4;
+      raw4 = vec4<f32>(qg_buf[o], qg_buf[o + 1u], qg_buf[o + 2u], qg_buf[o + 3u]);
     } else {
-      raw = k_in[mi * kv_dim + h * dh + d];
+      let o = mi * kv_dim + h * dh + d4;
+      raw4 = vec4<f32>(k_in[o], k_in[o + 1u], k_in[o + 2u], k_in[o + 3u]);
+    }
+    ss = dot(raw4, raw4);
+  } else {
+    let d = tstart + (tid - nvec);
+    if (d < dh) {
+      if (is_q) {
+        rawT = qg_buf[mi * qg_dim + h * 2u * dh + d];
+      } else {
+        rawT = k_in[mi * kv_dim + h * dh + d];
+      }
+      ss = rawT * rawT;
     }
   }
-  red[d] = raw * raw;
-  workgroupBarrier();
-  for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
-    if (d < s) { red[d] = red[d] + red[d + s]; }
-    workgroupBarrier();
-  }
+${emitFullReduce('ss', useSg, 'red')}
   let inv = inverseSqrt(red[0] / f32(dh) + params.eps);
-  let nw = select(qk_norm_w[dh + d], qk_norm_w[d], is_q);
-  vec_sh[d] = select(0.0, raw * inv * nw, d < dh);
-  workgroupBarrier();
-
-  // Partial interleaved RoPE on pairs (2*pair, 2*pair+1) for pair < n_rot/2
-  var val = vec_sh[d];
-  if (d < params.n_rot && params.rope_theta > 0.0) {
-    let pair = d >> 1u;
-    let ang = f32(pos) * pow(params.rope_theta, -2.0 * f32(pair) / f32(params.n_rot));
-    let c = cos(ang);
-    let s = sin(ang);
-    let x1 = vec_sh[pair * 2u];
-    let x2 = vec_sh[pair * 2u + 1u];
-    val = select(x1 * s + x2 * c, x1 * c - x2 * s, (d & 1u) == 0u);
-  }
-  vec_sh[d] = val;
-  workgroupBarrier();
-
-  if (d < dh) {
+  if (tid < nvec) {
+    var nw4: vec4<f32>;
     if (is_q) {
-      q_out[mi * q_dim + h * dh + d] = val;
+      nw4 = vec4<f32>(qk_norm_w[d4], qk_norm_w[d4 + 1u], qk_norm_w[d4 + 2u], qk_norm_w[d4 + 3u]);
     } else {
-      ${kvWrite}
+      nw4 = vec4<f32>(
+        qk_norm_w[dh + d4], qk_norm_w[dh + d4 + 1u],
+        qk_norm_w[dh + d4 + 2u], qk_norm_w[dh + d4 + 3u]);
+    }
+    let n4 = raw4 * inv * nw4;
+    vec_sh[d4] = n4.x;
+    vec_sh[d4 + 1u] = n4.y;
+    vec_sh[d4 + 2u] = n4.z;
+    vec_sh[d4 + 3u] = n4.w;
+  } else {
+    let d = tstart + (tid - nvec);
+    if (d < dh) {
+      let nw = select(qk_norm_w[dh + d], qk_norm_w[d], is_q);
+      vec_sh[d] = rawT * inv * nw;
+    }
+  }
+  workgroupBarrier();
+
+  // 2. Interleaved RoPE on pairs (2*pair, 2*pair+1). The vec4 fast path rotates
+  //    two adjacent pairs per lane; the n_rot boundary and dh tail fall back to
+  //    per-column scalar rotation reading the normalized vec_sh staging buffer.
+  if (tid < nvec) {
+    if (params.rope_theta > 0.0) {
+      if (d4 + 3u < params.n_rot) {
+        let p0 = d4 >> 1u;
+        let a0 = f32(pos) * pow(params.rope_theta, -2.0 * f32(p0) / f32(params.n_rot));
+        let c0 = cos(a0);
+        let s0 = sin(a0);
+        let p1 = p0 + 1u;
+        let a1 = f32(pos) * pow(params.rope_theta, -2.0 * f32(p1) / f32(params.n_rot));
+        let c1 = cos(a1);
+        let s1 = sin(a1);
+        let x0 = vec_sh[d4];
+        let x1 = vec_sh[d4 + 1u];
+        let x2 = vec_sh[d4 + 2u];
+        let x3 = vec_sh[d4 + 3u];
+        vec_sh[d4] = x0 * c0 - x1 * s0;
+        vec_sh[d4 + 1u] = x0 * s0 + x1 * c0;
+        vec_sh[d4 + 2u] = x2 * c1 - x3 * s1;
+        vec_sh[d4 + 3u] = x2 * s1 + x3 * c1;
+      } else {
+        // Partial group: rotate only d < n_rot, reading the unmodified
+        // normalized values into a temp before any store so adjacent pairs in
+        // the same vec4 never observe a half-rotated neighbour.
+        var tmp: array<f32, 4>;
+        tmp[0] = vec_sh[d4];
+        tmp[1] = vec_sh[d4 + 1u];
+        tmp[2] = vec_sh[d4 + 2u];
+        tmp[3] = vec_sh[d4 + 3u];
+        for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+          let d = d4 + k;
+          if (d < params.n_rot) {
+            let pair = d >> 1u;
+            let ang = f32(pos) * pow(params.rope_theta, -2.0 * f32(pair) / f32(params.n_rot));
+            let c = cos(ang);
+            let s = sin(ang);
+            let x1 = vec_sh[pair * 2u];
+            let x2 = vec_sh[pair * 2u + 1u];
+            tmp[k] = select(x1 * s + x2 * c, x1 * c - x2 * s, (d & 1u) == 0u);
+          }
+        }
+        vec_sh[d4] = tmp[0];
+        vec_sh[d4 + 1u] = tmp[1];
+        vec_sh[d4 + 2u] = tmp[2];
+        vec_sh[d4 + 3u] = tmp[3];
+      }
+    }
+  } else if (tid == nvec) {
+    // Tail (dh % 4) is handled by a single lane so the pair read/write never
+    // races across lanes: snapshot the tail, rotate, then store.
+    var ttmp: array<f32, 4>;
+    let tlen = dh - tstart;
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+      if (k < tlen) { ttmp[k] = vec_sh[tstart + k]; }
+    }
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+      let d = tstart + k;
+      if (k < tlen && d < params.n_rot && params.rope_theta > 0.0) {
+        let pair = d >> 1u;
+        let ang = f32(pos) * pow(params.rope_theta, -2.0 * f32(pair) / f32(params.n_rot));
+        let c = cos(ang);
+        let s = sin(ang);
+        let x1 = vec_sh[pair * 2u];
+        let x2 = vec_sh[pair * 2u + 1u];
+        ttmp[k] = select(x1 * s + x2 * c, x1 * c - x2 * s, (d & 1u) == 0u);
+      }
+    }
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+      if (k < tlen) { vec_sh[tstart + k] = ttmp[k]; }
+    }
+  }
+  workgroupBarrier();
+
+  // 3. Write q_out / KV. q is dense vec4; KV is either packed f16 pairs or f32.
+  if (tid < nvec) {
+    if (is_q) {
+      let o = mi * q_dim + h * dh + d4;
+      q_out[o] = vec_sh[d4];
+      q_out[o + 1u] = vec_sh[d4 + 1u];
+      q_out[o + 2u] = vec_sh[d4 + 2u];
+      q_out[o + 3u] = vec_sh[d4 + 3u];
+    } else {
+      let v0 = vec_sh[d4];
+      let v1 = vec_sh[d4 + 1u];
+      let v2 = vec_sh[d4 + 2u];
+      let v3 = vec_sh[d4 + 3u];
+      ${kvWriteVec4}
+    }
+  } else {
+    let d = tstart + (tid - nvec);
+    if (d < dh) {
+      if (is_q) {
+        q_out[mi * q_dim + h * dh + d] = vec_sh[d];
+      } else {
+        ${kvWriteTail}
+      }
     }
   }
 }
@@ -2098,7 +2442,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-const WGSL_POST_LAYER = /* wgsl */ `
+export function buildPostLayerWgsl(opts = {}) {
+  const sgMode = opts.subgroups
+    ? chooseReductionSubgroupMode({
+        hasSubgroups: true,
+        subgroupMinSize: opts.subgroupSize,
+        subgroupMaxSize: opts.subgroupSize,
+      })
+    : 'barrier';
+  const useSg = sgMode !== 'barrier';
+  const sgParams = useSg
+    ? `,
+  @builtin(subgroup_size) sg_size: u32,
+  @builtin(subgroup_invocation_id) sg_id: u32`
+    : '';
+  const enable = emitEnableDirectives(useSg, false);
+  return /* wgsl */ `${enable}
 struct PostParams {
   n: u32,
   layer: u32,
@@ -2124,7 +2483,7 @@ var<workgroup> red: array<f32, 256>;
 @compute @workgroup_size(256, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>${sgParams},
 ) {
   let tid = lid.x;
   let mi = wid.x;
@@ -2135,22 +2494,42 @@ fn main(
   let ablit = ctrl.z;
   let r_base = li * n;
   let is_last = mi == flags.m - 1u;
+  let nvec = n >> 2u;
 
   // 1. Contrastive refusal-direction abliteration projection removal (uniform control flow!)
   if (flags.refusal_ready != 0u) {
-    var dot: f32 = 0.0;
-    for (var i: u32 = tid; i < n; i = i + 256u) {
-      dot = dot + x_buf[base + i] * refusal_dirs[r_base + i];
+    var dsum: f32 = 0.0;
+    for (var v: u32 = tid; v < nvec; v = v + 256u) {
+      let i = v << 2u;
+      let x4 = vec4<f32>(
+        x_buf[base + i], x_buf[base + i + 1u],
+        x_buf[base + i + 2u], x_buf[base + i + 3u]);
+      let d4 = vec4<f32>(
+        refusal_dirs[r_base + i], refusal_dirs[r_base + i + 1u],
+        refusal_dirs[r_base + i + 2u], refusal_dirs[r_base + i + 3u]);
+      dsum = dsum + dot(x4, d4);
     }
-    red[tid] = dot;
-    workgroupBarrier();
-    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
-      if (tid < s) { red[tid] = red[tid] + red[tid + s]; }
-      workgroupBarrier();
+    for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
+      dsum = dsum + x_buf[base + i] * refusal_dirs[r_base + i];
     }
+${emitFullReduce('dsum', useSg, 'red')}
     if (ablit > 0.0) {
       let coef = ablit * red[0];
-      for (var i: u32 = tid; i < n; i = i + 256u) {
+      for (var v: u32 = tid; v < nvec; v = v + 256u) {
+        let i = v << 2u;
+        let x4 = vec4<f32>(
+          x_buf[base + i], x_buf[base + i + 1u],
+          x_buf[base + i + 2u], x_buf[base + i + 3u]);
+        let d4 = vec4<f32>(
+          refusal_dirs[r_base + i], refusal_dirs[r_base + i + 1u],
+          refusal_dirs[r_base + i + 2u], refusal_dirs[r_base + i + 3u]);
+        let y4 = x4 - coef * d4;
+        x_buf[base + i] = y4.x;
+        x_buf[base + i + 1u] = y4.y;
+        x_buf[base + i + 2u] = y4.z;
+        x_buf[base + i + 3u] = y4.w;
+      }
+      for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
         x_buf[base + i] = x_buf[base + i] - coef * refusal_dirs[r_base + i];
       }
     }
@@ -2159,24 +2538,33 @@ fn main(
 
   // 2. Layer RMS telemetry (+ optional hidden capture for fast GPU calibration)
   var ss: f32 = 0.0;
-  for (var i: u32 = tid; i < n; i = i + 256u) {
+  for (var v: u32 = tid; v < nvec; v = v + 256u) {
+    let i = v << 2u;
+    let x4 = vec4<f32>(
+      x_buf[base + i], x_buf[base + i + 1u],
+      x_buf[base + i + 2u], x_buf[base + i + 3u]);
+    ss = ss + dot(x4, x4);
+    if (flags.capture_flag != 0u && is_last) {
+      capture_buf[r_base + i] = x4.x;
+      capture_buf[r_base + i + 1u] = x4.y;
+      capture_buf[r_base + i + 2u] = x4.z;
+      capture_buf[r_base + i + 3u] = x4.w;
+    }
+  }
+  for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
     let v = x_buf[base + i];
     ss = ss + v * v;
     if (flags.capture_flag != 0u && is_last) {
       capture_buf[r_base + i] = v;
     }
   }
-  red[tid] = ss;
-  workgroupBarrier();
-  for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
-    if (tid < s) { red[tid] = red[tid] + red[tid + s]; }
-    workgroupBarrier();
-  }
+${emitFullReduce('ss', useSg, 'red')}
   if (tid == 0u && is_last) {
     layer_rms[li] = sqrt(red[0] / f32(n));
   }
 }
 `;
+}
 
 // Fused residual-2 + post-layer pass: x += scale*delta (needle ffn_scale) followed
 // by refusal-direction abliteration and the layer RMS reduction / hidden capture,
@@ -2284,7 +2672,22 @@ fn main(
 // bit-for-bit identical (the scale is read from the same controls vec4). The
 // RMS reduction reads back the values this same lane wrote, so no extra barrier
 // beyond the tree reduction is needed.
-const WGSL_RES_ADD_RMSNORM = /* wgsl */ `
+export function buildResAddRmsNormWgsl(opts = {}) {
+  const sgMode = opts.subgroups
+    ? chooseReductionSubgroupMode({
+        hasSubgroups: true,
+        subgroupMinSize: opts.subgroupSize,
+        subgroupMaxSize: opts.subgroupSize,
+      })
+    : 'barrier';
+  const useSg = sgMode !== 'barrier';
+  const sgParams = useSg
+    ? `,
+  @builtin(subgroup_size) sg_size: u32,
+  @builtin(subgroup_invocation_id) sg_id: u32`
+    : '';
+  const enable = emitEnableDirectives(useSg, false);
+  return /* wgsl */ `${enable}
 struct ResAddNormParams {
   n: u32,
   layer: u32,
@@ -2310,7 +2713,7 @@ var<workgroup> red: array<f32, 256>;
 @compute @workgroup_size(256, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>${sgParams},
 ) {
   let tid = lid.x;
   let mi = wid.x;
@@ -2318,26 +2721,49 @@ fn main(
   let base = mi * n;
   let ctrl = controls[params.layer];
   let scale = select(ctrl.x, ctrl.y, params.is_ffn != 0u);
+  let nvec = n >> 2u;
   var ss: f32 = 0.0;
-  for (var i: u32 = tid; i < n; i = i + 256u) {
+  for (var v: u32 = tid; v < nvec; v = v + 256u) {
+    let i = v << 2u;
+    let x4 = vec4<f32>(
+      x_buf[base + i], x_buf[base + i + 1u],
+      x_buf[base + i + 2u], x_buf[base + i + 3u]);
+    let d4 = vec4<f32>(
+      delta_buf[base + i], delta_buf[base + i + 1u],
+      delta_buf[base + i + 2u], delta_buf[base + i + 3u]);
+    let r4 = x4 + scale * d4;
+    x_buf[base + i] = r4.x;
+    x_buf[base + i + 1u] = r4.y;
+    x_buf[base + i + 2u] = r4.z;
+    x_buf[base + i + 3u] = r4.w;
+    ss = ss + dot(r4, r4);
+  }
+  for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
     let v = x_buf[base + i] + scale * delta_buf[base + i];
     x_buf[base + i] = v;
     ss = ss + v * v;
   }
-  red[tid] = ss;
-  workgroupBarrier();
-  var stride: u32 = 128u;
-  while (stride > 0u) {
-    if (tid < stride) { red[tid] = red[tid] + red[tid + stride]; }
-    workgroupBarrier();
-    stride = stride >> 1u;
-  }
+${emitFullReduce('ss', useSg, 'red')}
   let inv = inverseSqrt(red[0] / f32(n) + params.eps);
-  for (var i: u32 = tid; i < n; i = i + 256u) {
+  for (var v: u32 = tid; v < nvec; v = v + 256u) {
+    let i = v << 2u;
+    let x4 = vec4<f32>(
+      x_buf[base + i], x_buf[base + i + 1u],
+      x_buf[base + i + 2u], x_buf[base + i + 3u]);
+    let w4 = vec4<f32>(
+      w_norm[i], w_norm[i + 1u], w_norm[i + 2u], w_norm[i + 3u]);
+    let y4 = x4 * inv * w4;
+    xn_buf[base + i] = y4.x;
+    xn_buf[base + i + 1u] = y4.y;
+    xn_buf[base + i + 2u] = y4.z;
+    xn_buf[base + i + 3u] = y4.w;
+  }
+  for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
     xn_buf[base + i] = x_buf[base + i] * inv * w_norm[i];
   }
 }
 `;
+}
 
 // ---- 8. Repeat Penalty + GPU Top-K Reduction (256 workgroups x 2 -> 512 cands) -
 
@@ -2575,21 +3001,31 @@ export function shaderSources() {
     fused_swiglu_q4k: buildFusedSwiGLUWgsl('q4k'),
     fused_swiglu_q8_0: buildFusedSwiGLUWgsl('q8_0'),
     fused_swiglu_f32: buildFusedSwiGLUWgsl('f32'),
-    rmsnorm: WGSL_RMSNORM,
+    rmsnorm: buildRmsNormWgsl(),
+    rmsnorm_sg16: buildRmsNormWgsl({ subgroups: true, subgroupSize: 16 }),
+    rmsnorm_sg32: buildRmsNormWgsl({ subgroups: true, subgroupSize: 32 }),
+    rmsnorm_sg64: buildRmsNormWgsl({ subgroups: true, subgroupSize: 64 }),
     gdn_conv: WGSL_GDN_CONV,
+    gdn_conv_vec4: buildGdnConvVec4Wgsl(),
     gdn_step: WGSL_GDN_STEP,
     gdn_step_scalar: WGSL_GDN_STEP_SCALAR,
     full_prep: buildFullPrepWgsl(true),
     full_prep_f32kv: buildFullPrepWgsl(false),
+    full_prep_sg32: buildFullPrepWgsl(true, { subgroups: true, subgroupSize: 32 }),
+    full_prep_sg64: buildFullPrepWgsl(true, { subgroups: true, subgroupSize: 64 }),
     full_attn: buildFullAttnWgsl(true),
     full_attn_f32kv: buildFullAttnWgsl(false),
     swiglu: WGSL_SWIGLU,
     res_add: WGSL_RESIDUAL_ADD,
-    res_add_norm: WGSL_RES_ADD_RMSNORM,
+    res_add_norm: buildResAddRmsNormWgsl(),
+    res_add_norm_sg32: buildResAddRmsNormWgsl({ subgroups: true, subgroupSize: 32 }),
+    res_add_norm_sg64: buildResAddRmsNormWgsl({ subgroups: true, subgroupSize: 64 }),
     packed_matmul_q4k: buildPackedMatmulWgsl('q4k'),
     packed_matmul_f32: buildPackedMatmulWgsl('f32'),
     res_post: WGSL_RESIDUAL_POST,
-    post_layer: WGSL_POST_LAYER,
+    post_layer: buildPostLayerWgsl(),
+    post_layer_sg32: buildPostLayerWgsl({ subgroups: true, subgroupSize: 32 }),
+    post_layer_sg64: buildPostLayerWgsl({ subgroups: true, subgroupSize: 64 }),
     rep_penalty: WGSL_REPEAT_PENALTY,
     topk: WGSL_TOPK_REDUCE,
     penalty_map: WGSL_PENALTY_MAP,
@@ -2901,7 +3337,7 @@ export function jsFusedResidualPost(x, delta, opts) {
   return rmsOut;
 }
 
-// JS mirror of WGSL_RES_ADD_RMSNORM for CPU parity tests. Applies
+// JS mirror of buildResAddRmsNormWgsl for CPU parity tests. Applies
 // `x += scale * delta` in place and returns the RMSNormed output
 // (`x * inv * w`), matching the fused GPU pass exactly.
 export function jsFusedResidualAddNorm(x, delta, opts) {
@@ -3024,11 +3460,19 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     subgroupMinSize: adapterInfo.subgroupMinSize,
     subgroupMaxSize: adapterInfo.subgroupMaxSize,
   });
+  // Single-row reductions (RMSNorm / post-layer / full-prep) can also use a
+  // 64-lane subgroup safely, so they have their own mode. Request the feature if
+  // either consumer can use it; fall back to barriers for both if it is denied.
+  let reductionSubgroupMode = chooseReductionSubgroupMode({
+    hasSubgroups,
+    subgroupMinSize: adapterInfo.subgroupMinSize,
+    subgroupMaxSize: adapterInfo.subgroupMaxSize,
+  });
   // Request every optional feature we detected, then degrade gracefully one
   // feature at a time if requestDevice rejects any combination, so a device is
   // always produced (barrier reduction + f32 staging as the safe fallback).
   let requiredFeatures = [];
-  if (subgroupMode !== 'barrier') requiredFeatures.push('subgroups');
+  if (subgroupMode !== 'barrier' || reductionSubgroupMode !== 'barrier') requiredFeatures.push('subgroups');
   if (hasShaderF16) requiredFeatures.push('shader-f16');
   let device;
   for (;;) {
@@ -3040,7 +3484,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     } catch (_err) {
       if (requiredFeatures.length === 0) throw _err;
       requiredFeatures = requiredFeatures.slice(0, -1);
-      if (!requiredFeatures.includes('subgroups')) subgroupMode = 'barrier';
+      if (!requiredFeatures.includes('subgroups')) {
+        subgroupMode = 'barrier';
+        reductionSubgroupMode = 'barrier';
+      }
     }
   }
   const deviceHasFeature = (name) =>
@@ -3054,6 +3501,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       : subgroupMode === 'subgroup32'
         ? { subgroups: true, subgroupSize: 32, shaderF16 }
         : { shaderF16 };
+  // Options for the single-row reduction shaders (16/32/64-lane subgroups).
+  const normOpts =
+    reductionSubgroupMode === 'barrier'
+      ? {}
+      : { subgroups: true, subgroupSize: Number(reductionSubgroupMode.slice(8)) };
 
   let deviceLost = false;
   device.lost.then(() => {
@@ -3078,6 +3530,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // scalar fallback shader keeps arbitrary ssm_dv correct.
   const gdnVec4 = cfg.ssm_dv % 4 === 0;
   const gdnStepWgsl = gdnVec4 ? WGSL_GDN_STEP : WGSL_GDN_STEP_SCALAR;
+  // Depthwise conv1d vectorizes four contiguous channels when QKV_DIM is
+  // 4-aligned, else keeps the scalar-per-channel shader.
+  const gdnConvVec4 = QKV_DIM % 4 === 0;
+  const gdnConvWgsl = buildGdnConvWgsl({ vec4: gdnConvVec4 });
 
   const dataPtr = wasm.denno_model_data_ptr();
   // Total resident weight bytes actually allocated on the GPU (weight tensors,
@@ -3139,13 +3595,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     mkPipe(buildMatmulWgsl('q6k', mmOpts), 'mm_q6k'),
     mkPipe(buildMatmulWgsl('q8_0', mmOpts), 'mm_q8_0'),
     mkPipe(buildMatmulWgsl('f32', mmOpts), 'mm_f32'),
-    mkPipe(WGSL_RMSNORM, 'rmsnorm'),
-    mkPipe(WGSL_GDN_CONV, 'gdn_conv'),
+    mkPipe(buildRmsNormWgsl(normOpts), 'rmsnorm'),
+    mkPipe(gdnConvWgsl, 'gdn_conv'),
     mkPipe(gdnStepWgsl, 'gdn_step'),
-    mkPipe(buildFullPrepWgsl(true), 'full_prep'),
+    mkPipe(buildFullPrepWgsl(true, normOpts), 'full_prep'),
     mkPipe(buildFullAttnWgsl(true), 'full_attn'),
     mkPipe(WGSL_SWIGLU, 'swiglu'),
-    mkPipe(WGSL_RES_ADD_RMSNORM, 'res_add_norm'),
+    mkPipe(buildResAddRmsNormWgsl(normOpts), 'res_add_norm'),
     mkPipe(WGSL_RESIDUAL_POST, 'res_post'),
     mkPipe(WGSL_REPEAT_PENALTY, 'rep_penalty'),
     mkPipe(WGSL_TOPK_REDUCE, 'topk'),
@@ -4055,7 +4511,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     const enc = device.createCommandEncoder();
     const pass = enc.beginComputePass();
     const swigluWg = Math.ceil((M * FF) / 256);
-    const convWg = Math.ceil(QKV_DIM / 64);
+    // vec4 conv: each of 64 lanes handles 4 channels -> 256 channels/WG.
+    const convWg = gdnConvVec4 ? Math.ceil(QKV_DIM / 256) : Math.ceil(QKV_DIM / 64);
 
     for (let li = 0; li < N_LAYER; li++) {
       const l = gpuLayers[li];
@@ -4468,11 +4925,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       scratchBytes += b.size;
       if (b.size === SMALL_BYTES) scratchPlaceholders += 1;
     }
-    const activeFastPaths = ['rows-per-lane-2', 'f16-kv', 'online-softmax', 'fused-resnorm'];
+    const activeFastPaths = ['rows-per-lane-4', 'f16-kv', 'online-softmax', 'fused-resnorm', 'vec4-norm'];
     if (BATCH_CAP > 1) activeFastPaths.push('batched-prefill');
     if (subgroupMode !== 'barrier') activeFastPaths.push('subgroup-reduce');
+    if (reductionSubgroupMode !== 'barrier') activeFastPaths.push('subgroup-reduce-norm');
     if (shaderF16) activeFastPaths.push('shader-f16');
     if (gdnVec4) activeFastPaths.push('vec4-gdn');
+    if (gdnConvVec4) activeFastPaths.push('vec4-gdn-conv');
     if (fusedLmHead) activeFastPaths.push('fused-lm-head');
     if (allFfnFused) activeFastPaths.push('fused-swiglu');
     if (allGdnPacked) activeFastPaths.push('packed-gdn-proj');
