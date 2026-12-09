@@ -2673,14 +2673,45 @@ export function sampleTopCandidates(ids, vals, temperature, topK, topP, rng) {
 
 // ---- Prefill chunk planner ----------------------------------------------------
 
-// Split `n` tokens into contiguous chunks of at most `B` tokens (clean tail handling).
+// Split `n` tokens into contiguous chunks of at most `B` tokens (clean tail
+// handling). `B` is clamped to [1, MAX_PREFILL_B] so a caller can never request a
+// chunk larger than the fixed `acc: array<f32, 16>` per-lane accumulator or a
+// non-positive step. Every returned chunk reports its exact token count `m`, so
+// the batched dispatch grids are always sized to the real chunk size (never to a
+// padded `MAX_PREFILL_B`), which keeps short Turn 2+ delta prefills waste-free.
 export function planPrefillChunks(n, B = MAX_PREFILL_B) {
+  const total = Math.max(0, n | 0);
+  const step = Math.min(MAX_PREFILL_B, Math.max(1, B | 0));
   const chunks = [];
-  const step = Math.max(1, B | 0);
-  for (let start = 0; start < n; start += step) {
-    chunks.push({ start, m: Math.min(step, n - start) });
+  for (let start = 0; start < total; start += step) {
+    chunks.push({ start, m: Math.min(step, total - start) });
   }
   return chunks;
+}
+
+// Pick the largest safe batched-prefill chunk size for a device's memory limits.
+//
+// Every token-major scratch buffer and every fused-projection output buffer holds
+// `B * rowWidth` f32 elements, so the per-token row width (`rowWidths`, in f32
+// elements) times the batch size times 4 must fit the smaller of
+// `maxStorageBufferBindingSize` and `maxBufferSize`. We start at `maxCap`
+// (<= MAX_PREFILL_B) and halve down to a safe fallback (16 -> 8 -> 4 -> 2 -> 1) so
+// a low-end / mobile adapter that cannot bind a full B=16 activation block still
+// gets the largest batch that fits. Returns at least 1.
+export function computePrefillBatchCap(limits, rowWidths, maxCap = MAX_PREFILL_B) {
+  const maxStorage = Math.max(0, (limits && limits.maxStorageBufferBindingSize) || 134217728);
+  const maxBuffer = Math.max(0, (limits && limits.maxBufferSize) || 268435456);
+  const cap = Math.min(maxStorage, maxBuffer);
+  let maxWidth = 1;
+  if (Array.isArray(rowWidths)) {
+    for (const w of rowWidths) {
+      const v = Math.floor(Number(w));
+      if (Number.isFinite(v) && v > maxWidth) maxWidth = v;
+    }
+  }
+  let B = Math.max(1, Math.min(maxCap | 0, MAX_PREFILL_B));
+  while (B > 1 && B * maxWidth * 4 > cap) B = Math.floor(B / 2);
+  return B;
 }
 
 // ---- Incremental history buffer bookkeeping -----------------------------------
@@ -2958,7 +2989,8 @@ export async function probeWebGpuSupport() {
   }
 }
 
-export async function createWebGpuEngine(wasm, manifest, onProgress) {
+export async function createWebGpuEngine(wasm, manifest, onProgress, options = {}) {
+  const disableScratchAliasing = !!(options && options.disableScratchAliasing);
   const probe = await probeWebGpuSupport();
   if (!probe.available) {
     throw new Error('WebGPU unavailable: ' + probe.reason);
@@ -3040,16 +3072,25 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const Q_DIM = cfg.n_head * cfg.head_dim;
   const TOPK_GROUPS = 256;
   const TOPK_TOTAL = TOPK_GROUPS * 2; // 512 candidates
-  const BATCH_CAP = MAX_PREFILL_B;
+  // BATCH_CAP is chosen below from the adapter's real memory limits once the
+  // per-layer fusion plans are known (see the allocation audit).
   // vec4 GDN state path needs a 16-byte-aligned inner dv dimension; otherwise the
   // scalar fallback shader keeps arbitrary ssm_dv correct.
   const gdnVec4 = cfg.ssm_dv % 4 === 0;
   const gdnStepWgsl = gdnVec4 ? WGSL_GDN_STEP : WGSL_GDN_STEP_SCALAR;
 
   const dataPtr = wasm.denno_model_data_ptr();
+  // Total resident weight bytes actually allocated on the GPU (weight tensors,
+  // packed projection buffers, norm/conv/ssm constants). Reported by
+  // getPerfSummary so VRAM regressions are visible without a real device.
+  let weightBytesTotal = 0;
+  const trackWeight = (buf) => {
+    weightBytesTotal += buf && typeof buf.size === 'number' ? buf.size : 0;
+    return buf;
+  };
 
   function uploadBytes(srcOffset, byteLen) {
-    return uploadBytesFromMemory(device, wasm.memory.buffer, dataPtr + srcOffset, byteLen);
+    return trackWeight(uploadBytesFromMemory(device, wasm.memory.buffer, dataPtr + srcOffset, byteLen));
   }
 
   function uploadF32FromWasmPtr(ptr, count) {
@@ -3060,7 +3101,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     });
     const src = new Float32Array(wasm.memory.buffer, ptr, count);
     device.queue.writeBuffer(buf, 0, src);
-    return buf;
+    return trackWeight(buf);
   }
 
   function createZeroStorage(byteLen, extraUsage = 0) {
@@ -3155,13 +3196,39 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   // deterministic function of the manifest, so it is computed before any buffer
   // is created.
   const SMALL_BYTES = 16;
-  const packedPlanFor = (ml) => {
+  const packedPlanFor = (ml, batchCap = BATCH_CAP) => {
     const specs = ml.kind === 'gdn' ? [ml.qkv, ml.gate, ml.beta, ml.alpha] : [ml.q, ml.k, ml.v];
     return planProjectionFusion(
       specs.map((w, i) => ({ name: String(i), ty: w.ty, rows: w.rows, cols: w.cols, bytes: w.bytes })),
-      { batchCap: BATCH_CAP, align: minAlign },
+      { batchCap, align: minAlign },
     );
   };
+  // Adaptive batch cap. Every token-major scratch buffer and every fused
+  // projection output buffer grows linearly with the chunk size, so on a
+  // memory-constrained mobile adapter we pick the largest B (16 -> 8 -> 4 -> 2 -> 1)
+  // whose widest buffer still fits the smaller of maxStorageBufferBindingSize and
+  // maxBufferSize. The row widths feed the pure planner; an exact per-allocation
+  // guard below also accounts for the aligned region padding of fused outputs.
+  const scratchRowWidths = [E, QKV_DIM, VD, QG_DIM, Q_DIM, KV_DIM, FF, cfg.ssm_nv];
+  const packedRowWidths = manifest.layers.map((ml) => {
+    const p = packedPlanFor(ml, 1);
+    return p.fused ? p.rowsTotal : 0;
+  });
+  const memCap = Math.min(
+    adapter.limits.maxStorageBufferBindingSize || 134217728,
+    adapter.limits.maxBufferSize || 268435456,
+  );
+  let BATCH_CAP = computePrefillBatchCap(adapter.limits, scratchRowWidths.concat(packedRowWidths));
+  const widestBufferAt = (B) => {
+    let widest = 0;
+    for (const w of scratchRowWidths) widest = Math.max(widest, pad4(B * w * 4));
+    for (const ml of manifest.layers) {
+      const p = packedPlanFor(ml, B);
+      if (p.fused) widest = Math.max(widest, pad4(p.outBytes));
+    }
+    return widest;
+  };
+  while (BATCH_CAP > 1 && widestBufferAt(BATCH_CAP) > memCap) BATCH_CAP = Math.floor(BATCH_CAP / 2);
   const layerPlans = manifest.layers.map((ml) => {
     const plan = packedPlanFor(ml);
     return {
@@ -3178,21 +3245,27 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const small = () => createZeroStorage(SMALL_BYTES);
 
   // Shared GPU scratch buffers (token-major layout [M, width]).
+  //
+  // Buffers that are only ever consumed by one layer *kind* are replaced by a
+  // 16-byte placeholder when no layer of that kind exists. `qg` is the raw-q
+  // staging buffer for the *unpacked* full-attention fallback; when every full
+  // layer uses the packed q+k+v projection it is never read, so it too becomes a
+  // placeholder (it was previously allocated at full size even when dead).
   const scratch = {
     x: createZeroStorage(BATCH_CAP * E * 4),
     xn: createZeroStorage(BATCH_CAP * E * 4),
     attnOut: createZeroStorage(BATCH_CAP * E * 4),
     qkv: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * QKV_DIM * 4) : small(),
-    convOut: createZeroStorage(BATCH_CAP * QKV_DIM * 4),
+    convOut: gdnIdx.length ? createZeroStorage(BATCH_CAP * QKV_DIM * 4) : small(),
     z: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * VD * 4) : small(),
     alpha: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4) : small(),
     beta: gdnIdx.length && !allGdnPacked ? createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4) : small(),
-    gdnY: createZeroStorage(BATCH_CAP * VD * 4),
-    qg: createZeroStorage(BATCH_CAP * QG_DIM * 4),
+    gdnY: gdnIdx.length ? createZeroStorage(BATCH_CAP * VD * 4) : small(),
+    qg: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * QG_DIM * 4) : small(),
     q: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
     k: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
     v: fullIdx.length && !allFullPacked ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
-    att: createZeroStorage(BATCH_CAP * Q_DIM * 4),
+    att: fullIdx.length ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
     ffnGate: createZeroStorage(BATCH_CAP * FF * 4),
     ffnUp: allFfnFused ? small() : createZeroStorage(BATCH_CAP * FF * 4),
     ffnOut: createZeroStorage(BATCH_CAP * E * 4),
@@ -3205,6 +3278,22 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     captureBuf: createZeroStorage(N_LAYER * E * 4),
     historyBuf: createZeroStorage(cfg.max_ctx * 4),
   };
+
+  // ---- Scratch compaction (aliasing) ---------------------------------------
+  // `attnOut` and `ffnOut` are the same size (BATCH_CAP * E f32) and their
+  // lifetimes are strictly disjoint inside every layer:
+  //   attnOut: written by the attention output projection, read once by
+  //            resAddNorm (which immediately folds it into `x` and refreshes
+  //            `xn`), then dead.
+  //   ffnOut:  first written by ffnDown (after the FFN phase), read once by
+  //            resPost, then dead.
+  // No bind group ever references both, and no dispatch reads one while writing
+  // the other, so aliasing them cannot create a read+read_write binding overlap
+  // (see the mock-WebGPU aliasing validator in the test suite). Saves
+  // BATCH_CAP * E * 4 bytes of peak scratch VRAM (bigger at B=16).
+  if (!disableScratchAliasing) {
+    scratch.ffnOut = scratch.attnOut;
+  }
 
   // Single consolidated readback staging buffer (1 mapAsync per token).
   const readback = {
@@ -3397,10 +3486,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       packed.set(src, off);
       off += s.w.bytes;
     }
-    const wBuf = device.createBuffer({
+    const wBuf = trackWeight(device.createBuffer({
       size: Math.max(16, pad4(packed.byteLength)),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    }));
     device.queue.writeBuffer(wBuf, 0, packed);
     const uArr = new Uint32Array(16);
     uArr[0] = plan.rowsTotal;
@@ -3568,10 +3657,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       ssmPacked.set(new Float32Array(wasm.memory.buffer, ml.ssm_a_ptr, cfg.ssm_nv), 0);
       ssmPacked.set(new Float32Array(wasm.memory.buffer, ml.ssm_dt_ptr, cfg.ssm_nv), cfg.ssm_nv);
       ssmPacked.set(new Float32Array(wasm.memory.buffer, ml.ssm_norm_ptr, cfg.ssm_dv), cfg.ssm_nv * 2);
-      const ssmConst = device.createBuffer({
+      const ssmConst = trackWeight(device.createBuffer({
         size: Math.max(16, pad4(ssmPacked.byteLength)),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
+      }));
       device.queue.writeBuffer(ssmConst, 0, ssmPacked);
 
       const convState = createZeroStorage(QKV_DIM * (cfg.ssm_d_conv - 1) * 4);
@@ -3653,10 +3742,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       const qkPacked = new Float32Array(cfg.head_dim * 2);
       qkPacked.set(new Float32Array(wasm.memory.buffer, ml.q_norm_ptr, cfg.head_dim), 0);
       qkPacked.set(new Float32Array(wasm.memory.buffer, ml.k_norm_ptr, cfg.head_dim), cfg.head_dim);
-      const qkNormW = device.createBuffer({
+      const qkNormW = trackWeight(device.createBuffer({
         size: Math.max(16, pad4(qkPacked.byteLength)),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
+      }));
       device.queue.writeBuffer(qkNormW, 0, qkPacked);
 
       // Packed f16 KV cache: two columns per u32, halving KV bandwidth + VRAM.
@@ -4145,10 +4234,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   async function capturePromptHidden(tokenIds) {
     resetState();
     const n = Math.min(tokenIds.length, cfg.max_ctx);
-    for (let s = 0; s < n; s += BATCH_CAP) {
-      const m = Math.min(BATCH_CAP, n - s);
-      const chunk = tokenIds.slice(s, s + m);
-      encodeChunk(chunk, s, { needLogits: false, capture: s + m === n });
+    for (const { start, m } of planPrefillChunks(n, BATCH_CAP)) {
+      const chunk = tokenIds.slice(start, start + m);
+      encodeChunk(chunk, start, { needLogits: false, capture: start + m === n });
     }
     await readback.capture.mapAsync(GPUMapMode.READ);
     const out = new Float32Array(readback.capture.getMappedRange()).slice();
@@ -4228,12 +4316,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     //    up to BATCH_CAP-token chunks, one submit per chunk. On exact reuse the
     //    GPU already holds [0, reuseLen) of KV/GDN state, so pos starts there.
     const tPre0 = performance.now();
-    for (let s = reuseLen; s < ids.length; s += BATCH_CAP) {
+    for (const { start, m } of planPrefillChunks(ids.length - reuseLen, BATCH_CAP)) {
+      const s = reuseLen + start;
       if (isAborted()) {
         prefixCachePoisoned = true;
         return { aborted: true, outputTokens: 0, promptTokens: ids.length, prefillTps: 0, decodeTps: 0, reusedTokens: reuseLen };
       }
-      const m = Math.min(BATCH_CAP, ids.length - s);
       const chunk = ids.slice(s, s + m);
       const isLast = s + m === ids.length;
       encodeChunk(chunk, s, {
@@ -4362,9 +4450,18 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     const remRows = head.rows - halfRows;
     const wg0 = fusedHead ? lmHeadWgCount(halfRows) : matvecWgCount(halfRows);
     const wg1 = fusedHead ? lmHeadWgCount(remRows) : matvecWgCount(remRows);
-    const scratchEntries = Object.values(scratch).filter((b) => b && typeof b.size === 'number');
-    const scratchBytes = scratchEntries.reduce((a, b) => a + b.size, 0);
-    const scratchPlaceholders = scratchEntries.filter((b) => b.size === SMALL_BYTES).length;
+    // Count each distinct backing buffer once: aliased scratch entries (e.g.
+    // attnOut/ffnOut) share one GPUBuffer and must not be double counted.
+    const scratchBuffers = new Set();
+    for (const b of Object.values(scratch)) {
+      if (b && typeof b.size === 'number') scratchBuffers.add(b);
+    }
+    let scratchBytes = 0;
+    let scratchPlaceholders = 0;
+    for (const b of scratchBuffers) {
+      scratchBytes += b.size;
+      if (b.size === SMALL_BYTES) scratchPlaceholders += 1;
+    }
     const activeFastPaths = ['rows-per-lane-2', 'f16-kv', 'online-softmax', 'fused-resnorm'];
     if (BATCH_CAP > 1) activeFastPaths.push('batched-prefill');
     if (subgroupMode !== 'barrier') activeFastPaths.push('subgroup-reduce');
@@ -4386,6 +4483,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       maxSharedBytes: audit.maxSharedBytes,
       scratchBytes,
       scratchPlaceholders,
+      weightBytes: weightBytesTotal,
+      batchCap: BATCH_CAP,
+      scratchAliased: !disableScratchAliasing,
       activeFastPaths,
     };
   }
