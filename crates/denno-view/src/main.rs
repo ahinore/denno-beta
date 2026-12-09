@@ -1756,12 +1756,73 @@ async fn sse_events(
         .unwrap()
 }
 
+/// task 5159: クライアント→サーバー方向の WS フレーム / メッセージ上限。
+///
+/// 本サーバーは「ブラウザへの中継」専用で、クライアントから来たメッセージは
+/// すべて捨てる ([`view_socket`] の `Some(Ok(_)) => {}`)。中継の健全性テスト
+/// (`view_ws_trace_edges_4719`) は 2 MiB の 1 フレームを送っても中継が生き残る
+/// ことを要求するので、それを許す 4 MiB を上限にする。tungstenite 既定
+/// (frame 16 MiB / message 64 MiB) より十分小さく、悪意あるクライアントが
+/// 1 接続でメモリを圧迫するのを抑える。
+const WS_MAX_FRAME: usize = 4 * 1024 * 1024;
+const WS_MAX_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// task 5159: WebSocket の `Origin` 検証 (CSWSH 対策)。
+///
+/// 本サーバーは `0.0.0.0` で待ち受けるため、ブラウザで悪意あるページを開くと
+/// そのページから `ws://<host>:<port>/ws` へ接続できてしまう (クロスサイト
+/// WebSocket ハイジャック)。ブラウザは WS 接続に必ず `Origin` を付けるので、
+/// `Origin` が存在する場合は `Host` と同一 authority であることを要求する。
+///
+/// `Origin` を送らない非ブラウザクライアント (CLI / テスト) は従来どおり許可する
+/// — ブラウザは `Origin` を偽装できないため、これで CSWSH は成立しない。
+/// スキーム無し / `null` / 空白・制御文字を含む値は拒否する (fail-closed)。
+fn ws_origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else { return true };
+    let Some(host) = host else { return false };
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(rest) = rest else { return false };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    authority.eq_ignore_ascii_case(host)
+}
+
+/// task 5159: 403 の小さな text/plain 応答 (内部情報を含めない)。
+fn forbidden(message: &str) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(403)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(message.to_string()))
+        .unwrap()
+}
+
 /// GET /ws — ブラウザへのフレーム中継 (複数クライアント可)。
 async fn view_ws(
     axum::extract::State(app): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> axum::response::Response {
-    upgrade.on_upgrade(move |socket| view_socket(socket, app))
+    // task 5159: Origin 検査。ヘッダはあるが UTF-8 でない場合も拒否する。
+    let origin = match headers.get("origin") {
+        None => None,
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => return forbidden("cross-origin websocket rejected"),
+        },
+    };
+    let host = headers.get("host").and_then(|v| v.to_str().ok());
+    if !ws_origin_allowed(origin, host) {
+        return forbidden("cross-origin websocket rejected");
+    }
+    upgrade
+        .max_frame_size(WS_MAX_FRAME)
+        .max_message_size(WS_MAX_MESSAGE)
+        .on_upgrade(move |socket| view_socket(socket, app))
 }
 
 async fn view_socket(mut socket: WebSocket, app: AppState) {
@@ -2631,5 +2692,88 @@ mod tests {
             );
             assert_ne!(status, 502, "{m}: 上流へ中継された");
         }
+    }
+
+    // ---- task 5159: WebSocket の Origin 検証 (CSWSH) と受信サイズ上限 ----
+
+    /// `Origin` の判定表: 未指定は許可 (非ブラウザ)、同一 authority だけ許可、
+    /// 別 authority / `null` / スキーム無し / 空白入りは拒否 (fail-closed)。
+    #[test]
+    fn ws_origin_allowed_matrix() {
+        use super::ws_origin_allowed;
+        let host = Some("view.example:8093");
+        // 非ブラウザクライアント (Origin 無し) は許可。
+        assert!(ws_origin_allowed(None, host));
+        // 同一 authority は http / https どちらも許可 (大文字小文字無視)。
+        assert!(ws_origin_allowed(Some("http://view.example:8093"), host));
+        assert!(ws_origin_allowed(Some("https://view.example:8093"), host));
+        assert!(ws_origin_allowed(Some("http://VIEW.EXAMPLE:8093"), host));
+        // パス付きでも authority だけで比較する。
+        assert!(ws_origin_allowed(Some("http://view.example:8093/app"), host));
+        // 別ホスト / 別ポート / null / スキーム無し / 空白入りは拒否。
+        assert!(!ws_origin_allowed(Some("http://evil.example:8093"), host));
+        assert!(!ws_origin_allowed(Some("http://view.example:9999"), host));
+        assert!(!ws_origin_allowed(Some("null"), host));
+        assert!(!ws_origin_allowed(Some("view.example:8093"), host));
+        assert!(!ws_origin_allowed(Some("http://evil.example\r\nX: y"), host));
+        // Origin はあるが Host が無い場合は拒否。
+        assert!(!ws_origin_allowed(Some("http://view.example:8093"), None));
+    }
+
+    /// 生 TCP で WS ハンドシェイクを送り、応答の 1 行目 (status line) を返す。
+    async fn raw_ws_handshake(addr: &str, origin: Option<&str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mut req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        );
+        if let Some(o) = origin {
+            req.push_str(&format!("Origin: {o}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).await.expect("write handshake");
+        let mut buf = vec![0u8; 2048];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            s.read(&mut buf),
+        )
+        .await
+        .expect("handshake response timed out")
+        .expect("read handshake response");
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// 別オリジンからの WS アップグレードは 403 で拒否し、同一オリジンと
+    /// Origin 無し (非ブラウザ) は 101 で通す。ヘッダは反映しない。
+    #[tokio::test]
+    async fn ws_upgrade_rejects_cross_origin_but_allows_same_and_absent() {
+        let base = serve(build_router(test_state("http://127.0.0.1:1"))).await;
+        let addr = base.strip_prefix("http://").unwrap().to_string();
+
+        let cross = raw_ws_handshake(&addr, Some("http://evil.example")).await;
+        assert!(
+            cross.starts_with("HTTP/1.1 403"),
+            "クロスオリジンが拒否されていない: {cross:?}"
+        );
+        // 拒否応答に Origin を反射していない。
+        assert!(!cross.contains("evil.example"), "Origin を反射: {cross:?}");
+
+        let same = raw_ws_handshake(&addr, Some(&format!("http://{addr}"))).await;
+        assert!(
+            same.starts_with("HTTP/1.1 101"),
+            "同一オリジンが拒否された: {same:?}"
+        );
+
+        let absent = raw_ws_handshake(&addr, None).await;
+        assert!(
+            absent.starts_with("HTTP/1.1 101"),
+            "Origin 無し (非ブラウザ) が拒否された: {absent:?}"
+        );
     }
 }
