@@ -450,6 +450,9 @@ const backend = createWasmBackend({
     const parts = [st.backend === 'webgpu' ? 'WebGPU' : 'WASM CPU'];
     if (st.prefillTps > 0) parts.push(`pre ${st.prefillTps} tok/s`);
     if (st.decodeTps > 0) parts.push(`dec ${st.decodeTps} tok/s`);
+    // Concise prefix-cache hit info on Turn 2+. Appended to the same single-line
+    // `.wasm-stats` string (nowrap + ellipsis) so mobile height never changes.
+    if (st.reusedTokens > 0) parts.push(`reuse ${st.reusedTokens} tok`);
     if (st.heapMiB > 0) parts.push(`${st.heapMiB} MiB`);
     paintStats(parts.join(' · '), !(st.decodeTps > 0));
   },
@@ -672,6 +675,10 @@ backend
 
 // Expose controller for diagnostics / automated browser verification
 window.__dennoWasm = backend;
+
+// Opt-in reproducible self-benchmark: `await window.__dennoBench()` in devtools.
+// NEVER auto-executed on boot; returns the structured runSelfBench JSON.
+window.__dennoBench = (opts) => backend.runBench(opts);
 
 // Finally mount the unmodified denno-view Brain Probe game scene!
 await import('./game_scene.mjs');

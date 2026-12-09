@@ -4320,7 +4320,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       const s = reuseLen + start;
       if (isAborted()) {
         prefixCachePoisoned = true;
-        return { aborted: true, outputTokens: 0, promptTokens: ids.length, prefillTps: 0, decodeTps: 0, reusedTokens: reuseLen };
+        return { aborted: true, outputTokens: 0, promptTokens: ids.length, prefillTps: 0, decodeTps: 0, reusedTokens: reuseLen, ttftMs: 0, outputIds: [] };
       }
       const chunk = ids.slice(s, s + m);
       const isLast = s + m === ids.length;
@@ -4342,6 +4342,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     let nextTok = sampleTopCandidates(first.ids, first.vals, temperature, topK, topP, rng);
     let pos = ids.length;
     let steps = 0;
+    // Generated token ids in order, so a caller (e.g. `runSelfBench`) can build
+    // an exact continuation prompt that reuses the live prefix cache.
+    const outIds = [];
     const tDec0 = performance.now();
 
     const outCap = 256;
@@ -4356,6 +4359,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         if (nBytes < 0) throw new Error('decode_token_piece failed');
         const piece = nBytes > 0 ? dec.decode(new Uint8Array(wasm.memory.buffer, outPtr, nBytes)) : '';
         history.push(nextTok);
+        outIds.push(nextTok >>> 0);
         steps += 1;
 
         const elapsed = Math.max(0.001, (performance.now() - tDec0) / 1000);
@@ -4392,6 +4396,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       prefillTps,
       decodeTps,
       reusedTokens: reuseLen,
+      ttftMs: +preMs.toFixed(1),
+      outputIds: outIds,
     };
   }
 
@@ -4490,6 +4496,100 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     };
   }
 
+  // ---- Opt-in reproducible self-benchmark --------------------------------
+  // Deterministic greedy run: Turn 1 cold prefill + decode, then Turn 2 that
+  // continues from the exact Turn 1 output so the multi-turn prefix cache is
+  // exercised. Never called on normal boot; exposed only via the worker `bench`
+  // RPC / `window.__dennoBench`. State is reset before returning so gameplay is
+  // untouched.
+  function benchIds(n, seed) {
+    const out = new Array(n);
+    let x = (seed >>> 0) || 1;
+    for (let i = 0; i < n; i++) {
+      x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+      out[i] = x % VOCAB;
+    }
+    return out;
+  }
+
+  async function runSelfBench(opts = {}) {
+    if (deviceLost) throw new Error('WebGPU device lost');
+    const wantDecode = Math.max(1, Math.min(256, Math.trunc(opts.decodeTokens ?? 32)));
+    const wantNew = Math.max(1, Math.min(64, Math.trunc(opts.turn2NewTokens ?? 16)));
+    const wantTurn1 = Math.max(4, Math.trunc(opts.turn1PromptTokens ?? 64));
+    const seed = (Number(opts.seed) >>> 0) || 1234;
+
+    // Fit [turn1 prompt] + [turn1 decode] + [turn2 new] + [turn2 decode] inside
+    // max_ctx with a small safety margin. Degrades gracefully on tiny contexts.
+    const margin = 8;
+    const budget = Math.max(4, cfg.max_ctx - 1 - wantNew - margin);
+    const turn1Len = Math.max(4, Math.min(wantTurn1, budget - 2 * wantDecode));
+    const decodeLen = Math.max(1, Math.min(wantDecode, Math.floor((budget - turn1Len) / 2)));
+    const newLen = Math.max(1, Math.min(wantNew, cfg.max_ctx - 1 - turn1Len - 2 * decodeLen));
+
+    const supplied = Array.isArray(opts.promptIds) ? opts.promptIds : [];
+    const base = supplied.map((x) => (x >>> 0) % VOCAB).slice(0, turn1Len);
+    const prompt1 = base.length >= turn1Len
+      ? base
+      : base.concat(benchIds(turn1Len - base.length, seed));
+
+    const genOpts = (promptIds, maxNew) => ({
+      promptIds,
+      maxNew,
+      temperature: 0,
+      topK: 1,
+      topP: 1,
+      repeatPenalty: 1.0,
+      seed,
+      isAborted: () => false,
+    });
+
+    try {
+      const r1 = await generate(genOpts(prompt1, decodeLen));
+      const newIds = benchIds(newLen, (seed ^ 0x9e3779b9) >>> 0);
+      // Continue the exact sequence materialized by Turn 1 (prompt + emitted
+      // ids) so Turn 2 reuses the live prefix instead of re-prefilling it.
+      const prompt2 = prompt1.concat(r1.outputIds || [], newIds);
+      const r2 = await generate(genOpts(prompt2, decodeLen));
+      return {
+        adapterName: probe.adapterName,
+        capabilities,
+        perfSummary: getPerfSummary(),
+        turn1: {
+          promptTokens: r1.promptTokens,
+          reusedTokens: r1.reusedTokens,
+          prefillTps: r1.prefillTps,
+          decodeTps: r1.decodeTps,
+          ttftMs: r1.ttftMs,
+        },
+        turn2: {
+          promptTokens: r2.promptTokens,
+          reusedTokens: r2.reusedTokens,
+          prefillTps: r2.prefillTps,
+          decodeTps: r2.decodeTps,
+          ttftMs: r2.ttftMs,
+        },
+      };
+    } finally {
+      resetState();
+    }
+  }
+
+  const capabilities = {
+    batchedPrefill: BATCH_CAP > 1,
+    subgroups: subgroupMode !== 'barrier',
+    subgroupMode,
+    shaderF16,
+    f16Kv: true,
+    fusedSwiglu: true,
+    fusedLmHead: !!fusedLmHead,
+    onlineSoftmax: true,
+    vectorizedGdn: gdnVec4,
+    fusedGdnProjLayers,
+    fusedFullQkvLayers,
+    fusedResNorm: true,
+  };
+
   return {
     adapterName: probe.adapterName,
     isLost: () => deviceLost,
@@ -4501,24 +4601,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     shaderF16,
     // Non-breaking fast-path summary so browser benchmarks / the UI can confirm
     // which optimizations are active on a given desktop or mobile adapter.
-    capabilities: {
-      batchedPrefill: BATCH_CAP > 1,
-      subgroups: subgroupMode !== 'barrier',
-      subgroupMode,
-      shaderF16,
-      f16Kv: true,
-      fusedSwiglu: true,
-      fusedLmHead: !!fusedLmHead,
-      onlineSoftmax: true,
-      vectorizedGdn: gdnVec4,
-      fusedGdnProjLayers,
-      fusedFullQkvLayers,
-      fusedResNorm: true,
-    },
+    capabilities,
     syncControlsFromWasm,
     calibrateRefusal,
     generate,
     getPerfSummary,
+    runSelfBench,
     invalidatePrefixCache,
     resetState,
   };

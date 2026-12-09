@@ -577,6 +577,17 @@ function deriveModelLabel(source) {
     return res;
   }
 
+  /**
+   * Opt-in reproducible self-benchmark. Forwards to the worker `bench` RPC and
+   * returns its structured JSON without touching `lastStats` (so gameplay stats
+   * and the single-line UI stay exactly as they were). Never called on boot.
+   */
+  async function runBench(opts = {}) {
+    if (!state.ready) throw new Error('WASM model not loaded yet');
+    const res = await rpc('bench', { opts: opts && typeof opts === 'object' ? opts : {} });
+    return res.bench;
+  }
+
   function handleChatRequest(body) {
     if (!state.ready) {
       return jsonResponse({ error: 'WASM model not loaded yet' }, 503);
@@ -758,6 +769,7 @@ function deriveModelLabel(source) {
     loadModelFromUrl,
     loadModelFromFile,
     setBackend,
+    runBench,
     handleVirtualFetch,
     createVirtualWebSocket,
   };

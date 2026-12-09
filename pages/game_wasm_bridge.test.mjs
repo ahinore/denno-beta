@@ -479,3 +479,64 @@ test('6060 worker: copyRmsOut makes one compact copy that does not alias WASM me
   src[2] = 9;
   assert.ok(Math.abs(out[0] - 0.1) < 1e-6);
 });
+
+// task 6075: opt-in self-benchmark RPC wiring on the bridge.
+test('6075 bridge: runBench forwards opts to the worker bench RPC and returns structured JSON', async () => {
+  const listeners = [];
+  const sent = [];
+  const benchPayload = {
+    adapterName: 'Mock GPU',
+    capabilities: { subgroups: true, shaderF16: false, batchedPrefill: true },
+    perfSummary: { perTokenDispatches: 12 },
+    turn1: { promptTokens: 64, reusedTokens: 0, prefillTps: 100, decodeTps: 20, ttftMs: 640 },
+    turn2: { promptTokens: 112, reusedTokens: 95, prefillTps: 300, decodeTps: 21, ttftMs: 55 },
+  };
+  const mockWorker = {
+    addEventListener(type, fn) {
+      if (type === 'message') listeners.push(fn);
+    },
+    postMessage(msg) {
+      sent.push(msg);
+      const fire = (data) => listeners.forEach((fn) => fn({ data }));
+      if (msg.type === 'load_url') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true, backend: 'webgpu', info: { n_layer: 24 } }));
+      } else if (msg.type === 'set_needles') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true }));
+      } else if (msg.type === 'bench') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true, bench: benchPayload }));
+      }
+    },
+  };
+  const backend = createWasmBackend({ worker: mockWorker });
+  await assert.rejects(() => backend.runBench(), /not loaded/);
+  await backend.loadModelFromUrl();
+  const bench = await backend.runBench({ decodeTokens: 8 });
+  assert.deepEqual(bench, benchPayload);
+  const call = sent.filter((m) => m.type === 'bench').pop();
+  assert.ok(call, 'bridge must send a bench RPC');
+  assert.equal(call.opts.decodeTokens, 8);
+  // Bench must not disturb the gameplay stats object.
+  assert.equal(backend.getState().lastStats.reusedTokens, 0);
+});
+
+test('6075 bridge: runBench surfaces worker errors (bench requires WebGPU)', async () => {
+  const listeners = [];
+  const mockWorker = {
+    addEventListener(type, fn) {
+      if (type === 'message') listeners.push(fn);
+    },
+    postMessage(msg) {
+      const fire = (data) => listeners.forEach((fn) => fn({ data }));
+      if (msg.type === 'load_url') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true, backend: 'cpu', info: { n_layer: 24 } }));
+      } else if (msg.type === 'set_needles') {
+        queueMicrotask(() => fire({ id: msg.id, ok: true }));
+      } else if (msg.type === 'bench') {
+        queueMicrotask(() => fire({ id: msg.id, ok: false, error: 'bench requires WebGPU backend' }));
+      }
+    },
+  };
+  const backend = createWasmBackend({ worker: mockWorker });
+  await backend.loadModelFromUrl();
+  await assert.rejects(() => backend.runBench(), /requires WebGPU/);
+});

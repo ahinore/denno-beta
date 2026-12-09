@@ -8,6 +8,13 @@ import { createWebGpuEngine, probeWebGpuSupport } from './game_webgpu_engine.mjs
 export const DEFAULT_MODEL_URL =
   'https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf';
 export const OPFS_FILENAME = 'denno-qwen35-0.8b-q4km.gguf';
+// Deterministic, self-contained prompt for the opt-in `bench` RPC. The engine
+// pads/truncates the tokenized ids to the requested turn-1 length, so this only
+// needs to be stable, not exactly 64 tokens.
+export const BENCH_PROMPT =
+  'The lighthouse keeper counted the copper keys on the desk while the storm ' +
+  'rolled over the harbor and the clock above the door struck midnight twice. ' +
+  'Every brass needle on the table pointed toward the sealed door in the cellar.';
 const MIN_GGUF_BYTES = 16 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 
@@ -731,6 +738,26 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
         }
         case 'generate': {
           await runGenerate(msg);
+          break;
+        }
+        case 'bench': {
+          // Opt-in reproducible self-benchmark. Never auto-run on page load.
+          if (!wasm || !modelReady) throw new Error('WASM model not loaded');
+          if (activeBackend !== 'webgpu' || !gpuEngine || gpuEngine.isLost()) {
+            throw new Error('bench requires WebGPU backend');
+          }
+          // Strict RPC validation: accept only the known numeric knobs from an
+          // untrusted message; anything else falls back to the engine defaults.
+          const src = msg.opts && typeof msg.opts === 'object' ? msg.opts : {};
+          const benchOpts = {};
+          for (const k of ['turn1PromptTokens', 'decodeTokens', 'turn2NewTokens', 'seed']) {
+            const v = Number(src[k]);
+            if (Number.isFinite(v)) benchOpts[k] = v;
+          }
+          const benchPrompt = typeof msg.prompt === 'string' && msg.prompt ? msg.prompt : BENCH_PROMPT;
+          const promptIds = tokenizeInWasm(benchPrompt);
+          const bench = await gpuEngine.runSelfBench({ promptIds, ...benchOpts });
+          reply({ ok: true, bench });
           break;
         }
         case 'abort': {
