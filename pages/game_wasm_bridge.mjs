@@ -336,7 +336,7 @@ function deriveModelLabel(source) {
     fromCache: false,
     savedToOpfs: false,
     modelInfo: null,
-    lastStats: { prefillTps: 0, decodeTps: 0, heapMiB: 0, initMs: 0, backend: 'cpu' },
+    lastStats: { prefillTps: 0, decodeTps: 0, reusedTokens: 0, heapMiB: 0, initMs: 0, backend: 'cpu' },
     interveneBody: null,
     steerBody: null,
     error: null,
@@ -399,11 +399,12 @@ function deriveModelLabel(source) {
         if (typeof o.onStats === 'function') o.onStats({ ...state.lastStats });
       } else if (msg.type === 'gen_done') {
         activeGens.delete(msg.reqId);
-        if (msg.prefillTps || msg.decodeTps) {
+        if (msg.prefillTps || msg.decodeTps || msg.reusedTokens) {
           state.lastStats = {
             ...state.lastStats,
             prefillTps: msg.prefillTps || state.lastStats.prefillTps,
             decodeTps: msg.decodeTps || state.lastStats.decodeTps,
+            reusedTokens: msg.reusedTokens || 0,
           };
           if (typeof o.onStats === 'function') o.onStats({ ...state.lastStats });
         }

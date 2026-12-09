@@ -3539,11 +3539,34 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   let refusalCalibrated = false;
   let lastRms = new Float32Array(N_LAYER);
 
+  // ---- Exact multi-turn prefix / KV+GDN state reuse -------------------------
+  // gpuFedIds is the EXACT ordered list of token ids whose forward pass has been
+  // submitted into GPU state (convState/ssmState for GDN layers, kvK/kvV for full
+  // attention layers). gpuControlsSig is the controls signature (all N_LAYER*4
+  // needle floats + refusalCalibrated) those tokens were run under. A non-empty
+  // pair means the current GPU state is exactly the result of `gpuFedIds` under
+  // `gpuControlsSig`, so a strictly-extending prompt can be continued instead of
+  // re-prefilled. Anything that breaks the invariant sets `prefixCachePoisoned`.
+  const gpuFedIds = [];
+  let gpuControlsSig = null;
+  let prefixCachePoisoned = false;
+  // Snapshot of the last controls uploaded to the GPU (bit-exact Float32 view).
+  const currentControls = new Float32Array(N_LAYER * 4);
+  const currentControlsU32 = new Uint32Array(currentControls.buffer, 0, N_LAYER * 4);
+
+  function controlsSignature() {
+    let s = refusalCalibrated ? '1' : '0';
+    for (let i = 0; i < currentControlsU32.length; i++) s += ':' + currentControlsU32[i].toString(16);
+    return s;
+  }
+
   function syncControlsFromWasm() {
     const ptr = wasm.denno_alloc(N_LAYER * 4 * 4);
     const n = wasm.denno_read_controls(ptr, N_LAYER);
     const arr = new Float32Array(wasm.memory.buffer, ptr, n * 4);
     device.queue.writeBuffer(scratch.controls, 0, arr);
+    // Track the exact controls currently materialized in GPU state.
+    currentControls.set(arr.subarray(0, Math.min(arr.length, currentControls.length)));
     wasm.denno_dealloc(ptr, N_LAYER * 4 * 4);
   }
 
@@ -3561,9 +3584,20 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
 
   function resetState() {
     historyUpload.reset();
+    // Any full reset discards the reusable prefix and clears any poisoned flag.
+    gpuFedIds.length = 0;
+    gpuControlsSig = null;
+    prefixCachePoisoned = false;
     const enc = device.createCommandEncoder();
     for (const b of stateBuffersToZero) enc.clearBuffer(b);
     device.queue.submit([enc.finish()]);
+  }
+
+  // Forget the reusable prefix without touching GPU state. The next generate()
+  // fail-closes to a full reset because gpuFedIds becomes empty.
+  function invalidatePrefixCache() {
+    gpuFedIds.length = 0;
+    gpuControlsSig = null;
   }
 
   function dispatchOp(pass, op) {
@@ -3790,6 +3824,15 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     }
 
     device.queue.submit([enc.finish()]);
+
+    // Record the exact tokens whose forward pass is now materialized in GPU
+    // state. Contiguous positions only; anything else invalidates the prefix.
+    if (basePos === gpuFedIds.length) {
+      for (let i = 0; i < M; i++) gpuFedIds.push(tokens[i] >>> 0);
+    } else {
+      gpuFedIds.length = 0;
+      gpuControlsSig = null;
+    }
   }
 
   // Single mapAsync for the consolidated telemetry buffer. `extractRms` lets a
@@ -3868,18 +3911,52 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     resetState();
   }
 
-  async function generate({ promptIds, maxNew, temperature, topK, topP, repeatPenalty, seed, isAborted, onPrefill, onToken, onRms }) {
+  async function generateImpl({ promptIds, maxNew, temperature, topK, topP, repeatPenalty, seed, isAborted, onPrefill, onToken, onRms }) {
     if (deviceLost) throw new Error('WebGPU device lost');
-    resetState();
     const maxPrompt = Math.max(1, cfg.max_ctx - maxNew - 8);
-    const ids = promptIds.length > maxPrompt ? promptIds.slice(promptIds.length - maxPrompt) : promptIds.slice();
+    // max_ctx truncation re-heads the prompt, so the reusable prefix is unsafe.
+    const truncated = promptIds.length > maxPrompt;
+    const ids = truncated ? promptIds.slice(promptIds.length - maxPrompt) : promptIds.slice();
+    const curSig = controlsSignature();
+
+    // Exact prefix reuse: only continue when the new prompt strictly extends the
+    // exact tokens already materialized in GPU state, under an identical controls
+    // signature, with no prior abort/error and no max_ctx truncation. Everything
+    // else fail-closes to a full reset (GDN conv/ssm state cannot be rewound).
+    let reuseLen = 0;
+    if (
+      !prefixCachePoisoned &&
+      !truncated &&
+      gpuControlsSig !== null &&
+      gpuControlsSig === curSig &&
+      gpuFedIds.length > 0 &&
+      gpuFedIds.length < ids.length
+    ) {
+      let match = true;
+      for (let i = 0; i < gpuFedIds.length; i++) {
+        if (gpuFedIds[i] !== (ids[i] >>> 0)) { match = false; break; }
+      }
+      if (match) reuseLen = gpuFedIds.length;
+    }
+
+    if (reuseLen === 0) {
+      resetState();
+      // The fresh GPU state is about to be built under the current controls.
+      gpuControlsSig = curSig;
+    }
+
     const history = ids.slice();
     const rng = createRng(seed);
 
-    // 1. Batched prefill: up to BATCH_CAP tokens per chunk, one submit per chunk.
+    // 1. Batched prefill: only the NEW suffix (from reuseLen) is dispatched, in
+    //    up to BATCH_CAP-token chunks, one submit per chunk. On exact reuse the
+    //    GPU already holds [0, reuseLen) of KV/GDN state, so pos starts there.
     const tPre0 = performance.now();
-    for (let s = 0; s < ids.length; s += BATCH_CAP) {
-      if (isAborted()) return { aborted: true, outputTokens: 0, promptTokens: ids.length, prefillTps: 0, decodeTps: 0 };
+    for (let s = reuseLen; s < ids.length; s += BATCH_CAP) {
+      if (isAborted()) {
+        prefixCachePoisoned = true;
+        return { aborted: true, outputTokens: 0, promptTokens: ids.length, prefillTps: 0, decodeTps: 0, reusedTokens: reuseLen };
+      }
       const m = Math.min(BATCH_CAP, ids.length - s);
       const chunk = ids.slice(s, s + m);
       const isLast = s + m === ids.length;
@@ -3892,7 +3969,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     }
     const first = await readTopAndRms();
     const preMs = Math.max(1, performance.now() - tPre0);
-    const prefillTps = +(ids.length / (preMs / 1000)).toFixed(2);
+    // Throughput of the tokens actually prefilled this turn (the reused prefix
+    // costs no forward pass at all, which is the TTFT win on Turn 2+).
+    const prefillTps = +((ids.length - reuseLen) / (preMs / 1000)).toFixed(2);
     if (onPrefill) onPrefill(ids.length, ids.length);
     if (onRms) onRms(Array.from(first.rms));
 
@@ -3935,15 +4014,32 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
       wasm.denno_dealloc(outPtr, outCap);
     }
 
+    const abortedNow = isAborted();
+    // A turn that ended mid-generation leaves state the caller may not extend
+    // (the UI may rewrite the conversation), so poison the prefix for safety.
+    if (abortedNow) prefixCachePoisoned = true;
+
     const decMs = Math.max(1, performance.now() - tDec0);
     const decodeTps = steps > 0 ? +(steps / (decMs / 1000)).toFixed(2) : 0;
     return {
-      aborted: isAborted(),
+      aborted: abortedNow,
       outputTokens: steps,
       promptTokens: ids.length,
       prefillTps,
       decodeTps,
+      reusedTokens: reuseLen,
     };
+  }
+
+  // Fail-closed wrapper: any thrown error poisons the reusable prefix so the next
+  // turn does a clean full reset rather than trusting a half-applied pass.
+  async function generate(opts) {
+    try {
+      return await generateImpl(opts);
+    } catch (err) {
+      prefixCachePoisoned = true;
+      throw err;
+    }
   }
 
   return {
@@ -3971,6 +4067,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     syncControlsFromWasm,
     calibrateRefusal,
     generate,
+    invalidatePrefixCache,
+    resetState,
   };
 }
 
