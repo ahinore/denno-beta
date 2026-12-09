@@ -468,6 +468,7 @@ function runGenerateCpu(msg) {
     promptTokens: nPrompt,
     prefillTps,
     decodeTps,
+    reusedTokens: 0,
     backend: 'cpu',
     aborted: activeAbortReqId === reqId,
   });
@@ -508,6 +509,7 @@ async function runGenerate(msg) {
         promptTokens: res.promptTokens,
         prefillTps: res.prefillTps,
         decodeTps: res.decodeTps,
+        reusedTokens: res.reusedTokens || 0,
         backend: 'webgpu',
         aborted: res.aborted,
       });

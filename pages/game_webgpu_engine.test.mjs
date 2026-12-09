@@ -412,7 +412,7 @@ globalThis.GPUBufferUsage = {
 globalThis.GPUMapMode = { READ: 1 };
 
 function makeMockDevice() {
-  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, pipeStarts: 0, pipeStartsAtFirstWrite: -1, pipeDispatches: {}, buffers: [] };
+  const stats = { submits: 0, writes: 0, dispatches: 0, maps: 0, clears: 0, pipeStarts: 0, pipeStartsAtFirstWrite: -1, pipeDispatches: {}, buffers: [], smallWrites: [] };
   const makeBuffer = (desc) => {
     const size = Math.max(16, desc.size | 0);
     stats.buffers.push({ size, usage: desc.usage });
@@ -440,7 +440,7 @@ function makeMockDevice() {
   const encoder = {
     beginComputePass: () => pass,
     copyBufferToBuffer() {},
-    clearBuffer() {},
+    clearBuffer() { stats.clears += 1; },
     finish: () => ({}),
   };
   const device = {
@@ -456,9 +456,11 @@ function makeMockDevice() {
     pushErrorScope() {},
     popErrorScope: async () => null,
     queue: {
-      writeBuffer() {
+      writeBuffer(buffer, offset, data, dataOffset, size) {
         if (stats.pipeStartsAtFirstWrite < 0) stats.pipeStartsAtFirstWrite = stats.pipeStarts;
         stats.writes += 1;
+        // Record only tiny uniform writes so tests can inspect basePos etc.
+        if (data && data.length <= 64) stats.smallWrites.push({ offset, data: Array.from(data) });
       },
       submit() { stats.submits += 1; },
     },
@@ -466,24 +468,42 @@ function makeMockDevice() {
   return { device, stats };
 }
 
-function makeFakeWasm() {
+function makeFakeWasm(opts = {}) {
   const MEM = new ArrayBuffer(32 * 1024 * 1024);
   let heap = 2 * 1024 * 1024;
+  // Optional bit-exact controls source for needle-change invalidation tests.
+  const controls = opts.controls || null;
+  const decodeSteps = opts.decodeSteps | 0;
+  let decodeCalls = 0;
+  const embeds = [];
   return {
     memory: { buffer: MEM },
+    embeds,
     denno_model_data_ptr() { return 0; },
     denno_alloc(n) { const p = heap; heap += Math.max(16, (n + 15) & ~15); return p; },
     denno_dealloc() {},
     denno_read_controls(ptr, n) {
       const a = new Float32Array(MEM, ptr, n * 4);
+      if (controls && controls.length >= n * 4) {
+        a.set(controls.subarray(0, n * 4));
+        return n;
+      }
       for (let i = 0; i < n; i++) { a[i * 4] = 1.0; a[i * 4 + 1] = 1.0; a[i * 4 + 2] = 0.0; a[i * 4 + 3] = 0.0; }
       return n;
     },
     denno_embed_row(id, ptr, e) {
+      embeds.push(id >>> 0);
       const a = new Float32Array(MEM, ptr, e);
       for (let i = 0; i < e; i++) a[i] = ((id * 13 + i) % 7) / 7;
     },
-    denno_decode_token_piece() { return -2; },
+    denno_decode_token_piece(id, first, ptr, cap) {
+      if (decodeSteps > 0 && decodeCalls < decodeSteps) {
+        decodeCalls += 1;
+        new Uint8Array(MEM, ptr, 1)[0] = 0x61; // 'a'
+        return 1;
+      }
+      return -2;
+    },
   };
 }
 
@@ -1683,5 +1703,190 @@ test('overlapped init completes with genuinely async pipeline compilation', asyn
     });
     assert.equal(res.promptTokens, 3, 'prompt not consumed under async compilation');
     assert.equal(typeof res.outputTokens, 'number', 'generate did not return a summary');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Exact multi-turn prefix / KV+GDN state reuse
+// ---------------------------------------------------------------------------
+
+// The full_prep uniform is the only 8-word payload whose [1]==n_kv_head,
+// [2]==head_dim and [5]==max_ctx; word [4] is the prefill basePos.
+function findFullPrepBasePos(stats, cfg) {
+  const w = stats.smallWrites.find(
+    (x) =>
+      x.data.length === 8 &&
+      x.data[1] === cfg.n_kv_head &&
+      x.data[2] === cfg.head_dim &&
+      x.data[5] === cfg.max_ctx,
+  );
+  return w ? w.data[4] : null;
+}
+
+const baseGenOpts = (promptIds, extra = {}) => ({
+  promptIds,
+  maxNew: 4,
+  temperature: 0,
+  topK: 1,
+  topP: 1,
+  repeatPenalty: 1.12,
+  seed: 1,
+  isAborted: () => false,
+  ...extra,
+});
+
+test('mock-WebGPU: turn 2 exact prefix reuse skips reset and only prefills the delta', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const turn1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    const r1 = await engine.generate(baseGenOpts(turn1));
+    assert.equal(r1.reusedTokens, 0, 'turn 1 must full-prefill');
+    assert.equal(r1.promptTokens, turn1.length);
+
+    // Turn 2 strictly extends turn 1 by a short new user turn.
+    const turn2 = turn1.concat([11, 12, 13, 14]);
+    wasm.embeds.length = 0;
+    stats.smallWrites.length = 0;
+    stats.submits = 0;
+    const r2 = await engine.generate(baseGenOpts(turn2));
+
+    assert.equal(r2.reusedTokens, turn1.length, 'must reuse the exact turn-1 prefix');
+    assert.equal(r2.promptTokens, turn2.length);
+    // Exactly one submit for the delta prefill => resetState() was NOT called.
+    assert.equal(stats.submits, 1, 'exact reuse must skip the resetState submit');
+    // Only the 4 delta tokens are embedded / dispatched.
+    assert.deepEqual(wasm.embeds, [11, 12, 13, 14], 'only the delta tokens are dispatched');
+    // The delta prefill starts at pos = reuseLen.
+    assert.equal(findFullPrepBasePos(stats, cfg), turn1.length, 'prefill basePos must equal reuseLen');
+  });
+});
+
+test('mock-WebGPU: needle/control change invalidates the prefix cache (full reset)', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const controls = new Float32Array(cfg.n_layer * 4);
+  for (let i = 0; i < cfg.n_layer; i++) {
+    controls[i * 4] = 1.0;
+    controls[i * 4 + 1] = 1.0;
+  }
+  const wasm = makeFakeWasm({ controls });
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const turn1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    await engine.generate(baseGenOpts(turn1));
+
+    // Move a needle: layer 0 attn scale changes bit-exactly.
+    controls[0] = 1.5;
+    engine.syncControlsFromWasm();
+
+    const turn2 = turn1.concat([11, 12, 13, 14]);
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    const r2 = await engine.generate(baseGenOpts(turn2));
+
+    assert.equal(r2.reusedTokens, 0, 'control change must invalidate the prefix');
+    assert.ok(stats.submits >= 2, 'control change must do resetState + full prefill');
+    // Full clean prefill re-embeds every prompt token.
+    assert.deepEqual(wasm.embeds, turn2, 'full prefill re-dispatches the whole prompt');
+  });
+});
+
+test('mock-WebGPU: aborted generation poisons the prefix cache for the next turn', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm({ decodeSteps: 8 });
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const turn1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let aborted = false;
+    const r1 = await engine.generate(
+      baseGenOpts(turn1, {
+        maxNew: 4,
+        isAborted: () => aborted,
+        onToken: () => { aborted = true; },
+      }),
+    );
+    assert.equal(r1.aborted, true, 'generation should report aborted');
+    assert.ok(r1.outputTokens >= 1, 'at least one decode token was emitted');
+
+    aborted = false;
+    const turn2 = turn1.concat([11, 12, 13, 14]);
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    const r2 = await engine.generate(baseGenOpts(turn2, { maxNew: 2 }));
+
+    assert.equal(r2.reusedTokens, 0, 'aborted turn must poison the prefix cache');
+    assert.ok(stats.submits >= 2, 'poisoned cache must trigger resetState + full prefill');
+    assert.deepEqual(wasm.embeds.slice(0, turn2.length), turn2, 'next turn must re-prefill the whole prompt');
+  });
+});
+
+test('mock-WebGPU: divergent, shorter and max_ctx-truncated prompts fail closed', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const base = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    await engine.generate(baseGenOpts(base));
+
+    // Divergent prefix (one token differs) -> full reset.
+    const divergent = base.slice();
+    divergent[3] = 31;
+    let prompt = divergent.concat([11, 12]);
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    let r = await engine.generate(baseGenOpts(prompt));
+    assert.equal(r.reusedTokens, 0, 'divergent prefix must not reuse');
+    assert.ok(stats.submits >= 2, 'divergent prefix must resetState');
+    assert.deepEqual(wasm.embeds, prompt);
+
+    // Shorter prompt than the materialized prefix -> full reset.
+    prompt = [1, 2, 3, 4, 5];
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    r = await engine.generate(baseGenOpts(prompt));
+    assert.equal(r.reusedTokens, 0, 'shorter prompt must not reuse');
+    assert.ok(stats.submits >= 2, 'shorter prompt must resetState');
+
+    // Now gpuFedIds == [1,2,3,4,5]. A prompt that, after max_ctx truncation, has
+    // exactly that reusable head must STILL fail closed due to truncation.
+    const maxPrompt = cfg.max_ctx - 4 - 8; // maxNew=4
+    const tail = [1, 2, 3, 4, 5];
+    while (tail.length < maxPrompt) tail.push((tail.length * 3 + 1) % cfg.vocab_size);
+    const longPrompt = Array.from({ length: 60 - maxPrompt }, (_, i) => (i * 7 + 2) % cfg.vocab_size).concat(tail);
+    assert.ok(longPrompt.length > maxPrompt, 'test prompt must be truncated');
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    r = await engine.generate(baseGenOpts(longPrompt));
+    assert.equal(r.reusedTokens, 0, 'max_ctx truncation must fail closed');
+    assert.ok(stats.submits >= 2, 'truncation must resetState + full prefill');
+  });
+});
+
+test('mock-WebGPU: invalidatePrefixCache forces the next turn to full-prefill', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device, stats } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const turn1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    await engine.generate(baseGenOpts(turn1));
+    engine.invalidatePrefixCache();
+    const turn2 = turn1.concat([11, 12]);
+    wasm.embeds.length = 0;
+    stats.submits = 0;
+    const r = await engine.generate(baseGenOpts(turn2));
+    assert.equal(r.reusedTokens, 0);
+    assert.ok(stats.submits >= 2, 'invalidated cache must resetState');
+    assert.deepEqual(wasm.embeds, turn2);
   });
 });
