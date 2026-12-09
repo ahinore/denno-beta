@@ -763,7 +763,12 @@ impl GgufFile {
         if n % bs != 0 {
             return err(format!("{name}: 要素数 {n} がブロックサイズ {bs} の倍数でない"));
         }
-        Ok(crate::kquant::dequant_row(t.ty, bytes, n))
+        // task 5169: `dequant_row` は契約違反 (バイト長が要素数と不整合) を assert で
+        // panic させる。`dequant_tensor` は `Result` を返す入口なので、パース由来の
+        // `nbytes` が dims と食い違った場合 (手組みの `GgufTensorInfo` や将来の
+        // パーサ変更) に panic せず Err へ落とす。正常なテンソルの出力は
+        // `dequant_row` とビット一致する (checked 版は中で同じ本体を呼ぶ)。
+        crate::kquant::dequant_row_checked(t.ty, bytes, n).map_err(GgufError)
     }
 
     /// P37: 行チャンク量子化の前処理。テンソルが `(k, n)` の 2-D として読め、
