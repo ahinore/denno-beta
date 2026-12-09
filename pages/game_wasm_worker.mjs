@@ -344,6 +344,7 @@ async function finalizeStagedModel(preferCpu, postProgress) {
     heapMiB: Math.round(wasm.memory.buffer.byteLength / 1048576),
     backend: activeBackend,
     gpuAdapter: gpuEngine ? gpuEngine.adapterName : null,
+    gpuCapabilities: gpuEngine ? gpuEngine.capabilities : null,
     gpuFallbackReason,
   };
 }

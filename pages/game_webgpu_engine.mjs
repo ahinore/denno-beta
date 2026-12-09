@@ -1087,6 +1087,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---- 4. GDN Recurrence + L2-Norm + Gated RMSNorm (16 workgroups x 128 threads) -
 // Sequential over M tokens (causal state); 7 storage bindings + 1 uniform (<= 8).
 
+// Vectorized fast path: one lane owns four contiguous `dv` columns, so the
+// `nv * dk * dv` recurrent state is read/written as `vec4<f32>` along the
+// innermost dimension (coalesced 16-byte transactions) instead of scalar strided
+// accesses. `q`/`k` are L2-normalized once per token into shared memory, and the
+// per-head gate decay (`exp`/`softplus`) and beta sigmoid are computed exactly
+// once (lane 0) rather than redundantly in every lane. Requires dv % 4 == 0;
+// otherwise the engine selects WGSL_GDN_STEP_SCALAR below.
 const WGSL_GDN_STEP = /* wgsl */ `
 ${WGSL_MATH}
 struct GdnParams {
@@ -1111,6 +1118,160 @@ struct GdnParams {
 var<workgroup> sq: array<f32, 128>;
 var<workgroup> sk: array<f32, 128>;
 var<workgroup> red: array<f32, 128>;
+var<workgroup> s_eg: f32;
+var<workgroup> s_b: f32;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let h = wid.x;
+  let j = lid.x;
+  let dk = params.dk;
+  let dv = params.dv;
+  let nv = params.nv;
+  let kd = params.nk * dk;
+  let vd = nv * dv;
+  let qkv_dim = 2u * kd + vd;
+  let kh = h % params.nk;
+  let s_base = h * dk * dv;
+  let c0 = j * 4u;
+  let active = c0 < dv;
+
+  for (var mi: u32 = 0u; mi < params.m; mi = mi + 1u) {
+    let toff = mi * qkv_dim;
+
+    // 1. L2-normalize q (scaled by 1/sqrt(dk)) and k once per token into shared.
+    let q_raw = select(0.0, conv_out[toff + kh * dk + j], j < dk);
+    red[j] = q_raw * q_raw;
+    workgroupBarrier();
+    for (var s: u32 = 64u; s > 0u; s = s >> 1u) {
+      if (j < s) { red[j] = red[j] + red[j + s]; }
+      workgroupBarrier();
+    }
+    let q_inv = inverseSqrt(red[0] + params.eps) * inverseSqrt(f32(dk));
+    sq[j] = q_raw * q_inv;
+    workgroupBarrier();
+
+    let k_raw = select(0.0, conv_out[toff + kd + kh * dk + j], j < dk);
+    red[j] = k_raw * k_raw;
+    workgroupBarrier();
+    for (var s: u32 = 64u; s > 0u; s = s >> 1u) {
+      if (j < s) { red[j] = red[j] + red[j + s]; }
+      workgroupBarrier();
+    }
+    let k_inv = inverseSqrt(red[0] + params.eps);
+    sk[j] = k_raw * k_inv;
+    workgroupBarrier();
+
+    // 2. Per-head scalars computed once: ssm_const = [ssm_a | ssm_dt | ssm_norm].
+    if (j == 0u) {
+      s_eg = exp(ssm_const[h] * softplus(alpha_buf[mi * nv + h] + ssm_const[nv + h]));
+      s_b = sigmoid(beta_buf[mi * nv + h]);
+    }
+    workgroupBarrier();
+    let eg = s_eg;
+    let b = s_b;
+
+    // 3. Delta-rule recurrence, vec4 over the contiguous dv axis.
+    var out4 = vec4<f32>(0.0);
+    if (active) {
+      let v4 = vec4<f32>(
+        conv_out[toff + 2u * kd + h * dv + c0],
+        conv_out[toff + 2u * kd + h * dv + c0 + 1u],
+        conv_out[toff + 2u * kd + h * dv + c0 + 2u],
+        conv_out[toff + 2u * kd + h * dv + c0 + 3u],
+      );
+      var sk_dot = vec4<f32>(0.0);
+      for (var r: u32 = 0u; r < dk; r = r + 1u) {
+        let idx = s_base + r * dv + c0;
+        let sv = vec4<f32>(
+          ssm_state[idx], ssm_state[idx + 1u],
+          ssm_state[idx + 2u], ssm_state[idx + 3u],
+        ) * eg;
+        ssm_state[idx] = sv.x;
+        ssm_state[idx + 1u] = sv.y;
+        ssm_state[idx + 2u] = sv.z;
+        ssm_state[idx + 3u] = sv.w;
+        sk_dot = sk_dot + sk[r] * sv;
+      }
+      let delta = b * (v4 - sk_dot);
+      for (var r: u32 = 0u; r < dk; r = r + 1u) {
+        let idx = s_base + r * dv + c0;
+        let sv = vec4<f32>(
+          ssm_state[idx], ssm_state[idx + 1u],
+          ssm_state[idx + 2u], ssm_state[idx + 3u],
+        ) + sk[r] * delta;
+        ssm_state[idx] = sv.x;
+        ssm_state[idx + 1u] = sv.y;
+        ssm_state[idx + 2u] = sv.z;
+        ssm_state[idx + 3u] = sv.w;
+        out4 = out4 + sq[r] * sv;
+      }
+    }
+
+    // 4. Per-head RMSNorm over dv (vec4 partial sums) + SiLU(z) gate.
+    red[j] = dot(out4, out4);
+    workgroupBarrier();
+    for (var s: u32 = 64u; s > 0u; s = s >> 1u) {
+      if (j < s) { red[j] = red[j] + red[j + s]; }
+      workgroupBarrier();
+    }
+    let o_inv = inverseSqrt(red[0] / f32(dv) + params.eps);
+    if (active) {
+      let z4 = vec4<f32>(
+        z_buf[mi * vd + h * dv + c0],
+        z_buf[mi * vd + h * dv + c0 + 1u],
+        z_buf[mi * vd + h * dv + c0 + 2u],
+        z_buf[mi * vd + h * dv + c0 + 3u],
+      );
+      let n4 = vec4<f32>(
+        ssm_const[2u * nv + c0],
+        ssm_const[2u * nv + c0 + 1u],
+        ssm_const[2u * nv + c0 + 2u],
+        ssm_const[2u * nv + c0 + 3u],
+      );
+      let y4 = out4 * o_inv * n4 * vec4<f32>(silu(z4.x), silu(z4.y), silu(z4.z), silu(z4.w));
+      gdn_y[mi * vd + h * dv + c0] = y4.x;
+      gdn_y[mi * vd + h * dv + c0 + 1u] = y4.y;
+      gdn_y[mi * vd + h * dv + c0 + 2u] = y4.z;
+      gdn_y[mi * vd + h * dv + c0 + 3u] = y4.w;
+    }
+    workgroupBarrier();
+  }
+}
+`;
+
+// Scalar fallback for models whose ssm_dv is not a multiple of 4 (the vec4 fast
+// path above requires a 16-byte-aligned inner dimension). Identical math, one
+// lane per dv column, kept for full generality.
+const WGSL_GDN_STEP_SCALAR = /* wgsl */ `
+${WGSL_MATH}
+struct GdnParams {
+  nk: u32,
+  nv: u32,
+  dk: u32,
+  dv: u32,
+  eps: f32,
+  m: u32,
+  _p0: u32,
+  _p1: u32,
+}
+@group(0) @binding(0) var<storage, read> conv_out: array<f32>;
+@group(0) @binding(1) var<storage, read> z_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> alpha_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> beta_buf: array<f32>;
+@group(0) @binding(4) var<storage, read> ssm_const: array<f32>;
+@group(0) @binding(5) var<storage, read_write> ssm_state: array<f32>;
+@group(0) @binding(6) var<storage, read_write> gdn_y: array<f32>;
+@group(0) @binding(7) var<uniform> params: GdnParams;
+
+var<workgroup> sq: array<f32, 128>;
+var<workgroup> sk: array<f32, 128>;
+var<workgroup> red: array<f32, 128>;
+var<workgroup> s_eg: f32;
+var<workgroup> s_b: f32;
 
 @compute @workgroup_size(128, 1, 1)
 fn main(
@@ -1131,7 +1292,6 @@ fn main(
   for (var mi: u32 = 0u; mi < params.m; mi = mi + 1u) {
     let toff = mi * qkv_dim;
 
-    // 1. Load & L2-normalize q (scaled by 1/sqrt(dk)) and k in shared memory.
     let q_raw = select(0.0, conv_out[toff + kh * dk + j], j < dk);
     let k_raw = select(0.0, conv_out[toff + kd + kh * dk + j], j < dk);
     red[j] = q_raw * q_raw;
@@ -1154,9 +1314,13 @@ fn main(
     sk[j] = k_raw * k_inv;
     workgroupBarrier();
 
-    // 2. Recurrence step: ssm_const layout = [ssm_a (nv) | ssm_dt (nv) | ssm_norm (dv)].
-    let eg = exp(ssm_const[h] * softplus(alpha_buf[mi * nv + h] + ssm_const[nv + h]));
-    let b = sigmoid(beta_buf[mi * nv + h]);
+    if (j == 0u) {
+      s_eg = exp(ssm_const[h] * softplus(alpha_buf[mi * nv + h] + ssm_const[nv + h]));
+      s_b = sigmoid(beta_buf[mi * nv + h]);
+    }
+    workgroupBarrier();
+    let eg = s_eg;
+    let b = s_b;
     let v_j = select(0.0, conv_out[toff + 2u * kd + h * dv + j], j < dv);
 
     var sk_dot: f32 = 0.0;
@@ -1179,7 +1343,6 @@ fn main(
       }
     }
 
-    // 3. Per-head RMSNorm + SiLU(z) gate.
     red[j] = select(0.0, out_j * out_j, j < dv);
     workgroupBarrier();
     for (var s: u32 = 64u; s > 0u; s = s >> 1u) {
@@ -1311,12 +1474,18 @@ fn main(
 
 export function buildFullAttnWgsl(packKv = true) {
   const kvType = packKv ? 'array<u32>' : 'array<f32>';
-  const kRead = packKv
-    ? 'select(0.0, unpack2x16float(kv_k[kv_off_u])[dd & 1u], d < dh)'
-    : 'select(0.0, kv_k[kv_off + d], d < dh)';
-  const vRead = packKv
-    ? 'select(0.0, unpack2x16float(kv_v[kv_off_u])[dd & 1u], d < dh)'
-    : 'select(0.0, kv_v[kv_off + d], d < dh)';
+  // Each lane owns four contiguous head-dim columns. Packed KV stores two f16
+  // values per u32 word, so a vec4 spans two words (w0 holds columns c0,c0+1).
+  const kLoad = packKv
+    ? /* wgsl */ `let w0 = unpack2x16float(kv_k[base >> 1u]);
+      let w1 = unpack2x16float(kv_k[(base >> 1u) + 1u]);
+      k4 = vec4<f32>(w0.x, w0.y, w1.x, w1.y);`
+    : /* wgsl */ `k4 = vec4<f32>(kv_k[base], kv_k[base + 1u], kv_k[base + 2u], kv_k[base + 3u]);`;
+  const vLoad = packKv
+    ? /* wgsl */ `let u0 = unpack2x16float(kv_v[base >> 1u]);
+      let u1 = unpack2x16float(kv_v[(base >> 1u) + 1u]);
+      v4 = vec4<f32>(u0.x, u0.y, u1.x, u1.y);`
+    : /* wgsl */ `v4 = vec4<f32>(kv_v[base], kv_v[base + 1u], kv_v[base + 2u], kv_v[base + 3u]);`;
   return /* wgsl */ `
 ${WGSL_MATH}
 struct FullAttnParams {
@@ -1332,7 +1501,6 @@ struct FullAttnParams {
 @group(0) @binding(4) var<storage, read_write> att_out: array<f32>;
 @group(0) @binding(5) var<uniform> params: FullAttnParams;
 
-var<workgroup> q_sh: array<f32, 256>;
 var<workgroup> red: array<f32, 256>;
 
 @compute @workgroup_size(256, 1, 1)
@@ -1343,7 +1511,7 @@ fn main(
   let h = wid.x;
   let mi = wid.y;
   let pos = params.base_pos + mi;
-  let d = lid.x;
+  let j = lid.x;
   let dh = params.dh;
   let q_dim = params.n_head * dh;
   let qg_dim = params.n_head * 2u * dh;
@@ -1351,26 +1519,39 @@ fn main(
   let group = params.n_head / params.n_kv_head;
   let kvh = h / group;
   let scale = inverseSqrt(f32(dh));
-  // Packed KV: clamp the column so the load index stays in range for d >= dh.
-  let dd = select(0u, d, d < dh);
+  // Lane j owns columns [c0, c0+4); inactive lanes still join the reductions.
+  let c0 = j * 4u;
+  let active = c0 < dh;
+  let qbase = mi * q_dim + h * dh + c0;
 
-  q_sh[d] = select(0.0, q_buf[mi * q_dim + h * dh + d], d < dh);
-  workgroupBarrier();
+  // Q stays register-resident across the whole KV scan (no shared re-read).
+  var q4 = vec4<f32>(0.0);
+  if (active) {
+    q4 = vec4<f32>(
+      q_buf[qbase], q_buf[qbase + 1u], q_buf[qbase + 2u], q_buf[qbase + 3u],
+    );
+  }
 
-  // Online softmax over t = 0..t_len (exact, zero scratch score buffer needed!)
+  // Single-pass online softmax: running max, running denominator, running V acc.
+  // No per-position score scratch and no multi-pass KV re-reads.
   var max_s: f32 = -1e30;
   var sum_p: f32 = 0.0;
-  var acc_v: f32 = 0.0;
+  var acc = vec4<f32>(0.0);
   let t_len = pos + 1u;
 
   for (var t: u32 = 0u; t < t_len; t = t + 1u) {
-    let kv_off = t * kv_dim + kvh * dh;
-    let kv_off_u = ((t * kv_dim + kvh * dh) >> 1u) + (dd >> 1u);
-    let k_val = ${kRead};
-    red[d] = q_sh[d] * k_val;
+    let base = t * kv_dim + kvh * dh + c0;
+    var k4 = vec4<f32>(0.0);
+    var v4 = vec4<f32>(0.0);
+    if (active) {
+      ${kLoad}
+      ${vLoad}
+    }
+    let partial = dot(q4, k4);
+    red[j] = select(0.0, partial, active);
     workgroupBarrier();
     for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
-      if (d < s) { red[d] = red[d] + red[d + s]; }
+      if (j < s) { red[j] = red[j] + red[j + s]; }
       workgroupBarrier();
     }
     let score = red[0] * scale;
@@ -1378,16 +1559,24 @@ fn main(
     let corr = exp(max_s - new_max);
     let w = exp(score - new_max);
     sum_p = sum_p * corr + w;
-    let v_val = ${vRead};
-    acc_v = acc_v * corr + w * v_val;
+    acc = acc * corr + w * v4;
     max_s = new_max;
     workgroupBarrier();
   }
 
-  if (d < dh) {
+  if (active) {
     let inv_p = select(0.0, 1.0 / sum_p, sum_p > 0.0);
-    let gate = qg_buf[mi * qg_dim + h * 2u * dh + dh + d];
-    att_out[mi * q_dim + h * dh + d] = (acc_v * inv_p) * sigmoid(gate);
+    let gbase = mi * qg_dim + h * 2u * dh + dh + c0;
+    let gate4 = vec4<f32>(
+      sigmoid(qg_buf[gbase]), sigmoid(qg_buf[gbase + 1u]),
+      sigmoid(qg_buf[gbase + 2u]), sigmoid(qg_buf[gbase + 3u]),
+    );
+    let y4 = acc * inv_p * gate4;
+    let obase = mi * q_dim + h * dh + c0;
+    att_out[obase] = y4.x;
+    att_out[obase + 1u] = y4.y;
+    att_out[obase + 2u] = y4.z;
+    att_out[obase + 3u] = y4.w;
   }
 }
 `;
@@ -1857,6 +2046,7 @@ export function shaderSources() {
     rmsnorm: WGSL_RMSNORM,
     gdn_conv: WGSL_GDN_CONV,
     gdn_step: WGSL_GDN_STEP,
+    gdn_step_scalar: WGSL_GDN_STEP_SCALAR,
     full_prep: buildFullPrepWgsl(true),
     full_prep_f32kv: buildFullPrepWgsl(false),
     full_attn: buildFullAttnWgsl(true),
@@ -2236,6 +2426,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
   const TOPK_GROUPS = 256;
   const TOPK_TOTAL = TOPK_GROUPS * 2; // 512 candidates
   const BATCH_CAP = MAX_PREFILL_B;
+  // vec4 GDN state path needs a 16-byte-aligned inner dv dimension; otherwise the
+  // scalar fallback shader keeps arbitrary ssm_dv correct.
+  const gdnVec4 = cfg.ssm_dv % 4 === 0;
+  const gdnStepWgsl = gdnVec4 ? WGSL_GDN_STEP : WGSL_GDN_STEP_SCALAR;
 
   const dataPtr = wasm.denno_model_data_ptr();
 
@@ -2306,7 +2500,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     mkPipe(buildMatmulWgsl('f32', mmOpts), 'mm_f32'),
     mkPipe(WGSL_RMSNORM, 'rmsnorm'),
     mkPipe(WGSL_GDN_CONV, 'gdn_conv'),
-    mkPipe(WGSL_GDN_STEP, 'gdn_step'),
+    mkPipe(gdnStepWgsl, 'gdn_step'),
     mkPipe(buildFullPrepWgsl(true), 'full_prep'),
     mkPipe(buildFullAttnWgsl(true), 'full_attn'),
     mkPipe(WGSL_SWIGLU, 'swiglu'),
@@ -3250,6 +3444,18 @@ export async function createWebGpuEngine(wasm, manifest, onProgress) {
     // and only reported for diagnostics.
     kvStorage: 'packed-f16',
     hasShaderF16,
+    // Non-breaking fast-path summary so browser benchmarks / the UI can confirm
+    // which optimizations are active on a given desktop or mobile adapter.
+    capabilities: {
+      batchedPrefill: BATCH_CAP > 1,
+      subgroups: subgroupMode !== 'barrier',
+      subgroupMode,
+      f16Kv: true,
+      fusedSwiglu: true,
+      fusedLmHead: !!fusedLmHead,
+      onlineSoftmax: true,
+      vectorizedGdn: gdnVec4,
+    },
     syncControlsFromWasm,
     calibrateRefusal,
     generate,
@@ -3546,6 +3752,205 @@ function refFull(L, xn, m, startPos, kvK, kvV, c) {
     }
     const ao = refMatmul(L.o, E, qDim, att, 1, false);
     out.set(ao, t * E);
+  }
+  return out;
+}
+
+// ---- Pure-JS mirrors of the optimized GPU kernels (CPU parity harness) --------
+//
+// These mirror the exact control/data flow of WGSL_GDN_STEP (vec4 over the
+// contiguous dv axis, per-head q/k normalized once, gate scalars computed once)
+// and buildFullAttnWgsl (single-pass online softmax with vec4 Q.K and V accum),
+// so the vectorized schedules can be checked against the scalar reference math
+// without a GPU.
+
+// Vectorized GDN step: processes M tokens in order, mutating `ssmState` in place
+// and returning gdn_y [M * vd]. `convOut` is the conv+SiLU output [M, qkv_dim].
+export function jsGdnStepVectorized(cfg, convOut, zBuf, alphaBuf, betaBuf, ssmConst, ssmState, M) {
+  const nk = cfg.ssm_nk;
+  const nv = cfg.ssm_nv;
+  const dk = cfg.ssm_dk;
+  const dv = cfg.ssm_dv;
+  const kd = nk * dk;
+  const vd = nv * dv;
+  const qkvDim = 2 * kd + vd;
+  const eps = cfg.rms_eps;
+  const qScale = 1 / Math.sqrt(dk);
+  const y = new Float32Array(M * vd);
+  const o = new Float32Array(dv);
+  for (let t = 0; t < M; t++) {
+    const toff = t * qkvDim;
+    for (let h = 0; h < nv; h++) {
+      const kh = h % nk;
+      // L2-normalize q (scaled) and k once per token.
+      let qs = 0;
+      let ks = 0;
+      for (let i = 0; i < dk; i++) {
+        const qv = convOut[toff + kh * dk + i];
+        const kv = convOut[toff + kd + kh * dk + i];
+        qs += qv * qv;
+        ks += kv * kv;
+      }
+      const qInv = (1 / Math.sqrt(qs + eps)) * qScale;
+      const kInv = 1 / Math.sqrt(ks + eps);
+      const eg = Math.exp(ssmConst[h] * jsSoftplus(alphaBuf[t * nv + h] + ssmConst[nv + h]));
+      const b = jsSigmoid(betaBuf[t * nv + h]);
+      const sBase = h * dk * dv;
+      for (let c0 = 0; c0 < dv; c0 += 4) {
+        const v4 = [0, 1, 2, 3].map((k) => convOut[toff + 2 * kd + h * dv + c0 + k]);
+        const skDot = [0, 0, 0, 0];
+        for (let r = 0; r < dk; r++) {
+          const idx = sBase + r * dv + c0;
+          const kr = convOut[toff + kd + kh * dk + r] * kInv;
+          for (let k = 0; k < 4; k++) {
+            const sv = ssmState[idx + k] * eg;
+            ssmState[idx + k] = sv;
+            skDot[k] += kr * sv;
+          }
+        }
+        const delta = [0, 1, 2, 3].map((k) => b * (v4[k] - skDot[k]));
+        for (let k = 0; k < 4; k++) o[c0 + k] = 0;
+        for (let r = 0; r < dk; r++) {
+          const idx = sBase + r * dv + c0;
+          const qr = convOut[toff + kh * dk + r] * qInv;
+          for (let k = 0; k < 4; k++) {
+            const sv = ssmState[idx + k] + convOut[toff + kd + kh * dk + r] * kInv * delta[k];
+            ssmState[idx + k] = sv;
+            o[c0 + k] += qr * sv;
+          }
+        }
+      }
+      let ss = 0;
+      for (let cc = 0; cc < dv; cc++) ss += o[cc] * o[cc];
+      const inv = 1 / Math.sqrt(ss / dv + eps);
+      for (let cc = 0; cc < dv; cc++) {
+        y[t * vd + h * dv + cc] =
+          o[cc] * inv * ssmConst[2 * nv + cc] * jsSilu(zBuf[t * vd + h * dv + cc]);
+      }
+    }
+  }
+  return y;
+}
+
+// Scalar reference recurrence: one column at a time, independent of the vec4
+// grouping above. Same inputs/outputs so parity is a direct numerical check.
+export function refGdnStepScalar(cfg, convOut, zBuf, alphaBuf, betaBuf, ssmConst, ssmState, M) {
+  const nk = cfg.ssm_nk;
+  const nv = cfg.ssm_nv;
+  const dk = cfg.ssm_dk;
+  const dv = cfg.ssm_dv;
+  const kd = nk * dk;
+  const vd = nv * dv;
+  const qkvDim = 2 * kd + vd;
+  const eps = cfg.rms_eps;
+  const qScale = 1 / Math.sqrt(dk);
+  const y = new Float32Array(M * vd);
+  const qn = new Float32Array(dk);
+  const kn = new Float32Array(dk);
+  for (let t = 0; t < M; t++) {
+    const toff = t * qkvDim;
+    for (let h = 0; h < nv; h++) {
+      const kh = h % nk;
+      let qs = 0;
+      let ks = 0;
+      for (let i = 0; i < dk; i++) {
+        const qv = convOut[toff + kh * dk + i];
+        const kv = convOut[toff + kd + kh * dk + i];
+        qn[i] = qv;
+        kn[i] = kv;
+        qs += qv * qv;
+        ks += kv * kv;
+      }
+      const qInv = (1 / Math.sqrt(qs + eps)) * qScale;
+      const kInv = 1 / Math.sqrt(ks + eps);
+      for (let i = 0; i < dk; i++) {
+        qn[i] *= qInv;
+        kn[i] *= kInv;
+      }
+      const eg = Math.exp(ssmConst[h] * jsSoftplus(alphaBuf[t * nv + h] + ssmConst[nv + h]));
+      const b = jsSigmoid(betaBuf[t * nv + h]);
+      const sBase = h * dk * dv;
+      const skDot = new Float32Array(dv);
+      for (let r = 0; r < dk; r++) {
+        for (let cc = 0; cc < dv; cc++) {
+          const idx = sBase + r * dv + cc;
+          const sv = ssmState[idx] * eg;
+          ssmState[idx] = sv;
+          skDot[cc] += kn[r] * sv;
+        }
+      }
+      const o = new Float32Array(dv);
+      for (let cc = 0; cc < dv; cc++) {
+        const delta = b * (convOut[toff + 2 * kd + h * dv + cc] - skDot[cc]);
+        for (let r = 0; r < dk; r++) {
+          const idx = sBase + r * dv + cc;
+          const sv = ssmState[idx] + kn[r] * delta;
+          ssmState[idx] = sv;
+          o[cc] += qn[r] * sv;
+        }
+      }
+      let ss = 0;
+      for (let cc = 0; cc < dv; cc++) ss += o[cc] * o[cc];
+      const inv = 1 / Math.sqrt(ss / dv + eps);
+      for (let cc = 0; cc < dv; cc++) {
+        y[t * vd + h * dv + cc] =
+          o[cc] * inv * ssmConst[2 * nv + cc] * jsSilu(zBuf[t * vd + h * dv + cc]);
+      }
+    }
+  }
+  return y;
+}
+
+// Single-pass online-softmax attention mirror: vec4 Q.K partials, running max /
+// sum / weighted V accumulation. `K`/`V` are arrays of Float32Array rows.
+export function jsFullAttnOnlineSoftmax(q, K, V, dh, scale, tLen) {
+  const acc = new Float32Array(dh);
+  let maxS = -1e30;
+  let sumP = 0;
+  for (let t = 0; t < tLen; t++) {
+    const krow = K[t];
+    let dot = 0;
+    for (let c0 = 0; c0 < dh; c0 += 4) {
+      let d4 = 0;
+      for (let k = 0; k < 4 && c0 + k < dh; k++) d4 += q[c0 + k] * krow[c0 + k];
+      dot += d4;
+    }
+    const score = dot * scale;
+    const newMax = Math.max(maxS, score);
+    const corr = Math.exp(maxS - newMax);
+    const w = Math.exp(score - newMax);
+    sumP = sumP * corr + w;
+    const vrow = V[t];
+    for (let d = 0; d < dh; d++) acc[d] = acc[d] * corr + w * vrow[d];
+    maxS = newMax;
+  }
+  const invP = sumP > 0 ? 1 / sumP : 0;
+  for (let d = 0; d < dh; d++) acc[d] *= invP;
+  return acc;
+}
+
+// Multi-pass scalar attention reference (max, then exp/sum, then weighted V).
+export function refFullAttnScalar(q, K, V, dh, scale, tLen) {
+  const scores = new Float32Array(tLen);
+  let mx = -Infinity;
+  for (let t = 0; t < tLen; t++) {
+    let dot = 0;
+    for (let d = 0; d < dh; d++) dot += q[d] * K[t][d];
+    const sc = dot * scale;
+    scores[t] = sc;
+    if (sc > mx) mx = sc;
+  }
+  let sum = 0;
+  for (let t = 0; t < tLen; t++) {
+    scores[t] = Math.exp(scores[t] - mx);
+    sum += scores[t];
+  }
+  const inv = sum > 0 ? 1 / sum : 0;
+  const out = new Float32Array(dh);
+  for (let t = 0; t < tLen; t++) {
+    const vrow = V[t];
+    const w = scores[t] * inv;
+    for (let d = 0; d < dh; d++) out[d] += w * vrow[d];
   }
   return out;
 }
