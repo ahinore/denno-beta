@@ -331,6 +331,7 @@ function deriveModelLabel(source) {
     backend: 'cpu', // 'webgpu' | 'cpu'
     modelName: 'Qwen3.5-0.8B-Q4_K_M',
     gpuAdapter: null,
+    gpuCapabilities: null,
     gpuFallbackReason: null,
     fromCache: false,
     savedToOpfs: false,
@@ -470,6 +471,7 @@ function deriveModelLabel(source) {
       state.backend = res.backend || 'cpu';
       state.modelName = deriveModelLabel(targetUrl);
       state.gpuAdapter = res.gpuAdapter || null;
+      state.gpuCapabilities = res.gpuCapabilities || null;
       state.gpuFallbackReason = res.gpuFallbackReason || null;
       state.fromCache = !!res.fromCache;
       state.savedToOpfs = !!res.savedToOpfs;
@@ -502,6 +504,7 @@ function deriveModelLabel(source) {
       state.backend = res.backend || 'cpu';
       state.modelName = deriveModelLabel(file && file.name);
       state.gpuAdapter = res.gpuAdapter || null;
+      state.gpuCapabilities = res.gpuCapabilities || null;
       state.gpuFallbackReason = res.gpuFallbackReason || null;
       state.fromCache = false;
       state.modelInfo = res.info || { arch: 'qwen35', n_layer: 24, n_embd: 1024 };

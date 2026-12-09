@@ -26,6 +26,10 @@ import {
   jsLmHeadTopkFused,
   buildFullPrepWgsl,
   buildFullAttnWgsl,
+  jsGdnStepVectorized,
+  refGdnStepScalar,
+  jsFullAttnOnlineSoftmax,
+  refFullAttnScalar,
   shaderSources,
   planPrefillChunks,
   createReferenceModel,
@@ -211,6 +215,181 @@ test('parity is preserved across a GDN-only and a Full-only stack', () => {
     const single = referencePrefill(model, ids, { batch: false });
     assert.ok(maxAbsDiff(batched, single) < 1e-5, `parity failed for ${kinds.join(',')}`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 2b. Optimized-kernel parity: vec4 GDN step + single-pass online softmax
+// ---------------------------------------------------------------------------
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function randArr(rng, n, scale = 1) {
+  const a = new Float32Array(n);
+  for (let i = 0; i < n; i++) a[i] = (rng() * 2 - 1) * scale;
+  return a;
+}
+
+test('vec4 GDN_STEP matches the scalar recurrence for M=1 and M=8', () => {
+  const dims = [
+    { ssm_nk: 2, ssm_nv: 2, ssm_dk: 4, ssm_dv: 4 },
+    { ssm_nk: 2, ssm_nv: 2, ssm_dk: 8, ssm_dv: 16 },
+    { ssm_nk: 3, ssm_nv: 4, ssm_dk: 8, ssm_dv: 8 },
+  ];
+  for (const dimsCase of dims) {
+    const cfg = { ...dimsCase, rms_eps: 1e-6 };
+    const kd = cfg.ssm_nk * cfg.ssm_dk;
+    const vd = cfg.ssm_nv * cfg.ssm_dv;
+    const qkvDim = 2 * kd + vd;
+    const stateLen = cfg.ssm_nv * cfg.ssm_dk * cfg.ssm_dv;
+    const ssmConst = new Float32Array(2 * cfg.ssm_nv + cfg.ssm_dv);
+    for (const M of [1, 8]) {
+      for (let seed = 1; seed <= 3; seed++) {
+        const rng = mulberry32(seed * 97 + M);
+        const convOut = randArr(rng, M * qkvDim, 1.5);
+        const z = randArr(rng, M * vd, 1.0);
+        const alpha = randArr(rng, M * cfg.ssm_nv, 0.8);
+        const beta = randArr(rng, M * cfg.ssm_nv, 0.8);
+        for (let i = 0; i < ssmConst.length; i++) ssmConst[i] = (rng() * 2 - 1) * 0.5;
+        // Keep ssm_a mildly negative so the gate decay is a realistic < 1.
+        for (let h = 0; h < cfg.ssm_nv; h++) ssmConst[h] = -Math.abs(ssmConst[h]) - 0.1;
+        const state0 = randArr(rng, stateLen, 0.5);
+
+        const sVec = Float32Array.from(state0);
+        const sRef = Float32Array.from(state0);
+        const yVec = jsGdnStepVectorized(cfg, convOut, z, alpha, beta, ssmConst, sVec, M);
+        const yRef = refGdnStepScalar(cfg, convOut, z, alpha, beta, ssmConst, sRef, M);
+
+        assert.ok(maxAbsDiff(yVec, yRef) <= 1e-4, `y parity M=${M} seed=${seed} dims=${JSON.stringify(dimsCase)}`);
+        assert.ok(maxAbsDiff(sVec, sRef) <= 1e-4, `state parity M=${M} seed=${seed} dims=${JSON.stringify(dimsCase)}`);
+        for (let i = 0; i < yVec.length; i++) assert.ok(Number.isFinite(yVec[i]), `non-finite y at ${i}`);
+      }
+    }
+  }
+});
+
+test('single-pass online-softmax attention matches scalar across context lengths', () => {
+  const scaleFor = (dh) => 1 / Math.sqrt(dh);
+  for (const dh of [4, 8, 16]) {
+    const scale = scaleFor(dh);
+    for (const tLen of [1, 2, 17, 64, 129]) {
+      for (let seed = 1; seed <= 2; seed++) {
+        const rng = mulberry32(seed * 131 + tLen + dh);
+        const q = randArr(rng, dh, 1.0);
+        const K = [];
+        const V = [];
+        for (let t = 0; t < tLen; t++) {
+          K.push(randArr(rng, dh, 1.0));
+          V.push(randArr(rng, dh, 1.0));
+        }
+        const online = jsFullAttnOnlineSoftmax(q, K, V, dh, scale, tLen);
+        const scalar = refFullAttnScalar(q, K, V, dh, scale, tLen);
+        assert.ok(
+          maxAbsDiff(online, scalar) <= 1e-4,
+          `online softmax parity dh=${dh} tLen=${tLen} seed=${seed}`,
+        );
+        for (let d = 0; d < dh; d++) assert.ok(Number.isFinite(online[d]), `non-finite attn at ${d}`);
+      }
+    }
+  }
+});
+
+test('online softmax stays finite and parity-exact with extreme logits (+/-40)', () => {
+  const dh = 8;
+  const scale = 1 / Math.sqrt(dh);
+  for (const tLen of [1, 2, 17, 64, 129]) {
+    const q = new Float32Array(dh);
+    q[0] = 1;
+    const K = [];
+    const V = [];
+    for (let t = 0; t < tLen; t++) {
+      const k = new Float32Array(dh);
+      // Alternate +/-40 raw scores: dot(q,k)*scale = +/-40 since q0=1.
+      k[0] = (t % 2 === 0 ? 40 : -40) / scale;
+      K.push(k);
+      const v = new Float32Array(dh);
+      for (let d = 0; d < dh; d++) v[d] = Math.sin(t * 0.37 + d);
+      V.push(v);
+    }
+    const online = jsFullAttnOnlineSoftmax(q, K, V, dh, scale, tLen);
+    const scalar = refFullAttnScalar(q, K, V, dh, scale, tLen);
+    assert.ok(maxAbsDiff(online, scalar) <= 1e-4, `extreme-logit parity tLen=${tLen}`);
+    for (let d = 0; d < dh; d++) {
+      assert.ok(Number.isFinite(online[d]), `NaN/Inf at extreme logits tLen=${tLen} d=${d}`);
+    }
+  }
+});
+
+test('online softmax consumes packed f16 KV identically to scalar on dequantised rows', () => {
+  const dh = 8;
+  const scale = 1 / Math.sqrt(dh);
+  const tLen = 33;
+  const rng = mulberry32(4242);
+  const q = randArr(rng, dh, 1.0);
+  const K = [];
+  const V = [];
+  const Ku = [];
+  const Vu = [];
+  for (let t = 0; t < tLen; t++) {
+    const k = randArr(rng, dh, 2.0);
+    const v = randArr(rng, dh, 2.0);
+    K.push(k);
+    V.push(v);
+    const ku = new Float32Array(dh);
+    const vu = new Float32Array(dh);
+    for (let i = 0; i < dh; i += 2) {
+      const [a, b] = unpackF16Pair(packF16Pair(k[i], k[i + 1]));
+      const [c, d] = unpackF16Pair(packF16Pair(v[i], v[i + 1]));
+      ku[i] = a;
+      ku[i + 1] = b;
+      vu[i] = c;
+      vu[i + 1] = d;
+    }
+    Ku.push(ku);
+    Vu.push(vu);
+  }
+  const online = jsFullAttnOnlineSoftmax(q, Ku, Vu, dh, scale, tLen);
+  const scalar = refFullAttnScalar(q, Ku, Vu, dh, scale, tLen);
+  assert.ok(maxAbsDiff(online, scalar) <= 1e-4, 'packed-f16 online vs scalar mismatch');
+  // And the f16 path stays within f16 tolerance of the f32 reference.
+  const f32Ref = refFullAttnScalar(q, K, V, dh, scale, tLen);
+  assert.ok(maxAbsDiff(online, f32Ref) <= 5e-3, 'packed-f16 drifts too far from f32');
+});
+
+test('optimized WGSL kernels carry their vectorized / single-pass invariants', () => {
+  const shaders = shaderSources();
+  // GDN vec4 fast path: vec4 state access, shared gate scalars, one exp/softplus.
+  const gdn = shaders.gdn_step;
+  assert.match(gdn, /vec4<f32>\(/, 'gdn_step must use vec4 state access');
+  assert.match(gdn, /dot\(out4, out4\)/, 'gdn_step must reduce vec4 partial sums');
+  assert.match(gdn, /var<workgroup> s_eg: f32;/, 'gdn_step must share gate decay');
+  assert.match(gdn, /if \(j == 0u\)/, 'gdn_step must compute gate scalars once');
+  assert.equal((gdn.match(/softplus\(alpha_buf/g) || []).length, 1, 'gdn_step must not recompute softplus per lane');
+  assert.equal((gdn.match(/sigmoid\(beta_buf/g) || []).length, 1, 'gdn_step must not recompute beta sigmoid per lane');
+  // Scalar fallback keeps the same math for non-multiple-of-4 dv.
+  assert.match(shaders.gdn_step_scalar, /ssm_state\[idx\] = sv;/, 'scalar fallback missing');
+  assert.ok(!shaders.gdn_step_scalar.includes('vec4<f32>('), 'scalar fallback must stay scalar');
+
+  // Full attention: online softmax + vec4 dot/accumulate, no shared Q staging.
+  for (const key of ['full_attn', 'full_attn_f32kv']) {
+    const src = shaders[key];
+    assert.match(src, /dot\(q4, k4\)/, `${key} must use a vec4 Q.K dot`);
+    assert.match(src, /var acc = vec4<f32>/, `${key} must accumulate V as vec4`);
+    assert.match(src, /max_s/, `${key} missing running max`);
+    assert.match(src, /sum_p/, `${key} missing running denominator`);
+    assert.ok(!src.includes('q_sh'), `${key} must not stage Q in shared memory`);
+  }
+  // Packed KV path reads two u32 words per vec4 (two f16 per word).
+  assert.match(shaders.full_attn, /unpack2x16float\(kv_k\[base >> 1u\]\)/);
+  assert.ok(!shaders.full_attn_f32kv.includes('unpack2x16float'));
 });
 
 // ---------------------------------------------------------------------------
@@ -1054,5 +1233,30 @@ test('mock-WebGPU: fused lm_head replaces rep_penalty + logits topk', async () =
     assert.equal(stats.pipeDispatches.topk_cand, 1, 'candidate reduce dispatched once');
     assert.equal(stats.pipeDispatches.penalty_map, 1, 'penalty bitmap built once');
     assert.equal(stats.pipeDispatches.rep_penalty, undefined, 'old rep_penalty pass must not run');
+  });
+});
+
+test('createWebGpuEngine exposes a non-breaking capabilities summary', async () => {
+  const cfg = smallCfg();
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const caps = engine.capabilities;
+    assert.ok(caps && typeof caps === 'object', 'capabilities summary missing');
+    assert.equal(typeof caps.batchedPrefill, 'boolean');
+    assert.equal(typeof caps.subgroups, 'boolean');
+    assert.equal(typeof caps.f16Kv, 'boolean');
+    assert.equal(typeof caps.fusedSwiglu, 'boolean');
+    assert.equal(typeof caps.fusedLmHead, 'boolean');
+    assert.equal(caps.batchedPrefill, true, 'batched prefill should be active');
+    assert.equal(caps.f16Kv, true, 'packed f16 KV is always available');
+    assert.equal(caps.onlineSoftmax, true, 'single-pass online softmax active');
+    // smallCfg has ssm_dv=4 -> vec4 GDN path active.
+    assert.equal(caps.vectorizedGdn, true, 'vec4 GDN path should be active for dv%4==0');
+    // Existing surface stays intact.
+    assert.equal(engine.kvStorage, 'packed-f16');
+    assert.equal(typeof engine.hasShaderF16, 'boolean');
   });
 });
