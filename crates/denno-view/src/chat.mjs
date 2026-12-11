@@ -106,9 +106,6 @@ export function buildChatBody(opts) {
   };
   const system = typeof o.system === 'string' ? o.system.trim() : '';
   if (system) body.system = system;
-  // task 5389: Hard Mode contract must reach the backend. Only the exact `hard`
-  // token is forwarded so an arbitrary caller string cannot change prompt policy.
-  if (o.ruleMode === 'hard') body.ruleMode = 'hard';
   if (o.continue) body.continue = true;
   return body;
 }
