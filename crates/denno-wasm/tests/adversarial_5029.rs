@@ -170,14 +170,14 @@ fn gguf_rejects_tensor_beyond_file_end() {
 
 #[test]
 fn gguf_rejects_bad_row_dims_for_quant_type() {
-    // Q4_0 needs dim0 % 32 == 0; 33 must fail via row_bytes -> None.
+    // Q4_0 needs dim0.is_multiple_of(32); 33 must fail via row_bytes -> None.
     let mut b = header(3, 1, 0);
     push_str(&mut b, "t");
     b.extend_from_slice(&1u32.to_le_bytes());
     b.extend_from_slice(&33u64.to_le_bytes());
     b.extend_from_slice(&2u32.to_le_bytes()); // Q4_0
     b.extend_from_slice(&0u64.to_le_bytes());
-    while b.len() % 32 != 0 {
+    while !b.len().is_multiple_of(32) {
         b.push(0);
     }
     let err = GgufIndex::parse(&b).unwrap_err();
@@ -188,7 +188,7 @@ fn gguf_rejects_bad_row_dims_for_quant_type() {
 fn gguf_accepts_minimal_valid_empty_file() {
     // Version 3, no tensors, no kv, padded to the default 32-byte data alignment.
     let mut b = header(3, 0, 0);
-    while b.len() % 32 != 0 {
+    while !b.len().is_multiple_of(32) {
         b.push(0);
     }
     let idx = GgufIndex::parse(&b).expect("minimal header parses");

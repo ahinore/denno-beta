@@ -35,7 +35,7 @@ jobs:
       - name: Test denno-wasm and pages bridge
         run: |
           cargo test --manifest-path crates/denno-wasm/Cargo.toml --release
-          node --test pages/game_wasm_bridge.test.mjs
+          node --test pages/*.test.mjs
 
       - name: Build static GitHub Pages bundle
         run: bash scripts/build_github_pages.sh dist/pages
