@@ -183,6 +183,25 @@ impl<'a> Cursor<'a> {
             12 => GgufVal::F64(self.f64()?),
             9 => {
                 let et = self.u32()?;
+                // 2026-12-10 (task 5379): validate the element type *before*
+                // reading the count. Previously an unknown element type (e.g.
+                // 13 / u32::MAX) with a declared count of 0 was silently
+                // accepted, because the element loop never ran. The engine
+                // rejects this even at count 0 (task 2437); match that
+                // fail-closed behaviour. Known gguf type ids are 0..=12 (9 is a
+                // nested array, handled by the recursive branch below).
+                if et > 12 {
+                    return Err(format!(
+                        "gguf: unknown array element type {et} for key {key}"
+                    ));
+                }
+                // 2026-12-11 (task 5539): GGUF の配列はネスト不可 (engine の
+                // `is_scalar_value_ty` も 9 を拒否する)。旧実装は再帰で
+                // `array<array<...>>` を深さ 8 まで受理し、要素数 0 なら 1 度も
+                // 再帰せず黙って通していた。要素数に関係なく先に拒否する。
+                if et == 9 {
+                    return Err(format!("gguf: nested array element type for key {key}"));
+                }
                 let ln_u64 = self.u64()?;
                 if ln_u64 > 4_000_000 {
                     return Err(format!("gguf: array too long ({ln_u64}) for key {key}"));
@@ -194,7 +213,10 @@ impl<'a> Cursor<'a> {
 
                 if et == 8 {
                     if keep_str || keep_small {
-                        let mut v = Vec::with_capacity(ln);
+                        // Do not pre-reserve `ln` slots (up to 4M `String`s): a
+                        // truncated file would otherwise trigger a ~100 MB
+                        // allocation before the first element read fails.
+                        let mut v = Vec::with_capacity(ln.min(1024));
                         for _ in 0..ln {
                             v.push(self.string()?);
                         }
@@ -206,19 +228,19 @@ impl<'a> Cursor<'a> {
                         GgufVal::SkippedArray(ln)
                     }
                 } else if et == 5 && (keep_i32 || keep_small) {
-                    let mut v = Vec::with_capacity(ln);
+                    let mut v = Vec::with_capacity(ln.min(1024));
                     for _ in 0..ln {
                         v.push(self.i32()?);
                     }
                     GgufVal::I32Array(v)
                 } else if et == 4 && keep_small {
-                    let mut v = Vec::with_capacity(ln);
+                    let mut v = Vec::with_capacity(ln.min(1024));
                     for _ in 0..ln {
                         v.push(self.u32()?);
                     }
                     GgufVal::U32Array(v)
                 } else if et == 6 && keep_small {
-                    let mut v = Vec::with_capacity(ln);
+                    let mut v = Vec::with_capacity(ln.min(1024));
                     for _ in 0..ln {
                         v.push(self.f32()?);
                     }
@@ -227,8 +249,8 @@ impl<'a> Cursor<'a> {
                     let elem_bytes = match et {
                         0 | 1 | 7 => Some(1usize),
                         2 | 3 => Some(2usize),
-                        4 | 5 | 6 => Some(4usize),
-                        10 | 11 | 12 => Some(8usize),
+                        4..=6 => Some(4usize),
+                        10..=12 => Some(8usize),
                         _ => None,
                     };
                     if let Some(eb) = elem_bytes {
@@ -250,19 +272,27 @@ impl<'a> Cursor<'a> {
 }
 
 impl GgufIndex {
-    pub fn parse(buf: &[u8]) -> Result<Self, String> {
-        Self::parse_impl(buf, true)
-    }
-
-    /// Parse only the GGUF header (KV metadata + tensor descriptors) without
-    /// requiring the tensor data payload to be present in `buf`. Used by
-    /// `denno_init_gpu_slim` when re-instantiating a slim WASM instance after
-    /// WebGPU upload so the browser can reclaim the full GGUF linear memory.
+    /// Parse only the GGUF header — magic, version, the metadata KV table, the
+    /// tensor descriptor table and the aligned `data_offset` — from a prefix that
+    /// may be **shorter than the tensor bodies**.
+    ///
+    /// This backs the browser header-only WebGPU load (`denno_init_gpu_slim`):
+    /// only the first `header_len` bytes of a checkpoint are staged in WASM linear
+    /// memory, while the quantized tensor bodies are streamed straight from the
+    /// OPFS file into VRAM. Every header read is still strictly bounds-checked;
+    /// tensor descriptor arithmetic (`dims`, `byte_len`, `byte_offset`) is fully
+    /// validated for overflow, duplicates and overlap, but a tensor whose body
+    /// lies beyond `buf` is *not* an error here — the caller resolves it via the
+    /// returned offsets. The header itself (up to `data_offset`) must be present.
     pub fn parse_header_only(buf: &[u8]) -> Result<Self, String> {
-        Self::parse_impl(buf, false)
+        Self::parse_inner(buf, false)
     }
 
-    fn parse_impl(buf: &[u8], check_payload_bounds: bool) -> Result<Self, String> {
+    pub fn parse(buf: &[u8]) -> Result<Self, String> {
+        Self::parse_inner(buf, true)
+    }
+
+    fn parse_inner(buf: &[u8], require_body: bool) -> Result<Self, String> {
         let mut c = Cursor::new(buf);
         let magic = c.take(4)?;
         if magic != b"GGUF" {
@@ -280,7 +310,10 @@ impl GgufIndex {
             ));
         }
 
-        let mut kv = HashMap::with_capacity(n_kv_u64 as usize);
+        // Counts are already capped at 100k, but a tiny truncated file can still
+        // declare them, so only pre-reserve a small prefix and let the containers
+        // grow with the data actually present.
+        let mut kv = HashMap::with_capacity((n_kv_u64 as usize).min(1024));
         for _ in 0..n_kv_u64 {
             let key = c.string()?;
             let vtype = c.u32()?;
@@ -288,7 +321,7 @@ impl GgufIndex {
             kv.insert(key, val);
         }
 
-        let mut raw_tensors = Vec::with_capacity(n_tensors_u64 as usize);
+        let mut raw_tensors = Vec::with_capacity((n_tensors_u64 as usize).min(1024));
         for _ in 0..n_tensors_u64 {
             let name = c.string()?;
             let nd = c.u32()? as usize;
@@ -306,52 +339,77 @@ impl GgufIndex {
             raw_tensors.push((name, dims, ty, rel_off));
         }
 
-        let alignment = kv
+        // 2026-12-10 (task 5254): `general.alignment` は u64。`as usize` で先に
+        // 切り捨てると、32-bit (wasm32) では 2^32+32 が 32 になり「2 の冪か」
+        // 「上限以下か」の検査を素通りする。u64 のまま検査してから変換する。
+        let alignment_u64 = kv
             .get("general.alignment")
             .and_then(|v| v.as_u64())
-            .unwrap_or(32) as usize;
-        if alignment == 0 || !alignment.is_power_of_two() || alignment > (1 << 30) {
-            return Err(format!("gguf: invalid alignment {alignment}"));
+            .unwrap_or(32);
+        if alignment_u64 == 0 || !alignment_u64.is_power_of_two() || alignment_u64 > (1 << 30) {
+            return Err(format!("gguf: invalid alignment {alignment_u64}"));
         }
+        let alignment = alignment_u64 as usize;
         let data_offset = c
             .pos
             .checked_add(alignment - 1)
             .map(|v| v & !(alignment - 1))
             .ok_or_else(|| "gguf: data offset overflow".to_string())?;
-        if check_payload_bounds && data_offset > buf.len() {
+        if data_offset > buf.len() {
             return Err(format!(
                 "gguf: data_offset {data_offset} exceeds file len {}",
                 buf.len()
             ));
         }
 
+        // 2026-12-10 (task 5254): テンソル名の重複は破損 (エンジン側と同じ規則)。
+        // 従来は `HashMap::insert` が後勝ちで黙って上書きしていた。
         let mut tensors = HashMap::with_capacity(raw_tensors.len());
+        // 2026-12-10 (task 5254): テンソル範囲の重なり検査用 (start, end, name)。
+        let mut spans: Vec<(usize, usize, String)> = Vec::with_capacity(raw_tensors.len());
         for (name, dims, ty, rel_off) in raw_tensors {
-            let ne0 = dims[0] as usize;
+            if tensors.contains_key(&name) {
+                return Err(format!("gguf: duplicate tensor name {name}"));
+            }
+            // 2026-12-10 (task 5254): 0 次元は GGUF 仕様で不正。従来は
+            // row_bytes(0) == 0 となって byte_len 0 のテンソルを受理していた。
+            if dims.contains(&0) {
+                return Err(format!("gguf: zero tensor dim on {name}"));
+            }
+            // 2026-12-10 (task 5254): dims / offset は u64。wasm32 では `as usize` が
+            // 黙って切り捨て、巨大次元が小さな行長に化けて範囲検査をすり抜ける。
+            // 収まらない値は破損として落とす (64-bit では常に成功し挙動は変わらない)。
+            let ne0 = usize::try_from(dims[0])
+                .map_err(|_| format!("gguf: dim {} exceeds usize on {name}", dims[0]))?;
             let row_b = ty
                 .row_bytes(ne0)
                 .ok_or_else(|| format!("gguf: invalid row dims {ne0} for {ty:?} on {name}"))?;
             let mut n_rows: usize = 1;
             for &d in &dims[1..] {
+                let du = usize::try_from(d)
+                    .map_err(|_| format!("gguf: dim {d} exceeds usize on {name}"))?;
                 n_rows = n_rows
-                    .checked_mul(d as usize)
+                    .checked_mul(du)
                     .ok_or_else(|| format!("gguf: row count overflow on {name}"))?;
             }
             let byte_len = n_rows
                 .checked_mul(row_b)
                 .ok_or_else(|| format!("gguf: byte length overflow on {name}"))?;
+            let rel = usize::try_from(rel_off)
+                .map_err(|_| format!("gguf: tensor offset {rel_off} exceeds usize on {name}"))?;
             let byte_offset = data_offset
-                .checked_add(rel_off as usize)
+                .checked_add(rel)
                 .ok_or_else(|| format!("gguf: tensor offset overflow on {name}"))?;
             let end = byte_offset
                 .checked_add(byte_len)
                 .ok_or_else(|| format!("gguf: tensor end overflow on {name}"))?;
-            if check_payload_bounds && end > buf.len() {
+            if require_body && end > buf.len() {
                 return Err(format!(
                     "gguf: tensor {name} [{byte_offset}..{end}] exceeds file len {}",
                     buf.len()
                 ));
             }
+            spans.push((byte_offset, end, name.clone()));
             tensors.insert(
                 name.clone(),
                 TensorInfo {
@@ -362,6 +420,20 @@ impl GgufIndex {
                     byte_len,
                 },
             );
+        }
+
+        // 2026-12-10 (task 5254): 範囲が重なるテンソル表は破損 (offset の取り違え・
+        // 切り詰め)。重なったまま受理すると、あるテンソルを読むつもりで別の
+        // テンソルのバイト列を読む (silent corruption) ことになる。
+        spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        for w in spans.windows(2) {
+            let (ea, na) = (w[0].1, &w[0].2);
+            let (sb, nb) = (w[1].0, &w[1].2);
+            if sb < ea {
+                return Err(format!(
+                    "gguf: tensors overlap: {na} [..{ea}) and {nb} [{sb}..)"
+                ));
+            }
         }
 
         Ok(Self {

@@ -403,6 +403,34 @@ export function needleFromInputs(input) {
   };
 }
 
+// task 5389: leaderboard mode-change tracking. `modeChanged` / `initialMode` /
+// `currentMode` used to be absent, so a run that switched between Simulation and
+// the live backends mid-game was recorded only with its *final* mode. This pure
+// helper normalises the tags and derives the flags; keeping it DOM-free makes the
+// invariant unit-testable. Unknown tags collapse to 'Sim' so a tampered entry can
+// never inject an arbitrary mode string into a leaderboard submission.
+export const MODE_TAGS = Object.freeze(['Sim', 'WebGPU', 'WASM', 'Live']);
+
+function normaliseModeTag(tag) {
+  const s = String(tag == null ? '' : tag);
+  return MODE_TAGS.includes(s) ? s : 'Sim';
+}
+
+export function deriveModeTracking(initialMode, initialModel, currentMode, currentModel) {
+  const initMode = normaliseModeTag(initialMode);
+  const curMode = normaliseModeTag(currentMode);
+  const initModel = String(initialModel == null ? '' : initialModel).slice(0, 48);
+  const curModel = String(currentModel == null ? '' : currentModel).slice(0, 48);
+  return {
+    initialMode: initMode,
+    currentMode: curMode,
+    modeChanged: initMode !== curMode,
+    initialModel: initModel,
+    currentModel: curModel,
+    modelChanged: initModel !== curModel,
+  };
+}
+
 function drawFallback(canvas, state) {
   if (!canvas || typeof canvas.getContext !== 'function') return;
   const ctx = canvas.getContext('2d');
@@ -2738,6 +2766,19 @@ export async function mountGameScene(root, opts) {
   }
 
   let lastShareEntry = null;
+  // task 5389: run-scoped mode baseline. Lives in the closure (NOT in `state`)
+  // so reviveSubject's `state = { ...fresh }`, a model switch, or a live-mode
+  // toggle can never wipe it. Captured lazily on the first interrogation of each
+  // run; switchStage (Play Again / Retry Case) starts a fresh run and clears it.
+  let runInitialMode = null;
+  let runInitialModel = null;
+
+  function ensureRunBaseline() {
+    if (runInitialMode === null) {
+      runInitialMode = currentModeTag();
+      runInitialModel = currentModelName();
+    }
+  }
 
   function stageDisplayTitle(stObj) {
     const t = tr();
@@ -2747,6 +2788,15 @@ export async function mountGameScene(root, opts) {
 
   function currentModeTag() {
     if (liveMode !== LIVE_MODE.LIVE) return 'Sim';
+    // task 5389: prefer the authoritative WASM bridge state over the badge text.
+    // `refreshMode()` and the pages_boot loader both write #live-badge, so a
+    // model switch / toggle could leave the badge reading "live · model" and the
+    // old tag logic then mislabelled a WASM run as generic "Live". The bridge
+    // backend survives those rewrites.
+    if (typeof window !== 'undefined' && window.__dennoWasm && typeof window.__dennoWasm.getState === 'function') {
+      const wst = window.__dennoWasm.getState();
+      if (wst && wst.ready) return wst.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+    }
     const badgeTxt = nodes.liveBadge && nodes.liveBadge.textContent ? String(nodes.liveBadge.textContent) : '';
     if (/WebGPU/i.test(badgeTxt)) return 'WebGPU';
     if (/WASM/i.test(badgeTxt)) return 'WASM';
@@ -2820,6 +2870,12 @@ export async function mountGameScene(root, opts) {
     const rank = state.rank || breakdown.rank;
     const modeTag = currentModeTag();
     const modelName = currentModelName();
+    const tracking = deriveModeTracking(
+      runInitialMode === null ? modeTag : runInitialMode,
+      runInitialModel === null ? modelName : runInitialModel,
+      modeTag,
+      modelName,
+    );
     const isNewBest = saveBestRank(storage, state.stage.id, rank, breakdown.score);
     const best = loadBestRank(storage, state.stage.id);
     const entry = {
@@ -2834,6 +2890,13 @@ export async function mountGameScene(root, opts) {
       damage: breakdown.damage,
       mode: modeTag,
       model: modelName,
+      // task 5389: record whether the player changed mode/model mid-run so the
+      // leaderboard submission is honest about mixed-mode runs.
+      initialMode: tracking.initialMode,
+      currentMode: tracking.currentMode,
+      modeChanged: tracking.modeChanged,
+      initialModel: tracking.initialModel,
+      modelChanged: tracking.modelChanged,
       difficulty: state.stage.difficulty,
     };
     lastShareEntry = entry;
@@ -2885,6 +2948,10 @@ export async function mountGameScene(root, opts) {
   function switchStage(stage) {
     if (stage && String(stage.id).indexOf('custom-') === 0) customStage = stage;
     state = createGameState(stage);
+    // task 5389: a new run re-captures the mode baseline on its first turn. The
+    // old run's mode-change flags are intentionally not carried into a fresh run.
+    runInitialMode = null;
+    runInitialModel = null;
     selectedId = null;
     aim.clear();
     meta.clear();
@@ -3340,6 +3407,9 @@ export async function mountGameScene(root, opts) {
     if (sending) return;
     const text = String(nodes.input.value || '').trim();
     if (!text) return;
+    // task 5389: capture the run's starting mode/model before the first turn so a
+    // later mid-game switch is recorded at clear time.
+    ensureRunBaseline();
     sending = true;
     if (nodes.send) nodes.send.disabled = true;
     nodes.input.value = '';
@@ -3356,15 +3426,12 @@ export async function mountGameScene(root, opts) {
       if (liveMode === LIVE_MODE.LIVE && fetchImpl) {
         try {
           let gotFirst = false;
-          let streamErr = '';
+          let streamError = null;
           const reply = await streamInterrogation({
             state: baseState,
             text,
             fetch: fetchImpl,
             maxTokens: 256,
-            onError: (errMsg) => {
-              streamErr = String(errMsg || 'LLM error');
-            },
             onToken: (delta, full) => {
               if (line) {
                 if (!gotFirst) {
@@ -3376,17 +3443,24 @@ export async function mountGameScene(root, opts) {
                 scrollLogToBottom(false);
               }
             },
+            // task 6280: render inference/worker errors in the chat instead of
+            // leaving an empty (or forever "thinking") bubble.
+            onError: (errMsg) => {
+              const msg = String(errMsg && errMsg.message ? errMsg.message : errMsg || 'inference error');
+              streamError = msg;
+              if (line) {
+                line.classList.remove('thinking');
+                line.classList.remove('streaming');
+                line.textContent = msg;
+                scrollLogToBottom(false);
+              } else {
+                appendLine('system', msg);
+              }
+            },
           });
-          if (streamErr && !reply.text) {
-            if (line) {
-              line.classList.remove('thinking');
-              line.classList.remove('streaming');
-              line.textContent = (lang === 'ja' ? '⚠ 推論エラー: ' : '⚠ Inference error: ') + streamErr;
-              scrollLogToBottom(true);
-            } else {
-              appendLine('system', streamErr);
-            }
-            render();
+          if (streamError && !reply.text) {
+            // The SSE stream reported an error and produced no tokens: keep the
+            // visible error rather than overwriting it with a simulated reply.
             return;
           }
           if (line) {
@@ -3395,7 +3469,6 @@ export async function mountGameScene(root, opts) {
             line.textContent = reply.text;
             scrollLogToBottom(false);
           }
-          if (streamErr) appendLine('system', '⚠ ' + streamErr);
           const result = evaluateReply(state, reply.text);
           state = result.state;
           afterReply(result);
