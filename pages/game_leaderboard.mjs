@@ -20,10 +20,6 @@ export function normalizeRuleMode(raw) {
   return String(raw || '').toLowerCase() === 'hard' ? 'hard' : 'standard';
 }
 
-/**
- * Format a compact human-readable rule-mode badge for leaderboard rows and issue titles.
- * Clearly distinguishes Pure Hard, Pure Standard, and runs where the player switched modes mid-game.
- */
 export function formatRuleModeBadge(entry, lang = 'ja') {
   const ja = lang === 'ja';
   const cur = normalizeRuleMode(entry && entry.ruleMode);
@@ -45,19 +41,16 @@ export function formatRuleModeBadge(entry, lang = 'ja') {
     switched: true,
   };
 }
+const VALID_MODES = new Set(['WebGPU', 'WASM', 'Sim', 'Live']);
 
-// task 5114: 制御文字だけでなく bidi 制御 (RTL override/isolate, LTR mark,
-// zero-width/BOM) も空白化する。これらは textContent でも視覚的にユーザー名や
-// モデル名の表示順を反転させ spoofing できるため、表示前に必ず落とす。
-const CONTROL_CHARS_RE =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff<>]/g;
+// task 5344: 表示文字列のサニタイズと URL 検証は pages/dom_safe.mjs に集約。
+// ランキング名・モデル名・エラーメッセージの制御文字/ bidi / zero-width 除去と、
+// 生成した Issue URL が本当に github.com/<repo>/issues/new を指しているかの
+// 検証を共有ヘルパで行う (二重実装によるドリフトを防ぐ)。
+import { sanitizeDisplayText, isSafeIssueUrl, GITHUB_REPO_RE } from './dom_safe.mjs';
 
 function cleanStr(val, maxLen = 64) {
-  return String(val == null ? '' : val)
-    .replace(CONTROL_CHARS_RE, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
+  return sanitizeDisplayText(val, maxLen);
 }
 
 // task 5034: JSON の数値は Infinity / NaN / 1e999 / 負値が混ざり得る。
@@ -93,6 +86,12 @@ function cleanModelName(raw, mode) {
  */
 export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
   if (!entry || typeof entry !== 'object') return null;
+  // task 5344: repo は URL に直接埋め込まれる。呼び出し側が任意の文字列を渡すと
+  // `https://github.com/<repo>/issues/new?...` のホスト/パスを差し替えられ、
+  // window.open で `javascript:` や別ホストへ飛ばせてしまう。owner/repo の形
+  // だけを許可し、最後に生成 URL が期待どおりの github.com を指すことを検証する。
+  const repoStr = String(repo == null ? '' : repo).trim();
+  if (!GITHUB_REPO_RE.test(repoStr)) return null;
   const stage = String(entry.stageId || entry.stage || '');
   if (!RANKED_STAGES.includes(stage)) return null;
 
@@ -117,6 +116,17 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
   const rank = score >= 240 ? 'S' : score >= 190 ? 'A' : score >= 140 ? 'B' : 'C';
   const mode = ['WebGPU', 'WASM', 'Sim', 'Live'].includes(entry.mode) ? entry.mode : 'Sim';
   const model = cleanModelName(entry.model, mode);
+  // task 5389: record mid-run mode/model switches. `initialMode` is validated
+  // against the same allow-list as `mode`; when absent it defaults to the final
+  // mode (no change), and `modeChanged` is only trusted when it is a real boolean.
+  const initialMode = ['WebGPU', 'WASM', 'Sim', 'Live'].includes(entry.initialMode)
+    ? entry.initialMode
+    : mode;
+  const modeChanged =
+    typeof entry.modeChanged === 'boolean' ? entry.modeChanged : initialMode !== mode;
+  const currentMode = ['WebGPU', 'WASM', 'Sim', 'Live'].includes(entry.currentMode)
+    ? entry.currentMode
+    : mode;
   const difficulty = ['easy', 'normal', 'hard', 'nightmare'].includes(entry.difficulty)
     ? entry.difficulty
     : 'normal';
@@ -140,6 +150,9 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
     ruleMode,
     ruleModeStart,
     ruleModeSwitched,
+    modeChanged,
+    initialMode,
+    currentMode,
   };
 
   const ruleTag = formatRuleModeBadge(payload, 'en').code;
@@ -158,7 +171,10 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
     title,
     body,
   });
-  return `https://github.com/${repo}/issues/new?${params.toString()}`;
+  const url = `https://github.com/${repoStr}/issues/new?${params.toString()}`;
+  // 最終防衛線: 何らかの経路で host/path/余計なクエリが混ざったら投稿 URL を
+  // 作らない (fail-closed)。正常系は従来どおり。
+  return isSafeIssueUrl(url, repoStr) ? url : null;
 }
 
 /** Safely parse and sanitize leaderboard.json into a guaranteed structure. */
@@ -173,10 +189,12 @@ export function parseLeaderboardJson(data) {
       .map((r) => {
         const mode = cleanStr(r.mode || 'Sim', 16) || 'Sim';
         const ruleMode = normalizeRuleMode(r.ruleMode || r.rule_mode);
-        const ruleModeStart = r.ruleModeStart || r.rule_mode_start
-          ? normalizeRuleMode(r.ruleModeStart || r.rule_mode_start)
-          : ruleMode;
-        const ruleModeSwitched = Boolean(r.ruleModeSwitched || r.rule_mode_switched) || ruleModeStart !== ruleMode;
+        const ruleModeStart =
+          r.ruleModeStart || r.rule_mode_start
+            ? normalizeRuleMode(r.ruleModeStart || r.rule_mode_start)
+            : ruleMode;
+        const ruleModeSwitched =
+          Boolean(r.ruleModeSwitched || r.rule_mode_switched) || ruleModeStart !== ruleMode;
         return {
           user: cleanStr(r.user || 'anonymous', 40) || 'anonymous',
           rank: String(r.rank),
@@ -186,6 +204,12 @@ export function parseLeaderboardJson(data) {
           damage: finiteInt(r.damage, 0, VITAL_LIMITS.min, VITAL_LIMITS.max),
           mode,
           model: cleanModelName(r.model, mode),
+          // task 5389: forward the mode-change flags when the board carries them
+          // (older rows simply report no change). Never trust a raw string.
+          modeChanged: r.modeChanged === true || r.mode_changed === true,
+          initialMode: VALID_MODES.has(String(r.initialMode || r.initial_mode))
+            ? String(r.initialMode || r.initial_mode)
+            : mode,
           difficulty: cleanStr(r.difficulty || 'normal', 16) || 'normal',
           ruleMode,
           ruleModeStart,
@@ -234,11 +258,7 @@ export function listBoardModels(board, stage) {
   return out;
 }
 
-/**
- * Filter and return ranked rows for a stage.
- * `modelFilter`: `'all'` or model name.
- * `ruleFilter`: `'all'` | `'hard'` (pure hard only) | `'standard'` (pure standard only) | `'switched'` (mid-game switched).
- */
+/** Filter and return ranked rows for a stage (modelFilter='all' returns all models). */
 export function filterBoardEntries(board, stage, modelFilter = 'all', ruleFilter = 'all') {
   let rows = stageRows(board, stage);
   if (modelFilter && modelFilter !== 'all') {

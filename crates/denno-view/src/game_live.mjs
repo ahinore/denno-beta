@@ -613,6 +613,9 @@ export function buildInterrogationBody(state, userText, opts) {
     model: o.model,
     system: payload.system,
     messages: payload.messages,
+    // task 5389: forward the stage-derived Hard Mode contract so the WASM bridge
+    // can enforce its fixed non-disclosure rule on every turn.
+    ruleMode: payload.ruleMode,
     maxTokens: o.maxTokens,
     temperature: o.temperature,
     stream: true,

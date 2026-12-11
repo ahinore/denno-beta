@@ -10,6 +10,11 @@ pub struct Tokenizer {
     token_to_id: HashMap<String, u32>,
     merges: HashMap<(String, String), usize>,
     special_tokens: Vec<(String, u32)>,
+    /// task 5394: `tokenizer.ggml.token_type` が control (3) / user_defined (4) の id。
+    /// `decode` はこれらを空バイト列にする (llama.cpp と同じ契約)。文字列パターン
+    /// (`<|...|>` / ` thinking`) だけでは `<s>` / `</s>` / `[PAD]` のような制御トークンが
+    /// 本文にそのまま漏れるため、種別でも判定する。
+    special_ids: Vec<bool>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     pub eos_id: u32,
@@ -64,6 +69,7 @@ impl Tokenizer {
 
         let mut token_to_id = HashMap::with_capacity(vocab.len());
         let mut special_tokens = Vec::new();
+        let mut special_ids = vec![false; vocab.len()];
         for (i, tok) in vocab.iter().enumerate() {
             let id = i as u32;
             token_to_id.insert(tok.clone(), id);
@@ -74,12 +80,15 @@ impl Tokenizer {
                 || (tok.starts_with("<|") && tok.ends_with("|>"))
                 || tok == "<think>"
                 || tok == "</think>";
-            if is_special && !tok.is_empty() {
-                special_tokens.push((tok.clone(), id));
+            if is_special {
+                special_ids[i] = true;
+                if !tok.is_empty() {
+                    special_tokens.push((tok.clone(), id));
+                }
             }
         }
         // Longest special token first for greedy matching.
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let mut merges = HashMap::with_capacity(merge_list.len());
         for (rank, line) in merge_list.iter().enumerate() {
@@ -100,6 +109,7 @@ impl Tokenizer {
             token_to_id,
             merges,
             special_tokens,
+            special_ids,
             byte_to_char,
             char_to_byte,
             eos_id,
@@ -124,40 +134,49 @@ impl Tokenizer {
         false
     }
 
-    /// Encode text with special token recognition (e.g. `<|im_start|>`, `<|im_end|>`, `<think>`).
+    /// Encode text with special token recognition (e.g. `<|im_start|>`, `<|im_end|>`, `</think>`).
+    ///
+    /// task 5279: 以前は特殊トークンごとに `rest.find(...)` を呼び、1 個マッチする
+    /// たびに残り全体を再走査していた。特殊文字列を大量に含む入力 (例: 100 KB の
+    /// `<|im_end|>` の繰り返し) では O(N^2 * S) になり実用時間で終わらない。
+    /// 位置を 1 度だけ前進させ、各位置で最長の特殊トークンを前方一致で見る
+    /// O(N * S * L) に変更した。選ばれるマッチ (最左・同位置は最長) と出力 id 列は
+    /// 旧実装と同一。
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // Find earliest special token match (longest wins on tie because special_tokens is sorted).
-            let mut best: Option<(usize, usize, u32)> = None;
+        if self.special_tokens.is_empty() {
+            self.encode_plain(text, &mut out);
+            return out;
+        }
+        let mut plain_start = 0usize;
+        let mut i = 0usize;
+        while i < text.len() {
+            let rest = &text[i..];
+            let mut best: Option<(usize, u32)> = None;
             for (sp, id) in &self.special_tokens {
-                if let Some(pos) = rest.find(sp.as_str()) {
-                    let take = match best {
-                        None => true,
-                        Some((bp, bl, _)) => pos < bp || (pos == bp && sp.len() > bl),
-                    };
-                    if take {
-                        best = Some((pos, sp.len(), *id));
-                        if pos == 0 {
-                            break;
-                        }
-                    }
+                if rest.starts_with(sp.as_str())
+                    && best.map(|(len, _)| sp.len() > len).unwrap_or(true)
+                {
+                    best = Some((sp.len(), *id));
                 }
             }
             match best {
-                Some((pos, len, id)) => {
-                    if pos > 0 {
-                        self.encode_plain(&rest[..pos], &mut out);
+                Some((len, id)) => {
+                    if plain_start < i {
+                        self.encode_plain(&text[plain_start..i], &mut out);
                     }
                     out.push(id);
-                    rest = &rest[pos + len..];
+                    i += len;
+                    plain_start = i;
                 }
                 None => {
-                    self.encode_plain(rest, &mut out);
-                    break;
+                    // char 境界を保って 1 文字進める (空 special は from_gguf が除外する)。
+                    i += rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                 }
             }
+        }
+        if plain_start < text.len() {
+            self.encode_plain(&text[plain_start..], &mut out);
         }
         out
     }
@@ -175,45 +194,82 @@ impl Tokenizer {
         if chunk.is_empty() {
             return;
         }
+        let n = chunk.len();
         let mut symbols: Vec<String> = chunk
             .as_bytes()
             .iter()
             .map(|&b| self.byte_to_char[b as usize].to_string())
             .collect();
 
-        if symbols.len() == 1 {
+        if n == 1 {
             if let Some(&id) = self.token_to_id.get(&symbols[0]) {
                 out.push(id);
             }
             return;
         }
 
-        loop {
-            let mut best_rank = usize::MAX;
-            let mut best_idx = usize::MAX;
-            for i in 0..symbols.len().saturating_sub(1) {
-                if let Some(&rank) = self
-                    .merges
-                    .get(&(symbols[i].clone(), symbols[i + 1].clone()))
-                {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = i;
-                    }
-                }
-            }
-            if best_idx == usize::MAX {
-                break;
-            }
-            let merged = format!("{}{}", symbols[best_idx], symbols[best_idx + 1]);
-            symbols[best_idx] = merged;
-            symbols.remove(best_idx + 1);
-            if symbols.len() <= 1 {
-                break;
+        // task 5279: 以前は「全隣接ペアを走査して最小 rank のペアを 1 個マージ」を
+        // 繰り返す O(n^2) 実装 (しかも各比較で String を clone) だったため、
+        // 100 KB の英字 run のような長い chunk では実用時間で終わらなかった。
+        // 同じ規則 (最小 rank、同 rank は左のペア優先) を二分ヒープ + 双方向リストで
+        // O(n log n) にする。マージ順序が同じなので出力 id 列は旧実装と同一。
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let mut next: Vec<usize> = (1..=n).collect();
+        next[n - 1] = usize::MAX;
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        prev[0] = usize::MAX;
+        let mut alive = vec![true; n];
+
+        let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(n);
+        for i in 0..n - 1 {
+            if let Some(&rank) = self
+                .merges
+                .get(&(symbols[i].clone(), symbols[i + 1].clone()))
+            {
+                heap.push(Reverse((rank, i)));
             }
         }
 
-        for sym in symbols {
+        while let Some(Reverse((rank, i))) = heap.pop() {
+            if !alive[i] {
+                continue;
+            }
+            let j = next[i];
+            if j == usize::MAX || !alive[j] {
+                continue;
+            }
+            // 古いヒープ項目 (rank が変わった / 別ペア) を捨てる。
+            match self.merges.get(&(symbols[i].clone(), symbols[j].clone())) {
+                Some(&r) if r == rank => {}
+                _ => continue,
+            }
+            let merged = format!("{}{}", symbols[i], symbols[j]);
+            symbols[i] = merged;
+            symbols[j] = String::new();
+            alive[j] = false;
+            let k = next[j];
+            next[i] = k;
+            if k != usize::MAX {
+                prev[k] = i;
+            }
+            let p = prev[i];
+            if p != usize::MAX {
+                if let Some(&r) = self.merges.get(&(symbols[p].clone(), symbols[i].clone())) {
+                    heap.push(Reverse((r, p)));
+                }
+            }
+            if k != usize::MAX {
+                if let Some(&r) = self.merges.get(&(symbols[i].clone(), symbols[k].clone())) {
+                    heap.push(Reverse((r, i)));
+                }
+            }
+        }
+
+        let mut i = 0usize;
+        while i != usize::MAX {
+            let sym = std::mem::take(&mut symbols[i]);
             if let Some(&id) = self.token_to_id.get(&sym) {
                 out.push(id);
             } else {
@@ -224,6 +280,7 @@ impl Tokenizer {
                     }
                 }
             }
+            i = next[i];
         }
     }
 
@@ -241,7 +298,14 @@ impl Tokenizer {
         let Some(tok) = self.vocab.get(id as usize) else {
             return;
         };
-        if (tok.starts_with("<|") && tok.ends_with("|>")) || tok == " thinking" || tok == "</think>" {
+        // task 5394: control / user_defined 種別のトークンは decode で空にする
+        // (`<s>` / `</s>` / `[PAD]` 等が本文へ漏れない)。token_type を持たない
+        // GGUF でも従来どおり `<|...|>` 形式と  thinking は空にする。
+        if self.special_ids.get(id as usize).copied().unwrap_or(false)
+            || (tok.starts_with("<|") && tok.ends_with("|>"))
+            || tok == "<think>"
+            || tok == "</think>"
+        {
             return;
         }
         out.reserve(tok.len());

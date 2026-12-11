@@ -56,6 +56,7 @@ cp "$ROOT/pages/game_webgpu_engine.mjs" "$OUT/game_webgpu_engine.mjs"
 cp "$ROOT/pages/game_wasm_worker.mjs" "$OUT/game_wasm_worker.mjs"
 cp "$ROOT/pages/game_wasm_bridge.mjs" "$OUT/game_wasm_bridge.mjs"
 cp "$ROOT/pages/game_leaderboard.mjs" "$OUT/game_leaderboard.mjs"
+cp "$ROOT/pages/dom_safe.mjs" "$OUT/dom_safe.mjs"
 cp "$ROOT/pages/pages_boot.mjs" "$OUT/pages_boot.mjs"
 cp "$ROOT/pages/pages.css" "$OUT/pages.css"
 cp "$ROOT/pages/THIRD_PARTY_NOTICES.md" "$OUT/THIRD_PARTY_NOTICES.md"
@@ -98,7 +99,7 @@ csp_meta = (
     "object-src 'none'; "
     "base-uri 'self'"
     '">\n'
-    '<link rel="stylesheet" href="./pages.css">\n'
+    '<link rel="stylesheet" href="./pages.css?v=20261211d">\n'
 )
 
 wasm_bar = """
@@ -219,10 +220,34 @@ html = html.replace(
 )
 html = html.replace(
     '<script type="module" src="/game_scene.mjs"></script>',
-    drop_overlay + '<script type="module" src="./pages_boot.mjs?v=20261209m"></script>',
+    drop_overlay + '<script type="module" src="./pages_boot.mjs?v=20261211d"></script>',
     1,
 )
 (out_dir / 'index.html').write_text(html, encoding='utf-8')
+
+# 3. Atomic cache-busting: append ?v=20261211d to all internal JS/WASM module URLs
+# inside the built bundle so browsers never mix cached JS/WASM files across deploys.
+ASSET_V = '20261211d'
+for fname, replacements in [
+    ('pages_boot.mjs', [
+        ("'./game_wasm_bridge.mjs'", f"'./game_wasm_bridge.mjs?v={ASSET_V}'"),
+        ("'./game_leaderboard.mjs'", f"'./game_leaderboard.mjs?v={ASSET_V}'"),
+        ("'./dom_safe.mjs'", f"'./dom_safe.mjs?v={ASSET_V}'"),
+        ("'./game_scene.mjs'", f"'./game_scene.mjs?v={ASSET_V}'"),
+        ("'./denno_wasm.wasm'", f"'./denno_wasm.wasm?v={ASSET_V}'"),
+    ]),
+    ('game_wasm_worker.mjs', [
+        ("'./game_webgpu_engine.mjs'", f"'./game_webgpu_engine.mjs?v={ASSET_V}'"),
+        ("'./game_wasm_bridge.mjs'", f"'./game_wasm_bridge.mjs?v={ASSET_V}'"),
+    ]),
+]:
+    fp = out_dir / fname
+    if fp.exists():
+        txt = fp.read_text(encoding='utf-8')
+        for src, dst in replacements:
+            txt = txt.replace(src, dst)
+        fp.write_text(txt, encoding='utf-8')
+
 print('[pages] Generated index.html and rewrote relative module paths OK')
 PY
 
