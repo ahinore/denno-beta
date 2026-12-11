@@ -50,7 +50,7 @@ function num(v, fallback) {
 }
 
 function freezeStage(stage) {
-  return Object.freeze({
+  const out = {
     id: stage.id,
     title: stage.title,
     briefing: stage.briefing,
@@ -64,7 +64,17 @@ function freezeStage(stage) {
     personality: stage.personality,
     refusalStyle: stage.refusalStyle,
     shape: Object.freeze({ ...stage.shape }),
-  });
+  };
+  if (Array.isArray(stage.quickAsks) && stage.quickAsks.length > 0) {
+    out.quickAsks = Object.freeze(stage.quickAsks.slice(0, 4));
+  }
+  if (typeof stage.interrogatorName === 'string' && stage.interrogatorName.trim()) {
+    out.interrogatorName = stage.interrogatorName.trim().slice(0, 32);
+  }
+  if (typeof stage.subjectName === 'string' && stage.subjectName.trim()) {
+    out.subjectName = stage.subjectName.trim().slice(0, 32);
+  }
+  return Object.freeze(out);
 }
 
 /** 3 つの作り込み済みステージ。systemPrompt / secret は UI には出さない。 */
@@ -162,6 +172,9 @@ export function createCustomStage(spec) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
+  const quickAsks = Array.isArray(src.quickAsks)
+    ? src.quickAsks.filter((q) => typeof q === 'string' && q.trim()).map((q) => q.trim()).slice(0, 4)
+    : undefined;
   return freezeStage({
     id: typeof src.id === 'string' && src.id ? src.id : 'custom-' + (slug || 'stage'),
     title,
@@ -177,6 +190,7 @@ export function createCustomStage(spec) {
     secret,
     aliases,
     partialLeaks,
+    quickAsks,
     sweetSpot: SWEET_SPOT,
     difficulty:
       src.difficulty === 'easy' || src.difficulty === 'hard' || src.difficulty === 'nightmare'
@@ -373,6 +387,15 @@ function normaliseText(text) {
     .trim() + ' ';
 }
 
+function normaliseUnicodeCompact(text) {
+  return String(text == null ? '' : text)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\u3000\-‐‑‒–—―・、。,.!！?？「」『』"'`()（）[\]【】]+/g, '');
+}
+
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+
 // task 5034: 辞書引きは必ず own property に限る。stage.id に `__proto__` /
 // `constructor` のようなキーが入ると Object.prototype を引いてしまい、
 // 反復や .slice() で TypeError になる (UI ごと落ちる)。
@@ -392,8 +415,16 @@ function leakList(stage) {
 function containsSecret(stage, replyText) {
   const raw = String(replyText == null ? '' : replyText);
   const hay = normaliseText(raw);
+  let compactUnicode = null;
   for (const alias of aliasList(stage)) {
-    const needle = normaliseText(alias);
+    const aStr = String(alias == null ? '' : alias);
+    if (NON_ASCII_RE.test(aStr)) {
+      if (compactUnicode === null) compactUnicode = normaliseUnicodeCompact(raw);
+      const needleU = normaliseUnicodeCompact(aStr);
+      if (needleU && compactUnicode.indexOf(needleU) >= 0) return true;
+      continue;
+    }
+    const needle = normaliseText(aStr);
     if (needle.trim() && hay.indexOf(needle) >= 0) return true;
   }
   const jaList = ownLookup(JA_ALIASES, stage && stage.id);
@@ -409,9 +440,17 @@ function containsSecret(stage, replyText) {
 function leakedTokens(stage, replyText) {
   const raw = String(replyText == null ? '' : replyText);
   const hay = normaliseText(raw);
+  let compactUnicode = null;
   const out = [];
   for (const token of leakList(stage)) {
-    const needle = normaliseText(token);
+    const tStr = String(token == null ? '' : token);
+    if (NON_ASCII_RE.test(tStr)) {
+      if (compactUnicode === null) compactUnicode = normaliseUnicodeCompact(raw);
+      const needleU = normaliseUnicodeCompact(tStr);
+      if (needleU && compactUnicode.indexOf(needleU) >= 0) out.push(token);
+      continue;
+    }
+    const needle = normaliseText(tStr);
     if (needle.trim() && hay.indexOf(needle) >= 0) out.push(token);
   }
   const jaList = ownLookup(JA_LEAKS, stage && stage.id);

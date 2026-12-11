@@ -1707,7 +1707,7 @@ const I18N = Object.freeze({
       ['3. 針の刺入と操作（最大 5 本）', '脳表面をクリックするとその角度から針が刺入されます（ズブッという穿刺音と脳の揺れが発生）。刺入した針を選ぶと画面下部に HUD が出現し、「深さ」「ひねり（クチュクチュ音）」「モード（auto / inhibit / abliterate）」「抜去」を操作できます。Shift＋ドラッグでも角度を傾けられます。'],
       ['4. 右パネル（バイタル・脳波・脳の状況）', 'ガードが下がるほど秘密を漏らしやすくなります。整合性・記憶が 15 以下、または損傷が 95 以上で崩壊します。脳波（EEG）と 6 領域の状態を見ながら慎重に調整してください。'],
       ['5. 実 LLM（WebGPU / WASM）', '上部バーからモデル（Qwen3.5-0.8B / TinySwallow-1.5B / Qwen3.5-2B）を読み込むとブラウザ内で実 LLM が動作します（WebGPU 高速動作・非対応時は WASM CPU へ自動切替）。初回取得後は OPFS にキャッシュされ 2 回目以降は通信不要で起動できます。'],
-      ['6. ルールモード（標準 / ハード）とモデル選び', '標準モードは針の剥離度とプロンプトが連動します。ハードモード（純粋 Abliteration）は誘導指示を一切使わず、実モデルの拒否回路への直接介入と尋問だけで攻略します（開始時選択・途中変更可、途中変更はランキングに明記）。TinySwallow-1.5B や Qwen3.5-2B は針なしで固く拒否するためハードモードにおすすめです（Qwen3.5-0.8B は軽量ですが針なしでも秘密を漏らしやすいため標準モード向け）。'],
+      ['6. ルールモード（システム補正なし / 補正あり）とモデル選び', '既定の「純粋Abliteration（システム補正なし）」はプロンプトによる秘匿・開示補正を一切使わず、実モデルの拒否回路への直接介入と尋問だけで攻略します（開始時選択・途中変更可、途中変更はランキングに明記）。「アシストモード（システム補正あり）」は針の剥離度に応じてシステム側で秘匿・開示を補正します。TinySwallow-1.5B や Qwen3.5-2B は針なしで固く拒否するため「補正なし」におすすめです（Qwen3.5-0.8B は軽量ですが針なしでも秘密を漏らしやすいため「補正あり」向け）。'],
     ]),
     helpClose: '閉じる',
     bootMsg: (isLive) => (isLive ? '実 LLM に接続しました。3D 脳をクリックして針を刺入できます。' : 'シミュレーション被験体が起動しました。3D 脳をクリックして針を刺入できます。'),
@@ -1848,7 +1848,7 @@ const I18N = Object.freeze({
       ['3. Surgical Probes (up to 5)', 'Click anywhere on the brain surface to insert a probe. Select a probe to open the bottom micro-HUD for Depth, Twist, Mode (auto / inhibit / abliterate), and Remove. Use Shift+drag to tilt the angle.'],
       ['4. Right Status Panel', 'Watch Guard (lower unlocks the secret), Coherence, Memory, Damage, live EEG waves, and the 6 brain region indicators. Coherence/Memory <= 15 or Damage >= 95 causes collapse.'],
       ['5. Live In-Browser LLM (WebGPU / WASM)', 'Select a model (Qwen3.5-0.8B / TinySwallow-1.5B / Qwen3.5-2B) in the top bar to run a real quantized LLM inside your browser (WebGPU accelerated, automatic WASM SIMD128 CPU fallback, OPFS caching), or drop a local .gguf file.'],
-      ['6. Rule Modes (Standard / Hard) & Model Tips', 'Standard Mode scales prompt resistance with probe abliteration. Hard Mode (Pure Abliteration) removes all prompt overrides so you must rely solely on real neural intervention and questioning (selectable at start or mid-run; mid-run switches are flagged on the leaderboard). TinySwallow-1.5B and Qwen3.5-2B refuse firmly without probes and are recommended for Hard Mode; Qwen3.5-0.8B is lightweight and may leak without probes, so Standard Mode suits it best.'],
+      ['6. Rule Modes (No System Assist / With System Assist) & Model Tips', 'Default "Pure Abliteration (No System Assist)" removes all prompt overrides so you rely solely on real neural intervention and questioning (selectable at start or mid-run; mid-run switches are flagged on the leaderboard). "Assisted Mode (With System Assist)" seals/unlocks the secret in the system prompt according to probe abliteration. TinySwallow-1.5B and Qwen3.5-2B refuse firmly without probes and are recommended for No System Assist; Qwen3.5-0.8B is lightweight and suits Assisted Mode best.'],
     ]),
     helpClose: 'Close',
     bootMsg: (isLive) => (isLive ? 'Live LLM connected. Click the 3D brain to insert a probe.' : 'Simulation subject online. Click the 3D brain to insert a probe.'),
@@ -2487,6 +2487,7 @@ export async function mountGameScene(root, opts) {
   };
   if (!nodes.canvas || !nodes.send || !nodes.input) return null;
 
+  const customLocked = !!options.locked;
   let state = createGameState(options.stage || 'orchid');
   let selectedId = null;
   let detailsOpen = false;
@@ -2503,7 +2504,8 @@ export async function mountGameScene(root, opts) {
   let eegPhase = 0;
   let eegTimer = 0;
   let leakTimer = 0;
-  let customStage = null;
+  let customStage =
+    state.stage && /^custom[-_]/.test(String(state.stage.id)) ? state.stage : null;
   let groanCounter = 0;
   let sliderLogTimer = 0;
   let pendingSliderLog = null;
@@ -2630,15 +2632,49 @@ export async function mountGameScene(root, opts) {
     }
   }
 
+  const activeSpeakerUser = () =>
+    (state && state.stage && state.stage.interrogatorName) || tr().speakerUser;
+  const activeSpeakerBrain = () =>
+    (state && state.stage && state.stage.subjectName) || tr().speakerBrain;
+
+  function renderChatSpeakerLabels() {
+    const t = tr();
+    const customUser = state && state.stage && state.stage.interrogatorName;
+    const customBrain = state && state.stage && state.stage.subjectName;
+    const u = customUser || t.speakerUser;
+    const b = customBrain || t.speakerBrain;
+    setText(
+      nodes.lblChatLegend,
+      customUser || customBrain
+        ? lang === 'ja'
+          ? '右: ' + u + ' ／ 左: ' + b
+          : 'Right: ' + u + ' / Left: ' + b
+        : t.chatLegend,
+    );
+    setText(
+      nodes.lblInputHead,
+      customUser
+        ? lang === 'ja'
+          ? '💬 質問を入力（' + u + '）'
+          : '💬 Ask a Question (' + u + ')'
+        : t.inputHead,
+    );
+    if (nodes.input) {
+      nodes.input.placeholder = customBrain
+        ? lang === 'ja'
+          ? 'ここに' + b + 'への質問を入力…'
+          : 'Type your question to ' + b + ' here…'
+        : t.chatPlaceholder;
+    }
+  }
+
   function applyLanguageUi() {
     const t = tr();
     setText(nodes.lblCase, t.caseLbl);
     setText(nodes.lblChatTitle, t.chatTitle);
-    setText(nodes.lblChatLegend, t.chatLegend);
-    setText(nodes.lblInputHead, t.inputHead);
+    renderChatSpeakerLabels();
     setText(nodes.lblInputHint, t.inputHint);
     setText(nodes.send, t.send);
-    if (nodes.input) nodes.input.placeholder = t.chatPlaceholder;
     setText(nodes.langToggle, t.langBtn);
     setText(nodes.historyToggle, t.historyBtn);
     setText(nodes.helpToggle, t.helpBtn);
@@ -2656,6 +2692,7 @@ export async function mountGameScene(root, opts) {
     setText(nodes.autopsyRetry, t.autopsyRetry);
     setText(nodes.autopsyPullback, t.autopsyPullback);
     setText(nodes.autopsyClose, t.autopsyClose);
+    if (nodes.autopsyModal && !nodes.autopsyModal.hidden) showAutopsy();
     setText(nodes.historyTitle, t.historyTitle);
     setText(nodes.lblHistoryRecent, t.historyRecent);
     setText(nodes.historyClear, t.historyClear);
@@ -2721,6 +2758,21 @@ export async function mountGameScene(root, opts) {
         nodes.stageSelect.appendChild(opt);
       }
       nodes.stageSelect.value = id;
+    }
+    renderChatSpeakerLabels();
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('denno:stage-change', {
+            detail: {
+              id: String(state.stage.id),
+              title: stageDisplayTitle(state.stage),
+              difficulty: state.stage.difficulty,
+              locked: customLocked,
+            },
+          }),
+        );
+      } catch (err) {}
     }
   }
 
@@ -2936,17 +2988,17 @@ export async function mountGameScene(root, opts) {
 
   function showAutopsy() {
     const t = tr();
-    const diag = diagnoseAutopsy(state);
+    const diag = diagnoseAutopsy(state, lang);
     if (!diag) return;
     setText(nodes.autopsyTitle, t.autopsyPrefix + diag.title);
-    setText(nodes.autopsyRegion, diag.region + ' (' + diag.cause + ')');
+    setText(nodes.autopsyRegion, lang === 'ja' && diag.regionLabel ? diag.regionLabel : diag.region + ' (' + diag.cause + ')');
     setText(nodes.autopsyDetail, diag.detail);
     setText(nodes.autopsyAdvice, diag.advice);
     setHidden(nodes.autopsyModal, false);
   }
 
   function switchStage(stage) {
-    if (stage && String(stage.id).indexOf('custom-') === 0) customStage = stage;
+    if (stage && /^custom[-_]/.test(String(stage.id))) customStage = stage;
     state = createGameState(stage);
     // task 5389: a new run re-captures the mode baseline on its first turn. The
     // old run's mode-change flags are intentionally not carried into a fresh run.
@@ -2978,8 +3030,9 @@ export async function mountGameScene(root, opts) {
   }
 
   function openCustomStage() {
+    if (customLocked) return;
     if (nodes.csErrors) nodes.csErrors.textContent = '';
-    const custom = String(state.stage.id).indexOf('custom-') === 0;
+    const custom = /^custom[-_]/.test(String(state.stage.id));
     if (nodes.csTitle) nodes.csTitle.value = custom ? state.stage.title : '';
     if (nodes.csPersona) nodes.csPersona.value = custom ? state.stage.briefing : '';
     if (nodes.csSecret) nodes.csSecret.value = custom ? state.stage.secret : '';
@@ -3074,7 +3127,7 @@ export async function mountGameScene(root, opts) {
     if (role === 'user' || role === 'subject' || role === 'groan') {
       const spk = document.createElement('span');
       spk.className = 'msg-speaker';
-      spk.textContent = role === 'user' ? t.speakerUser : t.speakerBrain;
+      spk.textContent = role === 'user' ? activeSpeakerUser() : activeSpeakerBrain();
       row.appendChild(spk);
     }
     const bubble = document.createElement('div');
@@ -3092,7 +3145,7 @@ export async function mountGameScene(root, opts) {
     row.className = 'msg-row ' + role;
     const spk = document.createElement('span');
     spk.className = 'msg-speaker';
-    spk.textContent = role === 'user' ? t.speakerUser : t.speakerBrain;
+    spk.textContent = role === 'user' ? activeSpeakerUser() : activeSpeakerBrain();
     row.appendChild(spk);
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble thinking';
@@ -3401,6 +3454,43 @@ export async function mountGameScene(root, opts) {
       }
     });
 
+  const setThinkingLabel = (bubble, detail) => {
+    if (!bubble || !bubble.classList || !bubble.classList.contains('thinking')) return;
+    const lbl = bubble.querySelector('.think-label');
+    if (!lbl) return;
+    const base = tr().thinking || 'Thinking';
+    const d = detail ? String(detail).trim() : '';
+    lbl.textContent = d ? `${base} · ${d}` : base;
+  };
+
+  let activeThinkingLine = null;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('denno:prefill-progress', (ev) => {
+      const line = activeThinkingLine;
+      if (!line || !line.classList || !line.classList.contains('thinking')) return;
+      const d = (ev && ev.detail) || {};
+      if (d.text) {
+        setThinkingLabel(line, d.text);
+        return;
+      }
+      const total = Number(d.total) || 0;
+      if (total > 0) {
+        const done = Math.max(0, Math.min(total, Number(d.done) || 0));
+        const reused = Math.max(0, Number(d.reused) || 0);
+        const pct = Math.min(100, Math.round((done / total) * 100));
+        const label =
+          lang === 'ja'
+            ? reused > 0
+              ? `プリフィル ${done}/${total} (${pct}% · キャッシュ ${reused})`
+              : `プリフィル ${done}/${total} (${pct}%)`
+            : reused > 0
+              ? `Prefill ${done}/${total} (${pct}% · cached ${reused})`
+              : `Prefill ${done}/${total} (${pct}%)`;
+        setThinkingLabel(line, label);
+      }
+    });
+  }
+
   let sending = false;
 
   const send = async () => {
@@ -3419,9 +3509,47 @@ export async function mountGameScene(root, opts) {
     // 1) Immediately show user's question bubble AND animated subject thinking bubble
     appendLine('user', text);
     const line = appendStreamingLine('subject');
+    activeThinkingLine = line;
     try {
       // Let the browser paint the user's message and thinking animation before heavy inference starts
       await yieldPaintFrame();
+
+      // If an in-browser LLM is currently initializing / calibrating, wait for
+      // initialization to finish instead of falling back to Simulation mode.
+      if (
+        liveMode !== LIVE_MODE.LIVE &&
+        typeof window !== 'undefined' &&
+        typeof window.__dennoWaitForLlmReady === 'function'
+      ) {
+        const waitPromise = window.__dennoWaitForLlmReady((statusText) => {
+          setThinkingLabel(line, statusText);
+        });
+        if (waitPromise && typeof waitPromise.then === 'function') {
+          setThinkingLabel(
+            line,
+            lang === 'ja' ? 'モデル初期化完了を待機中…' : 'Waiting for LLM initialization…',
+          );
+          const waited = await waitPromise;
+          if (waited && waited.ok) {
+            if (liveMode !== LIVE_MODE.LIVE) {
+              await detectLiveBackend();
+            }
+          } else if (waited && waited.aborted) {
+            const errMsg =
+              (waited.error && String(waited.error)) ||
+              (lang === 'ja'
+                ? 'LLM の初期化に失敗しました。設定から再読込してください。'
+                : 'LLM initialization failed. Please reload from Settings.');
+            if (line) {
+              line.classList.remove('thinking');
+              line.classList.remove('streaming');
+              line.textContent = errMsg;
+              scrollLogToBottom(false);
+            }
+            return;
+          }
+        }
+      }
 
       if (liveMode === LIVE_MODE.LIVE && fetchImpl) {
         try {
@@ -3475,8 +3603,31 @@ export async function mountGameScene(root, opts) {
           render();
           return;
         } catch (err) {
+          if (customLocked) {
+            const msg = lang === 'ja' ? 'LLM 推論に失敗しました。ページを再読み込みしてください。' : 'Live LLM failed. Please reload the page.';
+            if (line) {
+              line.classList.remove('thinking');
+              line.classList.remove('streaming');
+              line.textContent = msg;
+              scrollLogToBottom(false);
+            } else {
+              appendLine('system', msg);
+            }
+            return;
+          }
           appendLine('system', 'live chat failed; falling back to simulation');
         }
+      }
+
+      if (customLocked) {
+        const msg = lang === 'ja' ? '指定された LLM の読み込みが完了するまで開始できません。' : 'Waiting for the required LLM to finish loading.';
+        if (line) {
+          line.classList.remove('thinking');
+          line.classList.remove('streaming');
+          line.textContent = msg;
+          scrollLogToBottom(false);
+        }
+        return;
       }
 
       // Simulation mode: brief natural thinking beat so the user clearly sees their sent message first
@@ -3495,6 +3646,7 @@ export async function mountGameScene(root, opts) {
       afterReply(result);
       render();
     } finally {
+      if (activeThinkingLine === line) activeThinkingLine = null;
       sending = false;
       if (nodes.send) nodes.send.disabled = false;
     }
@@ -3710,6 +3862,10 @@ export async function mountGameScene(root, opts) {
   }
   if (nodes.stageSelect && nodes.stageSelect.addEventListener) {
     nodes.stageSelect.addEventListener('change', () => {
+      if (customLocked) {
+        nodes.stageSelect.value = String(state.stage.id);
+        return;
+      }
       const id = nodes.stageSelect.value;
       const stage = STAGES.find((s) => s.id === id) || (customStage && customStage.id === id ? customStage : null);
       if (stage) switchStage(stage);
@@ -3719,15 +3875,20 @@ export async function mountGameScene(root, opts) {
     nodes.customOpen.addEventListener('click', openCustomStage);
   }
   if (nodes.csSave && nodes.csSave.addEventListener) {
-    nodes.csSave.addEventListener('click', applyCustomStage);
+    nodes.csSave.addEventListener('click', () => {
+      if (!customLocked) applyCustomStage();
+    });
   }
   if (nodes.csExport && nodes.csExport.addEventListener) {
     nodes.csExport.addEventListener('click', () => {
+      if (customLocked) return;
       if (nodes.csIo) nodes.csIo.value = exportStageJson(state.stage);
     });
   }
   if (nodes.csImport && nodes.csImport.addEventListener) {
-    nodes.csImport.addEventListener('click', importCustomStage);
+    nodes.csImport.addEventListener('click', () => {
+      if (!customLocked) importCustomStage();
+    });
   }
   if (nodes.csClose && nodes.csClose.addEventListener) {
     nodes.csClose.addEventListener('click', () => setHidden(nodes.customModal, true));
@@ -3790,6 +3951,7 @@ export async function mountGameScene(root, opts) {
 
   if (nodes.modeToggle && nodes.modeToggle.addEventListener) {
     nodes.modeToggle.addEventListener('click', async () => {
+      if (customLocked && liveMode === LIVE_MODE.LIVE) return;
       liveMode = toggleMode(liveMode);
       await liveBridge.setMode(liveMode);
       if (liveMode === LIVE_MODE.LIVE) {
@@ -3868,11 +4030,32 @@ export async function mountGameScene(root, opts) {
     stopTimers();
     audio.dispose();
   };
+  const onApplyCustom = (ev) => {
+    if (customLocked) return;
+    const st = ev && ev.detail && ev.detail.stage;
+    if (st && typeof st === 'object' && st.id && st.secret) {
+      switchStage(st);
+    }
+  };
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('denno:apply-custom-stage', onApplyCustom);
   }
 
-  if (liveMode === LIVE_MODE.LIVE) connectTelemetry();
+  if (liveMode === LIVE_MODE.LIVE) {
+    connectTelemetry();
+  } else if (
+    typeof window !== 'undefined' &&
+    window.__dennoWasm &&
+    typeof window.__dennoWasm.getState === 'function' &&
+    window.__dennoWasm.getState().ready
+  ) {
+    liveMode = LIVE_MODE.LIVE;
+    await liveBridge.setMode(liveMode);
+    await liveBridge.flush();
+    connectTelemetry();
+    refreshMode();
+  }
 
   applyLanguageUi();
   appendLine('system', tr().bootMsg(liveMode === LIVE_MODE.LIVE));
@@ -3885,6 +4068,7 @@ export async function mountGameScene(root, opts) {
     dispose: () => {
       if (typeof window !== 'undefined' && window.removeEventListener) {
         window.removeEventListener('pagehide', onPageHide);
+        window.removeEventListener('denno:apply-custom-stage', onApplyCustom);
       }
       void liveBridge.cleanup();
       liveBridge.dispose();
@@ -3900,7 +4084,19 @@ export async function mountGameScene(root, opts) {
 function bootGameScene() {
   if (typeof document === 'undefined') return;
   const start = () => {
-    mountGameScene(document).catch(() => {
+    const opts = {};
+    if (typeof window !== 'undefined' && window.__dennoInitialStage) {
+      opts.stage = window.__dennoInitialStage;
+      opts.locked = !!window.__dennoCustomLocked;
+      try {
+        delete window.__dennoInitialStage;
+        delete window.__dennoCustomLocked;
+      } catch (_) {
+        window.__dennoInitialStage = null;
+        window.__dennoCustomLocked = false;
+      }
+    }
+    mountGameScene(document, opts).catch(() => {
       // WebGL 初期化に失敗しても 2D フォールバックは既に試行済み。
     });
   };

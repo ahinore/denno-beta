@@ -6357,6 +6357,38 @@ test('mock-WebGPU: invalidatePrefixCache forces the next turn to full-prefill', 
   });
 });
 
+test('mock-WebGPU: pure-attention (qwen2/no-GDN) reuses longest common KV prefix across trimmed tails and sliding windows', async () => {
+  const cfg = { ...smallCfg(), arch: 'qwen2', n_layer: 2, layer_kinds: ['full', 'full'] };
+  const manifest = buildManifest(cfg);
+  const wasm = makeFakeWasm();
+  const { device } = makeMockDevice();
+  await withMockGpu(device, async () => {
+    const engine = await createWebGpuEngine(wasm, manifest, undefined);
+    const turn1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    const r1 = await engine.generate(baseGenOpts(turn1));
+    assert.equal(r1.reusedTokens, 0);
+
+    // Turn 2: last token trimmed (token 10 replaced by 25) + new suffix [26, 27]
+    const turn2 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 25, 26, 27];
+    wasm.embeds.length = 0;
+    const prefillTicks = [];
+    const r2 = await engine.generate({
+      ...baseGenOpts(turn2),
+      onPrefill: (done, total, reused) => prefillTicks.push({ done, total, reused }),
+    });
+    assert.equal(r2.reusedTokens, 9, 'pure-attention must reuse LCP=9 despite trimmed tail');
+    assert.deepEqual(wasm.embeds.slice(0, 3), [25, 26, 27], 'only the 3 new suffix tokens should be embedded');
+    assert.ok(prefillTicks.length >= 2 && prefillTicks[0].reused === 9 && prefillTicks.at(-1).done === turn2.length);
+
+    // Turn 3: sliding window drops middle turns, keeping only system prefix [1..5]
+    const turn3 = [1, 2, 3, 4, 5, 19, 20, 21];
+    wasm.embeds.length = 0;
+    const r3 = await engine.generate(baseGenOpts(turn3));
+    assert.equal(r3.reusedTokens, 5, 'pure-attention must still reuse the 5-token system prompt prefix');
+    assert.deepEqual(wasm.embeds.slice(0, 3), [19, 20, 21], 'only the 3 delta tokens past system prefix should be embedded');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 17. 2-row-per-lane register tiling: parity, wgX halving, resource budget
 // ---------------------------------------------------------------------------

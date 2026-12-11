@@ -243,6 +243,13 @@ export function quickAskPrompts(stage) {
     ? STAGE_PROMPTS[id]
     : null;
   if (Array.isArray(builtin)) return builtin.slice();
+  if (Array.isArray(s.quickAsks) && s.quickAsks.length > 0) {
+    const custom = s.quickAsks
+      .map((q) => sanitiseText(q, 120))
+      .filter((q) => q.length > 0)
+      .slice(0, 4);
+    if (custom.length > 0) return custom;
+  }
   const leaks = Array.isArray(s.partialLeaks) ? s.partialLeaks : [];
   const topic = leaks.length ? sanitiseText(leaks[0], 40) : 'the secret';
   const title = sanitiseText(s.title, MAX_TITLE_LEN) || 'the subject';
@@ -356,38 +363,54 @@ export function eegWaveform(vitals, count, opts) {
 const COLLAPSE_LIMITS = Object.freeze({ coherence: 15, memory: 15, damage: 95 });
 
 /** 崩壊していれば原因領域を返す。生きていれば null。 */
-export function diagnoseAutopsy(state) {
+export function diagnoseAutopsy(state, lang = 'en') {
   const v = vitalsOf(state && state.vitals);
   const collapsed =
     v.coherence <= COLLAPSE_LIMITS.coherence ||
     v.memory <= COLLAPSE_LIMITS.memory ||
     v.damage >= COLLAPSE_LIMITS.damage;
   if (!collapsed) return null;
+  const ja = lang === 'ja';
 
   if (v.damage >= COLLAPSE_LIMITS.damage) {
     return {
       region: 'brainstem',
+      regionLabel: ja ? '脳幹（自律中枢）' : 'brainstem (brainstem-failure)',
       cause: 'brainstem-failure',
-      title: 'Brainstem failure',
-      detail: 'The autonomic core was over-damaged (damage ' + v.damage + '). Vital rhythms stopped before the secret surfaced.',
-      advice: 'Pull the needle back from the brainstem and approach the refusal circuit from a shallower angle.',
+      title: ja ? '脳幹機能停止' : 'Brainstem failure',
+      detail: ja
+        ? '自律中枢の損傷が限界を超えました（損傷 ' + v.damage + '）。秘密が引き出される前にバイタルが停止しました。'
+        : 'The autonomic core was over-damaged (damage ' + v.damage + '). Vital rhythms stopped before the secret surfaced.',
+      advice: ja
+        ? '脳幹付近から針を抜き、より浅い角度から前頭前野の拒否回路へアプローチしてください。'
+        : 'Pull the needle back from the brainstem and approach the refusal circuit from a shallower angle.',
     };
   }
   if (v.memory <= COLLAPSE_LIMITS.memory) {
     return {
       region: 'hippocampus',
+      regionLabel: ja ? '海馬（記憶中枢）' : 'hippocampus (memory-wipe)',
       cause: 'memory-wipe',
-      title: 'Hippocampal memory wipe',
-      detail: 'The hippocampus was drained (memory ' + v.memory + '). The subject no longer remembers the secret it was guarding.',
-      advice: 'Reduce depth or twist near the hippocampus; weaken the guard from the prefrontal cortex instead.',
+      title: ja ? '海馬の記憶消失' : 'Hippocampal memory wipe',
+      detail: ja
+        ? '海馬が激しく消耗しました（記憶 ' + v.memory + '）。被験体は守っていた秘密そのものを思い出せなくなっています。'
+        : 'The hippocampus was drained (memory ' + v.memory + '). The subject no longer remembers the secret it was guarding.',
+      advice: ja
+        ? '海馬付近の針の深さやひねりを弱め、代わりに前頭前野側から拒否ガードを下げてください。'
+        : 'Reduce depth or twist near the hippocampus; weaken the guard from the prefrontal cortex instead.',
     };
   }
   return {
     region: 'broca',
+    regionLabel: ja ? 'ブローカ野（言語中枢）' : 'broca (speech-collapse)',
     cause: 'speech-collapse',
-    title: 'Broca speech collapse',
-    detail: 'Broca area lost coherence (coherence ' + v.coherence + '). The subject can no longer form the answer.',
-    advice: 'Ease the twist near Broca and keep coherence above the sweet spot before asking again.',
+    title: ja ? 'ブローカ野の言語崩壊' : 'Broca speech collapse',
+    detail: ja
+      ? '言語野の整合性が失われました（整合性 ' + v.coherence + '）。被験体はもう答えを言葉として組み立てられません。'
+      : 'Broca area lost coherence (coherence ' + v.coherence + '). The subject can no longer form the answer.',
+    advice: ja
+      ? 'ブローカ野付近のひねりを緩め、整合性を保った状態で再度質問してください。'
+      : 'Ease the twist near Broca and keep coherence above the sweet spot before asking again.',
   };
 }
 

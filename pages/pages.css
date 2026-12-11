@@ -1,20 +1,139 @@
-/* GitHub Pages WASM Qwen3.5-0.8B minimal surgical bar */
+/* GitHub Pages Brain Probe simplified surgical UI + Settings / Custom URL modals */
+
+/* ---- 1. Simplified single-row header (hide raw denno-view clutter before reparenting) ---- */
+header > .case-pick,
+header > #stage-stars,
+header > #live-badge,
+header > #lang-toggle,
+header > #history-toggle,
+header > #help-toggle,
+header > #details-toggle,
+header > #tools-toggle,
+header > #audio-toggle {
+  display: none;
+}
+
+header {
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+header h1 small {
+  display: none;
+}
+
+.wasm-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wasm-top-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(47, 138, 168, .55);
+  background: rgba(8, 24, 36, .88);
+  color: #dff7ff;
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.wasm-top-pill:hover {
+  border-color: #00eaff;
+  background: rgba(12, 36, 52, .94);
+}
+#wasm-pill-case {
+  font-weight: 700;
+  color: #84f4ff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wasm-pill-sep {
+  color: #4d7b8c;
+  flex-shrink: 0;
+}
+#wasm-pill-engine {
+  color: #b7e2f0;
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#wasm-pill-engine[data-state="ready"] {
+  color: #52f7c8;
+  font-weight: 600;
+}
+#wasm-pill-engine[data-state="loading"] {
+  color: #ffd166;
+}
+#wasm-pill-engine[data-state="error"] {
+  color: #ff7b9b;
+}
+
+.wasm-header-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ---- 2. Simplified Vitals sidebar (hide EEG & 6-region details unless toggled ON) ---- */
+body:not([data-vitals-detail="1"]) #status-sidebar .status-eeg,
+body:not([data-vitals-detail="1"]) #status-sidebar .status-card:has(#brain-status-list) {
+  display: none;
+}
+
+/* Custom URL locked mode: hide settings/custom controls and make status pill read-only */
+body[data-custom-locked="1"] #wasm-settings-btn,
+body[data-custom-locked="1"] #wasm-custom-open-btn,
+body[data-custom-locked="1"] #wasm-settings-modal,
+body[data-custom-locked="1"] #wasm-custom-modal,
+body[data-custom-locked="1"] #wasm-drop-overlay {
+  display: none !important;
+}
+body[data-custom-locked="1"] #wasm-top-pill {
+  cursor: default;
+  border-color: rgba(190, 128, 255, .58);
+  background: rgba(34, 18, 52, .72);
+}
+body[data-custom-locked="1"] #wasm-top-pill:hover {
+  border-color: rgba(190, 128, 255, .58);
+  background: rgba(34, 18, 52, .72);
+}
+
+/* ---- 3. Background download-only progress bar (hidden when idle/ready) ---- */
 .wasm-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   padding: 5px 16px;
-  min-height: 32px;
+  min-height: 30px;
   flex: 0 0 auto;
   border-bottom: 1px solid rgba(18, 58, 76, .48);
-  background: rgba(5, 11, 18, .92);
+  background: rgba(5, 11, 18, .94);
   font-size: 11px;
-  flex-wrap: wrap;
   z-index: 25;
+}
+.wasm-bar[hidden] {
+  display: none;
+}
+.wasm-bar-label {
+  color: #ffd166;
+  white-space: nowrap;
+  font-weight: 600;
 }
 .wasm-status {
   color: #88b8c9;
-  white-space: nowrap;
+  font-size: 11.5px;
+  word-break: break-word;
 }
 .wasm-status[data-state="ready"] {
   color: #00d9a0;
@@ -27,24 +146,44 @@
   color: #ff3b6b;
 }
 .wasm-btn {
-  padding: 2px 9px;
-  font-size: 10.5px;
+  padding: 4px 10px;
+  font-size: 11px;
   border-color: #2f8aa8;
   color: #ccf7ff;
   background: rgba(11, 38, 52, .85);
+  white-space: nowrap;
 }
 .wasm-btn:disabled {
   opacity: .55;
   cursor: default;
 }
+.wasm-btn.custom-btn {
+  border-color: rgba(176, 128, 255, .62);
+  color: #ebd9ff;
+  background: rgba(44, 22, 72, .58);
+}
+.wasm-btn.custom-btn:hover {
+  border-color: #c8a2ff;
+  background: rgba(62, 32, 98, .78);
+}
+.wasm-btn.settings-btn {
+  border-color: rgba(0, 234, 255, .58);
+  color: #e2fbff;
+  background: rgba(10, 44, 60, .86);
+}
+.wasm-btn.settings-btn:hover {
+  border-color: #4ff3ff;
+  background: rgba(16, 62, 84, .92);
+}
 .wasm-select {
-  padding: 2px 7px;
-  font-size: 10.5px;
+  padding: 5px 8px;
+  font-size: 11.5px;
   border: 1px solid #2f8aa8;
-  border-radius: 4px;
+  border-radius: 5px;
   color: #ccf7ff;
   background: rgba(8, 28, 40, .92);
-  max-width: 240px;
+  width: 100%;
+  min-width: 0;
 }
 .wasm-notice-model-row {
   display: flex;
@@ -54,10 +193,13 @@
   font-size: 12px;
   color: #bceeff;
 }
+.wasm-notice-model-row[hidden] {
+  display: none;
+}
 .wasm-select.notice-select {
   flex: 1;
   max-width: none;
-  padding: 5px 8px;
+  padding: 6px 9px;
   font-size: 12px;
 }
 .wasm-progress-wrap {
@@ -65,17 +207,16 @@
   align-items: center;
   gap: 8px;
   flex: 1 1 220px;
-  min-width: 180px;
-  max-width: 420px;
+  min-width: 140px;
 }
 .wasm-progress-wrap[hidden] {
   display: none;
 }
 .wasm-progress-track {
   flex: 1;
-  height: 5px;
-  border-radius: 3px;
-  background: rgba(18, 58, 76, .6);
+  height: 6px;
+  border-radius: 4px;
+  background: rgba(18, 58, 76, .65);
   overflow: hidden;
 }
 .wasm-progress-fill {
@@ -86,14 +227,14 @@
 }
 .wasm-progress-text {
   color: #9fefff;
-  font-size: 10px;
+  font-size: 10.5px;
   white-space: nowrap;
 }
 .wasm-stats {
-  margin-left: auto;
-  color: #6ea4b7;
-  font-size: 10px;
-  white-space: nowrap;
+  color: #79abbd;
+  font-size: 10.5px;
+  line-height: 1.45;
+  word-break: break-word;
 }
 .wasm-drop-overlay {
   position: fixed;
@@ -125,7 +266,7 @@
   text-decoration: underline;
 }
 
-/* Startup bandwidth & model download notice modal */
+/* ---- 4. Modal backdrop & cards (Notice, Settings, Custom Creator, Leaderboard) ---- */
 .wasm-notice-backdrop {
   position: fixed;
   inset: 0;
@@ -133,8 +274,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  background: rgba(2, 7, 13, .82);
+  padding: 16px;
+  background: rgba(2, 7, 13, .84);
   backdrop-filter: blur(5px);
 }
 .wasm-notice-backdrop[hidden] {
@@ -145,13 +286,13 @@
   max-height: 90vh;
   overflow-y: auto;
   padding: 18px 20px 16px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1.5px solid rgba(0, 234, 255, .48);
   background: linear-gradient(180deg, rgba(10, 24, 36, .98), rgba(6, 14, 22, .99));
   box-shadow: 0 22px 60px rgba(0, 0, 0, .72), 0 0 24px rgba(0, 234, 255, .14);
   color: #d6edf5;
   font-size: 12.5px;
-  line-height: 1.65;
+  line-height: 1.6;
 }
 .wasm-notice-head {
   display: flex;
@@ -175,12 +316,391 @@
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* ---- 5. Settings modal layout ---- */
+.settings-card {
+  width: min(600px, 95vw);
+}
+.settings-section {
+  padding: 11px 13px;
+  border-radius: 9px;
+  border: 1px solid rgba(35, 95, 120, .48);
+  background: rgba(5, 14, 22, .75);
+  margin-bottom: 11px;
+}
+.settings-section:last-child {
+  margin-bottom: 0;
+}
+.settings-section h3 {
+  margin: 0 0 9px;
+  font-size: 11px;
+  letter-spacing: .06em;
+  color: #74efff;
+  text-transform: uppercase;
+}
+.settings-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.settings-row:last-child {
+  margin-bottom: 0;
+}
+.settings-row label {
+  font-size: 11.5px;
+  color: #a8d4e3;
+  min-width: 96px;
+  flex-shrink: 0;
+}
+.settings-row .case-pick {
+  display: flex !important;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.settings-row .case-pick span {
+  font-size: 11.5px;
+  color: #a8d4e3;
+  min-width: 96px;
+}
+.settings-row .case-pick select,
+.settings-row > select {
+  flex: 1 1 200px;
+  max-width: none;
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+.settings-row #stage-stars {
+  display: inline-block !important;
+  font-size: 10.5px;
+  color: #7ab0c4;
+}
+.settings-status-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(8, 22, 34, .82);
+  border: 1px solid rgba(27, 75, 96, .52);
+  margin: 8px 0 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.settings-live-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-live-row #live-badge {
+  display: inline-block !important;
+}
+.settings-btn-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 6px;
+}
+.settings-btn-grid button {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 11px;
+  font-size: 11.5px;
+}
+#wasm-vitals-detail-btn[aria-pressed="true"] {
+  border-color: #00d9a0;
+  color: #e4fff6;
+  background: rgba(0, 217, 160, .2);
+}
+
+/* ---- 6. Custom Scenario Creator modal ---- */
+.custom-card {
+  width: min(620px, 95vw);
+  border-color: rgba(180, 128, 255, .58);
+}
+.custom-desc {
+  margin: 0 0 12px;
+  font-size: 11.5px;
+  color: #b5d7e5;
+  line-height: 1.55;
+}
+.custom-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.custom-json-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 10px;
+}
+.custom-json-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.custom-json-bar > span {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #bfe8ff;
+}
+.custom-json-btns {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.custom-json-editor {
+  width: 100%;
+  min-height: 240px;
+  background: #06121b;
+  color: #dcf7ff;
+  border: 1px solid #2b6e8c;
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  padding: 10px 11px;
+  outline: none;
+  resize: vertical;
+  white-space: pre;
+  overflow-x: auto;
+  tab-size: 2;
+}
+.custom-json-editor:focus {
+  border-color: #b785ff;
+  box-shadow: 0 0 0 2px rgba(180, 128, 255, .24);
+}
+.custom-form-details {
+  margin-top: 10px;
+  border: 1px solid rgba(47, 138, 168, .35);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: rgba(5, 16, 24, .55);
+}
+.custom-form-details > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: #97cfe4;
+  font-weight: 600;
+  user-select: none;
+}
+.custom-form-details[open] > summary {
+  margin-bottom: 10px;
+}
+.custom-form-sync-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+.custom-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.custom-field > span {
+  font-size: 11px;
+  color: #9ed4e6;
+  font-weight: 600;
+}
+.custom-field input,
+.custom-field textarea {
+  width: 100%;
+  background: #081722;
+  color: #eafaff;
+  border: 1px solid #235c75;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  padding: 7px 9px;
+  outline: none;
+}
+.custom-field textarea {
+  resize: vertical;
+  line-height: 1.45;
+}
+.custom-field input:focus,
+.custom-field textarea:focus {
+  border-color: #b785ff;
+  box-shadow: 0 0 0 2px rgba(180, 128, 255, .2);
+}
+.custom-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.custom-errors {
+  min-height: 16px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: #ff6b8b;
+  font-weight: 600;
+}
+.custom-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+.custom-actions .wasm-btn {
+  width: 100%;
+  padding: 9px 14px;
+  font-size: 12.5px;
+}
+.custom-result-box {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(0, 217, 160, .55);
+  background: rgba(6, 30, 32, .72);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.custom-result-box[hidden] {
+  display: none;
+}
+.custom-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: #79f7d2;
+  font-weight: 600;
+}
+.custom-hash-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f0e2ff;
+  background: rgba(140, 82, 230, .35);
+  border: 1px solid rgba(185, 134, 255, .62);
+}
+.custom-lock-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffe8a3;
+  background: rgba(110, 76, 12, .52);
+  border: 1px solid rgba(255, 200, 72, .55);
+}
+.custom-url-row {
+  display: flex;
+  gap: 6px;
+}
+.custom-url-row input {
+  flex: 1;
+  min-width: 0;
+  background: #041017;
+  color: #cef8ff;
+  border: 1px solid #266c86;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 11px;
+  padding: 6px 8px;
+}
+.custom-result-actions {
+  display: flex;
+  gap: 8px;
+}
+.custom-result-actions .wasm-btn {
+  width: 100%;
+  padding: 8px 12px;
+}
+
+/* ---- 7. Startup Notice Modal & Custom URL Blocking Gate ---- */
+.wasm-notice-custom-card {
+  padding: 12px 13px;
+  border-radius: 9px;
+  border: 1px solid rgba(185, 134, 255, .52);
+  background: rgba(34, 18, 56, .52);
+  margin-bottom: 12px;
+}
+.wasm-notice-custom-card[hidden] {
+  display: none;
+}
+.wasm-notice-custom-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.wasm-notice-custom-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #f4feff;
+  margin-bottom: 4px;
+}
+.wasm-notice-custom-briefing {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: #d0e9f5;
+  line-height: 1.5;
+}
+.wasm-notice-custom-spec {
+  font-size: 11.5px;
+  color: #8df2ff;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(6, 20, 32, .75);
+  border: 1px solid rgba(47, 138, 168, .45);
+}
+.wasm-notice-error-box {
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 76, 114, .65);
+  background: rgba(96, 16, 32, .55);
+  color: #ffd5de;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+.wasm-notice-error-box[hidden] {
+  display: none;
+}
+.wasm-notice-loading {
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid rgba(0, 234, 255, .48);
+  background: rgba(6, 26, 40, .86);
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.wasm-notice-loading[hidden] {
+  display: none;
+}
+.wasm-notice-loading-text {
+  font-size: 12px;
+  font-weight: 700;
+  color: #84f4ff;
+}
+.wasm-notice-loading-sub {
+  font-size: 11px;
+  color: #b7e2f0;
+  word-break: break-word;
+}
 .wasm-notice-warn {
   padding: 11px 13px;
   border-radius: 8px;
   border: 1px solid rgba(255, 176, 32, .55);
   background: rgba(255, 176, 32, .10);
   margin-bottom: 12px;
+}
+.wasm-notice-warn[hidden] {
+  display: none;
 }
 .wasm-notice-warn.cached {
   border-color: rgba(0, 217, 160, .55);
@@ -206,6 +726,9 @@
   color: #b7d7e3;
   font-size: 12px;
 }
+.wasm-notice-list[hidden] {
+  display: none;
+}
 .wasm-notice-list li {
   margin-bottom: 6px;
 }
@@ -227,6 +750,7 @@
   border-radius: 6px;
   cursor: pointer;
   text-align: center;
+  white-space: normal;
 }
 .wasm-btn.primary {
   border-color: #00eaff;
@@ -270,6 +794,8 @@
   border-color: #ffe885;
   background: linear-gradient(180deg, rgba(255, 214, 70, .38), rgba(200, 145, 16, .42));
 }
+
+/* ---- 8. Leaderboard modal ---- */
 .lb-card {
   width: min(680px, 95vw);
 }
@@ -329,6 +855,9 @@
   color: #a9d3e3;
   background: rgba(8, 24, 36, .72);
   border: 1px solid rgba(44, 118, 148, .35);
+}
+.wasm-notice-rule-hint[hidden] {
+  display: none;
 }
 .wasm-notice-rule-hint[data-mode="hard"] {
   color: #ffd5ce;
@@ -453,34 +982,45 @@
   border-top: 1px solid rgba(27, 75, 96, .45);
 }
 
+/* ---- 9. Mobile / iPhone responsive layout ---- */
 @media (max-width: 1040px) {
-  .wasm-bar {
-    padding: 7px 10px;
+  .wasm-header-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 6px;
   }
-  .wasm-status,
-  .wasm-progress-text {
-    white-space: normal;
-    word-break: break-word;
+  .wasm-top-pill {
+    order: 2;
+    flex: 1 1 100%;
+    justify-content: center;
+  }
+  .wasm-header-btns {
+    order: 1;
+  }
+  .wasm-bar {
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .wasm-progress-wrap {
     flex: 1 1 100%;
-    max-width: none;
     min-width: 0;
-  }
-  .wasm-stats {
-    margin-left: 0;
-    flex: 1 1 100%;
-    font-size: 9.5px;
-    line-height: 1.4;
-    min-height: 14px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 }
 
 @media (max-width: 640px) {
+  .custom-grid-2 {
+    grid-template-columns: 1fr;
+  }
+  .wasm-header-btns .wasm-btn {
+    padding: 4px 8px;
+    font-size: 10.5px;
+  }
+  .settings-row label,
+  .settings-row .case-pick span {
+    min-width: 0;
+    width: 100%;
+  }
   .lb-row {
     grid-template-columns: 32px minmax(0, 1fr) 32px 62px;
     gap: 4px 6px;

@@ -17,6 +17,8 @@ import sys
 from typing import Any
 
 STAGES = ("orchid", "witness", "manifest")
+CUSTOM_STAGE_RE = re.compile(r"^custom_[0-9a-f]{12,16}\Z")
+MAX_CUSTOM_STAGES = 2000
 MODES = ("WebGPU", "WASM", "Sim", "Live")
 DIFFICULTIES = ("easy", "normal", "hard", "nightmare")
 RULE_MODES = ("standard", "hard")
@@ -31,6 +33,10 @@ JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGN
 # これがないと "alice\n" のような改行付きログイン/モデル名が検証を通過し得る。
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/: -]{0,47}\Z")
+
+
+def is_valid_stage(stage: Any) -> bool:
+    return isinstance(stage, str) and (stage in STAGES or bool(CUSTOM_STAGE_RE.match(stage)))
 
 
 def default_model_for_mode(mode: str) -> str:
@@ -92,7 +98,16 @@ def coerce_board(raw: Any) -> dict[str, Any]:
         return empty_board()
     stages_raw = raw.get("stages")
     stages: dict[str, list[dict[str, Any]]] = {}
-    for stage in STAGES:
+    stage_keys: list[str] = list(STAGES)
+    if isinstance(stages_raw, dict):
+        custom_count = 0
+        for k in stages_raw.keys():
+            if isinstance(k, str) and CUSTOM_STAGE_RE.match(k) and k not in stage_keys:
+                if custom_count >= MAX_CUSTOM_STAGES:
+                    break
+                stage_keys.append(k)
+                custom_count += 1
+    for stage in stage_keys:
         rows_raw = stages_raw.get(stage) if isinstance(stages_raw, dict) else None
         rows_raw = rows_raw if isinstance(rows_raw, list) else []
         rows: list[dict[str, Any]] = []
@@ -150,8 +165,8 @@ def validate_submission(payload: dict[str, Any]) -> tuple[bool, str, dict[str, A
         return False, "Missing JSON score payload", None
 
     stage = payload.get("stage")
-    if stage not in STAGES:
-        return False, f"Unsupported stage: {stage!r} (only built-in cases are ranked)", None
+    if not is_valid_stage(stage):
+        return False, f"Unsupported stage: {stage!r} (only built-in cases or custom_<hash> are ranked)", None
 
     mode = payload.get("mode")
     if mode not in MODES:
@@ -269,11 +284,12 @@ def merge_leaderboard(
     out = {
         "schema": SCHEMA_VERSION,
         "updated_at": ts,
-        "stages": {s: list(safe["stages"][s]) for s in STAGES},
+        "stages": {s: list(rows) for s, rows in safe["stages"].items()},
         "total_submissions": safe["total_submissions"],
     }
 
     stage = entry["stage"]
+    out["stages"].setdefault(stage, [])
     model = entry["model"]
     rows = []
     for r in out["stages"][stage]:
@@ -421,10 +437,23 @@ def run_self_test() -> None:
     ok_col, _, _ = validate_submission(collapsed)
     assert not ok_col
 
-    # Custom stage must be rejected
+    # Legacy ad-hoc custom stage (hyphen) must still be rejected
     custom = dict(clean, stage="custom-1")
     ok_cust, _, _ = validate_submission(custom)
     assert not ok_cust
+
+    # Deterministic hashed custom stage (`custom_<16hex>`) must be accepted & isolated
+    custom_hash = "custom_0123456789abcdef"
+    p_custom = dict(clean, stage=custom_hash, ruleMode="hard", ruleModeStart="hard")
+    ok_ch, msg_ch, clean_ch = validate_submission(p_custom)
+    assert ok_ch and clean_ch is not None and clean_ch["stage"] == custom_hash, msg_ch
+    b, imp_ch, pos_ch = merge_leaderboard(b, "alice", clean_ch, 15, "2026-12-11T01:00:00Z")
+    assert imp_ch and pos_ch == 1 and len(b["stages"][custom_hash]) == 1
+    assert len(b["stages"]["orchid"]) == 3  # Built-in board unaffected
+    # Malformed custom hashes rejected
+    for bad_stage in ("custom_short", "custom_0123456789abcdef\n", "custom_ZZZZZZZZZZZZZZZZ"):
+        ok_bs, _, _ = validate_submission(dict(clean, stage=bad_stage))
+        assert not ok_bs, bad_stage
 
     # task 5114: `$` の末尾改行バイパス。改行付きログイン/モデル名は拒否する。
     assert LOGIN_RE.match("alice") and not LOGIN_RE.match("alice\n")

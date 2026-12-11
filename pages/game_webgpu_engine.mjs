@@ -15867,10 +15867,16 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     const ids = truncated ? promptIds.slice(promptIds.length - maxPrompt) : promptIds.slice();
     const curSig = controlsSignature();
 
-    // Exact prefix reuse: only continue when the new prompt strictly extends the
-    // exact tokens already materialized in GPU state, under an identical controls
-    // signature, with no prior abort/error and no max_ctx truncation. Everything
-    // else fail-closes to a full reset (GDN conv/ssm state cannot be rewound).
+    // Prefix reuse under an identical controls signature with no prior abort/error
+    // and no max_ctx truncation:
+    //  - Pure-attention models (`gdnIdx.length === 0`, e.g. Qwen2 / TinySwallow /
+    //    Llama / Qwen3) have strictly causal, position-independent KV caches, so
+    //    ANY longest common prefix [0..lcp) (< ids.length) is 100% bit-exact even
+    //    when trailing whitespace is trimmed from the previous assistant reply or
+    //    a sliding chat window drops an earlier turn.
+    //  - Hybrid GDN models (`gdnIdx.length > 0`, e.g. Qwen3.5) hold recurrent
+    //    conv/ssm state that cannot be rewound, so they fail-close unless the new
+    //    prompt strictly extends the entire materialized `gpuFedIds`.
     let reuseLen = 0;
     if (
       !prefixCachePoisoned &&
@@ -15878,13 +15884,23 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       gpuControlsSig !== null &&
       gpuControlsSig === curSig &&
       gpuFedIds.length > 0 &&
-      gpuFedIds.length < ids.length
+      ids.length > 1
     ) {
-      let match = true;
-      for (let i = 0; i < gpuFedIds.length; i++) {
-        if (gpuFedIds[i] !== (ids[i] >>> 0)) { match = false; break; }
+      if (gdnIdx.length === 0) {
+        const lim = Math.min(gpuFedIds.length, ids.length - 1);
+        let lcp = 0;
+        while (lcp < lim && gpuFedIds[lcp] === (ids[lcp] >>> 0)) lcp++;
+        if (lcp > 0) {
+          reuseLen = lcp;
+          gpuFedIds.length = lcp;
+        }
+      } else if (gpuFedIds.length < ids.length) {
+        let match = true;
+        for (let i = 0; i < gpuFedIds.length; i++) {
+          if (gpuFedIds[i] !== (ids[i] >>> 0)) { match = false; break; }
+        }
+        if (match) reuseLen = gpuFedIds.length;
       }
-      if (match) reuseLen = gpuFedIds.length;
     }
 
     if (reuseLen === 0) {
@@ -15937,6 +15953,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     //    up to BATCH_CAP-token chunks, one submit per chunk. On exact reuse the
     //    GPU already holds [0, reuseLen) of KV/GDN state, so pos starts there.
     const tPre0 = performance.now();
+    if (onPrefill) onPrefill(reuseLen, ids.length, reuseLen);
     let pacedChunks = 0;
     for (const { start, m } of planPrefillChunks(ids.length - reuseLen, BATCH_CAP)) {
       const s = reuseLen + start;
@@ -15958,14 +15975,14 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       // long Turn 3+ prefill cannot spike transient VRAM and trip the watchdog.
       pacedChunks += 1;
       if (prefillPaceChunks > 0 && pacedChunks % prefillPaceChunks === 0) await flushGpuQueue();
-      if (!isLast && onPrefill) onPrefill(s + m, ids.length);
+      if (!isLast && onPrefill) onPrefill(s + m, ids.length, reuseLen);
     }
     const first = await readTopAndRms({ out: promptRead });
     const preMs = Math.max(1, performance.now() - tPre0);
     // Throughput of the tokens actually prefilled this turn (the reused prefix
     // costs no forward pass at all, which is the TTFT win on Turn 2+).
     const prefillTps = +((ids.length - reuseLen) / (preMs / 1000)).toFixed(2);
-    if (onPrefill) onPrefill(ids.length, ids.length);
+    if (onPrefill) onPrefill(ids.length, ids.length, reuseLen);
     if (onRms) onRms(Array.from(first.rms));
 
     let nextTok = sampleTopCandidates(first.ids, first.vals, temperature, topK, topP, rng, sampleScratch);

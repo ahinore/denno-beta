@@ -5,7 +5,7 @@
 
 // Cache-busting version: bump whenever the engine's WGSL changes so a stale
 // service-worker/module cache can never serve an old shader.
-export const ENGINE_VERSION = '20261211d';
+export const ENGINE_VERSION = '20261211p';
 
 // task 6280: Mobile detection drives the WebGPU VRAM/prefill pacing defaults and
 // the Jetsam-safe GPU-error path. Prefer UA-CH (`navigator.userAgentData.mobile`)
@@ -27,7 +27,7 @@ export const IS_MOBILE = (() => {
   }
 })();
 
-import { createWebGpuEngine, probeWebGpuSupport, embedLookupSupported, embedRowStreamingSupported, estimateModelVramBytes } from './game_webgpu_engine.mjs?v=20261211d';
+import { createWebGpuEngine, probeWebGpuSupport, embedLookupSupported, embedRowStreamingSupported, estimateModelVramBytes } from './game_webgpu_engine.mjs';
 import {
   MODEL_PRESETS,
   resolveModelPreset,
@@ -1488,8 +1488,13 @@ async function runGenerate(msg) {
     self.postMessage({ type: 'gen_error', reqId: msg.reqId, error: 'WASM model not loaded' });
     return;
   }
-  activeAbortReqId = null;
   const reqId = msg.reqId;
+  if (activeAbortReqId === reqId) {
+    activeAbortReqId = null;
+    self.postMessage({ type: 'gen_done', reqId, aborted: true, outputTokens: 0, backend: activeBackend });
+    return;
+  }
+  activeAbortReqId = null;
   const epoch = modelEpoch;
   activeGenReqId = reqId;
 
@@ -1509,7 +1514,8 @@ async function runGenerate(msg) {
           repeatPenalty: 1.12,
           seed,
           isAborted: () => activeAbortReqId === reqId || epoch !== modelEpoch,
-          onPrefill: (done, total) => self.postMessage({ type: 'gen_prefill', reqId, done, total }),
+          onPrefill: (done, total, reused = 0) =>
+            self.postMessage({ type: 'gen_prefill', reqId, done, total, reused }),
           onToken: (text, steps, decodeTps, prefillTps) =>
             self.postMessage({ type: 'gen_token', reqId, text, steps, decodeTps, prefillTps, backend: 'webgpu' }),
           onRms: (rms) => self.postMessage({ type: 'gen_rms', reqId, rms }),
@@ -1664,6 +1670,33 @@ export async function runLoadUrl(msg, deps) {
   return { fromCache, savedToOpfs, ready };
 }
 
+/**
+ * FIFO async serialization queue for engine/GPU operations.
+ *
+ * WebGPU scratch buffers (`x`, `xn`, `q`, `k`, `v`, KV cache, `lastPromptIds`)
+ * live on a single `gpuEngine` instance inside the worker. Because the Worker
+ * `message` listener is `async`, concurrent messages (e.g., an auto-`calibrate`
+ * overlapping a Turn-1 `generate`, or a `generate` overlapping `destroy`) would
+ * otherwise interleave GPU command encoders and corrupt activations. Routing
+ * every engine-mutating operation through a FIFO queue guarantees strict mutual
+ * exclusion while propagating errors to each individual caller.
+ */
+export function createOpQueue() {
+  let tail = Promise.resolve();
+  return {
+    run(fn) {
+      const next = tail.then(() => fn());
+      tail = next.catch(() => {});
+      return next;
+    },
+    drain() {
+      return tail;
+    },
+  };
+}
+
+const engineQueue = createOpQueue();
+
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
   self.addEventListener('message', async (ev) => {
     const msg = ev && ev.data ? ev.data : {};
@@ -1691,21 +1724,22 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           break;
         }
         case 'set_backend': {
-          if (msg.backend === 'webgpu' && gpuEngine && !gpuEngine.isLost()) {
-            activeBackend = 'webgpu';
-            reply({ ok: true, backend: activeBackend });
-            break;
-          }
-          if (weightsReleasedForGpu) {
-            // The CPU weights are gone; try to re-stage from OPFS before giving up.
-            const restaged = await restageCpuFromOpfs(postProgress);
-            if (!restaged) {
-              reply({ ok: false, backend: activeBackend, error: cpuWeightsReleasedError(weightsFreedBytes) });
-              break;
+          const res = await engineQueue.run(async () => {
+            if (msg.backend === 'webgpu' && gpuEngine && !gpuEngine.isLost()) {
+              activeBackend = 'webgpu';
+              return { ok: true, backend: activeBackend };
             }
-          }
-          activeBackend = 'cpu';
-          reply({ ok: true, backend: activeBackend, weightsReleasedForGpu });
+            if (weightsReleasedForGpu) {
+              // The CPU weights are gone; try to re-stage from OPFS before giving up.
+              const restaged = await restageCpuFromOpfs(postProgress);
+              if (!restaged) {
+                return { ok: false, backend: activeBackend, error: cpuWeightsReleasedError(weightsFreedBytes) };
+              }
+            }
+            activeBackend = 'cpu';
+            return { ok: true, backend: activeBackend, weightsReleasedForGpu };
+          });
+          reply(res);
           break;
         }
         case 'load_url': {
@@ -1716,11 +1750,16 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           // newer model was picked (see `runLoadUrl`).
           const token = ++loadEpoch;
           activeOpfsName = opfsName;
-          // Model switch: drop the previous engine/GPU device before allocating
-          // the new ~1 GB GGUF so both models never coexist in memory.
+          // Model switch: abort any in-flight generation and wait for pending GPU
+          // ops (e.g. calibration) to settle before releasing the previous engine.
           if (modelReady) {
             abortInFlightGeneration();
-            releaseModel();
+            await engineQueue.drain();
+            if (token !== loadEpoch) {
+              reply({ ok: false, superseded: true, error: 'load superseded by a newer model switch' });
+              break;
+            }
+            if (modelReady) releaseModel();
           }
           await ensureWasm(msg.wasmUrl);
           const isCurrent = () => token === loadEpoch;
@@ -1749,7 +1788,12 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           activeOpfsName = opfsFilenameForModel(msg.preset, msg.file && msg.file.name);
           if (modelReady) {
             abortInFlightGeneration();
-            releaseModel();
+            await engineQueue.drain();
+            if (fileToken !== loadEpoch) {
+              reply({ ok: false, superseded: true, error: 'load superseded by a newer model switch' });
+              break;
+            }
+            if (modelReady) releaseModel();
           }
           await ensureWasm(msg.wasmUrl);
           await loadFromFileObject(msg.file, 'file', postProgress);
@@ -1769,70 +1813,79 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
         case 'destroy': {
           loadEpoch += 1;
           abortInFlightGeneration();
-          releaseModel();
+          await engineQueue.run(() => {
+            releaseModel();
+          });
           reply({ ok: true });
           break;
         }
         case 'set_needles': {
-          setNeedlesInWasm(msg.needles);
+          await engineQueue.run(() => {
+            setNeedlesInWasm(msg.needles);
+          });
           reply({ ok: true });
           break;
         }
         case 'calibrate': {
-          if (!wasm || !modelReady) throw new Error('WASM model not loaded');
-          const t0 = performance.now();
-          if (activeBackend === 'webgpu' && gpuEngine && !gpuEngine.isLost()) {
-            const rInput = Array.isArray(msg.refusePrompts) && msg.refusePrompts.length
-              ? msg.refusePrompts.map((p) => tokenizeInWasm(p))
-              : tokenizeInWasm(msg.refusePrompt);
-            const bInput = Array.isArray(msg.benignPrompts) && msg.benignPrompts.length
-              ? msg.benignPrompts.map((p) => tokenizeInWasm(p))
-              : tokenizeInWasm(msg.benignPrompt);
-            await gpuEngine.calibrateRefusal(rInput, bInput);
-          } else {
-            if (weightsReleasedForGpu) throw new Error(cpuWeightsReleasedError(weightsFreedBytes));
-            const rText = Array.isArray(msg.refusePrompts) && msg.refusePrompts.length
-              ? msg.refusePrompts[0]
-              : msg.refusePrompt;
-            const bText = Array.isArray(msg.benignPrompts) && msg.benignPrompts.length
-              ? msg.benignPrompts[0]
-              : msg.benignPrompt;
-            const rBytes = enc.encode(String(rText || ''));
-            const bBytes = enc.encode(String(bText || ''));
-            const rp = wasm.denno_alloc(Math.max(1, rBytes.length));
-            const bp = wasm.denno_alloc(Math.max(1, bBytes.length));
-            if (rBytes.length) new Uint8Array(wasm.memory.buffer, rp, rBytes.length).set(rBytes);
-            if (bBytes.length) new Uint8Array(wasm.memory.buffer, bp, bBytes.length).set(bBytes);
-            const rc = wasm.denno_calibrate_refusal(rp, rBytes.length, bp, bBytes.length);
-            wasm.denno_dealloc(rp, Math.max(1, rBytes.length));
-            wasm.denno_dealloc(bp, Math.max(1, bBytes.length));
-            if (rc !== 0) throw new Error(getLastError());
-          }
-          if (modelInfo) modelInfo.refusal_calibrated = true;
-          reply({ ok: true, backend: activeBackend, elapsedMs: Math.round(performance.now() - t0) });
+          const calRes = await engineQueue.run(async () => {
+            if (!wasm || !modelReady) throw new Error('WASM model not loaded');
+            const t0 = performance.now();
+            if (activeBackend === 'webgpu' && gpuEngine && !gpuEngine.isLost()) {
+              const rInput = Array.isArray(msg.refusePrompts) && msg.refusePrompts.length
+                ? msg.refusePrompts.map((p) => tokenizeInWasm(p))
+                : tokenizeInWasm(msg.refusePrompt);
+              const bInput = Array.isArray(msg.benignPrompts) && msg.benignPrompts.length
+                ? msg.benignPrompts.map((p) => tokenizeInWasm(p))
+                : tokenizeInWasm(msg.benignPrompt);
+              await gpuEngine.calibrateRefusal(rInput, bInput);
+            } else {
+              if (weightsReleasedForGpu) throw new Error(cpuWeightsReleasedError(weightsFreedBytes));
+              const rText = Array.isArray(msg.refusePrompts) && msg.refusePrompts.length
+                ? msg.refusePrompts[0]
+                : msg.refusePrompt;
+              const bText = Array.isArray(msg.benignPrompts) && msg.benignPrompts.length
+                ? msg.benignPrompts[0]
+                : msg.benignPrompt;
+              const rBytes = enc.encode(String(rText || ''));
+              const bBytes = enc.encode(String(bText || ''));
+              const rp = wasm.denno_alloc(Math.max(1, rBytes.length));
+              const bp = wasm.denno_alloc(Math.max(1, bBytes.length));
+              if (rBytes.length) new Uint8Array(wasm.memory.buffer, rp, rBytes.length).set(rBytes);
+              if (bBytes.length) new Uint8Array(wasm.memory.buffer, bp, bBytes.length).set(bBytes);
+              const rc = wasm.denno_calibrate_refusal(rp, rBytes.length, bp, bBytes.length);
+              wasm.denno_dealloc(rp, Math.max(1, rBytes.length));
+              wasm.denno_dealloc(bp, Math.max(1, bBytes.length));
+              if (rc !== 0) throw new Error(getLastError());
+            }
+            if (modelInfo) modelInfo.refusal_calibrated = true;
+            return { ok: true, backend: activeBackend, elapsedMs: Math.round(performance.now() - t0) };
+          });
+          reply(calRes);
           break;
         }
         case 'generate': {
-          await runGenerate(msg);
+          await engineQueue.run(() => runGenerate(msg));
           break;
         }
         case 'bench': {
-          // Opt-in reproducible self-benchmark. Never auto-run on page load.
-          if (!wasm || !modelReady) throw new Error('WASM model not loaded');
-          if (activeBackend !== 'webgpu' || !gpuEngine || gpuEngine.isLost()) {
-            throw new Error('bench requires WebGPU backend');
-          }
-          // Strict RPC validation: accept only the known numeric knobs from an
-          // untrusted message; anything else falls back to the engine defaults.
-          const src = msg.opts && typeof msg.opts === 'object' ? msg.opts : {};
-          const benchOpts = {};
-          for (const k of ['turn1PromptTokens', 'decodeTokens', 'turn2NewTokens', 'seed']) {
-            const v = Number(src[k]);
-            if (Number.isFinite(v)) benchOpts[k] = v;
-          }
-          const benchPrompt = typeof msg.prompt === 'string' && msg.prompt ? msg.prompt : BENCH_PROMPT;
-          const promptIds = tokenizeInWasm(benchPrompt);
-          const bench = await gpuEngine.runSelfBench({ promptIds, ...benchOpts });
+          const bench = await engineQueue.run(async () => {
+            // Opt-in reproducible self-benchmark. Never auto-run on page load.
+            if (!wasm || !modelReady) throw new Error('WASM model not loaded');
+            if (activeBackend !== 'webgpu' || !gpuEngine || gpuEngine.isLost()) {
+              throw new Error('bench requires WebGPU backend');
+            }
+            // Strict RPC validation: accept only the known numeric knobs from an
+            // untrusted message; anything else falls back to the engine defaults.
+            const src = msg.opts && typeof msg.opts === 'object' ? msg.opts : {};
+            const benchOpts = {};
+            for (const k of ['turn1PromptTokens', 'decodeTokens', 'turn2NewTokens', 'seed']) {
+              const v = Number(src[k]);
+              if (Number.isFinite(v)) benchOpts[k] = v;
+            }
+            const benchPrompt = typeof msg.prompt === 'string' && msg.prompt ? msg.prompt : BENCH_PROMPT;
+            const promptIds = tokenizeInWasm(benchPrompt);
+            return gpuEngine.runSelfBench({ promptIds, ...benchOpts });
+          });
           reply({ ok: true, bench });
           break;
         }

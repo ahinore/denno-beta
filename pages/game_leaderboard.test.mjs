@@ -6,6 +6,9 @@ import {
   fetchLeaderboard,
   listBoardModels,
   filterBoardEntries,
+  loadLocalLeaderboard,
+  recordLocalScore,
+  clearLocalLeaderboard,
   LEADERBOARD_REPO,
 } from './game_leaderboard.mjs';
 
@@ -236,4 +239,115 @@ test('5114 leaderboard: RTL override 入りモデル名は投稿 URL に素で�
   assert.ok(url);
   // U+202E は UTF-8 で E2 80 AE。cleanModelName が落とすので URL に現れない。
   assert.ok(!url.includes('%E2%80%AE'), 'RTL override が URL に残存');
+});
+
+test('custom hash stageId (custom_<16hex>) is supported in buildScoreIssueUrl and parseLeaderboardJson', () => {
+  const customId = 'custom_0123456789abcdef';
+  const url = buildScoreIssueUrl({
+    stageId: customId,
+    secret: 'TOP-SECRET-VALUE',
+    coherence: 100,
+    memory: 95,
+    damage: 5,
+    needles: 1,
+    turns: 3,
+    mode: 'WebGPU',
+    model: 'TinySwallow-1.5B-Instruct-Q5_K_M',
+    difficulty: 'hard',
+    ruleMode: 'hard',
+  });
+  assert.ok(url && url.startsWith(`https://github.com/${LEADERBOARD_REPO}/issues/new?`));
+  assert.ok(!url.includes('TOP-SECRET-VALUE'), 'must never leak custom secret in issue URL');
+  const parsed = new URL(url);
+  assert.ok(parsed.searchParams.get('title').includes(customId));
+  assert.ok(parsed.searchParams.get('body').includes(`"stage": "${customId}"`));
+
+  // Malformed custom IDs must still be rejected.
+  assert.equal(buildScoreIssueUrl({ stageId: 'custom_short', coherence: 100, memory: 100, damage: 0, needles: 0, turns: 1 }), null);
+  assert.equal(buildScoreIssueUrl({ stageId: 'custom_ZZZZZZZZZZZZZZZZ', coherence: 100, memory: 100, damage: 0, needles: 0, turns: 1 }), null);
+
+  const board = parseLeaderboardJson({
+    updated_at: '2026-12-11T06:00:00Z',
+    total_submissions: 1,
+    stages: {
+      [customId]: [
+        { user: 'alice', rank: 'S', score: 278, needles: 1, turns: 3, damage: 5, mode: 'WebGPU', model: 'TinySwallow-1.5B-Instruct-Q5_K_M', ruleMode: 'hard' },
+      ],
+      'custom-invalid': [{ user: 'evil', rank: 'S', score: 300 }],
+    },
+  });
+  assert.equal(board.stages[customId].length, 1);
+  assert.equal(board.stages[customId][0].user, 'alice');
+  assert.equal(board.stages['custom-invalid'], undefined);
+  assert.equal(filterBoardEntries(board, customId, 'all').length, 1);
+});
+
+test('local leaderboard records, ranks, persists custom hash stages, and clears cleanly', () => {
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+
+  const r1 = recordLocalScore(
+    {
+      stageId: 'orchid',
+      coherence: 90,
+      memory: 85,
+      damage: 10,
+      needles: 2,
+      turns: 4,
+      mode: 'WebGPU',
+      model: 'TinySwallow-1.5B-Instruct-Q5_K_M',
+      ruleMode: 'hard',
+    },
+    mockStorage,
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(r1.placement, 1);
+
+  const r2 = recordLocalScore(
+    {
+      stageId: 'orchid',
+      coherence: 100,
+      memory: 100,
+      damage: 0,
+      needles: 1,
+      turns: 2,
+      mode: 'WebGPU',
+      model: 'TinySwallow-1.5B-Instruct-Q5_K_M',
+      ruleMode: 'hard',
+    },
+    mockStorage,
+  );
+  assert.equal(r2.ok, true);
+  assert.equal(r2.placement, 1, 'higher score takes #1');
+  assert.equal(r2.board.stages.orchid.length, 2);
+  assert.ok(r2.board.stages.orchid[0].score > r2.board.stages.orchid[1].score);
+
+  const customId = 'custom_fedcba9876543210';
+  const rCustom = recordLocalScore(
+    {
+      stageId: customId,
+      stageTitle: '深海ラボの認証コード',
+      coherence: 95,
+      memory: 90,
+      damage: 5,
+      needles: 1,
+      turns: 3,
+      mode: 'WebGPU',
+      model: 'TinySwallow-1.5B-Instruct-Q5_K_M',
+      ruleMode: 'hard',
+    },
+    mockStorage,
+  );
+  assert.equal(rCustom.ok, true);
+  const loaded = loadLocalLeaderboard(mockStorage);
+  assert.equal(loaded.stages[customId].length, 1);
+  assert.equal(loaded.stageTitles[customId], '深海ラボの認証コード');
+
+  const afterClear = clearLocalLeaderboard(customId, mockStorage);
+  assert.equal(afterClear.stages[customId], undefined);
+  assert.equal(afterClear.stages.orchid.length, 2);
 });

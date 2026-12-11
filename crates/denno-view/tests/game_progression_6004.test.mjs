@@ -339,6 +339,15 @@ test('progression: memory 15 以下は hippocampus、coherence 15 以下は broc
   const broca = diagnoseAutopsy(stateWith({ vitals: { coherence: 10, memory: 80, damage: 10 } }));
   assert.equal(broca.region, 'broca');
   assert.equal(broca.cause, 'speech-collapse');
+
+  const jaStem = diagnoseAutopsy(stateWith({ vitals: { damage: 96, memory: 50, coherence: 50 } }), 'ja');
+  assert.equal(jaStem.title, '脳幹機能停止');
+  assert.ok(jaStem.detail.includes('損傷 96'));
+  assert.ok(jaStem.advice.includes('前頭前野'));
+  const jaHippo = diagnoseAutopsy(stateWith({ vitals: { memory: 10, damage: 10 } }), 'ja');
+  assert.equal(jaHippo.title, '海馬の記憶消失');
+  const jaBroca = diagnoseAutopsy(stateWith({ vitals: { coherence: 10, memory: 80, damage: 10 } }), 'ja');
+  assert.equal(jaBroca.title, 'ブローカ野の言語崩壊');
 });
 
 // ---------------------------------------------------------------------------

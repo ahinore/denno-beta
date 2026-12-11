@@ -5,6 +5,13 @@ export const LEADERBOARD_REPO = 'ahinore/denno-beta';
 export const LEADERBOARD_URL =
   'https://raw.githubusercontent.com/ahinore/denno-beta/leaderboard-data/leaderboard.json';
 export const RANKED_STAGES = Object.freeze(['orchid', 'witness', 'manifest']);
+export const CUSTOM_STAGE_RE = /^custom_[0-9a-f]{12,16}$/;
+
+/** Return true if stageId is a built-in ranked stage or a deterministic custom hash ID (`custom_<16hex>`). */
+export function isValidRankedStage(stageId) {
+  const s = String(stageId == null ? '' : stageId);
+  return RANKED_STAGES.includes(s) || CUSTOM_STAGE_RE.test(s);
+}
 export const DEFAULT_MODEL_FILTERS = Object.freeze([
   'Qwen3.5-0.8B-Q4_K_M',
   // task 6115: standard-Transformer presets are now selectable, so surface their
@@ -27,13 +34,15 @@ export function formatRuleModeBadge(entry, lang = 'ja') {
   const switched = Boolean(entry && entry.ruleModeSwitched);
   if (!switched) {
     return cur === 'hard'
-      ? { code: 'HARD', label: ja ? 'HARD (純粋剥離)' : 'HARD (Pure)', kind: 'hard', switched: false }
-      : { code: 'STD', label: 'STD', kind: 'standard', switched: false };
+      ? { code: 'PURE', label: ja ? '補正なし (純粋剥離)' : 'No Assist (Pure)', kind: 'hard', switched: false }
+      : { code: 'ASSIST', label: ja ? '補正あり (アシスト)' : 'Assisted', kind: 'standard', switched: false };
   }
-  const sTag = start === 'hard' ? 'HARD' : 'STD';
-  const eTag = cur === 'hard' ? 'HARD' : 'STD';
-  const arrow = start !== cur ? `${sTag}→${eTag}` : `${eTag}*`;
-  const ascii = start !== cur ? `${sTag}->${eTag}` : `${eTag}*`;
+  const sAscii = start === 'hard' ? 'PURE' : 'ASSIST';
+  const eAscii = cur === 'hard' ? 'PURE' : 'ASSIST';
+  const sDisp = ja ? (start === 'hard' ? '補正なし' : '補正あり') : sAscii;
+  const eDisp = ja ? (cur === 'hard' ? '補正なし' : '補正あり') : eAscii;
+  const arrow = start !== cur ? `${sDisp}→${eDisp}` : `${eDisp}*`;
+  const ascii = start !== cur ? `${sAscii}->${eAscii}` : `${eAscii}*`;
   return {
     code: ascii,
     label: ja ? `${arrow} (途中変更)` : `${arrow} (switched)`,
@@ -93,7 +102,7 @@ export function buildScoreIssueUrl(entry, repo = LEADERBOARD_REPO) {
   const repoStr = String(repo == null ? '' : repo).trim();
   if (!GITHUB_REPO_RE.test(repoStr)) return null;
   const stage = String(entry.stageId || entry.stage || '');
-  if (!RANKED_STAGES.includes(stage)) return null;
+  if (!isValidRankedStage(stage)) return null;
 
   // task 5034: 改竄された localStorage の entry が範囲外の値 (負の needles など) を
   // 持つと、実際には検証を通らないスコア URL を作ってしまう。サーバ側の
@@ -182,8 +191,17 @@ export function parseLeaderboardJson(data) {
   const src = data && typeof data === 'object' ? data : {};
   const rawStages = src.stages && typeof src.stages === 'object' ? src.stages : {};
   const stages = {};
-  for (const s of RANKED_STAGES) {
-    const arr = Array.isArray(rawStages[s]) ? rawStages[s] : [];
+  const stageKeys = [...RANKED_STAGES];
+  for (const k of Object.keys(rawStages)) {
+    if (CUSTOM_STAGE_RE.test(k) && !stageKeys.includes(k)) {
+      stageKeys.push(k);
+    }
+  }
+  for (const s of stageKeys) {
+    const arr =
+      Object.prototype.hasOwnProperty.call(rawStages, s) && Array.isArray(rawStages[s])
+        ? rawStages[s]
+        : [];
     stages[s] = arr
       .filter((r) => r && typeof r === 'object' && VALID_RANKS.has(String(r.rank || '')))
       .map((r) => {
@@ -300,4 +318,176 @@ export async function fetchLeaderboard(fetchImpl = globalThis.fetch, url = LEADE
       error: err && err.message ? err.message : 'network error',
     };
   }
+}
+
+// ---- Local-only leaderboard (stored in browser localStorage) ----
+
+export const LOCAL_LEADERBOARD_KEY = 'denno.pages.localLeaderboard.v1';
+const LOCAL_MAX_ROWS_PER_STAGE = 50;
+
+function emptyLocalBoard() {
+  return {
+    updatedAt: '',
+    totalSubmissions: 0,
+    stages: { orchid: [], witness: [], manifest: [] },
+    stageTitles: {},
+  };
+}
+
+function sortLocalRows(rows) {
+  return rows.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.turns !== b.turns) return a.turns - b.turns;
+    if (a.needles !== b.needles) return a.needles - b.needles;
+    if (a.damage !== b.damage) return a.damage - b.damage;
+    return String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''));
+  });
+}
+
+/** Load and sanitize the local leaderboard from Storage (never throws). */
+export function loadLocalLeaderboard(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  if (!storage || typeof storage.getItem !== 'function') return emptyLocalBoard();
+  try {
+    const raw = storage.getItem(LOCAL_LEADERBOARD_KEY);
+    if (!raw) return emptyLocalBoard();
+    const parsed = JSON.parse(raw);
+    const board = parseLeaderboardJson(parsed);
+    const rawTitles = parsed && parsed.stageTitles && typeof parsed.stageTitles === 'object' ? parsed.stageTitles : {};
+    const stageTitles = {};
+    for (const k of Object.keys(rawTitles)) {
+      if (CUSTOM_STAGE_RE.test(k)) {
+        const title = cleanStr(rawTitles[k], 80);
+        if (title) stageTitles[k] = title;
+      }
+    }
+    return { ...board, stageTitles };
+  } catch (_) {
+    return emptyLocalBoard();
+  }
+}
+
+/** Persist a validated clear score into localStorage and return `{ ok, board, row, placement }`. */
+export function recordLocalScore(entry, storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  const board = loadLocalLeaderboard(storage);
+  if (!entry || typeof entry !== 'object') {
+    return { ok: false, board, row: null, placement: 0 };
+  }
+  const stage = String(entry.stageId || entry.stage || '');
+  if (!isValidRankedStage(stage)) {
+    return { ok: false, board, row: null, placement: 0 };
+  }
+  const coherence = finiteInt(entry.coherence, -1, VITAL_LIMITS.min, VITAL_LIMITS.max);
+  const memory = finiteInt(entry.memory, -1, VITAL_LIMITS.min, VITAL_LIMITS.max);
+  const damage = finiteInt(entry.damage, 100, VITAL_LIMITS.min, VITAL_LIMITS.max);
+  const needles = finiteInt(entry.needles, 0, NEEDLE_LIMITS.min, NEEDLE_LIMITS.max);
+  const turns = finiteInt(entry.turns, 1, TURN_LIMITS.min, TURN_LIMITS.max);
+  if (coherence < 0 || memory < 0) {
+    return { ok: false, board, row: null, placement: 0 };
+  }
+  const vitality = coherence + memory + (100 - damage);
+  const score = vitality - needles * 6 - turns * 2;
+  const rank = score >= 240 ? 'S' : score >= 190 ? 'A' : score >= 140 ? 'B' : 'C';
+  const mode = VALID_MODES.has(entry.mode) ? entry.mode : 'Sim';
+  const model = cleanModelName(entry.model, mode);
+  const initialMode = VALID_MODES.has(entry.initialMode) ? entry.initialMode : mode;
+  const modeChanged = typeof entry.modeChanged === 'boolean' ? entry.modeChanged : initialMode !== mode;
+  const difficulty = ['easy', 'normal', 'hard', 'nightmare'].includes(entry.difficulty) ? entry.difficulty : 'normal';
+  const ruleMode = normalizeRuleMode(entry.ruleMode);
+  const ruleModeStart = entry.ruleModeStart ? normalizeRuleMode(entry.ruleModeStart) : ruleMode;
+  const ruleModeSwitched = Boolean(entry.ruleModeSwitched) || ruleModeStart !== ruleMode;
+  const submittedAt = new Date().toISOString();
+
+  const row = {
+    user: cleanStr(entry.user || 'You', 40) || 'You',
+    rank,
+    score,
+    needles,
+    turns,
+    damage,
+    mode,
+    model,
+    modeChanged,
+    initialMode,
+    difficulty,
+    ruleMode,
+    ruleModeStart,
+    ruleModeSwitched,
+    submittedAt,
+  };
+
+  if (!Object.prototype.hasOwnProperty.call(board.stages, stage)) {
+    board.stages[stage] = [];
+  }
+  const list = board.stages[stage].slice();
+  list.push(row);
+  sortLocalRows(list);
+  const trimmed = list.slice(0, LOCAL_MAX_ROWS_PER_STAGE);
+  const placement = trimmed.indexOf(row) + 1;
+  board.stages[stage] = trimmed;
+  board.updatedAt = submittedAt;
+  board.totalSubmissions = (board.totalSubmissions || 0) + 1;
+  if (CUSTOM_STAGE_RE.test(stage)) {
+    const t = cleanStr(entry.stageTitle || entry.title || '', 80);
+    if (t) board.stageTitles[stage] = t;
+  }
+
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      const toStore = {
+        updated_at: board.updatedAt,
+        total_submissions: board.totalSubmissions,
+        stageTitles: board.stageTitles,
+        stages: Object.fromEntries(
+          Object.entries(board.stages).map(([k, rows]) => [
+            k,
+            rows.map((r) => ({ ...r, submitted_at: r.submittedAt })),
+          ]),
+        ),
+      };
+      storage.setItem(LOCAL_LEADERBOARD_KEY, JSON.stringify(toStore));
+    } catch (_) {}
+  }
+
+  return { ok: true, board, row, placement };
+}
+
+/** Clear either one stage or the entire local leaderboard from Storage. */
+export function clearLocalLeaderboard(
+  stageId = null,
+  storage = typeof localStorage !== 'undefined' ? localStorage : null,
+) {
+  if (!stageId) {
+    if (storage && typeof storage.removeItem === 'function') {
+      try {
+        storage.removeItem(LOCAL_LEADERBOARD_KEY);
+      } catch (_) {}
+    }
+    return emptyLocalBoard();
+  }
+  const board = loadLocalLeaderboard(storage);
+  if (Object.prototype.hasOwnProperty.call(board.stages, stageId)) {
+    board.stages[stageId] = [];
+    if (CUSTOM_STAGE_RE.test(stageId)) {
+      delete board.stages[stageId];
+      delete board.stageTitles[stageId];
+    }
+  }
+  board.updatedAt = new Date().toISOString();
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      const toStore = {
+        updated_at: board.updatedAt,
+        total_submissions: board.totalSubmissions,
+        stageTitles: board.stageTitles,
+        stages: Object.fromEntries(
+          Object.entries(board.stages).map(([k, rows]) => [
+            k,
+            rows.map((r) => ({ ...r, submitted_at: r.submittedAt })),
+          ]),
+        ),
+      };
+      storage.setItem(LOCAL_LEADERBOARD_KEY, JSON.stringify(toStore));
+    } catch (_) {}
+  }
+  return board;
 }
