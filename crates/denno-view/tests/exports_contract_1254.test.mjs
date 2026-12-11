@@ -122,9 +122,9 @@ const SNAPSHOT = {
     consts: {"GAME_SCHEMA": 1},
   },
   game_scene: {
-    fns: ["brainSurfaceDisplacement", "cortexVertexColor", "corticalFoldDepth", "deriveModeTracking", "formatMappingDiagramData", "hemisphereSurfacePoint", "mountGameScene", "needleFromInputs", "needleShaftSegment", "needleSliderPatch", "projectRegion", "regionGlowColor", "tiltDirectionVector"],
+    fns: ["brainSurfaceDisplacement", "cortexVertexColor", "corticalFoldDepth", "formatMappingDiagramData", "hemisphereSurfacePoint", "mountGameScene", "needleFromInputs", "needleShaftSegment", "needleSliderPatch", "projectRegion", "regionGlowColor", "tiltDirectionVector"],
     classes: [],
-    objects: ["MODE_TAGS"],
+    objects: [],
     consts: {"SCENE_SCHEMA": 1},
   },
   game_live: {
@@ -245,6 +245,5 @@ test('総 export 数がスナップショットで固定される', () => {
   // + task 6008 の brain_anatomy_guide の 8 export
   // + task 6009 の brain_physics の 11 export
   // + クリア履歴永続化 / シェア整形の 6 export (game_progression)
-  // + task 5389 の game_scene mode-change tracking 2 export
-  assert.equal(total, 487);
+  assert.equal(total, 485);
 });

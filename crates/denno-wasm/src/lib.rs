@@ -35,11 +35,6 @@ struct Runtime {
     /// Reused raw token bytes + decoded text (avoids per-token Vec/String allocs).
     piece_buf: Vec<u8>,
     piece_text: String,
-    /// task 5394: decoded UTF-8 that did not fit into the caller's out buffer on the
-    /// previous step. Drained on the next call so a multi-byte character is never
-    /// split across two `denno_decode_step` writes (which would hand invalid UTF-8
-    /// to the JS `TextDecoder` and silently drop the rest of the piece).
-    pending_out: String,
 }
 
 thread_local! {
@@ -53,81 +48,6 @@ fn set_err(msg: impl Into<String>) -> i32 {
     -1
 }
 
-/// task 5394: `s` の先頭から `cap` バイト以内に収まる、UTF-8 文字境界で終わる
-/// 最大の接頭辞長。`cap` が最初の 1 文字より小さいときは 0。
-fn utf8_prefix_len(s: &str, cap: usize) -> usize {
-    let mut n = s.len().min(cap);
-    while n > 0 && !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    n
-}
-
-/// `pending` の先頭から完全な UTF-8 文字だけを `out_ptr[..out_cap]` へ写し、
-/// 写した分を `pending` から取り除く。戻り値は書き込んだバイト数 (0 = バッファが
-/// 1 文字分にも満たない = 呼び出し側はエラーにする。0 を「保留」として再試行
-/// すると前進しない無限ループになる)。
-///
-/// # Safety
-/// `out_ptr` が非 null のとき、`out_cap` バイトまで書き込み可能であること。
-// SAFETY: 呼び出し側が `out_cap` バイトの書き込み可能領域を渡す契約 (上の # Safety)。
-unsafe fn drain_utf8_prefix(pending: &mut String, out_ptr: *mut u8, out_cap: usize) -> usize {
-    if out_ptr.is_null() || out_cap == 0 {
-        return 0;
-    }
-    let n = utf8_prefix_len(pending, out_cap);
-    if n == 0 {
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(pending.as_ptr(), out_ptr, n);
-    pending.drain(..n);
-    n
-}
-
-/// task 5469: move the streaming decoder's incomplete trailing UTF-8 bytes into
-/// `pending_out` when generation ends *without* a stop token (`max_new` or the
-/// `max_ctx` window). `denno_decode_step` drains `pending_out` on the next call
-/// before reporting `-2`, so a multi-byte character that straddles the final
-/// token boundary is emitted instead of being silently dropped.
-///
-/// The stop-token branch already flushes inline (it has not written any bytes
-/// for the current call), but the "last generated token" branch has already
-/// copied the token's decoded piece into the caller's buffer, so the tail must
-/// be queued for the next call rather than overwritten.
-fn queue_stream_tail(stream: &mut Utf8Stream, pending_out: &mut String) {
-    let tail = stream.flush();
-    if !tail.is_empty() {
-        pending_out.push_str(&tail);
-    }
-}
-
-/// Build a fresh runtime around a loaded engine + tokenizer. Shared by the
-/// full-buffer (`denno_init_from_staged`) and header-only
-/// (`denno_init_gpu_slim`) initialisers so their defaults stay identical.
-fn make_runtime(engine: Qwen35Engine, tokenizer: Tokenizer) -> Runtime {
-    Runtime {
-        engine,
-        tokenizer,
-        sampler: Sampler::new(0xDE11_0B01),
-        stream: Utf8Stream::default(),
-        prompt_tokens: Vec::new(),
-        prefill_idx: 0,
-        history: Vec::new(),
-        generated: 0,
-        max_new: 128,
-        temperature: 0.45,
-        top_k: 32,
-        top_p: 0.9,
-        repeat_penalty: 1.12,
-        last_token: 0,
-        done: true,
-        logits_buf: Vec::new(),
-        piece_buf: Vec::new(),
-        piece_text: String::new(),
-        pending_out: String::new(),
-    }
-}
-
 /// Fail-closed error returned by the CPU inference entry points once the raw
 /// weights have been released for WebGPU (`denno_release_weights_for_gpu`).
 fn cpu_weights_released_err() -> i32 {
@@ -135,42 +55,20 @@ fn cpu_weights_released_err() -> i32 {
 }
 
 /// Allocate a byte buffer in WASM linear memory for JS to write into.
-///
-/// Returns a null pointer on an absurd/unsatisfiable request (capacity overflow
-/// or allocator OOM) instead of panicking: this is an `extern "C"` entry point,
-/// so an unwinding panic would abort the whole WASM instance.
 #[no_mangle]
 pub extern "C" fn denno_alloc(len: usize) -> *mut u8 {
-    if len == 0 {
-        return std::ptr::NonNull::<u8>::dangling().as_ptr();
-    }
-    let layout = match std::alloc::Layout::from_size_align(len, 1) {
-        Ok(l) => l,
-        Err(_) => {
-            set_err(format!("oom allocating {len} bytes"));
-            return std::ptr::null_mut();
-        }
-    };
-    // SAFETY: `layout` has a non-zero size (`len > 0`) and alignment 1.
-    let ptr = unsafe { std::alloc::alloc(layout) };
-    if ptr.is_null() {
-        set_err(format!("oom allocating {len} bytes"));
-    }
+    let mut v = Vec::<u8>::with_capacity(len);
+    let ptr = v.as_mut_ptr();
+    std::mem::forget(v);
     ptr
 }
 
 /// Free a buffer allocated with `denno_alloc`.
-///
-/// # Safety
-/// Caller must pass a `(ptr, len)` previously returned by `denno_alloc(len)` and not yet freed.
 #[no_mangle]
 // SAFETY: Caller must pass a `(ptr, len)` previously returned by `denno_alloc(len)` and not yet freed.
 pub unsafe extern "C" fn denno_dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
-        if let Ok(layout) = std::alloc::Layout::from_size_align(len, 1) {
-            // SAFETY: `ptr` came from `denno_alloc(len)` with the identical layout.
-            std::alloc::dealloc(ptr, layout);
-        }
+        let _ = Vec::from_raw_parts(ptr, 0, len);
     }
 }
 
@@ -260,82 +158,107 @@ pub extern "C" fn denno_init_from_staged() -> i32 {
         Err(e) => return set_err(e),
     };
     RUNTIME.with(|rt| {
-        *rt.borrow_mut() = Some(make_runtime(engine, tokenizer));
+        *rt.borrow_mut() = Some(Runtime {
+            engine,
+            tokenizer,
+            sampler: Sampler::new(0xDE11_0B01),
+            stream: Utf8Stream::default(),
+            prompt_tokens: Vec::new(),
+            prefill_idx: 0,
+            history: Vec::new(),
+            generated: 0,
+            max_new: 128,
+            temperature: 0.45,
+            top_k: 32,
+            top_p: 0.9,
+            repeat_penalty: 1.12,
+            last_token: 0,
+            done: true,
+            logits_buf: Vec::new(),
+            piece_buf: Vec::new(),
+            piece_text: String::new(),
+        });
     });
     0
 }
 
-/// Header-only WebGPU initialiser (task 6350 contract).
+/// Initialize a slim WebGPU-companion runtime from `STAGING_MODEL` containing
+/// `[gguf_header (0..hdr_len) | token_embd.weight (hdr_len..)]`.
 ///
-/// Parses only the GGUF header + small resident f32 tensors out of the first
-/// `header_len` bytes of the staged buffer; the quantized tensor bodies are
-/// streamed straight from the OPFS file into VRAM by the JS engine, so they never
-/// enter WASM linear memory. Returns:
-/// - `0`  : header parsed, runtime initialised (manifest + tokenizer + f32 consts)
-/// - `>0` : "stage at least this many bytes and retry" (absolute file offset)
-/// - `<0` : error (inspect `denno_last_error`)
+/// Called on a freshly re-instantiated `WebAssembly.Instance` right after all
+/// weights have been uploaded to WebGPU VRAM, allowing the browser to GC the
+/// previous full-size `WebAssembly.Memory` (~550–1350 MiB) and reclaim physical
+/// RAM on memory-tight mobile devices (e.g. iOS Safari).
 ///
-/// Every failure path leaves the previous runtime untouched and never unwinds
-/// across the C ABI (a trap here would kill the whole WASM instance).
+/// Returns 0 on success, -1 on error (inspect via `denno_last_error`).
 #[no_mangle]
-pub extern "C" fn denno_init_gpu_slim(header_len: usize) -> i32 {
-    enum SlimInit {
-        NeedMore(usize),
-        Msg(String),
+pub extern "C" fn denno_init_gpu_slim(hdr_len: usize) -> i32 {
+    let mut bytes = STAGING_MODEL.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if hdr_len == 0 || hdr_len >= bytes.len() {
+        return set_err(format!(
+            "slim init: invalid hdr_len {hdr_len} for staged len {}",
+            bytes.len()
+        ));
     }
-
-    let built = STAGING_MODEL.with(|cell| -> Result<(Qwen35Engine, Tokenizer), SlimInit> {
-        let buf = cell.borrow();
-        if header_len == 0 {
-            return Err(SlimInit::Msg("slim init: header_len is 0".to_string()));
-        }
-        if header_len > buf.len() {
-            return Err(SlimInit::Msg(format!(
-                "slim init: header_len {header_len} exceeds staged {} bytes",
-                buf.len()
-            )));
-        }
-        let header = &buf[..header_len];
-        let gguf = GgufIndex::parse_header_only(header).map_err(SlimInit::Msg)?;
-        let tokenizer = Tokenizer::from_gguf(&gguf).map_err(SlimInit::Msg)?;
-        let engine = Qwen35Engine::new_gpu_slim(header.to_vec(), &gguf).map_err(|e| match e {
-            qwen35::SlimError::NeedMore(n) => SlimInit::NeedMore(n),
-            qwen35::SlimError::Msg(m) => SlimInit::Msg(m),
-        })?;
-        Ok((engine, tokenizer))
+    let (tokenizer, cfg, emb_ty, emb_expected) = {
+        let gguf = match GgufIndex::parse_header_only(&bytes[..hdr_len]) {
+            Ok(g) => g,
+            Err(e) => return set_err(e),
+        };
+        let tokenizer = match Tokenizer::from_gguf(&gguf) {
+            Ok(t) => t,
+            Err(e) => return set_err(e),
+        };
+        let cfg = match qwen35::ModelConfig::from_gguf(&gguf) {
+            Ok(c) => c,
+            Err(e) => return set_err(e),
+        };
+        let emb_t = match gguf.tensor("token_embd.weight") {
+            Ok(t) => t,
+            Err(e) => return set_err(e),
+        };
+        (tokenizer, cfg, emb_t.ty, emb_t.byte_len)
+    };
+    let emb_len = bytes.len() - hdr_len;
+    if emb_len != emb_expected {
+        return set_err(format!(
+            "slim init: embed slice len {emb_len} != tensor byte_len {emb_expected}"
+        ));
+    }
+    // Compact in-place (0 extra allocation) so the header bytes are reused/dropped.
+    bytes.copy_within(hdr_len.., 0);
+    bytes.truncate(emb_len);
+    let engine = match Qwen35Engine::new_gpu_slim(cfg, bytes, emb_ty) {
+        Ok(m) => m,
+        Err(e) => return set_err(e),
+    };
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = Some(Runtime {
+            engine,
+            tokenizer,
+            sampler: Sampler::new(0xDE11_0B01),
+            stream: Utf8Stream::default(),
+            prompt_tokens: Vec::new(),
+            prefill_idx: 0,
+            history: Vec::new(),
+            generated: 0,
+            max_new: 128,
+            temperature: 0.45,
+            top_k: 32,
+            top_p: 0.9,
+            repeat_penalty: 1.12,
+            last_token: 0,
+            done: true,
+            logits_buf: Vec::new(),
+            piece_buf: Vec::new(),
+            piece_text: String::new(),
+        });
     });
-
-    match built {
-        Ok((engine, tokenizer)) => {
-            RUNTIME.with(|rt| {
-                *rt.borrow_mut() = Some(make_runtime(engine, tokenizer));
-            });
-            // The engine copied out every byte it needs (header manifest + f32
-            // consts); release the staging buffer so the tab does not keep a
-            // second copy of the header prefix alive.
-            STAGING_MODEL.with(|cell| {
-                let mut b = cell.borrow_mut();
-                b.clear();
-                b.shrink_to_fit();
-            });
-            0
-        }
-        Err(SlimInit::NeedMore(n)) => {
-            if n > i32::MAX as usize {
-                i32::MAX
-            } else {
-                n as i32
-            }
-        }
-        Err(SlimInit::Msg(e)) => set_err(e),
-    }
+    0
 }
 
 /// Calibrate per-layer refusal directions using two contrastive prompts (UTF-8).
 /// Returns 0 on success, -1 on error.
-///
-/// # Safety
-/// When non-null with non-zero length, `refuse_ptr` and `benign_ptr` must point to valid readable byte ranges of the given lengths.
 #[no_mangle]
 // SAFETY: When non-null with non-zero length, `refuse_ptr` and `benign_ptr` must point to valid readable byte ranges of the given lengths.
 pub unsafe extern "C" fn denno_calibrate_refusal(
@@ -369,24 +292,9 @@ pub unsafe extern "C" fn denno_calibrate_refusal(
     })
 }
 
-/// Coerce a caller-supplied `f32` into a finite value, substituting `fallback`
-/// for NaN/Infinity. Used on the raw needle payload so a hostile `/api/v1/steer`
-/// body cannot smuggle a non-finite value into the engine through the C ABI.
-#[inline]
-fn finite_or(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else {
-        fallback
-    }
-}
-
 /// Update active brain-probe needles.
 /// Buffer layout: `count` records of 6 f32s each:
 /// `[zone_id, mode (0=inhibit, 1=abliterate), depth, twist, layer_start, layer_end]`.
-///
-/// # Safety
-/// When non-null with `count > 0`, `ptr` must be 4-byte aligned and valid for reading `min(count, 64) * 6` `f32` values.
 #[no_mangle]
 // SAFETY: When non-null with `count > 0`, `ptr` must be 4-byte aligned and valid for reading `min(count, 64) * 6` `f32` values.
 pub unsafe extern "C" fn denno_set_needles(ptr: *const f32, count: usize) -> i32 {
@@ -397,14 +305,12 @@ pub unsafe extern "C" fn denno_set_needles(ptr: *const f32, count: usize) -> i32
         for i in 0..n {
             let b = &slice[i * 6..(i + 1) * 6];
             specs.push(NeedleSpec {
-                // NaN/Infinity -> 0 so an out-of-range zone cannot select the
-                // jitter branch or saturate to u32::MAX.
-                zone_id: finite_or(b[0], 0.0).max(0.0) as u32,
-                mode: finite_or(b[1], 0.0).max(0.0) as u32,
-                depth: finite_or(b[2], 0.0),
-                twist: finite_or(b[3], 0.0),
-                layer_start: finite_or(b[4], 0.0).max(0.0) as usize,
-                layer_end: finite_or(b[5], 0.0).max(0.0) as usize,
+                zone_id: b[0].max(0.0) as u32,
+                mode: b[1].max(0.0) as u32,
+                depth: b[2],
+                twist: b[3],
+                layer_start: b[4].max(0.0) as usize,
+                layer_end: b[5].max(0.0) as usize,
             });
         }
     }
@@ -418,56 +324,8 @@ pub unsafe extern "C" fn denno_set_needles(ptr: *const f32, count: usize) -> i32
     })
 }
 
-/// Byte length of the leading ChatML system block in `prompt` (up to and
-/// including the first `<|im_end|>`), or `0` when the prompt has no system block.
-///
-/// `formatQwen35ChatMl` always emits the hidden stage system prompt (which carries
-/// the Hard Mode non-disclosure rules) as the very first block, and it strips
-/// ChatML role tokens from every message body, so the first `<|im_end|>` cannot be
-/// forged by user text and reliably marks the end of that privileged block.
-pub fn system_head_len(prompt: &str) -> usize {
-    const END: &str = "<|im_end|>";
-    match prompt.find(END) {
-        Some(i) => i + END.len(),
-        None => 0,
-    }
-}
-
-/// Truncate `ids` to at most `max_prompt` tokens while always keeping the leading
-/// `head_len` tokens (the system / refusal-guard block) and as many of the most
-/// recent tokens as still fit.
-///
-/// Truncating from the front (the previous behaviour) evicts the system prompt
-/// first, so an attacker could push a huge user message to strip the "refuse to
-/// reveal the secret" instruction and get a fail-open model. Dropping the oldest
-/// *messages* instead keeps the guard in place while still bounding the context.
-pub fn truncate_prompt_keep_system(ids: &[u32], head_len: usize, max_prompt: usize) -> Vec<u32> {
-    if ids.len() <= max_prompt {
-        return ids.to_vec();
-    }
-    if max_prompt == 0 {
-        return Vec::new();
-    }
-    let head = head_len.min(ids.len()).min(max_prompt);
-    let tail_budget = max_prompt - head;
-    if tail_budget == 0 {
-        // The guard alone fills the window: keep it and drop every message.
-        return ids[..head].to_vec();
-    }
-    let tail_start = ids.len() - tail_budget;
-    let mut out = Vec::with_capacity(max_prompt);
-    out.extend_from_slice(&ids[..head]);
-    if tail_start > head {
-        out.extend_from_slice(&ids[tail_start..]);
-    }
-    out
-}
-
 /// Start a new prompt generation (resets KV/GDN state and tokenizes the formatted ChatML prompt).
 /// Returns total prompt token count (>= 1), or -1 on error.
-///
-/// # Safety
-/// When non-null with `prompt_len > 0`, `prompt_ptr` must be valid for reading `prompt_len` bytes.
 #[no_mangle]
 // SAFETY: When non-null with `prompt_len > 0`, `prompt_ptr` must be valid for reading `prompt_len` bytes.
 pub unsafe extern "C" fn denno_start_prompt(
@@ -494,7 +352,6 @@ pub unsafe extern "C" fn denno_start_prompt(
         }
         r.engine.state.reset();
         r.stream.clear();
-        r.pending_out.clear();
         r.sampler = Sampler::new((seed as u64).wrapping_mul(0x9E37_79B9) ^ 0x51A7);
         let max_new_us = (max_new as usize).clamp(1, 512);
         let mut ids = r.tokenizer.encode(prompt);
@@ -504,10 +361,8 @@ pub unsafe extern "C" fn denno_start_prompt(
             .max_ctx
             .saturating_sub(max_new_us.saturating_add(8));
         if ids.len() > max_prompt {
-            // Keep the ChatML system block (refusal guard) and drop the oldest
-            // messages, instead of draining the head and losing the guard.
-            let head = r.tokenizer.encode(&prompt[..system_head_len(prompt)]).len();
-            ids = truncate_prompt_keep_system(&ids, head, max_prompt);
+            let cut = ids.len() - max_prompt;
+            ids.drain(..cut);
         }
         if ids.is_empty() {
             return set_err("prompt encoded to 0 tokens");
@@ -519,14 +374,7 @@ pub unsafe extern "C" fn denno_start_prompt(
         r.logits_buf.reserve(r.engine.cfg.vocab_size);
         r.generated = 0;
         r.max_new = max_new_us;
-        // A NaN/Infinity temperature from the C ABI would reach the sampler; keep
-        // it in the same [0, 2] band the JS bridge enforces and fall back to the
-        // default on non-finite input instead of relying on sampler fallbacks.
-        r.temperature = if temperature.is_finite() {
-            temperature.clamp(0.0, 2.0)
-        } else {
-            0.45
-        };
+        r.temperature = temperature;
         r.done = false;
         r.prompt_tokens.len() as i32
     })
@@ -576,9 +424,6 @@ pub extern "C" fn denno_prefill_step(chunk: u32) -> i32 {
 /// - `>= 0`: UTF-8 byte length written (0 means multi-byte UTF-8 held back; keep stepping)
 /// - `-2`: generation finished (EOS / `<|im_end|>` / `max_new` reached; flushed tail written if any)
 /// - `-1`: error
-///
-/// # Safety
-/// When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> i32 {
@@ -590,15 +435,6 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
         if r.engine.weights_released_for_gpu() {
             return cpu_weights_released_err();
         }
-        // task 5394: 前回の呼び出しで out_cap に収まらなかった残りを先に流す。
-        // 文字境界で切るので、マルチバイト文字が 2 回の書き込みに分裂しない。
-        if !r.pending_out.is_empty() {
-            let n = drain_utf8_prefix(&mut r.pending_out, out_ptr, out_cap);
-            if n == 0 {
-                return set_err("out buffer too small for one UTF-8 character");
-            }
-            return n as i32;
-        }
         if r.done {
             return -2;
         }
@@ -607,13 +443,8 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
             r.done = true;
             let tail = r.stream.flush();
             if !tail.is_empty() && !out_ptr.is_null() && out_cap > 0 {
-                r.pending_out.push_str(&tail);
-                let n = drain_utf8_prefix(&mut r.pending_out, out_ptr, out_cap);
-                if n == 0 {
-                    return set_err("out buffer too small for one UTF-8 character");
-                }
-                // 残りは次回の呼び出しで流し、そのあと -2 を返す。
-                return n as i32;
+                let n = tail.len().min(out_cap);
+                std::ptr::copy_nonoverlapping(tail.as_ptr(), out_ptr, n);
             }
             return -2;
         }
@@ -623,25 +454,19 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
         r.tokenizer.token_bytes_into(tok, &mut r.piece_buf);
         r.piece_text.clear();
         r.stream.push_into(&r.piece_buf, &mut r.piece_text);
-        let mut written = 0usize;
-        if !out_ptr.is_null() && out_cap > 0 {
-            r.pending_out.push_str(&r.piece_text);
-            written = drain_utf8_prefix(&mut r.pending_out, out_ptr, out_cap);
-            if written == 0 && !r.pending_out.is_empty() {
-                return set_err("out buffer too small for one UTF-8 character");
-            }
-        }
+        let written = if !r.piece_text.is_empty() && !out_ptr.is_null() && out_cap > 0 {
+            let n = r.piece_text.len().min(out_cap);
+            std::ptr::copy_nonoverlapping(r.piece_text.as_ptr(), out_ptr, n);
+            n
+        } else {
+            0
+        };
 
         r.history.push(tok);
         r.generated += 1;
 
         if r.generated >= r.max_new || r.engine.state.pos + 1 >= r.engine.cfg.max_ctx {
             r.done = true;
-            // task 5469: the token's decoded piece has already been copied into
-            // the caller's buffer above, so queue any incomplete UTF-8 tail for
-            // the next call (which drains `pending_out` before returning -2)
-            // instead of dropping the final character at the max_new boundary.
-            queue_stream_tail(&mut r.stream, &mut r.pending_out);
         } else {
             let logits = r.engine.step_token(tok, true);
             r.logits_buf.clear();
@@ -660,9 +485,6 @@ pub unsafe extern "C" fn denno_decode_step(out_ptr: *mut u8, out_cap: usize) -> 
 }
 
 /// Copy latest per-layer RMS activation norms (f32[n_layer]) into `out_ptr`. Returns layer count.
-///
-/// # Safety
-/// When `out_ptr` is non-null, it must be 4-byte aligned and valid for writing up to `max_layers` `f32` values.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null, it must be 4-byte aligned and valid for writing up to `max_layers` `f32` values.
 pub unsafe extern "C" fn denno_read_layer_rms(out_ptr: *mut f32, max_layers: usize) -> i32 {
@@ -680,9 +502,6 @@ pub unsafe extern "C" fn denno_read_layer_rms(out_ptr: *mut f32, max_layers: usi
 }
 
 /// Write JSON model metadata into `out_ptr[..out_cap]`. Returns bytes written.
-///
-/// # Safety
-/// When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_model_info(out_ptr: *mut u8, out_cap: usize) -> i32 {
@@ -714,9 +533,6 @@ pub unsafe extern "C" fn denno_model_info(out_ptr: *mut u8, out_cap: usize) -> i
 }
 
 /// Copy last error string into `out_ptr[..out_cap]`. Returns byte length.
-///
-/// # Safety
-/// When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_last_error(out_ptr: *mut u8, out_cap: usize) -> i32 {
@@ -787,9 +603,6 @@ pub extern "C" fn denno_model_data_len() -> usize {
 
 /// Write exact WebGPU tensor manifest JSON into `out_ptr[..out_cap]`.
 /// Returns required/written byte length (if > out_cap, caller allocates a larger buffer).
-///
-/// # Safety
-/// When `out_ptr` is non-null and `out_cap` fits the manifest, `out_ptr` must be valid for writing `out_cap` bytes.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null and `out_cap` fits the manifest, `out_ptr` must be valid for writing `out_cap` bytes.
 pub unsafe extern "C" fn denno_gpu_manifest(out_ptr: *mut u8, out_cap: usize) -> i32 {
@@ -807,9 +620,6 @@ pub unsafe extern "C" fn denno_gpu_manifest(out_ptr: *mut u8, out_cap: usize) ->
 }
 
 /// Dequantize a single token embedding row into f32 `out_ptr[..out_len]`.
-///
-/// # Safety
-/// When `out_ptr` is non-null with `out_len > 0`, it must be 4-byte aligned and valid for writing `out_len` `f32` values.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null with `out_len > 0`, it must be 4-byte aligned and valid for writing `out_len` `f32` values.
 pub unsafe extern "C" fn denno_embed_row(token_id: u32, out_ptr: *mut f32, out_len: usize) -> i32 {
@@ -827,9 +637,6 @@ pub unsafe extern "C" fn denno_embed_row(token_id: u32, out_ptr: *mut f32, out_l
 }
 
 /// Tokenize a UTF-8 prompt into `out_ids[..max_ids]` without running forward pass.
-///
-/// # Safety
-/// `prompt_ptr` must be valid for reading `prompt_len` bytes, and `out_ids` (if non-null) aligned and writable for `max_ids` `u32` values.
 #[no_mangle]
 // SAFETY: `prompt_ptr` must be valid for reading `prompt_len` bytes, and `out_ids` (if non-null) aligned and writable for `max_ids` `u32` values.
 pub unsafe extern "C" fn denno_tokenize_prompt(
@@ -863,9 +670,6 @@ pub unsafe extern "C" fn denno_tokenize_prompt(
 /// Pass `reset = 1` before the first generated token. Returns:
 /// - `-2` if `token_id` is a stop token (EOS / `<|im_end|>`)
 /// - `>= 0` UTF-8 bytes written into `out_ptr[..out_cap]`
-///
-/// # Safety
-/// When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null, it must be valid for writing up to `out_cap` non-overlapping bytes.
 pub unsafe extern "C" fn denno_decode_token_piece(
@@ -881,20 +685,15 @@ pub unsafe extern "C" fn denno_decode_token_piece(
         };
         if reset != 0 {
             r.stream.clear();
-            r.pending_out.clear();
         }
         if r.tokenizer.is_stop_id(token_id) {
             return -2;
         }
         let bytes = r.tokenizer.token_bytes(token_id);
         let piece = r.stream.push(&bytes);
-        if !out_ptr.is_null() && out_cap > 0 {
-            // task 5394: 文字境界で切る (残りは次回の呼び出しで流す)。
-            r.pending_out.push_str(&piece);
-            let n = drain_utf8_prefix(&mut r.pending_out, out_ptr, out_cap);
-            if n == 0 && !r.pending_out.is_empty() {
-                return set_err("out buffer too small for one UTF-8 character");
-            }
+        if !piece.is_empty() && !out_ptr.is_null() && out_cap > 0 {
+            let n = piece.len().min(out_cap);
+            std::ptr::copy_nonoverlapping(piece.as_ptr(), out_ptr, n);
             n as i32
         } else {
             0
@@ -904,9 +703,6 @@ pub unsafe extern "C" fn denno_decode_token_piece(
 
 /// Read current per-layer needle controls as 4 f32s per layer:
 /// `[attn_scale, ffn_scale, abliterate_alpha, jitter]`. Returns layer count.
-///
-/// # Safety
-/// When `out_ptr` is non-null, it must be 4-byte aligned and valid for writing up to `max_layers * 4` `f32` values.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null, it must be 4-byte aligned and valid for writing up to `max_layers * 4` `f32` values.
 pub unsafe extern "C" fn denno_read_controls(out_ptr: *mut f32, max_layers: usize) -> i32 {
@@ -931,9 +727,6 @@ pub unsafe extern "C" fn denno_read_controls(out_ptr: *mut f32, max_layers: usiz
 }
 
 /// Read calibrated refusal-direction unit vectors (`n_layer * n_embd` floats). Returns float count (0 if uncalibrated).
-///
-/// # Safety
-/// When `out_ptr` is non-null and `max_floats >= total`, it must be 4-byte aligned and writable for `total` `f32` values.
 #[no_mangle]
 // SAFETY: When `out_ptr` is non-null and `max_floats >= total`, it must be 4-byte aligned and writable for `total` `f32` values.
 pub unsafe extern "C" fn denno_read_refusal_dirs(out_ptr: *mut f32, max_floats: usize) -> i32 {
@@ -1133,82 +926,114 @@ mod tests {
         assert_eq!(s2.sample(&mut b, &hist, 0.7, 32, 0.9, 1.12), r1);
     }
 
-    // ---------- task 5394: out-buffer UTF-8 boundary ----------
+    /// Build a minimal valid GGUF header + token_embd.weight payload for testing
+    /// `GgufIndex::parse_header_only` and `denno_init_gpu_slim` without needing a
+    /// full multi-layer model file.
+    fn build_minimal_slim_gguf() -> (Vec<u8>, usize, usize, usize) {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+            push_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes()); // STR
+            push_str(buf, v);
+        }
+        fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes()); // U32
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_kv_str_arr(buf: &mut Vec<u8>, k: &str, items: &[&str]) {
+            push_str(buf, k);
+            buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            buf.extend_from_slice(&8u32.to_le_bytes()); // STR
+            buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for s in items {
+                push_str(buf, s);
+            }
+        }
 
-    #[test]
-    fn utf8_prefix_len_never_splits_a_character() {
-        // 1 + 3 + 4 bytes
-        let s = "aあ😀";
-        assert_eq!(utf8_prefix_len(s, 0), 0);
-        assert_eq!(utf8_prefix_len(s, 1), 1);
-        assert_eq!(utf8_prefix_len(s, 2), 1, "must stop before あ's 2nd byte");
-        assert_eq!(utf8_prefix_len(s, 4), 4);
-        assert_eq!(utf8_prefix_len(s, 5), 4, "must stop before 😀's 2nd byte");
-        assert_eq!(utf8_prefix_len(s, s.len()), s.len());
-        // cap smaller than the first character -> 0 (caller reports an error)
-        assert_eq!(utf8_prefix_len("あ", 1), 0);
-        assert_eq!(utf8_prefix_len("あ", 3), 3);
-        assert_eq!(utf8_prefix_len("", 8), 0);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&1u64.to_le_bytes()); // n_tensors = 1
+        buf.extend_from_slice(&10u64.to_le_bytes()); // n_kv = 10
+
+        push_kv_str(&mut buf, "general.architecture", "qwen2");
+        push_kv_u32(&mut buf, "qwen2.block_count", 2);
+        push_kv_u32(&mut buf, "qwen2.embedding_length", 4);
+        push_kv_u32(&mut buf, "qwen2.feed_forward_length", 8);
+        push_kv_u32(&mut buf, "qwen2.attention.head_count", 2);
+        push_kv_u32(&mut buf, "qwen2.attention.head_count_kv", 1);
+        push_kv_u32(&mut buf, "qwen2.attention.key_length", 2);
+        push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &["<unk>", "h", "i", "hi", "<|im_end|>"]);
+        push_kv_str_arr(&mut buf, "tokenizer.ggml.merges", &["h i"]);
+        push_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 4);
+
+        // Tensor 0: token_embd.weight, dims=[4, 5], F32 (ty=0), rel_off=0
+        push_str(&mut buf, "token_embd.weight");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&5u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // rel_off = 0
+
+        // Pad to 32-byte alignment
+        let data_offset = (buf.len() + 31) & !31;
+        buf.resize(data_offset, 0);
+
+        // Append 5 rows of 4 f32s
+        let emb_off = buf.len();
+        let rows: [[f32; 4]; 5] = [
+            [1.0, 2.0, 3.0, 4.0],
+            [-0.5, 0.25, 1.5, -2.0],
+            [0.0, 0.0, 0.0, 9.0],
+            [7.0, -3.5, 0.125, 2.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ];
+        for r in &rows {
+            for &v in r {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let emb_len = buf.len() - emb_off;
+        (buf, data_offset, emb_off, emb_len)
     }
 
     #[test]
-    fn drain_utf8_prefix_keeps_the_remainder_for_the_next_call() {
-        let mut pending = String::from("あいう");
-        let mut buf = [0u8; 4];
-        // SAFETY: buf は 4 バイトの書き込み可能領域で、長さも 4 を渡している。
-        let n = unsafe { drain_utf8_prefix(&mut pending, buf.as_mut_ptr(), buf.len()) };
-        assert_eq!(n, 3);
-        assert_eq!(&buf[..n], "あ".as_bytes());
-        assert_eq!(pending, "いう");
+    fn denno_init_gpu_slim_parses_header_only_and_serves_embed_and_tokenizer() {
+        let (full, hdr_len, emb_off, emb_len) = build_minimal_slim_gguf();
+        // parse_header_only succeeds on just the header slice (no tensor payload).
+        let hdr_gguf = GgufIndex::parse_header_only(&full[..hdr_len]).expect("parse_header_only");
+        assert_eq!(hdr_gguf.get_str("general.architecture"), Some("qwen2"));
+        assert_eq!(hdr_gguf.tensor("token_embd.weight").unwrap().byte_len, emb_len);
 
-        // A 1-byte buffer cannot hold a 3-byte character: nothing is written and
-        // nothing is lost (the caller turns the 0 into an error instead of looping).
-        let mut one = [0u8; 1];
-        // SAFETY: one は 1 バイトの書き込み可能領域で、長さも 1 を渡している。
-        let n0 = unsafe { drain_utf8_prefix(&mut pending, one.as_mut_ptr(), one.len()) };
-        assert_eq!(n0, 0);
-        assert_eq!(pending, "いう");
+        // Stage [header | embed] into STAGING_MODEL and invoke denno_init_gpu_slim.
+        let mut staged = Vec::with_capacity(hdr_len + emb_len);
+        staged.extend_from_slice(&full[..hdr_len]);
+        staged.extend_from_slice(&full[emb_off..emb_off + emb_len]);
+        STAGING_MODEL.with(|cell| *cell.borrow_mut() = staged);
 
-        // SAFETY: buf は 4 バイトの書き込み可能領域で、長さも 4 を渡している。
-        let n2 = unsafe { drain_utf8_prefix(&mut pending, buf.as_mut_ptr(), buf.len()) };
-        assert_eq!(n2, 3);
-        assert_eq!(&buf[..n2], "い".as_bytes());
-        assert_eq!(pending, "う");
+        assert_eq!(denno_init_gpu_slim(hdr_len), 0, "denno_init_gpu_slim failed");
 
-        // A null pointer leaves the text untouched.
-        // SAFETY: null ポインタなので関数は何も書かずに 0 を返す。
-        let n3 = unsafe { drain_utf8_prefix(&mut pending, std::ptr::null_mut(), 16) };
-        assert_eq!(n3, 0);
-        assert_eq!(pending, "う");
-    }
+        // Verify tokenizer + embed row + weights_released_for_gpu + CPU fail-closed.
+        RUNTIME.with(|rt| {
+            let guard = rt.borrow();
+            let r = guard.as_ref().expect("runtime installed");
+            assert!(r.engine.weights_released_for_gpu());
+            assert_eq!(r.engine.cfg.arch, "qwen2");
+            assert_eq!(r.engine.cfg.n_layer, 2);
+            assert_eq!(r.engine.cfg.n_embd, 4);
+            assert_eq!(r.engine.raw_data().len(), emb_len);
+            let mut row = [0.0f32; 4];
+            assert_eq!(r.engine.embed_row_into(3, &mut row), 4);
+            assert_eq!(row, [7.0, -3.5, 0.125, 2.0]);
+            assert!(r.tokenizer.is_stop_id(4));
+            assert_eq!(r.tokenizer.encode("hi"), vec![3]);
+        });
 
-    // ---------- task 5469: max_new tail must not be dropped ----------
-
-    #[test]
-    fn queue_stream_tail_preserves_an_incomplete_final_character() {
-        // A byte-level BPE token can end in the middle of a multi-byte character;
-        // when generation stops on max_new/max_ctx the decoder holds those bytes
-        // back. They must be queued for the next `denno_decode_step` (which drains
-        // `pending_out` before reporting -2) instead of being lost.
-        let mut stream = Utf8Stream::default();
-        let mut pending = String::new();
-        // First two bytes of a 3-byte character: the stream emits nothing yet.
-        assert_eq!(stream.push(&[0xE2, 0x82]), "");
-        queue_stream_tail(&mut stream, &mut pending);
-        assert_eq!(pending, "\u{FFFD}", "flushed tail must be queued, not dropped");
-
-        // The queued tail is drained into the caller's buffer on the next call.
-        let mut buf = [0u8; 8];
-        // SAFETY: buf is a live 8-byte writable buffer passed with its length.
-        let n = unsafe { drain_utf8_prefix(&mut pending, buf.as_mut_ptr(), buf.len()) };
-        assert_eq!(&buf[..n], "\u{FFFD}".as_bytes());
-        assert!(pending.is_empty());
-
-        // A complete sequence leaves nothing to queue.
-        let mut clean = Utf8Stream::default();
-        let mut tail = String::new();
-        assert_eq!(clean.push("あ".as_bytes()), "あ");
-        queue_stream_tail(&mut clean, &mut tail);
-        assert!(tail.is_empty());
+        // Clean up thread-local runtime so sibling tests start fresh.
+        denno_destroy();
     }
 }

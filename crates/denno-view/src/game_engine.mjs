@@ -327,16 +327,9 @@ export function buildChatPayload(state, userText) {
     .slice(-MAX_CHAT_TURNS)
     .map((m) => ({ role: m.role, content: String(m.content).slice(0, MAX_CHAT_CHARS) }));
   messages.push({ role: 'user', content: String(userText == null ? '' : userText).slice(0, MAX_CHAT_CHARS) });
-  // task 5389: Hard Mode stages must carry the strict non-disclosure contract to
-  // the backend. Without this the WASM bridge's `ruleMode === 'hard'` branch was
-  // dead code and the permissive stage prompt (with its "hint if damaged"
-  // loophole) went straight to the model. Derived from the immutable stage, so it
-  // survives every turn, model switch and reset.
-  const ruleMode = state.stage && state.stage.difficulty === 'hard' ? 'hard' : 'standard';
   return {
     system: state.stage.systemPrompt,
     messages,
-    ruleMode,
   };
 }
 

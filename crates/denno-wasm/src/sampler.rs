@@ -134,7 +134,7 @@ impl Sampler {
             sum += p;
             probs.push((idx, p));
         }
-        if !sum.is_finite() || sum <= 0.0 {
+        if !(sum > 0.0) || !sum.is_finite() {
             return top[0].0 as u32;
         }
         for (_, p) in probs.iter_mut() {

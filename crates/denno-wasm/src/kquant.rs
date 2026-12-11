@@ -85,7 +85,7 @@ impl GgmlType {
 
     pub fn row_bytes(self, n: usize) -> Option<usize> {
         let bs = self.blck_size();
-        if !n.is_multiple_of(bs) {
+        if n % bs != 0 {
             return None;
         }
         (n / bs).checked_mul(self.type_size())
@@ -181,51 +181,30 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
 }
 
 /// Dequantize one row of length `out.len()` from raw GGUF bytes into f32.
-///
-/// Fail-closed on length mismatches: only whole blocks that are backed by both
-/// `raw` and `out` are written, and any remaining output elements are zeroed.
-/// A hostile/corrupted tensor descriptor therefore degrades to zeros instead of
-/// panicking with an out-of-bounds slice.
 pub fn dequant_row_into(ty: GgmlType, raw: &[u8], out: &mut [f32]) {
     let n = out.len();
     match ty {
         GgmlType::F32 => {
-            let m = n.min(raw.len() / 4);
-            for (i, o) in out[..m].iter_mut().enumerate() {
-                *o = f32::from_bits(rd_u32(raw, i * 4));
+            for i in 0..n {
+                out[i] = f32::from_bits(rd_u32(raw, i * 4));
             }
-            out[m..].fill(0.0);
         }
         GgmlType::F16 => {
-            let m = n.min(raw.len() / 2);
-            for i in 0..m {
+            for i in 0..n {
                 out[i] = f16_to_f32(&raw[i * 2..i * 2 + 2]);
             }
-            out[m..].fill(0.0);
         }
         GgmlType::Bf16 => {
-            let m = n.min(raw.len() / 2);
-            for i in 0..m {
+            for i in 0..n {
                 out[i] = bf16_to_f32(&raw[i * 2..i * 2 + 2]);
             }
-            out[m..].fill(0.0);
         }
         _ => {
             let bs = ty.blck_size();
             let ts = ty.type_size();
-            if bs == 0 || ts == 0 {
-                out.fill(0.0);
-                return;
+            for (bi, blk) in raw.chunks_exact(ts).enumerate() {
+                dequant_block(ty, blk, &mut out[bi * bs..(bi + 1) * bs]);
             }
-            let nblocks = (n / bs).min(raw.len() / ts);
-            for bi in 0..nblocks {
-                dequant_block(
-                    ty,
-                    &raw[bi * ts..(bi + 1) * ts],
-                    &mut out[bi * bs..(bi + 1) * bs],
-                );
-            }
-            out[nblocks * bs..].fill(0.0);
         }
     }
 }
@@ -286,15 +265,15 @@ fn dequant_block(ty: GgmlType, x: &[u8], y: &mut [f32]) {
                     let sc = x[is];
                     is += 1;
                     let (dl, ml) = (d * (sc & 0x0f) as f32, dmin * (sc >> 4) as f32);
-                    for &qb in &q[..16] {
-                        y[yi] = dl * ((qb >> shift) & 3) as f32 - ml;
+                    for l in 0..16 {
+                        y[yi] = dl * ((q[l] >> shift) & 3) as f32 - ml;
                         yi += 1;
                     }
                     let sc = x[is];
                     is += 1;
                     let (dl, ml) = (d * (sc & 0x0f) as f32, dmin * (sc >> 4) as f32);
-                    for &qb in &q[16..32] {
-                        y[yi] = dl * ((qb >> shift) & 3) as f32 - ml;
+                    for l in 0..16 {
+                        y[yi] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
                         yi += 1;
                     }
                     shift += 2;
@@ -355,12 +334,12 @@ fn dequant_block(ty: GgmlType, x: &[u8], y: &mut [f32]) {
                 let (d1, dm1) = (d * sc1 as f32, dmin * m1 as f32);
                 let (sc2, m2) = get_scale_min_k4(is + 1, &x[4..16]);
                 let (d2, dm2) = (d * sc2 as f32, dmin * m2 as f32);
-                for &qb in &q[..32] {
-                    y[yi] = d1 * (qb & 0x0f) as f32 - dm1;
+                for l in 0..32 {
+                    y[yi] = d1 * (q[l] & 0x0f) as f32 - dm1;
                     yi += 1;
                 }
-                for &qb in &q[..32] {
-                    y[yi] = d2 * (qb >> 4) as f32 - dm2;
+                for l in 0..32 {
+                    y[yi] = d2 * (q[l] >> 4) as f32 - dm2;
                     yi += 1;
                 }
                 is += 2;
@@ -404,7 +383,7 @@ fn dequant_block(ty: GgmlType, x: &[u8], y: &mut [f32]) {
                 let sc = &x[192 + n / 16..192 + n / 16 + 8];
                 for l in 0..32 {
                     let is = l / 16;
-                    let q1 = ((ql[l] & 0x0f) as i32 | ((qh[l] & 3) as i32) << 4) - 32;
+                    let q1 = ((ql[l] & 0x0f) as i32 | (((qh[l] >> 0) & 3) as i32) << 4) - 32;
                     let q2 = ((ql[l + 32] & 0x0f) as i32 | (((qh[l] >> 2) & 3) as i32) << 4) - 32;
                     let q3 = ((ql[l] >> 4) as i32 | (((qh[l] >> 4) & 3) as i32) << 4) - 32;
                     let q4 = ((ql[l + 32] >> 4) as i32 | (((qh[l] >> 6) & 3) as i32) << 4) - 32;
@@ -813,7 +792,7 @@ fn block_amax(xb: &[f32]) -> f32 {
 fn dot_q4k_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
     let mut sb = 0usize;
-    for blk in raw.as_chunks::<144>().0 {
+    for blk in raw.chunks_exact(144) {
         let d = f16_to_f32(&blk[0..2]);
         let dmin = f16_to_f32(&blk[2..4]);
         let scales = &blk[4..16];
@@ -841,7 +820,7 @@ fn dot_q4k_row(raw: &[u8], qa: &QuantAct) -> f32 {
 fn dot_q5k_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
     let mut sb = 0usize;
-    for blk in raw.as_chunks::<176>().0 {
+    for blk in raw.chunks_exact(176) {
         let d = f16_to_f32(&blk[0..2]);
         let dmin = f16_to_f32(&blk[2..4]);
         let scales = &blk[4..16];
@@ -877,7 +856,7 @@ fn dot_q5k_row(raw: &[u8], qa: &QuantAct) -> f32 {
 fn dot_q6k_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
     let mut sb = 0usize;
-    for blk in raw.as_chunks::<210>().0 {
+    for blk in raw.chunks_exact(210) {
         let d = f16_to_f32(&blk[208..210]);
         for n in 0..2 {
             let ql = &blk[n * 64..(n + 1) * 64];
@@ -908,7 +887,7 @@ fn dot_q6k_row(raw: &[u8], qa: &QuantAct) -> f32 {
 #[inline]
 fn dot_q8_0_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
-    for (sb, blk) in raw.as_chunks::<34>().0.iter().enumerate() {
+    for (sb, blk) in raw.chunks_exact(34).enumerate() {
         let d = f16_to_f32(&blk[0..2]);
         // SAFETY: every Q8_0 block is 34 bytes, so `blk[2..34]` is 32 initialized bytes
         // reinterpreted as i8 (all bit patterns are valid i8 values). No copy is made.
@@ -922,7 +901,7 @@ fn dot_q8_0_row(raw: &[u8], qa: &QuantAct) -> f32 {
 #[inline]
 fn dot_q4_0_row(raw: &[u8], qa: &QuantAct) -> f32 {
     let mut sum = 0.0f32;
-    for (sb, blk) in raw.as_chunks::<18>().0.iter().enumerate() {
+    for (sb, blk) in raw.chunks_exact(18).enumerate() {
         let d = f16_to_f32(&blk[0..2]);
         let s = dot_q4_0_32(&blk[2..18], &qa.qs[sb * 32..(sb + 1) * 32]);
         sum += d * qa.ds[sb] * (s as f32);
@@ -931,12 +910,6 @@ fn dot_q4_0_row(raw: &[u8], qa: &QuantAct) -> f32 {
 }
 
 /// Matrix-vector multiply: `out[r] = dot(W[r], x)` directly from raw quantized GGUF bytes.
-///
-/// Fail-closed on inconsistent lengths: rows are only computed when `raw` actually
-/// backs them, `out` can hold them and `x` covers the full row width `k`; the rest
-/// of `out` is zeroed. This keeps a corrupted tensor descriptor from panicking with
-/// an out-of-bounds slice while the GGUF parser's own bounds checks stay the primary
-/// defence.
 pub fn matvec_quant(
     ty: GgmlType,
     raw: &[u8],
@@ -946,16 +919,7 @@ pub fn matvec_quant(
     qa: &mut QuantAct,
     out: &mut [f32],
 ) {
-    let rows = n.min(out.len());
-    let Some(row_b) = ty.row_bytes(k) else {
-        out[..rows].fill(0.0);
-        return;
-    };
-    if row_b == 0 || x.len() < k {
-        out[..rows].fill(0.0);
-        return;
-    }
-    let n = rows.min(raw.len() / row_b);
+    let row_b = ty.row_bytes(k).expect("valid row_bytes");
     match ty {
         GgmlType::Q4K => {
             qa.quantize(x);
@@ -991,8 +955,8 @@ pub fn matvec_quant(
             for r in 0..n {
                 let rr = &raw[r * row_b..(r + 1) * row_b];
                 let mut acc = 0.0f32;
-                for (i, &xv) in x[..k].iter().enumerate() {
-                    acc += f32::from_bits(rd_u32(rr, i * 4)) * xv;
+                for i in 0..k {
+                    acc += f32::from_bits(rd_u32(rr, i * 4)) * x[i];
                 }
                 out[r] = acc;
             }
@@ -1009,7 +973,6 @@ pub fn matvec_quant(
             }
         }
     }
-    out[n..rows].fill(0.0);
 }
 
 #[cfg(test)]
@@ -1068,8 +1031,8 @@ mod tests {
     #[test]
     fn dot_pair_q4_matches_reference_for_all_nibbles() {
         let mut q = vec![0u8; 32];
-        for (i, qb) in q.iter_mut().enumerate() {
-            *qb = ((i * 7 + 3) & 0x0f) as u8 | (((15 - (i % 16)) & 0x0f) as u8) << 4;
+        for i in 0..32 {
+            q[i] = ((i * 7 + 3) & 0x0f) as u8 | (((15 - (i % 16)) & 0x0f) as u8) << 4;
         }
         let xl = lcg_i8(32, 0xA1);
         let xh = lcg_i8(32, 0xB2);
@@ -1158,8 +1121,8 @@ mod tests {
         }
         let mut out = vec![0.0f32; 32];
         dequant_row_into(GgmlType::Q8_0, &raw, &mut out);
-        for (i, &v) in out.iter().enumerate() {
-            assert_eq!(v, (i as f32 - 16.0) * 0.5, "q8_0 i={i}");
+        for i in 0..32 {
+            assert_eq!(out[i], (i as f32 - 16.0) * 0.5, "q8_0 i={i}");
         }
 
         // Q4_0: d = 1.0, low nibble j -> j-8, high nibble j -> 15-j-8
