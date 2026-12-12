@@ -200,7 +200,15 @@ test('6580: odd head dims keep the scalar KV array and the clamped tail read', (
         assert.ok(!/array<vec2<u32>>/.test(src) && !/array<vec4<f32>>/.test(src), `${tag}: no vector KV array`);
         assert.ok(!/kv_k\[[^\]]*>> 2u\]/.test(src), `${tag}: no vector kv_k read`);
         assert.match(src, /let kvOff = kvh \* dh;/, `${tag}: hoisted kvOff without c0`);
-        assert.match(src, packKv ? /select\(unpack2x16float\(kv_k/ : /vec4<f32>\(kv_k\[/, `${tag}: clamped tail read`);
+        // Task 6760: the packed tail read unpacks the word once into a
+        // temporary and selects the half by column parity, so the assertion
+        // tracks the word unpack rather than an inline `select(unpack(...))`.
+        assert.match(
+          src,
+          packKv ? /select\(k[0-9]+\.y, k[0-9]+\.x, / : /vec4<f32>\(kv_k\[/,
+          `${tag}: clamped tail read`,
+        );
+        if (packKv) assert.match(src, /unpack2x16float\(kv_k\[/, `${tag}: packed tail word unpack`);
       }
     }
   }

@@ -500,9 +500,9 @@ function matrixEntry(model, profile, id, fn) {
 // The 87-cell certification matrix.
 // ---------------------------------------------------------------------------
 test('6630 87-cell certification matrix: 3 topologies x 2 profiles x 14 + 3 global', async () => {
-  assert.equal(OPTIMIZATION_COUNT, 75);
-  assert.equal(OPTIMIZATION_CATALOG.length, 75);
-  assert.equal(new Set(OPTIMIZATION_CATALOG).size, 75, 'catalog entries must be unique');
+  assert.equal(OPTIMIZATION_COUNT, 78);
+  assert.equal(OPTIMIZATION_CATALOG.length, 78);
+  assert.equal(new Set(OPTIMIZATION_CATALOG).size, 78, 'catalog entries must be unique');
 
   const hygiene = buildHygieneEvidence();
   const newest = auditNewestKernelIlp();
@@ -689,7 +689,7 @@ test('6630 87-cell certification matrix: 3 topologies x 2 profiles x 14 + 3 glob
   matrix.push(
     matrixEntry('all', 'global', 'catalog-derived-unique', () => {
       assert.equal(OPTIMIZATION_COUNT, OPTIMIZATION_CATALOG.length);
-      assert.equal(OPTIMIZATION_COUNT, 75);
+      assert.equal(OPTIMIZATION_COUNT, 78);
       assert.equal(new Set(OPTIMIZATION_CATALOG).size, OPTIMIZATION_CATALOG.length);
       return `${OPTIMIZATION_COUNT} unique catalogued optimizations`;
     }),

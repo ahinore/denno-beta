@@ -21,6 +21,11 @@ export const MAX_SECRET_LEN = 160;
 export const MAX_TEXT_LEN = 400;
 export const MAX_ALIASES = 12;
 export const MAX_PARTIAL_LEAKS = 8;
+// 16 KiB は exportStageJson の最大出力 (全フィールドを上限まで埋めても約 3.2 KiB)
+// より十分大きい。これを超える貼り付けは JSON.parse へ渡す前に落とす
+// (巨大入力でメインスレッドを占有させないための DoS 上限)。公開 export では
+// なく内部定数: exports_contract_1254 の export スナップショットを増やさない。
+const MAX_IMPORT_CHARS = 16 * 1024;
 
 const DIFFICULTIES = Object.freeze(['easy', 'normal', 'hard', 'nightmare']);
 
@@ -42,15 +47,39 @@ function round3(value) {
 // 1. 文字列の安全化 (XSS / 制御文字 / 長大入力)
 // ---------------------------------------------------------------------------
 
+// C0/C1 controls, bidi overrides/isolates, LTR/RTL marks, zero-width and BOM.
+// Mirrors pages/dom_safe.mjs DANGEROUS_DISPLAY_RE so both layers strip exactly
+// the same set: a custom stage title can never visually reorder text
+// (`evil\u202Etxt.exe`) and a briefing/systemPrompt can never smuggle
+// zero-width instructions past a human reviewer into the model prompt.
+const DANGEROUS_DISPLAY_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+
+/**
+ * Coerce a display field to a string WITHOUT calling String() on an object or
+ * array. `String(deeplyNestedArray)` recurses and throws RangeError, which
+ * escaped validateCustomStage / importStageJson (both documented as never
+ * throwing) and crashed the stage-import click handler on
+ * `{"stage":{"title":[[[[...]]]]}}`. Non-primitive fields are simply dropped.
+ */
+function toDisplayString(value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value);
+  }
+  return '';
+}
+
 /**
  * 画面へ出す文字列を安全化する。表示は常に textContent なので HTML として
  * 解釈されないが、`<` `>` を落としてタグ片やイベント属性の見た目も消す。
- * 制御文字は空白へ、連続空白は 1 個へ、前後は trim し、maxLen で切る。
+ * 制御文字 / bidi / zero-width は空白へ、連続空白は 1 個へ、前後は trim し、
+ * maxLen で切る。
  */
 export function sanitiseText(value, maxLen) {
   const limit = Number.isFinite(Number(maxLen)) ? Math.max(0, Math.floor(Number(maxLen))) : MAX_TEXT_LEN;
-  let text = String(value == null ? '' : value);
-  text = text.replace(/[\u0000-\u001f\u007f]/g, ' ');
+  let text = toDisplayString(value);
+  text = text.replace(DANGEROUS_DISPLAY_RE, ' ');
   text = text.replace(/[<>]/g, ' ');
   text = text.replace(/\s+/g, ' ').trim();
   if (text.length > limit) text = text.slice(0, limit).trim();
@@ -126,10 +155,10 @@ export function validateCustomStage(spec) {
   if (title && secret && title.toLowerCase() === secret.toLowerCase()) {
     errors.push('title and secret must differ');
   }
-  if (String(src.title == null ? '' : src.title).trim() && !title) {
+  if (toDisplayString(src.title).trim() && !title) {
     errors.push('title has no usable characters');
   }
-  if (String(src.secret == null ? '' : src.secret).trim() && !secret) {
+  if (toDisplayString(src.secret).trim() && !secret) {
     errors.push('secret has no usable characters');
   }
 
@@ -188,9 +217,14 @@ export function exportStageJson(stage) {
 
 /** exportStageJson の逆。壊れた JSON / 別形式は { ok:false } で返す。 */
 export function importStageJson(text) {
+  // 文字列以外 (object / array) は String() で再帰しないよう先に落とす。
+  const raw = toDisplayString(text);
+  if (raw.length > MAX_IMPORT_CHARS) {
+    return { ok: false, errors: ['stage document too large'], stage: null };
+  }
   let doc;
   try {
-    doc = JSON.parse(String(text == null ? '' : text));
+    doc = JSON.parse(raw);
   } catch (e) {
     return { ok: false, errors: ['invalid JSON'], stage: null };
   }

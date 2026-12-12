@@ -117,7 +117,13 @@ test('6625: prefill kernels hoist the mrem clamp and drop the per-token masks', 
         `${tag}: every token loop carries the break`,
       );
       // Staging loop is clamped to the live slots, no per-element guard.
-      assert.ok(src.includes('lt < mrem * 256u'), `${tag}: staging loop not clamped`);
+      // Task 6800: the clamp now bounds the outer per-token loop (`st < mrem`)
+      // with a constant 256-element inner loop, so it is still exactly the live
+      // `mrem * 256` activations and carries no per-element `tok < batch.m` test.
+      assert.ok(
+        src.includes('st < mrem') || src.includes('lt < mrem * 256u'),
+        `${tag}: staging loop not clamped`,
+      );
       assert.ok(!src.includes('if (tok < batch.m)'), `${tag}: leftover per-element staging guard`);
       assert.ok(!src.includes('if (mb + t < batch.m)'), `${tag}: leftover per-token mask`);
       // Budgets unchanged: <= 16 KiB workgroup, <= 8 storage bindings.

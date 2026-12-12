@@ -90,7 +90,7 @@ for js_file in (out_dir / 'vendor').rglob('*.js'):
 
 # 2. Generate dist/pages/index.html from game.html with simplified header,
 #    Settings modal, Custom Scenario Creator modal, encrypted ?c= gate, and CSP.
-ASSET_V = '20261211p'
+ASSET_V = '20261212a'
 csp_meta = (
     '<meta http-equiv="Content-Security-Policy" content="'
     "default-src 'self'; "

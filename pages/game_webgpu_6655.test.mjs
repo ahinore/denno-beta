@@ -370,8 +370,11 @@ test('6655: staged X tile is bank-conflict-free (8 lanes -> 32 banks, stride 256
     if (kind === 'q5k') {
       assert.match(src, /let xo = cq \* 64u \+ ioq;/, 'q5k: xo lane map');
     } else {
-      assert.match(src, /let offA = hf \* 128u \+ select\(lq, lq \+ 32u, hiReg\);/, 'q6k: offA lane map');
-      assert.match(src, /let offB = hf \* 128u \+ select\(lq \+ 64u, lq \+ 96u, hiReg\);/, 'q6k: offB lane map');
+      // Task 6770: the offA/offB hiReg selects were identities (offA = hf*128 +
+      // qlo, offB = offA + 64), so the lane map is emitted as direct arithmetic.
+      // It still folds the 8 lanes of a 64-column region onto the 32 banks.
+      assert.match(src, /let offA = hf \* 128u \+ qlo;/, 'q6k: offA lane map');
+      assert.match(src, /let offB = hf \* 128u \+ qlo \+ 64u;/, 'q6k: offB lane map');
     }
     // One token stride (256 f32 = one 256-column block) shared by all reads.
     const bodies = tokenLoopBodies(src);

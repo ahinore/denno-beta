@@ -85,8 +85,7 @@ header h1 small {
   flex-shrink: 0;
 }
 
-/* ---- 2. Simplified Vitals sidebar (hide EEG & 6-region details unless toggled ON) ---- */
-body:not([data-vitals-detail="1"]) #status-sidebar .status-eeg,
+/* ---- 2. Simplified Vitals sidebar (always show EEG waveform; hide 6-region details unless toggled ON) ---- */
 body:not([data-vitals-detail="1"]) #status-sidebar .status-card:has(#brain-status-list) {
   display: none;
 }

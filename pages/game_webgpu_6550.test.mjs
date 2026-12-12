@@ -1,4 +1,4 @@
-// Task 6550: opt-in multi-token draft-verify integration + 75-optimization
+// Task 6550: opt-in multi-token draft-verify integration + 78-optimization
 // zero-regression stress suite (CPU-only mock WebGPU, no GPU required).
 //
 // Covers:
@@ -435,21 +435,21 @@ test('6550 stochastic speculativeNgram reproduces the 1-token RNG stream on all 
 });
 
 // ---------------------------------------------------------------------------
-// 4. 75-optimization zero-regression audit across the three topologies.
+// 4. 78-optimization zero-regression audit across the three topologies.
 // ---------------------------------------------------------------------------
-test('6550 optimization catalog: 75 unique entries, every one live on a target topology', async () => {
-  assert.equal(OPTIMIZATION_COUNT, 75);
-  assert.equal(OPTIMIZATION_CATALOG.length, 75);
-  assert.equal(new Set(OPTIMIZATION_CATALOG).size, 75, 'catalog entries must be unique');
+test('6550 optimization catalog: 78 unique entries, every one live on a target topology', async () => {
+  assert.equal(OPTIMIZATION_COUNT, 78);
+  assert.equal(OPTIMIZATION_CATALOG.length, 78);
+  assert.equal(new Set(OPTIMIZATION_CATALOG).size, 78, 'catalog entries must be unique');
 
   const fastPathCatalog = OPTIMIZATION_CATALOG.filter((id) => id !== 'verify-topk-telemetry-dealias');
-  assert.equal(fastPathCatalog.length, 74);
+  assert.equal(fastPathCatalog.length, 77);
 
   const union = new Set();
   for (const cfg of modelConfigs()) {
     const { engine } = await makeEngine(cfg);
     const report = engine.getOptimizationReport();
-    assert.equal(report.optimizationCount, 75, `${cfg.label}: optimizationCount`);
+    assert.equal(report.optimizationCount, 78, `${cfg.label}: optimizationCount`);
     assert.deepEqual(report.optimizationCatalog, [...OPTIMIZATION_CATALOG], `${cfg.label}: catalog surfaced`);
     assert.equal(report.verifyTopkTelemetry.rowBytes, 4096);
     assert.equal(report.verifyTopkTelemetry.candidates, 512);

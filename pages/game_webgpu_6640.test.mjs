@@ -284,7 +284,12 @@ test('6640: Q5_K drops the 8-way select() 5th-bit masks for shift/mask', () => {
     const src = build('q5k');
     assert.ok(!/select\(0u, 16u/.test(src), `${name}: stale select(0u,16u) 5th-bit mask`);
     assert.match(src, /let q5sh\w* = cq\w* \* 2u;/, `${name}: missing hoisted q5sh`);
-    assert.match(src, /& 1u\) << 4u/, `${name}: missing shift/mask 5th-bit extraction`);
+    // Task 6690 folds the qh shift into a pre-shifted word for the decode
+    // MatVec (`(h5 >> k) & 16u`); every other variant keeps `& 1u) << 4u`.
+    assert.ok(
+      /& 1u\) << 4u/.test(src) || /& 16u\)/.test(src),
+      `${name}: missing shift/mask 5th-bit extraction`,
+    );
   }
 });
 

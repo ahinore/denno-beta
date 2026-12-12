@@ -328,8 +328,8 @@ function renderVitalsDetailBtn() {
   if (!vitalsDetailBtn) return;
   vitalsDetailBtn.setAttribute('aria-pressed', vitalsDetailOpen ? 'true' : 'false');
   vitalsDetailBtn.textContent = ja
-    ? `詳細バイタル（脳波・6領域）: ${vitalsDetailOpen ? 'ON' : 'OFF'}`
-    : `Detailed Vitals (EEG / 6 Regions): ${vitalsDetailOpen ? 'ON' : 'OFF'}`;
+    ? `詳細バイタル（6領域）: ${vitalsDetailOpen ? 'ON' : 'OFF'}`
+    : `Detailed Vitals (6 Regions): ${vitalsDetailOpen ? 'ON' : 'OFF'}`;
   if (vitalsDetailOpen) document.body.dataset.vitalsDetail = '1';
   else delete document.body.dataset.vitalsDetail;
 }
@@ -986,7 +986,11 @@ const backend = createWasmBackend({
         if (noticeErrorBox) noticeErrorBox.hidden = true;
         closeNoticeModal(true);
       }
-      settleReadyWaiters({ ok: true });
+      if (readyWaiters.size > 0) {
+        // Yield briefly after ready + mode-toggle so mobile WebKit can settle
+        // detectLiveBackend() and GC transient init buffers before Turn 1 prefill.
+        setTimeout(() => settleReadyWaiters({ ok: true }), 200);
+      }
     } else if (st.status === 'loading') {
       if (loadBtn) loadBtn.disabled = true;
       const loadTxt = ja ? `${activePreset().label} 読込中…` : `Loading ${activePreset().label}…`;

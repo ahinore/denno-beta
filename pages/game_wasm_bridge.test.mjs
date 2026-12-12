@@ -1364,8 +1364,8 @@ test('6350 worker: readOpfsSlice reads exactly the requested window via file.sli
 });
 
 test('6350 worker: gpuEngineOptions keeps the portable/mobile contract', () => {
-  assert.deepEqual(gpuEngineOptions(false), { disableSubgroups: true, disableShaderF16: true, maxBatchCap: 16, prefillPaceChunks: 2 });
-  assert.deepEqual(gpuEngineOptions(true), { disableSubgroups: true, disableShaderF16: true, maxBatchCap: 4, prefillPaceChunks: 1 });
+  assert.deepEqual(gpuEngineOptions(false), { disableSubgroups: true, disableShaderF16: true, disablePenaltyHashDedupe: true, maxBatchCap: 16, prefillPaceChunks: 2 });
+  assert.deepEqual(gpuEngineOptions(true), { disableSubgroups: true, disableShaderF16: true, disablePenaltyHashDedupe: true, maxBatchCap: 4, prefillPaceChunks: 1 });
 });
 
 // Minimal estimator-compatible manifests for the task 6410 batch-cap auto-tune.
@@ -1405,6 +1405,7 @@ test('6410 worker: mobile auto-tunes maxBatchCap from the pre-flight VRAM estima
   assert.deepEqual(gpuEngineOptions(true, large), {
     disableSubgroups: true,
     disableShaderF16: true,
+    disablePenaltyHashDedupe: true,
     maxBatchCap: 2,
     prefillPaceChunks: 1,
   });

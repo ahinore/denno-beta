@@ -117,7 +117,13 @@ test('6575: emitted WGSL structurally stages vec4 activations and unrolls by 2',
       if (name !== 'prefill' && name !== 'prefillPacked') {
         assert.match(src, /for \(var bi: u32 = 0u; bi \+ 1u < n_blocks; bi = bi \+ 2u\)/, `${tag}: 2-block unroll`);
         assert.match(src, /if \(\(n_blocks & 1u\) != 0u\)/, `${tag}: odd-block tail`);
-        assert.match(src, /xs\[256u \+ lt\]|xs_tile\[1024u \+ lt\]|xs_tile\[2048u \+ lt\]/, `${tag}: constant bank-1 LDS offset`);
+        // Task 6800: the bank-1 staging store carries the hoisted per-token tile
+        // base (`tbase1`), so the constant bank offset is followed by it.
+        assert.match(
+          src,
+          /xs\[256u \+ lt\]|xs_tile\[1024u \+ (?:tbase1 \+ )?lt\]|xs_tile\[2048u \+ (?:tbase1 \+ )?lt\]/,
+          `${tag}: constant bank-1 LDS offset`,
+        );
       }
       assert.deepEqual(lintWgslHygiene(src), [], `${tag}: lintWgslHygiene`);
       assert.ok(sumWorkgroupBytes(src) <= 16 * 1024, `${tag}: workgroup bytes`);

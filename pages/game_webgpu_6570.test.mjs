@@ -365,8 +365,8 @@ const countKind = (cfg, kind) => cfg.layer_kinds.filter((k) => k === kind).lengt
 // 1. Audit summary: deterministic, green, JSON-serializable on all 3 models.
 // ---------------------------------------------------------------------------
 test('6570 audit summary is deterministic and green on all 3 shipping models', async () => {
-  assert.equal(OPTIMIZATION_COUNT, 75);
-  assert.equal(new Set(OPTIMIZATION_CATALOG).size, 75);
+  assert.equal(OPTIMIZATION_COUNT, 78);
+  assert.equal(new Set(OPTIMIZATION_CATALOG).size, 78);
 
   for (const cfg of modelConfigs()) {
     const { engine } = await makeEngine(cfg);
@@ -388,7 +388,7 @@ test('6570 audit summary is deterministic and green on all 3 shipping models', a
     assert.ok(respected && respected.ok, `${cfg.label}: shipping defaults respected`);
 
     // (b) catalog + dispatch/readback budgets.
-    assert.equal(a.optimizationCount, 75);
+    assert.equal(a.optimizationCount, 78);
     assert.deepEqual(
       a.activeFastPaths.filter((p) => !OPTIMIZATION_CATALOG.includes(p)),
       [],

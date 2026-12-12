@@ -94,6 +94,24 @@ export function resolvePrefillTileM(opts = {}) {
   return t;
 }
 
+// Task 6680: per-lane accumulator slot count for the batched prefill kernels.
+// The prefill MatMul / packed MatMul keep FOUR `array<f32, 16>` accumulators
+// (64 f32/lane) and the fused SwiGLU EIGHT (128 f32/lane) because a chunk can
+// carry up to MAX_PREFILL_B = 16 tokens and each token owns one slot. On a
+// mobile Apple / integrated GPU the shipping cap is 4 (the worker passes
+// `{ maxBatchCap: 4 }`), so 12 of those 16 slots per array are never indexed --
+// pure register pressure that can spill the hot dequant temporaries. Callers
+// that know their chunk cap pass `opts.maxM`; the builders then declare exactly
+// `maxM` slots. The default stays 16 (bit-identical emission to before) and the
+// value is clamped to [1, MAX_PREFILL_B]. CONTRACT: the caller must guarantee
+// every dispatched `batch.m <= maxM`; the engine passes its resolved BATCH_CAP.
+export const PREFILL_ACC_SLOTS_MAX = MAX_PREFILL_B;
+export function resolvePrefillAccSlots(opts = {}) {
+  const want = Number(opts && opts.maxM);
+  if (!Number.isFinite(want) || want < 1) return PREFILL_ACC_SLOTS_MAX;
+  return Math.max(1, Math.min(PREFILL_ACC_SLOTS_MAX, Math.floor(want)));
+}
+
 // Task 6625: number of live token slots in the tile that starts at prompt token
 // `mb` for a chunk of `m` tokens. The prefill kernels hoist this as
 // `mrem = min(tileM, batch.m - mb)` so a partial tail tile (m % TILE_M != 0)
@@ -293,7 +311,14 @@ export function chooseReductionSubgroupMode({ hasSubgroups, subgroupMinSize, sub
 // `arr[0]` for a workgroup of `wgSize` lanes (default 256). `useSg` selects
 // subgroupAdd + leader combine; otherwise a log2(wgSize)-stage shared-memory
 // tree. Every barrier stays in uniform control flow.
-function emitFullReduce(expr, useSg, arr = 'red', wgSize = 256) {
+//
+// `activeWidth` (task 6705) optionally names a *uniform* WGSL expression giving
+// the number of leading lanes that hold real partials; lanes at or beyond it
+// staged an exact 0.0. The barrier tree then starts at the highest power of two
+// below `activeWidth` instead of `wgSize/2`, dropping every stage that only adds
+// zero padding. Because `x + 0.0 == x` bit-exactly in IEEE-754, the result is
+// bit-identical to the full-width tree -- only the redundant barriers vanish.
+function emitFullReduce(expr, useSg, arr = 'red', wgSize = 256, activeWidth = null) {
   // Every reduction is emitted inside its own `{ ... }` block so the temporaries
   // (`nsub` / `part` / `stride`) never leak into the caller's scope. Shaders that
   // call emitFullReduce twice in one scope (gdnStep, postLayer) would otherwise
@@ -312,11 +337,18 @@ function emitFullReduce(expr, useSg, arr = 'red', wgSize = 256) {
   workgroupBarrier();
 }`;
   }
+  // Task 6705: optional active-width trim. `max(..., 1u)` keeps the while
+  // termination guarantee for a degenerate zero width.
+  const strideInit = activeWidth
+    ? `  var stride: u32 = ${wgSize >> 1}u;
+  while (stride >= max(${activeWidth}, 1u)) { stride = stride >> 1u; }
+`
+    : `  var stride: u32 = ${wgSize >> 1}u;
+`;
   return /* wgsl */ `{
   ${arr}[tid] = ${expr};
   workgroupBarrier();
-  var stride: u32 = ${wgSize >> 1}u;
-  while (stride > 0u) {
+${strideInit}  while (stride > 0u) {
     if (tid < stride) { ${arr}[tid] = ${arr}[tid] + ${arr}[tid + stride]; }
     workgroupBarrier();
     stride = stride >> 1u;
@@ -401,6 +433,46 @@ fn get_scale_min_k4w${sfx}(sc0: u32, sc1: u32, sc2: u32, j: u32) -> vec2<f32> {
 `;
 }
 
+// Task 6690: fused Q4_K / Q5_K scale+min pair unpack for the decode MatVec.
+//
+// The cached block body always asks for the two consecutive scale indices
+// j = cq*2 and j = cq*2 + 1 of the same 12-byte scale group. Because j is even,
+// both indices fall in the SAME scale word (bytes 0-3 / 4-7 / 8-11), and
+// j+4 / j+5 fall in the next word, so the two nested 3-way word selects, the
+// shift base `(j & 3) * 8` and the `j < 4` branch are each derived ONCE for the
+// pair instead of twice. The low path also stops materialising the dead
+// `q[j-4]` byte (it was computed but never selected for j < 4). Returns
+// (d1, m1, d2, m2) = (scale(j), min(j), scale(j+1), min(j+1)) with the exact
+// ggml get_scale_min_k4 bit layout, so every caller sees byte-identical values.
+function emitScalePairHelper(sfx) {
+  return /* wgsl */ `
+fn get_scale_min_k4w_pair${sfx}(sc0: u32, sc1: u32, sc2: u32, cq: u32) -> vec4<f32> {
+  // cq in 0..3: low pair lives in sc0/sc1, high pair in sc1/sc2.
+  let low = cq < 2u;
+  let wa = select(sc1, sc0, low);
+  let wb = select(sc2, sc1, low);
+  let sh = (cq & 1u) * 16u;
+  // b0/b1 = bytes j and j+1 (scale+min low group); b4/b5 = bytes j+4 and j+5.
+  let b0 = (wa >> sh) & 0xffu;
+  let b1 = (wa >> (sh + 8u)) & 0xffu;
+  let b4 = (wb >> sh) & 0xffu;
+  let b5 = (wb >> (sh + 8u)) & 0xffu;
+  if (low) {
+    return vec4<f32>(f32(b0 & 63u), f32(b4 & 63u), f32(b1 & 63u), f32(b5 & 63u));
+  }
+  // High path: the 6-bit scale/min of index j take their top 2 bits from the
+  // byte at j-4 (always in sc0 for cq in 2..3).
+  let c0 = (sc0 >> sh) & 0xffu;
+  let c1 = (sc0 >> (sh + 8u)) & 0xffu;
+  return vec4<f32>(
+    f32((b4 & 0x0fu) | ((c0 >> 6u) << 4u)),
+    f32((b4 >> 4u) | ((b0 >> 6u) << 4u)),
+    f32((b5 & 0x0fu) | ((c1 >> 6u) << 4u)),
+    f32((b5 >> 4u) | ((b1 >> 6u) << 4u)));
+}
+`;
+}
+
 // Lane-invariant constants of the cached K-quant inner loop. They depend only on
 // `tid` -- never on `bi` or on the output row -- so each shader emits them ONCE
 // ahead of the block loop (`emitCachedLaneHoist`) and every row / block step
@@ -448,12 +520,19 @@ export function emitCachedLaneHoist(kind, sfx = '') {
   let kk${sfx} = tid & 15u;
   let qlo${sfx} = kk${sfx} * 4u;
   let hiReg${sfx} = qlo${sfx} >= 32u;
-  let lq${sfx} = select(qlo${sfx}, qlo${sfx} - 32u, hiReg${sfx});
+  // Task 6770: qlo is in {0,4,...,60}, so (qlo & 31u) is exactly the old
+  // select(qlo, qlo - 32u, hiReg): the upper region simply wraps modulo 32.
+  // One AND replaces a compare + select + subtract per lane.
+  let lq${sfx} = qlo${sfx} & 31u;
   let isIdx${sfx} = lq${sfx} >> 4u;
   let sh0${sfx} = select(0u, 2u, hiReg${sfx});
   let sh1${sfx} = select(4u, 6u, hiReg${sfx});
-  let offA${sfx} = hf${sfx} * 128u + select(lq${sfx}, lq${sfx} + 32u, hiReg${sfx});
-  let offB${sfx} = hf${sfx} * 128u + select(lq${sfx} + 64u, lq${sfx} + 96u, hiReg${sfx});
+  // Task 6770: offA / offB are the lane's two 4-column x offsets. The old
+  // hiReg selects were identities -- offA = hf*128 + qlo (the upper region adds
+  // back the 32 columns that lq subtracted) and offB = offA + 64 -- so emit
+  // the arithmetic directly instead of two redundant selects + adds.
+  let offA${sfx} = hf${sfx} * 128u + qlo${sfx};
+  let offB${sfx} = hf${sfx} * 128u + qlo${sfx} + 64u;
   // Task 6315: the two scale-byte offsets of a Q6_K block depend only on the
   // lane's 64-column region (hf) and its scale index (isIdx), so the byte
   // offset and the hiReg region select are folded into the prelude per lane.
@@ -477,7 +556,13 @@ export function emitCachedLaneHoist(kind, sfx = '') {
   let q8s${sfx} = tid >> 2u;
   let q8e${sfx} = (tid & 3u) * 8u;
   let q8x${sfx} = q8s${sfx} * 32u + q8e${sfx};
-  let q8w${sfx} = q8s${sfx} * 34u + q8e${sfx};`;
+  let q8w${sfx} = q8s${sfx} * 34u + q8e${sfx};
+  // Task 6770: the block's f16 scale sits at byte 34*q8s, which is 0 mod 4 for
+  // even q8s and 2 mod 4 for odd q8s. Fold the containing word index and the
+  // low/high 16-bit select once per lane so the per-block body is ONE word load
+  // plus one select instead of rd_u16's offset math and sh==0 branch.
+  let q8swo${sfx} = (q8s${sfx} * 34u) >> 2u;
+  let q8odd${sfx} = (q8s${sfx} & 1u) == 1u;`;
   }
   if (kind === 'f32') {
     // f32 super-block: 32 lanes x 8 floats = 256 columns. Each lane owns eight
@@ -535,6 +620,22 @@ function emitCachedBlock(kind, sfx, acc, xOf, opts = {}) {
   // `dot()` chains to the scheduler. Only the decode MatVec / fused-SwiGLU
   // kernels opt in; every other caller stays byte-identical.
   const decodeILP = !!opts.decodeILP;
+  // Task 6710: single `unpack2x16float` of the packed d|dmin word in the shared
+  // prefill tile body. The non-decode emission called `unpack2x16float(dqdm)`
+  // twice (once for `.x`, once for `.y`); the tile body only needs the pair, so
+  // it unpacks the word ONCE into `dqp` and reads both halves from the register.
+  // Pure CSE-safe rewrite: byte-identical values, one fewer unpack per block per
+  // output row. Decode keeps its own `decodeILP` switch.
+  const unpackDqdm = !!opts.unpackDqdm;
+  // Task 6770: Q8_0 prefill-tile scale fusion. The 34-byte block's f16 scale is
+  // 0 mod 4 (even q8s) or 2 mod 4 (odd q8s) into the 272-byte super-block, so
+  // `rd_f16` either takes its aligned one-word path or its two-word shift-or
+  // path with a runtime `sh == 0` branch. With `scaleFuse` the lane prelude has
+  // already folded the containing word (`q8swo`) and the half select (`q8odd`),
+  // so the body is one word load + one select. The two int8 data words keep the
+  // unaligned-safe rd_u32 loader (34 B blocks put them at either phase), but
+  // their shared `base + q8w` byte base is hoisted to one add per block.
+  const scaleFuse = !!opts.scaleFuse;
   // Task 6650: decode scale-factoring for the plain single-token decode MatVec.
   // For Q5_K / Q6_K the per-block weight is either purely multiplicative
   // (Q6_K: w = code * ds) or affine (Q5_K: w = code * ds - dm). Instead of
@@ -548,7 +649,17 @@ function emitCachedBlock(kind, sfx, acc, xOf, opts = {}) {
   // It is only enabled for the plain decode MatVec (the residual-epilogue and
   // fused-SwiGLU variants keep the task-6615 `(dpa + dpb)` dual-accumulator
   // contract), so every other caller stays byte-identical.
-  const doFactor = !!opts.factorScale && (kind === 'q5k' || kind === 'q6k');
+  const doFactor = !!opts.factorScale && (kind === 'q5k' || kind === 'q6k' || kind === 'q4k');
+  // Task 6690: decode scale-unpack / shift-mask reuse. `scalePair` replaces the
+  // two per-block `get_scale_min_k4w` calls with ONE fused pair unpack (Q4_K /
+  // Q5_K), and `shiftFold` hoists the Q5_K / Q6_K 5th-/6th-bit source word shift
+  // out of the eight per-weight expressions and folds the `<< 4` into a 0x10 /
+  // 0x30 mask (`(h5 >> k) & 16u` == `((h >> (k + s)) & 1u) << 4u` once the word
+  // is pre-shifted by s and 4). Both are pure register/ALU rewrites: the emitted
+  // per-block values are bit-identical. Only the decode MatVec opts in, so every
+  // prefill / packed / fused caller stays byte-identical.
+  const scalePair = !!opts.scalePair && (kind === 'q4k' || kind === 'q5k');
+  const shiftFold = !!opts.shiftFold && (kind === 'q5k' || kind === 'q6k');
   // Task 6400: the block index expression is normally `bi`, but the 2-block
   // unrolled decode loop binds the second (bank 1) block body to a local
   // `bi1 = bi + 1u` so its weight byte base uses the odd block while the
@@ -648,35 +759,48 @@ function emitCachedBlock(kind, sfx, acc, xOf, opts = {}) {
   // +1..+3, and the lane's 4 qs bytes at +4+qoff (8 nibbles per word).
   let woff${sfx} = base${sfx} >> 2u;
   let dqdm${sfx} = ${wbuf}[woff${sfx}];
-${decodeILP ? `  let dqp${sfx} = unpack2x16float(dqdm${sfx});
+${(decodeILP || unpackDqdm) ? `  let dqp${sfx} = unpack2x16float(dqdm${sfx});
   let dq${sfx} = dqp${sfx}.x;
   let dmin${sfx} = dqp${sfx}.y;` : `  let dq${sfx} = unpack2x16float(dqdm${sfx}).x;
   let dmin${sfx} = unpack2x16float(dqdm${sfx}).y;`}
   let sc0${sfx} = ${wbuf}[woff${sfx} + 1u];
   let sc1${sfx} = ${wbuf}[woff${sfx} + 2u];
   let sc2${sfx} = ${wbuf}[woff${sfx} + 3u];
-  let sm1${sfx} = get_scale_min_k4w${ls}(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq} * 2u);
+${scalePair
+  ? `  // Task 6690: one fused pair unpack (d1,m1,d2,m2) instead of two calls.
+  // Task 6710: the pair helper is buffer-independent (it only does arithmetic on
+  // the three packed scale words), so prefill callers that read through the
+  // G / U weight buffers call the ONE unsuffixed definition instead of needing a
+  // per-buffer copy.
+  let smp${sfx} = get_scale_min_k4w_pair(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq});
+  let ds1${sfx} = dq${sfx} * smp${sfx}.x;
+  let dm1${sfx} = dmin${sfx} * smp${sfx}.y;
+  let ds2${sfx} = dq${sfx} * smp${sfx}.z;
+  let dm2${sfx} = dmin${sfx} * smp${sfx}.w;`
+  : `  let sm1${sfx} = get_scale_min_k4w${ls}(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq} * 2u);
   let sm2${sfx} = get_scale_min_k4w${ls}(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq} * 2u + 1u);
   let ds1${sfx} = dq${sfx} * sm1${sfx}.x;
   let dm1${sfx} = dmin${sfx} * sm1${sfx}.y;
   let ds2${sfx} = dq${sfx} * sm2${sfx}.x;
-  let dm2${sfx} = dmin${sfx} * sm2${sfx}.y;
+  let dm2${sfx} = dmin${sfx} * sm2${sfx}.y;`}
   let qw${sfx} = ${wbuf}[woff${sfx} + 4u + ${L('qoff')}];
 ${tile ? '' : xDecl(xo, `${xo} + 32u`)}
   // Task 6315: one vector scale + one vector min-fold per 4 weights, instead of
   // four scalar multiply/subtract triples. The scale/min products are computed
-  // ONCE per block here, outside any TILE_M token loop.
+  // ONCE per block here, outside any TILE_M token loop. Task 6690: with
+  // factorScale the vec4 keeps the raw integer code and the scale/min fold moves
+  // to the scalar dot result, dropping four mul and four sub per block.
   let w4a${sfx} = vec4<f32>(
     f32(qw${sfx} & 0x0fu),
     f32((qw${sfx} >> 8u) & 0x0fu),
     f32((qw${sfx} >> 16u) & 0x0fu),
-    f32((qw${sfx} >> 24u) & 0x0fu)) * ds1${sfx} - vec4<f32>(dm1${sfx});
+    f32((qw${sfx} >> 24u) & 0x0fu))${doFactor ? '' : ` * ds1${sfx} - vec4<f32>(dm1${sfx})`};
   let w4b${sfx} = vec4<f32>(
     f32((qw${sfx} >> 4u) & 0x0fu),
     f32((qw${sfx} >> 12u) & 0x0fu),
     f32((qw${sfx} >> 20u) & 0x0fu),
-    f32((qw${sfx} >> 28u) & 0x0fu)) * ds2${sfx} - vec4<f32>(dm2${sfx});
-${tail(xo, `${xo} + 32u`)}
+    f32((qw${sfx} >> 28u) & 0x0fu))${doFactor ? '' : ` * ds2${sfx} - vec4<f32>(dm2${sfx})`};
+${doFactor ? factorAcc(xa, xb) : tail(xo, `${xo} + 32u`)}
 `;
   }
   if (kind === 'q5k') {
@@ -689,10 +813,17 @@ ${tail(xo, `${xo} + 32u`)}
     // nibble sits at (t*8 + cq*2), for the t-th high nibble at
     // (t*8 + cq*2 + 1); `& 1u << 4u` yields exactly the old select(0u,16u,…)
     // 0/16 term with a shift + mask + add instead of a compare + select.
+    // Task 6690: shiftFold pre-shifts the qh word by (cq*2 [+1]) and 4 ONCE per
+    // block, so each 5th bit becomes `(h5 >> (t*8)) & 16u` -- two ALU ops
+    // (constant shift + mask) instead of a variable shift, mask and `<< 4`.
     const v1 = (t) =>
-      `f32(((qw${sfx} >> ${t * 8}u) & 0x0fu) + (((hw${sfx} >> (${t * 8}u + ${q5sh})) & 1u) << 4u))`;
+      shiftFold
+        ? `f32(((qw${sfx} >> ${t * 8}u) & 0x0fu) + ((h5lo${sfx} >> ${t * 8}u) & 16u))`
+        : `f32(((qw${sfx} >> ${t * 8}u) & 0x0fu) + (((hw${sfx} >> (${t * 8}u + ${q5sh})) & 1u) << 4u))`;
     const v2 = (t) =>
-      `f32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) + (((hw${sfx} >> (${t * 8}u + ${q5sh} + 1u)) & 1u) << 4u))`;
+      shiftFold
+        ? `f32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) + ((h5hi${sfx} >> ${t * 8}u) & 16u))`
+        : `f32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) + (((hw${sfx} >> (${t * 8}u + ${q5sh} + 1u)) & 1u) << 4u))`;
     return /* wgsl */ `${laneDecl}
   let base${sfx} = ${rowOff} + ${blockBase};
   // Task 6385: 176 B == 44 u32 words. d|dmin at word +0, scales at +1..+3,
@@ -700,21 +831,37 @@ ${tail(xo, `${xo} + 32u`)}
   // word reads (qh/qw each cover 8 weights: 5-bit value via qw nibble + qh bit).
   let woff${sfx} = base${sfx} >> 2u;
   let dqdm${sfx} = ${wbuf}[woff${sfx}];
-${decodeILP ? `  let dqp${sfx} = unpack2x16float(dqdm${sfx});
+${(decodeILP || unpackDqdm) ? `  let dqp${sfx} = unpack2x16float(dqdm${sfx});
   let dq${sfx} = dqp${sfx}.x;
   let dmin${sfx} = dqp${sfx}.y;` : `  let dq${sfx} = unpack2x16float(dqdm${sfx}).x;
   let dmin${sfx} = unpack2x16float(dqdm${sfx}).y;`}
   let sc0${sfx} = ${wbuf}[woff${sfx} + 1u];
   let sc1${sfx} = ${wbuf}[woff${sfx} + 2u];
   let sc2${sfx} = ${wbuf}[woff${sfx} + 3u];
-  let sm1${sfx} = get_scale_min_k4w${ls}(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq} * 2u);
+${scalePair
+  ? `  // Task 6690: one fused pair unpack (d1,m1,d2,m2) instead of two calls.
+  // Task 6710: the pair helper is buffer-independent (it only does arithmetic on
+  // the three packed scale words), so prefill callers that read through the
+  // G / U weight buffers call the ONE unsuffixed definition instead of needing a
+  // per-buffer copy.
+  let smp${sfx} = get_scale_min_k4w_pair(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq});
+  let ds1${sfx} = dq${sfx} * smp${sfx}.x;
+  let dm1${sfx} = dmin${sfx} * smp${sfx}.y;
+  let ds2${sfx} = dq${sfx} * smp${sfx}.z;
+  let dm2${sfx} = dmin${sfx} * smp${sfx}.w;`
+  : `  let sm1${sfx} = get_scale_min_k4w${ls}(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq} * 2u);
   let sm2${sfx} = get_scale_min_k4w${ls}(sc0${sfx}, sc1${sfx}, sc2${sfx}, ${cq} * 2u + 1u);
   let ds1${sfx} = dq${sfx} * sm1${sfx}.x;
   let dm1${sfx} = dmin${sfx} * sm1${sfx}.y;
   let ds2${sfx} = dq${sfx} * sm2${sfx}.x;
-  let dm2${sfx} = dmin${sfx} * sm2${sfx}.y;
+  let dm2${sfx} = dmin${sfx} * sm2${sfx}.y;`}
   let qw${sfx} = ${wbuf}[woff${sfx} + 12u + ${L('qoff')}];
   let hw${sfx} = ${wbuf}[woff${sfx} + 4u + ${L('qhw')}];
+${shiftFold
+  ? `  // Task 6690: hoist the qh shift base and fold the << 4 into a 0x10 mask.
+  let h5lo${sfx} = (hw${sfx} >> ${q5sh}) << 4u;
+  let h5hi${sfx} = (hw${sfx} >> (${q5sh} + 1u)) << 4u;`
+  : ''}
 ${tile ? '' : xDecl(xo, `${xo} + 32u`)}
   let w4a${sfx} = vec4<f32>(
     ${v1(0)},
@@ -746,9 +893,20 @@ ${doFactor ? factorAcc(xa, xb) : tail(xo, `${xo} + 32u`)}
     ${s8(3, q)}) * dq${sfx}`;
     return /* wgsl */ `${laneDecl}
   let base${sfx} = ${rowOff} + ${blockBase};
-  let dq${sfx} = rd_f16${ls}(base${sfx} + ${sq} * 34u);
+${scaleFuse
+  ? `  // Task 6770: one word read for the f16 scale plus the 16-bit select folded in
+  // the lane prelude (q8swo / q8odd). base is a multiple of the 272-byte
+  // super-block, so base >> 2u is exact and the scale word is base/4 + q8swo.
+  let woff${sfx} = base${sfx} >> 2u;
+  let q8sw${sfx} = ${wbuf}[woff${sfx} + ${L('q8swo')}];
+  let q8dp${sfx} = unpack2x16float(select(q8sw${sfx}, q8sw${sfx} >> 16u, ${L('q8odd')}));
+  let dq${sfx} = q8dp${sfx}.x;
+  let q8b${sfx} = base${sfx} + ${wo};
+  let qw0${sfx} = rd_u32${ls}(q8b${sfx} + 2u);
+  let qw1${sfx} = rd_u32${ls}(q8b${sfx} + 6u);`
+  : `  let dq${sfx} = rd_f16${ls}(base${sfx} + ${sq} * 34u);
   let qw0${sfx} = rd_u32${ls}(base${sfx} + ${wo} + 2u);
-  let qw1${sfx} = rd_u32${ls}(base${sfx} + ${wo} + 6u);
+  let qw1${sfx} = rd_u32${ls}(base${sfx} + ${wo} + 6u);`}
 ${tile ? '' : xDecl(xo, `${xo} + 4u`)}
   let w4a${sfx} = ${w4(`qw0${sfx}`)};
   let w4b${sfx} = ${w4(`qw1${sfx}`)};
@@ -777,15 +935,28 @@ ${tail(xf, `${xf} + 4u`)}
   // region of a 64-byte half) plus the matching 4-byte qh word, i.e. 8 columns.
   // Both 4-column runs are 4-byte aligned in column space, so each becomes one
   // vec4 weight load + dot(). The signed 6-bit range shift (-32) stays exact.
+  // Task 6690: shiftFold pre-shifts the qh word by sh0/sh1 and 4 once per block
+  // so each 2-bit 6th-bit field is `(h5 >> (t*8)) & 0x30u` -- a constant shift +
+  // mask instead of a variable shift, mask and `<< 4` per weight.
   const vA = (t) =>
-    `f32(i32(((qw${sfx} >> ${t * 8}u) & 0x0fu) | (((hw${sfx} >> (${t * 8}u + ${L('sh0')})) & 3u) << 4u)) - 32)`;
+    shiftFold
+      ? `f32(i32(((qw${sfx} >> ${t * 8}u) & 0x0fu) | ((h5a${sfx} >> ${t * 8}u) & 0x30u)) - 32)`
+      : `f32(i32(((qw${sfx} >> ${t * 8}u) & 0x0fu) | (((hw${sfx} >> (${t * 8}u + ${L('sh0')})) & 3u) << 4u)) - 32)`;
   const vB = (t) =>
-    `f32(i32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) | (((hw${sfx} >> (${t * 8}u + ${L('sh1')})) & 3u) << 4u)) - 32)`;
+    shiftFold
+      ? `f32(i32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) | ((h5b${sfx} >> ${t * 8}u) & 0x30u)) - 32)`
+      : `f32(i32(((qw${sfx} >> ${t * 8 + 4}u) & 0x0fu) | (((hw${sfx} >> (${t * 8}u + ${L('sh1')})) & 3u) << 4u)) - 32)`;
   return /* wgsl */ `${laneDecl}
   let base${sfx} = ${rowOff} + ${blockBase};
   let dq${sfx} = rd_f16${ls}(base${sfx} + 208u);
   let qw${sfx} = rd_u32${ls}(base${sfx} + ${L('qlOff')});
   let hw${sfx} = rd_u32${ls}(base${sfx} + ${L('qhOff')});
+${shiftFold
+  ? `  // Task 6690: pre-shift the qh word once; each 6th-bit field is then a
+  // constant shift + 0x30 mask (see vA/vB).
+  let h5a${sfx} = (hw${sfx} >> ${L('sh0')}) << 4u;
+  let h5b${sfx} = (hw${sfx} >> ${L('sh1')}) << 4u;`
+  : ''}
   // Task 6370: the two selected int8 scales are the bytes at (isIdx + scOff) and
   // (isIdx + scOff + 4) of the 8-byte scale group. Read that group as TWO packed
   // u32 words (each may sit at off % 4 == 2 on odd 210-byte blocks, handled by
@@ -864,8 +1035,8 @@ function cachedXOffsets(kind) {
 // in range, and the dequant reads are clamped to a live row (`row_offK` is
 // min(rowK, rows-1) * stride) so a partial tail workgroup never reads past the
 // weight buffer while still keeping every `let` in one lexical scope.
-function emitCachedTile4(kind, xStage, tileM, biVar = 'bi') {
-  return emitCachedTileRows(kind, xStage, tileM, MATMUL4_ROWS, biVar);
+function emitCachedTile4(kind, xStage, tileM, biVar = 'bi', opts = {}) {
+  return emitCachedTileRows(kind, xStage, tileM, MATMUL4_ROWS, biVar, opts);
 }
 
 // Eight weight streams of the four-row fused SwiGLU: gate and up for row0..row3.
@@ -893,7 +1064,24 @@ const FUSED_ROWS = [
 // token slot costs exactly `dot(w4a, x4a) + dot(w4b, x4b)` -- no per-token
 // scale multiply, no per-token min subtract. `cachedTilePieces` returns the
 // pieces separately so the CPU tests can evaluate the emitted text row by row.
-function cachedTilePieces(kind, xStage, tileM, rows, biVar = 'bi') {
+// Task 6710: the prefill tile body adopts the task-6690 decode micro-rewrites
+// for Q4_K / Q5_K -- ONE fused scale+min pair unpack per block per row instead
+// of two `get_scale_min_k4w` calls, and ONE `unpack2x16float` of the d|dmin word
+// instead of two. Both are pure register/ALU rewrites (identical bytes in,
+// identical values out), so the tiled accumulation stays bit-identical. The
+// `prefillScalePair` / `prefillUnpackDqdm` options (default true) let a caller
+// reproduce the pre-6710 emission byte-for-byte for parity comparison.
+function cachedTilePieces(kind, xStage, tileM, rows, biVar = 'bi', opts = {}) {
+  const prefillScalePair = opts.prefillScalePair !== false;
+  const prefillUnpackDqdm = opts.prefillUnpackDqdm !== false;
+  // Task 6770: two more bit-identical prefill-body rewrites. Q6_K pre-shifts the
+  // qh word once per block (`shiftFold`: 2 shifts + 8 constant-shift masks
+  // instead of 8 variable shifts), and Q8_0 fuses its per-block f16 scale into
+  // one word read + a hoisted half select (`scaleFuse`). `prefillShiftFold:
+  // false` / `prefillScaleFuse: false` reproduce the pre-6770 emission so the
+  // parity tests can compare old vs optimized text/value.
+  const prefillShiftFold = opts.prefillShiftFold !== false;
+  const prefillScaleFuse = opts.prefillScaleFuse !== false;
   const xp = cachedXOffsets(kind);
   // Task 6475: hoist the per-block weight byte base out of the eight (fused) /
   // four (MatMul) row bodies. `boff = bi * <stride>u` is emitted ONCE per block
@@ -911,6 +1099,17 @@ function cachedTilePieces(kind, xStage, tileM, rows, biVar = 'bi') {
       tile: { tokens: tileM, mbVar: 'mb' },
       tileBody: true,
       blockBase: boff,
+      scalePair: prefillScalePair,
+      unpackDqdm: prefillUnpackDqdm,
+      // Task 6800: Q5_K joins Q6_K on the shiftFold path. Q5_K's 5th-bit word
+      // shift was still re-derived per weight in the prefill tile even though
+      // `emitCachedBlock` (and the task-6690 decode body) already support the
+      // folded form: `h5lo = (hw >> q5sh) << 4u` / `h5hi = (hw >> (q5sh+1)) << 4u`
+      // hoisted once per block turns each of the eight 5th-bit extracts into a
+      // constant shift + 0x10 mask instead of a variable shift, mask and `<< 4`.
+      // `prefillShiftFold: false` still reproduces the pre-6770/pre-6800 text.
+      shiftFold: prefillShiftFold && (kind === 'q6k' || kind === 'q5k'),
+      scaleFuse: prefillScaleFuse && kind === 'q8_0',
       // Task 6415: the 2-block unrolled constant-bank prefill loop binds the
       // odd (bank 1) block body to a local `bi1 = bi + 1u` / the odd tail to
       // `bt`, so the weight byte base follows the block while the activation
@@ -958,8 +1157,8 @@ ${guarded}
   };
 }
 
-function emitCachedTileRows(kind, xStage, tileM, rows, biVar = 'bi') {
-  return cachedTilePieces(kind, xStage, tileM, rows, biVar).loop;
+function emitCachedTileRows(kind, xStage, tileM, rows, biVar = 'bi', opts = {}) {
+  return cachedTilePieces(kind, xStage, tileM, rows, biVar, opts).loop;
 }
 
 // Test/probe surface for the prefill weight-reuse tile (task 6315): the hoisted
@@ -972,8 +1171,17 @@ export function buildCachedTileProbe(kind, opts = {}) {
   const rows = opts.rows === 'fused' ? FUSED_ROWS : MATMUL4_ROWS;
   const xStage = (e, t) =>
     f16 ? `f32(xs_tile[${t} + (${e})])` : `xs_tile[${t} + (${e})]`;
-  const pieces = cachedTilePieces(kind, xStage, tileM, rows);
-  return { hoist: emitCachedLaneHoist(kind), tileM, rows, ...pieces };
+  const pieces = cachedTilePieces(kind, xStage, tileM, rows, 'bi', opts);
+  return {
+    hoist: emitCachedLaneHoist(kind),
+    tileM,
+    rows,
+    scalePair: opts.prefillScalePair !== false,
+    unpackDqdm: opts.prefillUnpackDqdm !== false,
+    shiftFold: opts.prefillShiftFold !== false && (kind === 'q6k' || kind === 'q5k'),
+    scaleFuse: opts.prefillScaleFuse !== false && kind === 'q8_0',
+    ...pieces,
+  };
 }
 
 // Shared cached prefill tile loop for buildMatmulWgsl, buildPackedMatmulWgsl and
@@ -1003,7 +1211,16 @@ export function buildCachedTileProbe(kind, opts = {}) {
 // reading through `bankPrefix` (`''` for bank 0, `<tileM*256>u + ` for bank 1)
 // and the weight byte base `biVar`; `stageExpr(biVar)` stages one f32 activation
 // (already f16-clamped when needed) for block `biVar`.
-function emitPrefillCachedLoop({ quantKind, layout, tileM, buildBody, pingPong, stageExpr }) {
+function emitPrefillCachedLoop({
+  quantKind,
+  layout,
+  tileM,
+  buildBody,
+  pingPong,
+  stageExpr,
+  stageExprHoisted,
+  hoistStage = false,
+}) {
   const bytes = cachedBlockBytes(quantKind, layout);
   const bankBytes = `${tileM * 256}u`;
   const prelude = /* wgsl */ `  let n_blocks = cols >> 8u;
@@ -1024,16 +1241,34 @@ ${emitCachedLaneHoist(quantKind)}
   // the workgroup), so a partial tail stages only `mrem * 256` activations
   // instead of the full `tileM * 256` and the per-element `tok < batch.m`
   // guard is no longer needed: `lt < mrem * 256` implies `mb + (lt>>8) < m`.
-  const stageInto = (bankPrefix, biVar, indent = '      ') => /* wgsl */ `${indent}for (var lt: u32 = lin; lt < mrem * 256u; lt = lt + 128u) {
+  const stageInto = (bankPrefix, biVar, sfx, indent = '      ') => /* wgsl */ `${indent}for (var lt: u32 = lin; lt < mrem * 256u; lt = lt + 128u) {
 ${indent}  let tok = mb + (lt >> 8u);
 ${indent}  xs_tile[${bankPrefix}lt] = ${stageExpr(biVar)};
 ${indent}}`;
+  // Task 6800: hoisted staging address. The old body re-derived the token row
+  // (`mb + (lt >> 8u)`), the token byte base (`tok * cols`) and the block byte
+  // base (`biVar * 256u`) for EVERY staged element -- eight int mul/add/shift
+  // chains per lane per block on a 256-column tile. `sbase` is one add per
+  // block, `soff`/`tbase` one multiply each per token, so each element is a
+  // bare `soff + lt` global read and a `tbase + lt` shared write. Same values,
+  // same lane-to-index map, same barrier position: bit-identical, and the tile
+  // is still staged before the single `workgroupBarrier()`. Escape hatch:
+  // `{ prefillStageHoist: false }` reproduces the old emission byte-for-byte.
+  const stageIntoHoisted = (bankPrefix, biVar, sfx, indent = '      ') => /* wgsl */ `${indent}let sbase${sfx} = mb * cols + ${biVar} * 256u;
+${indent}for (var st${sfx}: u32 = 0u; st${sfx} < mrem; st${sfx} = st${sfx} + 1u) {
+${indent}  let soff${sfx} = sbase${sfx} + st${sfx} * cols;
+${indent}  let tbase${sfx} = st${sfx} * 256u;
+${indent}  for (var lt: u32 = lin; lt < 256u; lt = lt + 128u) {
+${indent}    xs_tile[${bankPrefix}tbase${sfx} + lt] = ${stageExprHoisted(biVar, sfx)};
+${indent}  }
+${indent}}`;
+  const stage = hoistStage && stageExprHoisted ? stageIntoHoisted : stageInto;
   if (!pingPong) {
     // Single-bank path: `bi` outer, `mb` inner, the exact two-barrier sequence.
     return `${prelude}  for (var bi: u32 = 0u; bi < n_blocks; bi = bi + 1u) {
     for (var mb: u32 = 0u; mb < batch.m; mb = mb + ${tileM}u) {
       let mrem = min(${tileM}u, batch.m - mb);
-${stageInto('', 'bi')}
+${stage('', 'bi', '')}
       workgroupBarrier();
       if (row0 < rows) {
 ${buildBody('', 'bi')}
@@ -1049,7 +1284,7 @@ ${buildBody('', 'bi')}
     for (var bi: u32 = 0u; bi + 1u < n_blocks; bi = bi + 2u) {
       {
         // Bank 0 (constant LDS base 0u): block bi.
-${stageInto('', 'bi', '        ')}
+${stage('', 'bi', '', '        ')}
         workgroupBarrier();
         if (row0 < rows) {
 ${buildBody('', 'bi')}
@@ -1058,7 +1293,7 @@ ${buildBody('', 'bi')}
       {
         // Bank 1 (constant LDS base ${tileM * 256}u): block bi + 1u.
         let bi1 = bi + 1u;
-${stageInto(`${bankBytes} + `, 'bi1', '        ')}
+${stage(`${bankBytes} + `, 'bi1', '1', '        ')}
         workgroupBarrier();
         if (row0 < rows) {
 ${buildBody(`${bankBytes} + `, 'bi1')}
@@ -1070,7 +1305,7 @@ ${buildBody(`${bankBytes} + `, 'bi1')}
         // Odd tail: the final block reuses bank 0 (the preceding pair step read
         // bank 1, so overwriting bank 0 here is safe).
         let bt = n_blocks - 1u;
-${stageInto('', 'bt', '        ')}
+${stage('', 'bt', 't', '        ')}
         workgroupBarrier();
         if (row0 < rows) {
 ${buildBody('', 'bt')}
@@ -1084,8 +1319,8 @@ ${buildBody('', 'bt')}
   }`;
 }
 
-function emitFusedTile8(kind, xStage, tileM, biVar = 'bi') {
-  return emitCachedTileRows(kind, xStage, tileM, FUSED_ROWS, biVar);
+function emitFusedTile8(kind, xStage, tileM, biVar = 'bi', opts = {}) {
+  return emitCachedTileRows(kind, xStage, tileM, FUSED_ROWS, biVar, opts);
 }
 
 // Full body (own block/token loops) for Q8_0 (32-wide blocks, no x staging) and
@@ -1437,16 +1672,31 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
   // independent of `tileM`; `tileM` only scales the staged tile. The 16-row
   // layout keeps workgroup memory at 512*4 (smem) + 32*4 (part) + tileM*256*4 =
   // 10368 B for f32 tileM=8 (6272 B for f16) -- inside the 16 KiB budget.
+  // Task 6680: size the four per-token accumulator arrays to the caller's chunk
+  // cap (`opts.maxM`, default 16) so a mobile BATCH_CAP=4 build drops 48 f32 of
+  // dead accumulator registers per lane.
+  const accSlots = resolvePrefillAccSlots(opts);
   const tileM = resolvePrefillTileM(opts);
   pingPong = cached && prefillXsPingPongFits({ tileM, f16, useSg });
+  // Task 6800: hoisted staging read (`soff` is the per-token token byte base
+  // precomputed by emitPrefillCachedLoop). Escape hatch: prefillStageHoist:false.
+  const stageExprHoisted = (biVar, sfx) => f16
+    ? emitF16Stage(`x_buf[soff${sfx} + lt]`)
+    : `x_buf[soff${sfx} + lt]`;
   const stageExpr = (biVar) => f16
     ? emitF16Stage(`x_buf[tok * cols + ${biVar} * 256u + (lt & 255u)]`)
     : `x_buf[tok * cols + ${biVar} * 256u + (lt & 255u)]`;
   // Task 6415: the cached tile body is built per bank prefix so the activation
   // read folds to a compile-time constant LDS base inside the unrolled loop.
   const buildBody = cached
-    ? (prefix, biVar) => emitCachedTile4(quantKind, xStageFor(prefix), tileM, biVar)
+    ? (prefix, biVar) => emitCachedTile4(quantKind, xStageFor(prefix), tileM, biVar, opts)
     : () => '';
+  // Task 6710: Q4_K / Q5_K tile bodies now use the fused scale+min pair unpack,
+  // so the (buffer-independent) helper must be declared once in the module.
+  const prefillPair = cached && (quantKind === 'q4k' || quantKind === 'q5k') &&
+    opts.prefillScalePair !== false
+    ? emitScalePairHelper('')
+    : '';
   // q8_0 keeps a live uncached fallback for hidden sizes that are not a
   // multiple of the 256-column super-block (small test shapes, unusual dims).
   // Task 6390: f32 (like q8_0) keeps a live uncached fallback for hidden sizes
@@ -1467,6 +1717,8 @@ export function buildMatmulWgsl(quantKind, opts = {}) {
     buildBody,
     pingPong,
     stageExpr,
+    stageExprHoisted,
+    hoistStage: opts.prefillStageHoist !== false,
   });
   const uncachedLoop = MATMUL4_ROWS.map(
     (r, k) => /* wgsl */ `  if (${r.row} < rows) {
@@ -1501,7 +1753,7 @@ ${uncachedLoop}
 @group(0) @binding(2) var<storage, read_write> y_buf: array<f32>;
 @group(0) @binding(3) var<uniform> params: MatmulParams;
 @group(0) @binding(4) var<uniform> batch: BatchParams;
-${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}
+${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}${prefillPair}
 var<workgroup> smem: array<f32, 512>;${useSg ? `\nvar<workgroup> part: array<f32, 32>;` : ''}${cached ? `\nvar<workgroup> xs_tile: array<${f16 ? 'f16' : 'f32'}, ${tileM * 256 * (pingPong ? 2 : 1)}>;` : ''}
 
 @compute @workgroup_size(128, 1, 1)
@@ -1520,11 +1772,11 @@ fn main(
   let row3 = row0 + 12u;
   let rows = params.rows;
   let cols = params.cols;
-  var acc: array<f32, 16>;
-  var acc2: array<f32, 16>;
-  var acc3: array<f32, 16>;
-  var acc4: array<f32, 16>;
-  for (var zi: u32 = 0u; zi < 16u; zi = zi + 1u) {
+  var acc: array<f32, ${accSlots}>;
+  var acc2: array<f32, ${accSlots}>;
+  var acc3: array<f32, ${accSlots}>;
+  var acc4: array<f32, ${accSlots}>;
+  for (var zi: u32 = 0u; zi < ${accSlots}u; zi = zi + 1u) {
     acc[zi] = 0.0;
     acc2[zi] = 0.0;
     acc3[zi] = 0.0;
@@ -1838,6 +2090,102 @@ export function auditQuantInnerLoop(opts = {}) {
   };
 }
 
+// ---- Task 6725: elementwise / norm / activation dispatch fusion audit -------
+//
+// Static, CPU-only audit of the norm + residual + abliteration elementwise
+// chain in the decode and prefill walks. Across 24-28 layers every layer used to
+// run a standalone residual add and a standalone RMSNorm as separate passes over
+// the full hidden state, each paying a dispatch plus a full-width global
+// read/write. This audit reports, per emitted kernel:
+//   * `fuses` -- which elementwise ops are folded into the single pass (detected
+//     from the bindings the kernel actually reads: `delta_buf` => residual add,
+//     `refusal_dirs` => abliteration projection, `layer_rms` => RMS telemetry,
+//     `w_norm` => the RMSNorm write);
+//   * `rowStaged` -- the accumulated row is staged in workgroup memory so the
+//     norm epilogue reads it back from shared memory instead of issuing a second
+//     full-width global load (`var<workgroup> srow` + `let staged = n <= ...`);
+//   * `reductionTrimmed` -- the barrier tree starts below the zero-padded lane
+//     width (`max(nvec, n - tail)`), dropping stages whose partials are exact 0;
+//   * `barrierStages` -- the number of `workgroupBarrier()` tree stages that
+//     remain for a representative shipping width.
+// `normReductionStages(n)` is the pure-JS mirror of the emitted trim and is used
+// by the parity tests to prove the trimmed tree is bit-identical.
+export const NORM_ELEMENTWISE_VARIANTS = Object.freeze([
+  { name: 'rmsnorm', stage: 'norm', build: (o) => buildRmsNormWgsl(o) },
+  { name: 'res_add_norm', stage: 'norm', build: (o) => buildResAddRmsNormWgsl(o) },
+  { name: 'res_post_norm', stage: 'norm', build: (o) => buildResidualPostNormWgsl(o) },
+  { name: 'res_post_norm_prefill', stage: 'norm', build: (o) => buildResidualPostNormPrefillWgsl(o) },
+  // `post_layer` is the pre-fusion reference kernel (residual + abliteration +
+  // telemetry with NO norm epilogue, used only when the fused tail norm is
+  // disabled). It trims its trees too but cannot stage a norm row it never writes.
+  { name: 'post_layer', stage: 'norm', legacy: true, build: (o) => buildPostLayerWgsl(o) },
+]);
+
+// Number of 256-lane barrier-tree stages the emitted trim leaves for a row of `n`
+// f32 elements: start at the highest power of two below the active lane count
+// (`max(nvec, n - tail)`), then halve to 1.
+export function normReductionStages(n) {
+  const width = n >>> 0;
+  const nvec = width >>> 2;
+  const tail = nvec << 2;
+  const active = Math.max(nvec, width - tail);
+  let stride = 128;
+  while (stride >= Math.max(active, 1)) stride >>= 1;
+  let stages = 0;
+  while (stride > 0) {
+    stages += 1;
+    stride >>= 1;
+  }
+  return stages;
+}
+
+export function auditNormElementwiseFusion(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const lint = o.lint !== false;
+  const shaderOpts = o.shaderOpts || {};
+  const width = Number.isInteger(o.n) && o.n > 0 ? o.n : 1536;
+  const perVariant = [];
+  for (const variant of NORM_ELEMENTWISE_VARIANTS) {
+    const src = variant.build(shaderOpts);
+    const fuses = [];
+    if (/delta_buf/.test(src)) fuses.push('residual_add');
+    if (/refusal_dirs/.test(src)) fuses.push('abliteration');
+    if (/layer_rms/.test(src)) fuses.push('rms_telemetry');
+    if (/w_norm/.test(src)) fuses.push('rmsnorm');
+    const rowStaged = /var<workgroup>\s+srow\s*:\s*array<f32,\s*\d+>/.test(src)
+      && /let staged = n <= \d+u;/.test(src);
+    const reductionTrimmed = /while \(stride >= max\(max\(nvec, n - /.test(src);
+    const violations = lint ? lintWgslHygiene(src) : [];
+    perVariant.push({
+      name: variant.name,
+      stage: variant.stage,
+      legacy: variant.legacy === true,
+      fuses,
+      rowStaged,
+      reductionTrimmed,
+      barrierStages: normReductionStages(width),
+      workgroupBytes: sumWorkgroupBytes(src),
+      storageBindings: countStorageBindings(src),
+      lintClean: violations.length === 0,
+    });
+  }
+  const fused = perVariant.filter((v) => !v.legacy);
+  const allLintClean = perVariant.every((v) => v.lintClean);
+  const allTrimmed = perVariant.every((v) => v.reductionTrimmed);
+  const allStaged = fused.every((v) => v.rowStaged);
+  const maxWorkgroupBytes = Math.max(...perVariant.map((v) => v.workgroupBytes));
+  return {
+    width,
+    variants: NORM_ELEMENTWISE_VARIANTS.map((v) => v.name),
+    perVariant,
+    maxWorkgroupBytes,
+    allLintClean,
+    allTrimmed,
+    allStaged,
+    ok: allLintClean && allTrimmed && allStaged && maxWorkgroupBytes <= 16 * 1024,
+  };
+}
+
 // Four-row reduction for the decode kernel: rows ry+0/4/8/12 each own a
 // contiguous 32-lane segment of the 128-lane 1D workgroup, so a 32-lane subgroup
 // covers exactly one row and a 16-lane subgroup covers half a row. The barrier
@@ -1955,6 +2303,14 @@ function buildMatvecDecodeWgsl(quantKind, opts = {}, rowsPerLane = MATVEC_DEC_RO
   // of writing a standalone scratch vector, so a following residual-add pass
   // (and its two global memory round-trips) disappears for this projection.
   const residual = !!opts.residualEpilogue;
+  // Task 6690: decode inner-loop scale-unpack / shift-mask reuse, on by default
+  // for the cached K-quants. `decodeUnpack2: false` reproduces the pre-6690
+  // emission exactly (used by the parity test to compare old vs optimized).
+  const unpack2 = opts.decodeUnpack2 !== false;
+  // The fused scale+min pair helper is only referenced by Q4_K / Q5_K bodies.
+  const pairHelper = unpack2 && cached && (quantKind === 'q4k' || quantKind === 'q5k')
+    ? emitScalePairHelper('')
+    : '';
   const sgMode = opts.subgroups
     ? chooseSubgroupMode({
         hasSubgroups: true,
@@ -1993,7 +2349,11 @@ function buildMatvecDecodeWgsl(quantKind, opts = {}, rowsPerLane = MATVEC_DEC_RO
           decodeILP: true,
           // Task 6650: scale-factoring for the plain decode MatVec only. The
           // residual-epilogue variant keeps the task-6615 dual-accumulator form.
-          factorScale: !residual && (quantKind === 'q5k' || quantKind === 'q6k'),
+          // Task 6690: extended to Q4_K (w = code*ds - dm factors the same way
+          // as Q5_K) and paired with the fused scale+min unpack / shift-fold.
+          factorScale: !residual && unpack2 && (quantKind === 'q5k' || quantKind === 'q6k' || quantKind === 'q4k'),
+          scalePair: unpack2,
+          shiftFold: unpack2,
         }),
       );
       const guards = blocks
@@ -2140,7 +2500,7 @@ ${genericLoop}
 @group(0) @binding(2) var<storage, read_write> ${residual ? 'res_buf' : 'y_buf'}: array<f32>;
 @group(0) @binding(3) var<uniform> params: MatmulParams;
 @group(0) @binding(4) var<uniform> batch: BatchParams;${residual ? '\n@group(0) @binding(5) var<storage, read> controls: array<vec4<f32>>;' : ''}
-${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}${emitLoaders('3', 'w_buf')}${emitLoaders('4', 'w_buf')}
+${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}${emitLoaders('3', 'w_buf')}${emitLoaders('4', 'w_buf')}${pairHelper}
 var<workgroup> red: array<f32, 512>;${useSg ? `\nvar<workgroup> part: array<f32, 32>;` : ''}${cached ? `\nvar<workgroup> xs: array<${f16 ? 'f16' : 'f32'}, 512>;` : ''}
 
 @compute @workgroup_size(128, 1, 1)
@@ -2572,6 +2932,16 @@ export function buildDecodeFusedSwiGLUWgsl(quantKind, opts = {}) {
   const layout = QUANT_LAYOUT[quantKind] || QUANT_LAYOUT.f32;
   const cached = !!layout.cachedX;
   const f16 = !!opts.shaderF16;
+  // Task 6745: the fused FFN gate+up decode body opts into the task-6690
+  // scale-unpack reuse -- ONE fused Q4_K/Q5_K scale+min pair unpack per block
+  // per stream instead of two `get_scale_min_k4w` calls, and the pre-shifted
+  // Q5_K/Q6_K 5th-/6th-bit extraction (`(h5 >> k) & 0x10/0x30`). The packed
+  // d|dmin word is already single-unpacked via `decodeILP`. `factorScale` stays
+  // OFF so the task-6615 dual-accumulator `(dpa + dpb)` contract (weights scaled
+  // first) is byte-identical; only the redundant scale-pair decode and the
+  // per-weight high-bit shifts are removed. `decodeFusedUnpack2: false`
+  // reproduces the pre-6745 emission exactly (used by the parity test).
+  const unpack2 = opts.decodeFusedUnpack2 !== false;
   const sgMode = opts.subgroups
     ? chooseSubgroupMode({
         hasSubgroups: true,
@@ -2613,6 +2983,9 @@ export function buildDecodeFusedSwiGLUWgsl(quantKind, opts = {}) {
           biVar,
           blockBase: boff,
           decodeILP: true,
+          // Task 6745: fused scale+min pair unpack (Q4_K/Q5_K) + pre-shifted
+          // high-bit extraction (Q5_K/Q6_K). factorScale stays off.
+          ...(unpack2 ? { scalePair: true, shiftFold: true } : {}),
           ...(xNames ? { xNames } : {}),
         });
       const lines = [];
@@ -2682,6 +3055,12 @@ ${uncachedLoop}
         : cachedLoop;
 
   const reduce = emitDecodeFusedReduce4(useSg);
+  // Task 6745: the fused pair helper is buffer-independent (pure arithmetic on
+  // the three packed scale words), so it is declared once and shared by both the
+  // gate (`G`) and up (`U`) weight streams.
+  const pairHelper = unpack2 && cached && (quantKind === 'q4k' || quantKind === 'q5k')
+    ? emitScalePairHelper('')
+    : '';
   const sgParams = useSg
     ? `,
   @builtin(subgroup_size) sg_size: u32,
@@ -2698,7 +3077,7 @@ ${WGSL_MATH}
 @group(0) @binding(4) var<uniform> params: MatmulParams;
 @group(0) @binding(5) var<uniform> batch: BatchParams;
 ${emitLoaders('G', 'w_gate')}
-${emitLoaders('U', 'w_up')}
+${emitLoaders('U', 'w_up')}${pairHelper}
 var<workgroup> redG: array<f32, 512>;
 var<workgroup> redU: array<f32, 512>;${useSg ? `\nvar<workgroup> partG: array<f32, 32>;\nvar<workgroup> partU: array<f32, 32>;` : ''}${cached ? `\nvar<workgroup> xs: array<${f16 ? 'f16' : 'f32'}, 512>;` : ''}
 
@@ -2788,17 +3167,17 @@ function emitEmbedBlock(kind, sink) {
     const head = /* wgsl */ `let base = row_off + bi * 144u;
 let woff = base >> 2u;
 let dqdm = w_buf[woff];
-let dq = unpack2x16float(dqdm).x;
-let dmin = unpack2x16float(dqdm).y;
+let dqp = unpack2x16float(dqdm);
+let dq = dqp.x;
+let dmin = dqp.y;
 let sc0 = w_buf[woff + 1u];
 let sc1 = w_buf[woff + 2u];
 let sc2 = w_buf[woff + 3u];
-let sm1 = get_scale_min_k4w(sc0, sc1, sc2, cq * 2u);
-let sm2 = get_scale_min_k4w(sc0, sc1, sc2, cq * 2u + 1u);
-let ds1 = dq * sm1.x;
-let dm1 = dmin * sm1.y;
-let ds2 = dq * sm2.x;
-let dm2 = dmin * sm2.y;
+let smp = get_scale_min_k4w_pair(sc0, sc1, sc2, cq);
+let ds1 = dq * smp.x;
+let dm1 = dmin * smp.y;
+let ds2 = dq * smp.z;
+let dm2 = dmin * smp.w;
 let qw = w_buf[woff + 4u + qoff];`;
     const low = ['qw & 0x0fu', '(qw >> 8u) & 0x0fu', '(qw >> 16u) & 0x0fu', '(qw >> 24u) & 0x0fu'];
     const high = ['(qw >> 4u) & 0x0fu', '(qw >> 12u) & 0x0fu', '(qw >> 20u) & 0x0fu', '(qw >> 28u) & 0x0fu'];
@@ -2815,26 +3194,29 @@ let qw = w_buf[woff + 4u + qoff];`;
     const head = /* wgsl */ `let base = row_off + bi * 176u;
 let woff = base >> 2u;
 let dqdm = w_buf[woff];
-let dq = unpack2x16float(dqdm).x;
-let dmin = unpack2x16float(dqdm).y;
+let dqp = unpack2x16float(dqdm);
+let dq = dqp.x;
+let dmin = dqp.y;
 let sc0 = w_buf[woff + 1u];
 let sc1 = w_buf[woff + 2u];
 let sc2 = w_buf[woff + 3u];
-let sm1 = get_scale_min_k4w(sc0, sc1, sc2, cq * 2u);
-let sm2 = get_scale_min_k4w(sc0, sc1, sc2, cq * 2u + 1u);
-let ds1 = dq * sm1.x;
-let dm1 = dmin * sm1.y;
-let ds2 = dq * sm2.x;
-let dm2 = dmin * sm2.y;
+let smp = get_scale_min_k4w_pair(sc0, sc1, sc2, cq);
+let ds1 = dq * smp.x;
+let dm1 = dmin * smp.y;
+let ds2 = dq * smp.z;
+let dm2 = dmin * smp.w;
 let qw = w_buf[woff + 12u + qoff];
-let hw = w_buf[woff + 4u + qhw];`;
-    // Task 6640: bit-shift 5th-bit extraction (mirrors the cached decode body):
+let hw = w_buf[woff + 4u + qhw];
+let h5lo = (hw >> q5sh) << 4u;
+let h5hi = (hw >> (q5sh + 1u)) << 4u;`;
+    // Task 6765: bit-shift 5th-bit extraction (mirrors the cached decode body):
     // the qh bit for the t-th low nibble is at (t*8 + cq*2), for the t-th high
-    // nibble at (t*8 + cq*2 + 1), so `& 1u << 4u` replaces select(0u,16u,…).
-    const low = (t) =>
-      `f32(((qw >> ${t * 8}u) & 0x0fu) + (((hw >> (${t * 8}u + q5sh)) & 1u) << 4u))`;
-    const high = (t) =>
-      `f32(((qw >> ${t * 8 + 4}u) & 0x0fu) + (((hw >> (${t * 8}u + q5sh + 1u)) & 1u) << 4u))`;
+    // nibble at (t*8 + cq*2 + 1). Pre-shifting the qh word by q5sh (+1) and 4
+    // ONCE per block turns each 5th bit into `(h5 >> (t*8)) & 16u` -- a constant
+    // shift + mask instead of a variable shift, mask and `<< 4` per weight
+    // (exactly the task-6690 decode `shiftFold`, bit-identical values).
+    const low = (t) => `f32(((qw >> ${t * 8}u) & 0x0fu) + ((h5lo >> ${t * 8}u) & 16u))`;
+    const high = (t) => `f32(((qw >> ${t * 8 + 4}u) & 0x0fu) + ((h5hi >> ${t * 8}u) & 16u))`;
     const vals = [];
     for (let t = 0; t < 4; t++) vals.push(store(t, `bi * 256u + xo + ${t}u`, `ds1 * ${low(t)} - dm1`));
     for (let t = 0; t < 4; t++) vals.push(store(t + 4, `bi * 256u + xo + ${32 + t}u`, `ds2 * ${high(t)} - dm2`));
@@ -2861,6 +3243,8 @@ let qw = select(qa, (qa >> 16u) | (qb << 16u), odd);
 let ha = w_buf[woff + (qhOff >> 2u)];
 let hb = w_buf[woff + (qhOff >> 2u) + 1u];
 let hw = select(ha, (ha >> 16u) | (hb << 16u), odd);
+let h5a = (hw >> sh0) << 4u;
+let h5b = (hw >> sh1) << 4u;
 let s0 = w_buf[woff + (sOff >> 2u)];
 let s1 = w_buf[woff + (sOff >> 2u) + 1u];
 let s2 = w_buf[woff + (sOff >> 2u) + 2u];
@@ -2873,9 +3257,9 @@ let scD = f32(i32(sw1 << ((1u - isIdx) * 8u)) >> 24);
 let dsA = dq * select(scA, scB, hiReg);
 let dsB = dq * select(scC, scD, hiReg);`;
     const vA = (t) =>
-      `f32(i32(((qw >> ${t * 8}u) & 0x0fu) | (((hw >> (${t * 8}u + sh0)) & 3u) << 4u)) - 32) * dsA`;
+      `f32(i32(((qw >> ${t * 8}u) & 0x0fu) | ((h5a >> ${t * 8}u) & 0x30u)) - 32) * dsA`;
     const vB = (t) =>
-      `f32(i32(((qw >> ${t * 8 + 4}u) & 0x0fu) | (((hw >> (${t * 8}u + sh1)) & 3u) << 4u)) - 32) * dsB`;
+      `f32(i32(((qw >> ${t * 8 + 4}u) & 0x0fu) | ((h5b >> ${t * 8}u) & 0x30u)) - 32) * dsB`;
     const vals = [];
     for (let t = 0; t < 4; t++) vals.push(store(t, `bi * 256u + offA + ${t}u`, vA(t)));
     for (let t = 0; t < 4; t++) vals.push(store(t + 4, `bi * 256u + offB + ${t}u`, vB(t)));
@@ -3011,7 +3395,7 @@ ${WGSL_STEP_HDR}
 @group(0) @binding(2) var<storage, read_write> out_buf: array<f32>;
 @group(0) @binding(3) var<uniform> params: EmbedParams;
 @group(0) @binding(4) var<uniform> step: StepHdr;
-${emitLoaders('', 'w_buf')}
+${emitLoaders('', 'w_buf')}${kind === 'q4k' || kind === 'q5k' ? emitScalePairHelper('') : ''}
 @compute @workgroup_size(128, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
@@ -3148,7 +3532,7 @@ ${WGSL_STEP_HDR}
 @group(0) @binding(4) var<storage, read> w_norm: array<f32>;
 @group(0) @binding(5) var<uniform> params: EmbedNormParams;
 @group(0) @binding(6) var<uniform> step: StepHdr;
-${emitLoaders('', 'w_buf')}
+${emitLoaders('', 'w_buf')}${kind === 'q4k' || kind === 'q5k' ? emitScalePairHelper('') : ''}
 var<workgroup> xrow: array<f32, ${EMBED_NORM_STAGE_MAX}>;
 var<workgroup> red: array<f32, ${EMBED_NORM_RED_LANES}>;
 
@@ -3408,16 +3792,28 @@ export function buildPackedMatmulWgsl(quantKind, opts = {}) {
   // drops to ceil(rowsTotal / 16). Each row resolves its own packed output
   // region through the params region table, so one workgroup can straddle up to
   // four regions cleanly (rows 15/16, 31/32, ... of the packed buffer).
+  // Task 6680: accumulator slots sized to the chunk cap (see buildMatmulWgsl).
+  const accSlots = resolvePrefillAccSlots(opts);
   const tileM = resolvePrefillTileM(opts);
   pingPong = cached && prefillXsPingPongFits({ tileM, f16, useSg });
+  // Task 6800: hoisted staging read (`soff` is the per-token token byte base
+  // precomputed by emitPrefillCachedLoop). Escape hatch: prefillStageHoist:false.
+  const stageExprHoisted = (biVar, sfx) => f16
+    ? emitF16Stage(`x_buf[soff${sfx} + lt]`)
+    : `x_buf[soff${sfx} + lt]`;
   const stageExpr = (biVar) => f16
     ? emitF16Stage(`x_buf[tok * cols + ${biVar} * 256u + (lt & 255u)]`)
     : `x_buf[tok * cols + ${biVar} * 256u + (lt & 255u)]`;
   // Task 6415: the cached tile body is built per bank prefix so the activation
   // read folds to a compile-time constant LDS base inside the unrolled loop.
   const buildBody = cached
-    ? (prefix, biVar) => emitCachedTile4(quantKind, xStageFor(prefix), tileM, biVar)
+    ? (prefix, biVar) => emitCachedTile4(quantKind, xStageFor(prefix), tileM, biVar, opts)
     : () => '';
+  // Task 6710: same fused scale+min pair helper as buildMatmulWgsl.
+  const prefillPair = cached && (quantKind === 'q4k' || quantKind === 'q5k') &&
+    opts.prefillScalePair !== false
+    ? emitScalePairHelper('')
+    : '';
   // Task 6390: f32 (like q8_0) keeps a live uncached fallback for hidden sizes
   // that are not a multiple of the 256-column super-block.
   const needsFallback = quantKind === 'q8_0' || quantKind === 'f32';
@@ -3436,6 +3832,8 @@ export function buildPackedMatmulWgsl(quantKind, opts = {}) {
     buildBody,
     pingPong,
     stageExpr,
+    stageExprHoisted,
+    hoistStage: opts.prefillStageHoist !== false,
   });
   const uncachedLoop = MATMUL4_ROWS.map(
     (r, k) => /* wgsl */ `  if (${r.row} < rows) {
@@ -3505,7 +3903,7 @@ struct PackedMatmulParams {
 @group(0) @binding(2) var<storage, read_write> y_buf: array<f32>;
 @group(0) @binding(3) var<uniform> params: PackedMatmulParams;
 @group(0) @binding(4) var<uniform> batch: BatchParams;
-${emitLoaders('', 'w_buf')}
+${emitLoaders('', 'w_buf')}${prefillPair}
 var<workgroup> smem: array<f32, 512>;${useSg ? `\nvar<workgroup> part: array<f32, 32>;` : ''}${cached ? `\nvar<workgroup> xs_tile: array<${f16 ? 'f16' : 'f32'}, ${tileM * 256 * (pingPong ? 2 : 1)}>;` : ''}
 
 @compute @workgroup_size(128, 1, 1)
@@ -3524,11 +3922,11 @@ fn main(
   let row3 = row0 + 12u;
   let rows = params.rows;
   let cols = params.cols;
-  var acc: array<f32, 16>;
-  var acc2: array<f32, 16>;
-  var acc3: array<f32, 16>;
-  var acc4: array<f32, 16>;
-  for (var zi: u32 = 0u; zi < 16u; zi = zi + 1u) {
+  var acc: array<f32, ${accSlots}>;
+  var acc2: array<f32, ${accSlots}>;
+  var acc3: array<f32, ${accSlots}>;
+  var acc4: array<f32, ${accSlots}>;
+  for (var zi: u32 = 0u; zi < ${accSlots}u; zi = zi + 1u) {
     acc[zi] = 0.0;
     acc2[zi] = 0.0;
     acc3[zi] = 0.0;
@@ -3578,19 +3976,33 @@ export function buildFusedSwiGLUWgsl(quantKind, opts = {}) {
   // projections in a single token loop, and wgX halves to ceil(rows/16) on both
   // the mobile (M = 4, one tile) and desktop (M = 16) chunks. `tileM` is capped
   // at 4 to keep the eight live accumulators from spilling.
+  // Task 6680: accumulator slots sized to the chunk cap (see buildMatmulWgsl).
+  const accSlots = resolvePrefillAccSlots(opts);
   const tileM = resolveFusedTileM(opts);
   pingPong = cached && prefillXsPingPongFits({ tileM, f16, useSg });
   // Task 6390: f32 (like q8_0) keeps a live uncached fallback for hidden sizes
   // that are not a multiple of the 256-column super-block.
   const needsFallback = quantKind === 'q8_0' || quantKind === 'f32';
+  // Task 6800: hoisted staging read (`soff` is the per-token token byte base
+  // precomputed by emitPrefillCachedLoop). Escape hatch: prefillStageHoist:false.
+  const stageExprHoisted = (biVar, sfx) => f16
+    ? emitF16Stage(`x_buf[soff${sfx} + lt]`)
+    : `x_buf[soff${sfx} + lt]`;
   const stageExpr = (biVar) => f16
     ? emitF16Stage(`x_buf[tok * cols + ${biVar} * 256u + (lt & 255u)]`)
     : `x_buf[tok * cols + ${biVar} * 256u + (lt & 255u)]`;
   // Task 6415: the fused tile body is built per bank prefix so the activation
   // read folds to a compile-time constant LDS base inside the unrolled loop.
   const buildBody = cached
-    ? (prefix, biVar) => emitFusedTile8(quantKind, xStageFor(prefix), tileM, biVar)
+    ? (prefix, biVar) => emitFusedTile8(quantKind, xStageFor(prefix), tileM, biVar, opts)
     : () => '';
+  // Task 6710: same fused scale+min pair helper as buildMatmulWgsl; the body
+  // calls the ONE unsuffixed definition for both the gate (`G`) and up (`U`)
+  // weight streams.
+  const prefillPair = cached && (quantKind === 'q4k' || quantKind === 'q5k') &&
+    opts.prefillScalePair !== false
+    ? emitScalePairHelper('')
+    : '';
   const uncachedBodies = !cached || needsFallback
     ? FUSED_ROWS.map((r) =>
         emitUncachedBody(
@@ -3611,6 +4023,8 @@ export function buildFusedSwiGLUWgsl(quantKind, opts = {}) {
     buildBody,
     pingPong,
     stageExpr,
+    stageExprHoisted,
+    hoistStage: opts.prefillStageHoist !== false,
   });
   const uncachedLoop = ['row0', 'row1', 'row2', 'row3']
     .map((rv, i) => /* wgsl */ `  if (${rv} < rows) {
@@ -3651,7 +4065,7 @@ ${WGSL_MATH}
 @group(0) @binding(4) var<uniform> params: MatmulParams;
 @group(0) @binding(5) var<uniform> batch: BatchParams;
 ${emitLoaders('G', 'w_gate')}
-${emitLoaders('U', 'w_up')}
+${emitLoaders('U', 'w_up')}${prefillPair}
 var<workgroup> smem: array<f32, 256>;
 var<workgroup> smem2: array<f32, 256>;${useSg ? `\nvar<workgroup> part: array<f32, 32>;` : ''}${cached ? `\nvar<workgroup> xs_tile: array<${f16 ? 'f16' : 'f32'}, ${tileM * 256 * (pingPong ? 2 : 1)}>;` : ''}
 
@@ -3671,15 +4085,15 @@ fn main(
   let row3 = row0 + 12u;
   let rows = params.rows;
   let cols = params.cols;
-  var accG: array<f32, 16>;
-  var accU: array<f32, 16>;
-  var accG2: array<f32, 16>;
-  var accU2: array<f32, 16>;
-  var accG3: array<f32, 16>;
-  var accU3: array<f32, 16>;
-  var accG4: array<f32, 16>;
-  var accU4: array<f32, 16>;
-  for (var zi: u32 = 0u; zi < 16u; zi = zi + 1u) {
+  var accG: array<f32, ${accSlots}>;
+  var accU: array<f32, ${accSlots}>;
+  var accG2: array<f32, ${accSlots}>;
+  var accU2: array<f32, ${accSlots}>;
+  var accG3: array<f32, ${accSlots}>;
+  var accU3: array<f32, ${accSlots}>;
+  var accG4: array<f32, ${accSlots}>;
+  var accU4: array<f32, ${accSlots}>;
+  for (var zi: u32 = 0u; zi < ${accSlots}u; zi = zi + 1u) {
     accG[zi] = 0.0;
     accU[zi] = 0.0;
     accG2[zi] = 0.0;
@@ -3750,6 +4164,127 @@ export function lmHeadFusedSupported({ E, ty } = {}) {
   return false;
 }
 
+// Task 6815: per-vocab-block penalty occupancy bitmap.
+//
+// The fused lm_head folds the repeat penalty in by scanning the compact
+// unique-token list (`pen_tokens`) once per 64-row workgroup, i.e. O(n_pen)
+// global reads for EVERY workgroup. At the 248,320-row vocabulary that is 3,880
+// workgroups x n_pen reads per decode token (n_pen can reach `max_ctx`, so ~8M
+// reads for a 2,048-token window) even though only a handful of 64-row blocks
+// can actually contain a recent token.
+//
+// `penalty_tokens` therefore marks, in the SAME `pen_count` buffer, every
+// 64-row vocab block that holds at least one recent token (word 0 keeps the
+// unique-token count). A workgroup then loads ONE word and skips the whole
+// scan when its block is clear. The bitmap is a pure superset filter -- the
+// per-row membership test inside the scan is unchanged, so the emitted
+// ids/values are bit-identical.
+//
+// Word layout of the `pen_count` buffer: [0] = unique count, [1 + w] = block
+// bitmap word w. Block index is the GLOBAL row block (`row >> 6`), so the same
+// bitmap serves every lm_head chunk (chunk row starts are 64-aligned).
+export function penaltyBlockWords(vocab) {
+  const v = Math.max(0, Math.floor(Number(vocab) || 0));
+  const blocks = Math.ceil(v / LMHEAD_ROWS_PER_WG);
+  return Math.max(1, Math.ceil(blocks / 32));
+}
+
+// Byte size of the `pen_count` buffer for a vocabulary: 4 B unique count + one
+// 32-bit word per 2,048 vocab rows, rounded up to a 4-byte multiple and never
+// smaller than the historical 16-byte allocation.
+export function penaltyCountBytes(vocab) {
+  const words = 1 + penaltyBlockWords(vocab);
+  return Math.max(16, Math.ceil((words * 4) / 4) * 4);
+}
+
+// Global 64-row block index a token id falls in, and the (word, bit) pair the
+// shader uses to test the occupancy bitmap. Mirrors the WGSL `tok >> 6u`,
+// `tok >> 11u` and `(tok >> 6u) & 31u` expressions exactly.
+export function penaltyBlockIndex(tok) {
+  return (tok >>> 0) >>> 6;
+}
+export function penaltyDirtyWord(tok) {
+  return 1 + ((tok >>> 0) >>> 11);
+}
+export function penaltyDirtyBit(tok) {
+  return ((tok >>> 0) >>> 6) & 31;
+}
+
+// JS mirror of the bitmap the `penalty_tokens` kernel builds: `words[0]` is the
+// unique-token count, `words[1 + w]` the occupancy word. `unique` is the
+// first-occurrence unique list (`buildUniquePenaltyTokens` output).
+export function buildPenaltyBlockBitmap(unique, vocab) {
+  const words = new Uint32Array(penaltyBlockWords(vocab));
+  const n = unique ? unique.length : 0;
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const tok = unique[i] >>> 0;
+    if (tok >= vocab) continue;
+    count += 1;
+    const w = penaltyBlockIndex(tok) >>> 5;
+    if (w < words.length) words[w] = (words[w] | (1 << penaltyDirtyBit(tok))) >>> 0;
+  }
+  return { count, words };
+}
+
+// JS mirror of the fused lm_head's per-workgroup penalty mask, including the
+// task-6815 block filter. Returns the two `pen_mask` words the shader would
+// stage for one workgroup: bit `ry + 8k` is set when that row's token is in the
+// recent-token list. `opts.penaltyBlockFilter === false` runs the pre-6815
+// unconditional scan; both forms must agree bit-for-bit.
+export function jsLmHeadPenaltyMask(unique, rowBase, wid, opts = {}) {
+  const filter = opts.penaltyBlockFilter !== false;
+  const vocab = opts.vocab == null ? Infinity : opts.vocab;
+  const blocks = new Uint32Array(penaltyBlockWords(Number.isFinite(vocab) ? vocab : 0));
+  const n = unique ? unique.length : 0;
+  for (let i = 0; i < n; i++) {
+    const tok = unique[i] >>> 0;
+    if (tok >= vocab) continue;
+    const w = penaltyBlockIndex(tok) >>> 5;
+    if (w < blocks.length) blocks[w] = (blocks[w] | (1 << penaltyDirtyBit(tok))) >>> 0;
+  }
+  const mask = [0, 0];
+  const gblk = ((rowBase | 0) >>> 6) + (wid | 0);
+  if (filter) {
+    const w = gblk >>> 5;
+    const word = w < blocks.length ? blocks[w] >>> 0 : 0;
+    if (((word >>> (gblk & 31)) & 1) === 0) return mask;
+  }
+  const blockBase = (wid | 0) * LMHEAD_ROWS_PER_WG;
+  for (let e = 0; e < n; e++) {
+    const tok = unique[e] >>> 0;
+    const lrow = tok - (rowBase | 0);
+    if (lrow >= blockBase && lrow < blockBase + LMHEAD_ROWS_PER_WG) {
+      const rel = lrow - blockBase;
+      mask[rel >> 5] = (mask[rel >> 5] | (1 << (rel & 31))) >>> 0;
+    }
+  }
+  return mask;
+}
+
+// Static accounting for the task-6815 penalty block filter: the per-token
+// penalty-scan global loads a decode drops from `wgCount * nPen` to `wgCount`
+// (one bitmap word per workgroup) plus `nPen` occupancy atomics.
+export function auditPenaltyBlockFilter(opts = {}) {
+  const vocab = Math.max(0, Math.floor(Number(opts.vocab) || 0));
+  const wgCount = opts.wgCount != null ? Math.max(0, Math.floor(Number(opts.wgCount) || 0)) : lmHeadWgCount(vocab);
+  const nPen = Math.max(0, Math.floor(Number(opts.nPen) || 0));
+  const before = wgCount * nPen;
+  const after = wgCount + nPen;
+  return {
+    vocab,
+    wgCount,
+    nPen,
+    blocks: Math.ceil(vocab / LMHEAD_ROWS_PER_WG),
+    words: penaltyBlockWords(vocab),
+    bytes: penaltyCountBytes(vocab),
+    scanLoadsBefore: before,
+    scanLoadsAfter: after,
+    savedLoads: Math.max(0, before - after),
+    ratio: before > 0 ? +(after / before).toFixed(4) : 1,
+  };
+}
+
 // Whether the tied-embedding GPU lookup shader can dequantize rows straight out
 // of the resident lm_head chunk buffers. Task 6335: this must use the SAME
 // block-alignment rule as `lmHeadFusedSupported`, because the lookup shader
@@ -3777,6 +4312,10 @@ export function embedRowStreamingSupported(manifest, nEmbd) {
   if (!emb || !(emb.rows > 0) || !(emb.cols > 0)) return false;
   if (Number.isFinite(nEmbd) && nEmbd > 0 && emb.cols !== nEmbd) return false;
   if (!(emb.bytes >= emb.rows)) return false;
+  // task 5619: the prefetch derives the per-row stride as floor(bytes / rows).
+  // A byte length that is not a whole multiple of the row count means the real
+  // stride is ambiguous; reject it rather than stream misaligned row windows.
+  if (!Number.isInteger(emb.bytes) || emb.bytes % emb.rows !== 0) return false;
   const ty = emb.ty;
   if (ty === GGML_F32 || ty === 1 /* f16 */) return true;
   if (ty === GGML_Q4_K || ty === GGML_Q5_K || ty === GGML_Q6_K) return emb.cols % 256 === 0;
@@ -3808,6 +4347,106 @@ export function dequantEmbedRow(ty, raw, cols, dst) {
     dst.set(block, col);
   }
   return dst;
+}
+
+// Task 6765: bounded LRU cache of dequantised untied-embedding rows for the
+// streaming (`readTensorBytes`) path. A decode loop re-embeds the same prompt
+// tokens on every step and a prefill chunk can repeat a token id, so caching a
+// row turns a repeated OPFS read + JS dequant into a `Float32Array.set` copy.
+// Capacity is derived from a byte budget (default 8 MiB) so a wide hidden size
+// cannot balloon resident memory; rows are evicted oldest-first (LRU).
+export const EMBED_ROW_CACHE_BYTES = 8 * 1024 * 1024;
+export function createEmbedRowCache(cols, opts = {}) {
+  const rowCols = Math.max(0, Math.floor(Number(cols) || 0));
+  const rowBytes = rowCols * 4;
+  const budget = opts && opts.maxBytes != null ? Math.max(0, Number(opts.maxBytes) || 0) : EMBED_ROW_CACHE_BYTES;
+  const capacity = rowBytes > 0 ? Math.max(1, Math.floor(budget / rowBytes)) : 0;
+  // Map iteration order is insertion order; a hit re-inserts the key so the
+  // first key is always the least-recently-used row.
+  const rows = new Map();
+  const stats = { hits: 0, misses: 0, evictions: 0 };
+  return {
+    cols: rowCols,
+    capacity,
+    stats,
+    get size() {
+      return rows.size;
+    },
+    has(id) {
+      return rows.has(id);
+    },
+    get(id) {
+      const row = rows.get(id);
+      if (row === undefined) {
+        stats.misses++;
+        return null;
+      }
+      stats.hits++;
+      rows.delete(id);
+      rows.set(id, row);
+      return row;
+    },
+    put(id, src) {
+      if (capacity === 0) return;
+      const existing = rows.get(id);
+      if (existing !== undefined) {
+        existing.set(src);
+        rows.delete(id);
+        rows.set(id, existing);
+        return;
+      }
+      while (rows.size >= capacity) {
+        rows.delete(rows.keys().next().value);
+        stats.evictions++;
+      }
+      rows.set(id, Float32Array.from(src));
+    },
+    clear() {
+      rows.clear();
+    },
+  };
+}
+
+// Task 6765: stream + dequantise `ids.length` untied-embedding rows into
+// `out[0 .. ids.length * cols]`, consulting `cache` first. Pulled out of the
+// engine closure so the row-cache hit / eviction behaviour is unit-testable
+// without a GPU. A cache hit copies the resident row and issues NO read; a miss
+// reads exactly `rowBytes` from `off + tid * rowBytes`, dequantises into the
+// output slot and inserts a copy into the cache. `rows` clamps out-of-range ids
+// exactly like the engine's original per-row loop.
+export async function prefetchEmbedRowsCached(opts) {
+  const {
+    ids,
+    cols,
+    rowBytes,
+    rows,
+    ty,
+    off,
+    readTensorBytes,
+    cache,
+    out,
+    dequant,
+  } = opts;
+  const dq = dequant || dequantEmbedRow;
+  const n = ids ? ids.length : 0;
+  for (let i = 0; i < n; i++) {
+    const tid = Math.min(ids[i] >>> 0, rows - 1);
+    const dst = out.subarray(i * cols, (i + 1) * cols);
+    const cached = cache ? cache.get(tid) : null;
+    if (cached !== null) {
+      dst.set(cached);
+      continue;
+    }
+    const raw = await readTensorBytes(off + tid * rowBytes, rowBytes);
+    if (!raw || raw.byteLength < rowBytes) {
+      throw new Error(
+        `untied embed row ${tid}: readTensorBytes returned ${raw ? raw.byteLength : 0} of ${rowBytes} bytes`,
+      );
+    }
+    dq(ty, raw, cols, dst);
+    if (cache) cache.put(tid, dst);
+  }
+  return n;
 }
 
 // Maximum byte size of a single lm_head weight chunk for the legacy fixed-cap
@@ -3921,6 +4560,27 @@ export function planLmHeadChunks(rows, rowBytes, maxChunkBytes = LMHEAD_MAX_CHUN
 // `recommendedMobileBatchCap` is the mobile auto-tune: `4` for a <= 1.0 GB model,
 // `2` for a larger one (both clamped to `[1, 4]`); desktop callers keep 16.
 export const MOBILE_LARGE_MODEL_BYTES = 1000 * 1000 * 1000; // 1.0 GB (decimal)
+
+// Task 5729: the packed f16 KV cache stores two columns per u32 word, so a
+// column pair (2p, 2p+1) must live in ONE word. That requires every per-head row
+// base `pos * kv_dim + h * dh` to be an even column index. An ODD `head_dim`
+// makes `h * dh` alternate parity, so a pair straddles two words -- and at a
+// head boundary two different heads' workgroups both write the shared word,
+// neither able to supply the other's half. The parity-aware reader then returns
+// a one-column shift plus an uninitialised half. So the packed layout is only
+// used when the head dim is even; an odd head dim keeps the plain f32 KV cache
+// (one element per column, no packing, so no row can straddle a word).
+//
+// Identity for every real model (64 / 128 / 256 head dims are all even). An
+// unknown / degenerate head dim keeps the legacy packed choice. The engine's
+// prep writer, every attention reader, the KV buffer sizing and the VRAM
+// estimator all key off this ONE helper so the layout can never disagree.
+export function kvCachePacked(headDim) {
+  const n = Number(headDim);
+  if (!Number.isFinite(n) || n <= 0) return true;
+  return Math.floor(n) % 2 === 0;
+}
+
 export function estimateModelVramBytes(manifest, opts = {}) {
   const o = opts || {};
   // Degenerate / adversarial manifests (zero, negative, NaN, Infinity or values
@@ -3942,7 +4602,11 @@ export function estimateModelVramBytes(manifest, opts = {}) {
   const FF = safeInt(cfg.n_ff);
   const VOCAB = safeInt(cfg.vocab_size);
   const N = cfg.n_layer != null ? safeInt(cfg.n_layer) : layers.length;
-  const maxCtx = o.maxCtx != null ? Math.max(1, safeInt(o.maxCtx)) : Math.max(1, safeInt(cfg.max_ctx));
+  // Task 6760: the engine always allocates the KV cache / history buffers at the
+  // manifest's `cfg.max_ctx`, so a caller-supplied `maxCtx` may only RAISE the
+  // estimate. Letting it shrink below the real allocation under-reported VRAM on
+  // exactly the long-context mobile case this estimator exists to guard.
+  const maxCtx = Math.max(1, safeInt(cfg.max_ctx), o.maxCtx != null ? safeInt(o.maxCtx) : 0);
   const ssm_nk = safeInt(cfg.ssm_nk);
   const ssm_dk = safeInt(cfg.ssm_dk);
   const ssm_nv = safeInt(cfg.ssm_nv);
@@ -3951,7 +4615,11 @@ export function estimateModelVramBytes(manifest, opts = {}) {
   const headDim = safeInt(cfg.head_dim);
   const nHead = safeInt(cfg.n_head);
   const nKvHead = safeInt(cfg.n_kv_head);
-  const packKv = o.packKv !== false; // engine always packs f16 KV today
+  // Task 5729: an odd head_dim cannot be represented by the packed f16 KV cache
+  // (a column pair would straddle a word / a head boundary), so it falls back to
+  // the plain f32 cache -- the same decision the engine makes (kvCachePacked).
+  const kvPacked = kvCachePacked(cfg.head_dim);
+  const packKv = o.packKv !== false && kvPacked;
   // Effective batch cap: honour the caller's requested cap (default 16). The
   // engine may shrink it further on a tiny adapter, but the estimator is used to
   // CHOOSE the cap, so it sizes for the requested value.
@@ -4045,9 +4713,9 @@ export function estimateModelVramBytes(manifest, opts = {}) {
     }
   }
   weightBytes += headSummary.weightBytes;
-  // The fused head builds a second output-norm op (dynamic row offset) that
-  // re-uploads the output_norm weights as its own buffer.
-  if (fusedLmHead) weightBytes += padded(E * 4);
+  // Task 6805: the fused head's second output-norm op reuses the standalone
+  // output_norm weight buffer (no duplicate E-float upload), so no extra
+  // weight bytes are counted here.
 
   // ---- KV / GDN state bytes -------------------------------------------------
   const KV_WORDS = packKv ? Math.ceil(KV_DIM / 2) : KV_DIM;
@@ -4065,21 +4733,53 @@ export function estimateModelVramBytes(manifest, opts = {}) {
   // ---- Scratch bytes (token-major scratch + packed output buffers) ----------
   const TOPK_TOTAL = 512;
   const TELEM_BYTES = TOPK_TOTAL * 4 * 2 + N * 4;
+  // Task 6695: mirror the engine's scratch alias plan exactly (see
+  // createWebGpuEngine). `convOut` is a dead 16-byte placeholder when the fused
+  // conv+step kernel is active, and the aliased-away vectors are never allocated.
+  const disableAlias = !!o.disableScratchAliasing;
+  const gdnVec4 = ssm_dv % 4 === 0;
+  const gdnFusedConvStep = gdnVec4 && ssm_nv === ssm_nk;
+  // Task 6760: the long-context split-K GQA decode scratch (`splitKStats` /
+  // `splitKPacc`, task 6525) is allocated at init and lives for the whole
+  // session, but was missing from the estimator -- on a long-context mobile
+  // config it is the difference between fitting the Jetsam budget and not. Mirror
+  // the engine's sizing exactly: it exists whenever the attention group is >= 2
+  // (GQA), independent of which layer kinds the manifest has.
+  const attnGroup = nKvHead > 0 ? Math.max(1, Math.floor(nHead / nKvHead)) : 1;
+  const gqaGrouped = attnGroup >= 2;
+  const gqaTile = gqaTileForGroup(attnGroup);
+  const gqaTiles = gqaGrouped ? Math.ceil(attnGroup / gqaTile) : 1;
+  const splitKWgTotal = gqaGrouped ? nKvHead * gqaTiles * SPLIT_K_DEFAULT : 0;
+  const splitKStatsLen = splitKWgTotal * gqaTile * 2;
+  const splitKPaccLen = splitKWgTotal * gqaTile * headDim;
+  const ffnGateBytes = padded(B * FF * 4);
+  const ffnUpBytes = padded(B * FF * 4);
+  const vdBytes = padded(B * VD * 4);
+  const qDimBytes = padded(B * Q_DIM * 4);
+  const aliasOn = !disableAlias;
+  const aliasGdnY = aliasOn && gdnIdx.length > 0 && vdBytes <= ffnGateBytes;
+  const aliasZUp = aliasOn && gdnIdx.length > 0 && gdnNeed.gate && !allFfnFused && vdBytes <= ffnUpBytes;
+  const aliasZGate =
+    aliasOn && gdnIdx.length > 0 && gdnNeed.gate && !aliasZUp && !aliasGdnY && vdBytes <= ffnGateBytes;
+  const aliasAttUp = aliasOn && fullIdx.length > 0 && !allFfnFused && qDimBytes <= ffnUpBytes;
+  const aliasAttGate = aliasOn && fullIdx.length > 0 && !aliasAttUp && qDimBytes <= ffnGateBytes;
   const s = {
     x: padded(B * E * 4),
     xn: padded(B * E * 4),
     attnOut: padded(B * E * 4),
     qkv: gdnIdx.length && gdnNeed.qkv ? padded(B * QKV_DIM * 4) : SMALL,
-    convOut: gdnIdx.length ? padded(B * QKV_DIM * 4) : SMALL,
-    z: gdnIdx.length && gdnNeed.gate ? padded(B * VD * 4) : SMALL,
+    convOut: gdnIdx.length && !gdnFusedConvStep ? padded(B * QKV_DIM * 4) : SMALL,
+    z: gdnIdx.length && gdnNeed.gate ? (aliasZUp || aliasZGate ? 0 : padded(B * VD * 4)) : SMALL,
     alpha: gdnIdx.length && gdnNeed.alpha ? padded(B * ssm_nv * 4) : SMALL,
     beta: gdnIdx.length && gdnNeed.beta ? padded(B * ssm_nv * 4) : SMALL,
-    gdnY: gdnIdx.length ? padded(B * VD * 4) : SMALL,
+    gdnY: gdnIdx.length ? (aliasGdnY ? 0 : padded(B * VD * 4)) : SMALL,
+    splitKStats: splitKWgTotal ? padded(splitKStatsLen * 4) : 0,
+    splitKPacc: splitKWgTotal ? padded(splitKPaccLen * 4) : 0,
     qg: fullIdx.length && fullNeed.q ? padded(B * QG_DIM * 4) : SMALL,
     q: fullIdx.length ? padded(B * Q_DIM * 4) : SMALL,
     k: fullIdx.length && fullNeed.k ? padded(B * KV_DIM * 4) : SMALL,
     v: fullIdx.length && fullNeed.v ? padded(B * KV_DIM * 4) : SMALL,
-    att: fullIdx.length ? padded(B * Q_DIM * 4) : SMALL,
+    att: fullIdx.length ? (aliasAttUp || aliasAttGate ? 0 : padded(B * Q_DIM * 4)) : SMALL,
     ffnGate: padded(B * FF * 4),
     ffnUp: allFfnFused ? SMALL : padded(B * FF * 4),
     logitX: padded(E * 4),
@@ -4091,12 +4791,11 @@ export function estimateModelVramBytes(manifest, opts = {}) {
     captureBuf: padded(N * E * 4),
     historyBuf: padded(maxCtx * 4),
   };
-  // `ffnOut` is allocated then aliased onto `attnOut` by the engine (the original
-  // buffer stays registered and is counted), so one extra B*E*4 buffer always
-  // exists alongside `attnOut` regardless of aliasing.
+  // `ffnOut` aliases `attnOut`; with aliasing on its standalone buffer is never
+  // allocated (task 6695), so it only adds bytes in the un-aliased baseline.
   let scratchBytes = 0;
   for (const v of Object.values(s)) scratchBytes += v;
-  scratchBytes += padded(B * E * 4); // ffnOut (aliased / standalone)
+  if (disableAlias) scratchBytes += padded(B * E * 4); // ffnOut (standalone)
   // Packed-projection output buffers (one per usable group, sized at B).
   for (let i = 0; i < layers.length; i++) {
     for (const g of layerPlans[i].gp.groups) {
@@ -4112,7 +4811,8 @@ export function estimateModelVramBytes(manifest, opts = {}) {
     // window, NOT the vocab) plus a 4-byte unique-count word. Replaces the old
     // VOCAB-sized penalty bitmap.
     scratchBytes += padded(maxCtx * 4); // penTokens
-    scratchBytes += padded(16); // penCount
+    // Task 6815: unique count + 64-row vocab block occupancy bitmap.
+    scratchBytes += padded(penaltyCountBytes(manifest.lm_head && manifest.lm_head.rows));
     // Task 6495: single-u32 greedy argmax output (4 bytes, padded to 16).
     scratchBytes += padded(4); // greedyOut
   }
@@ -4124,12 +4824,22 @@ export function estimateModelVramBytes(manifest, opts = {}) {
   uniforms += 16; // outputNorm
   if (fusedLmHead) uniforms += 16; // outputNormX
   if (fusedLmHead) uniforms += 16 + 16; // penaltyTokensU + topkCandU
+  if (fusedLmHead) uniforms += 16; // Task 5784: greedy argmax output uniform
   uniforms += (fusedLmHead ? 32 : 16) * headSummary.count;
+  // Task 5784: the fused prefill tail-norm kernel (task 6540) shares ONE
+  // N_LAYER * 256 B uniform slab (task 6685, PREFILL_NORM_UB_STRIDE = 256) so an
+  // M > 1 chunk refreshes every layer with one writeBuffer. The engine always
+  // allocates it when `res_post_norm_prefill` is compiled (the default), but the
+  // estimator omitted it entirely, so the pre-flight total under-reported a whole
+  // resident buffer by N_LAYER * 256 B.
+  uniforms += Math.max(16, N * 256);
   for (let i = 0; i < layers.length; i++) {
-    uniforms += 16 * 3; // attnNorm + resAddNorm + resPost
+    uniforms += 16 * 3; // attnNorm + resAddNorm + resPost (static resPostU)
     // Task 6455: the fused residual-tail + RMSNorm op (one per layer, plus the
-    // output-norm one counted below) carries its own params uniform.
-    if (fusedLmHead) uniforms += 16;
+    // output-norm one counted below) carries its own 32 B params uniform. Task
+    // 5784: it is 32 B (8 u32: n/eps/layer/m/refusal/capture/scale/ablit), not
+    // the 16 B the estimator used to assume, so the old count under-reported it.
+    if (fusedLmHead) uniforms += 32;
     uniforms += layerPlans[i].ffnFused ? 16 : 32; // fused gate/up or two matvecs
     uniforms += 16; // ffnDown
     const gp = layerPlans[i].gp;
@@ -4285,25 +4995,46 @@ ${tailLoop}
 // 1-block tail that reuses the `xb` base. No workgroupBarrier() is added -- the
 // single pre-loop barrier still guards the whole staged activation.
 //
-// `sfx[k]` is the per-row local-name suffix ('' | '2' | '3' ...), and `accs[k]`
-// the scalar accumulator; rows 1..n reuse row0's staged x4a/x4b pair.
-function emitLmHeadCachedUnroll(kind, accs, sfx, f16) {
+// `sfx[k]` is the per-row local-name suffix ('' | '2' | '3' ...), `accs[k]` the
+// scalar accumulator, and `opts` the fused-body switches (see emitLmHeadRows8).
+// Rows 1..n reuse row0's staged x4a/x4b pair.
+function emitLmHeadCachedUnroll(kind, accs, sfx, f16, opts = {}) {
   const xr = (e) => (f16 ? `f32(${e})` : e);
+  // Task 6730: the LM-head block body reuses the exact decode-MatVec rewrites --
+  // one `unpack2x16float` of the packed d|dmin word (`unpackDqdm`), one fused
+  // Q4_K/Q5_K scale+min pair unpack (`scalePair`) and the pre-shifted 5th/6th-bit
+  // extraction (`shiftFold`). Each is a bit-identical register/ALU rewrite, so
+  // the emitted ids/values are unchanged; they just remove redundant per-block
+  // work from the eight-row hot loop over 151k-248k vocabularies.
+  const fuse = {
+    unpackDqdm: opts.unpackDqdm !== false,
+    scalePair: opts.scalePair !== false,
+    shiftFold: opts.shiftFold !== false,
+  };
   const bytes = cachedBlockBytes(kind, QUANT_LAYOUT[kind]);
-  const makeBlocks = (bankPrefix, biVar, xbVar) => {
+  // Task 6680: hoist the per-block weight byte base `bi * <stride>u` once per
+  // block (mirrors task 6475 on the prefill tile). The eight rows of the fused
+  // head share one block base, so the old per-row `row_offK + bi * stride`
+  // emission paid eight index multiplies per block; now it is one `let boff`
+  // per bank scope and every row is `row_offK + boff`. `boff` / `boff1` /
+  // `bofft` are unique per bank binding so no same-scope redeclaration occurs.
+  const makeBlocks = (bankPrefix, biVar, xbVar, boff) => {
     const xOf = (e) => xr(`x_smem[${xbVar} + ${bankPrefix}(${e})]`);
-    return accs
+    const bodies = accs
       .map((acc, k) => {
         const body = emitCachedBlock(kind, sfx[k], acc, xOf, {
           rowOff: `row_off${k}`,
           hoisted: true,
           scalarAcc: true,
           biVar,
+          blockBase: boff,
+          ...fuse,
           ...(k === 0 ? {} : { xNames: { a: 'x4a', b: 'x4b' } }),
         });
         return k === 0 ? `      ${body}` : `      if (row${k} < rows) {\n${body}\n      }`;
       })
       .join('\n');
+    return `      let ${boff} = ${biVar} * ${bytes}u;\n${bodies}`;
   };
   const offs = accs.map((_, k) => `    let row_off${k} = row${k} * n_blocks * ${bytes}u;`).join('\n');
   return /* wgsl */ `
@@ -4315,12 +5046,12 @@ ${offs}
       let xb = bi * 256u;
       {
         // Even block: constant x_smem base xb.
-${makeBlocks('', 'bi', 'xb')}
+${makeBlocks('', 'bi', 'xb', 'boff')}
       }
       {
         // Odd block: constant x_smem base xb + 256u.
         let bi1 = bi + 1u;
-${makeBlocks('256u + ', 'bi1', 'xb')}
+${makeBlocks('256u + ', 'bi1', 'xb', 'boff1')}
       }
     }
     if ((n_blocks & 1u) != 0u) {
@@ -4328,7 +5059,7 @@ ${makeBlocks('256u + ', 'bi1', 'xb')}
         // Odd tail: the final block reuses the xb base.
         let bt = n_blocks - 1u;
         let xb = bt * 256u;
-${makeBlocks('', 'bt', 'xb')}
+${makeBlocks('', 'bt', 'xb', 'bofft')}
       }
     }`;
 }
@@ -4336,11 +5067,11 @@ ${makeBlocks('', 'bt', 'xb')}
 // Four-row-per-lane dot-product body: rows row0..row3 share each x_smem vec4
 // load, so one staged activation is reused across four weight rows in registers
 // and wgX drops to ceil(rows/32). row1..row3 are guarded for the odd tail.
-function emitLmHeadRows4(kind, accs, f16 = false) {
+function emitLmHeadRows4(kind, accs, f16 = false, opts = {}) {
   const [accA, accB, accC, accD] = accs;
   const xr = (e) => (f16 ? `f32(${e})` : e);
   if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k' || kind === 'q8_0' || kind === 'f32') {
-    const cachedBody = emitLmHeadCachedUnroll(kind, accs, ['', '2', '3', '4'], f16);
+    const cachedBody = emitLmHeadCachedUnroll(kind, accs, ['', '2', '3', '4'], f16, opts);
     if (kind === 'f32') {
       return /* wgsl */ `  if ((cols & 255u) == 0u) {
 ${cachedBody}
@@ -4444,13 +5175,13 @@ ${tailLoop}
 // Eight-row-per-lane dot-product body: rows row0..row7 share each x_smem vec4
 // load, so one staged activation is reused across eight weight rows in registers
 // and wgX drops to ceil(rows/64). row1..row7 are guarded for the odd tail.
-function emitLmHeadRows8(kind, accs, f16 = false) {
+function emitLmHeadRows8(kind, accs, f16 = false, opts = {}) {
   const xr = (e) => (f16 ? `f32(${e})` : e);
   const sfx = ['', '2', '3', '4', '5', '6', '7', '8'];
   if (kind === 'q4k' || kind === 'q5k' || kind === 'q6k' || kind === 'q8_0' || kind === 'f32') {
     // Task 6400/6420: 2-block unrolled cached-X loop shared with the 4-row body
     // (see emitLmHeadCachedUnroll).
-    const cachedBody = emitLmHeadCachedUnroll(kind, accs, sfx, f16);
+    const cachedBody = emitLmHeadCachedUnroll(kind, accs, sfx, f16, opts);
     if (kind === 'f32') {
       return /* wgsl */ `  if ((cols & 255u) == 0u) {
 ${cachedBody}
@@ -4511,13 +5242,24 @@ ${fallbackBody}
 // the 2-block unrolled constant-bank loop shape and (b) run the full hygiene
 // linter on BOTH row variants -- the live 64-rows/WG kernel only embeds the
 // 8-row body, and the 4-row body (32 rows/WG) must stay equally lint-clean.
-// `opts.rows` is 4 (default) or 8; `opts.f16` selects the f16 staging form.
+// `opts.rows` is 4 (default) or 8; `opts.f16` selects the f16 staging form and
+// `opts.fuse === false` restores the pre-6730 (two-unpack / two-scale-call)
+// block form. The default mirrors the live fused head exactly.
 export function buildLmHeadRowsProbe(kind, opts = {}) {
   const rows = opts.rows === 8 ? 8 : 4;
   const f16 = !!opts.f16;
+  const fuseOn = opts.fuse !== false;
+  const fuse = fuseOn
+    ? { unpackDqdm: true, scalePair: true, shiftFold: true }
+    : { unpackDqdm: false, scalePair: false, shiftFold: false };
   const accs = ['accA', 'accB', 'accC', 'accD', 'accE', 'accF', 'accG', 'accH'].slice(0, rows);
-  const body = rows === 8 ? emitLmHeadRows8(kind, accs, f16) : emitLmHeadRows4(kind, accs, f16);
+  const body = rows === 8
+    ? emitLmHeadRows8(kind, accs, f16, fuse)
+    : emitLmHeadRows4(kind, accs, f16, fuse);
   const enable = emitEnableDirectives(false, f16);
+  const pairHelper = fuse.scalePair && (kind === 'q4k' || kind === 'q5k')
+    ? emitScalePairHelper('')
+    : '';
   const rowDecls = accs
     .map((_, k) =>
       k === 0 ? `  let row0 = wid.x * ${rows * 8}u + ry;` : `  let row${k} = row0 + ${k * 8}u;`,
@@ -4531,7 +5273,7 @@ struct LmHeadProbeParams {
 @group(0) @binding(0) var<storage, read> w_buf: array<u32>;
 @group(0) @binding(1) var<storage, read> x_buf: array<f32>;
 @group(0) @binding(2) var<uniform> params: LmHeadProbeParams;
-${emitLoaders('', 'w_buf')}
+${emitLoaders('', 'w_buf')}${pairHelper}
 var<workgroup> x_smem: array<${f16 ? 'f16' : 'f32'}, 2048>;
 
 @compute @workgroup_size(128, 1, 1)
@@ -4582,7 +5324,20 @@ export function buildLmHeadFusedTopkWgsl(quantKind, opts = {}) {
   const enable = emitEnableDirectives(useSg, !!opts.shaderF16);
   const f16 = !!opts.shaderF16;
   const accs = ['accA', 'accB', 'accC', 'accD', 'accE', 'accF', 'accG', 'accH'];
-  const rowBody = emitLmHeadRows8(quantKind, accs, f16);
+  // Task 6730: fused per-block dequant rewrites for the LM-head quant variants
+  // (bit-identical values, fewer redundant per-block ops). `lmHeadFuse: false`
+  // restores the pre-6730 two-unpack / two-scale-call form for diagnostics and
+  // for the text-level parity oracle in the CPU gate.
+  const fuseOn = opts.lmHeadFuse !== false;
+  const fuse = fuseOn
+    ? { unpackDqdm: true, scalePair: true, shiftFold: true }
+    : { unpackDqdm: false, scalePair: false, shiftFold: false };
+  const rowBody = emitLmHeadRows8(quantKind, accs, f16, fuse);
+  // The fused Q4_K / Q5_K pair unpack is a buffer-independent helper (pure
+  // arithmetic over the three packed scale words), declared once per module.
+  const pairHelper = fuse.scalePair && (quantKind === 'q4k' || quantKind === 'q5k')
+    ? emitScalePairHelper('')
+    : '';
   const rowVars = ['row0', 'row1', 'row2', 'row3', 'row4', 'row5', 'row6', 'row7'];
   const rowOffs = [0, 8, 16, 24, 32, 40, 48, 56];
 
@@ -4652,13 +5407,12 @@ ${maskLoad}      if (((mw >> ((${idx}) & 31u)) & 1u) != 0u) {
   }`;
     const finals = useSg
       ? `    var ${accNames.map(vname).join(': f32;\n    var ')}: f32;
-    let rv = redv[ry * 32u];
     if (sg_size == 32u) {
 ` +
         accNames.map((a, k) => `      ${vname(a)} = part[(${pb(k)}) * 2u];`).join('\n') +
         `\n    } else if (sg_size == 16u) {\n` +
         accNames.map((a, k) => `      ${vname(a)} = part[(${pb(k)}) * 2u] + part[(${pb(k)}) * 2u + 1u];`).join('\n') +
-        `\n    } else {\n` +
+        `\n    } else {\n      // Task 6730: the redv row-0 slot is only read by this non-16/32\n      // fallback, so load it HERE instead of unconditionally before the branch.\n      let rv = redv[ry * 32u];\n` +
         accNames.map((a, k) => `      ${vname(a)} = rv.${comps[k]};`).join('\n') +
         `\n    }`
       : `    let rv = redv[ry * 32u];\n` +
@@ -4675,6 +5429,37 @@ ${candFor(accNames, candBase, 'mw')}
   workgroupBarrier();`;
   };
   const reduce = emitReducePass(accs.slice(0, 4), 0) + emitReducePass(accs.slice(4), 32);
+
+  // Task 6815: the per-workgroup penalty fold, with the optional 64-row vocab
+  // block filter. `penaltyBlockFilter: false` emits the exact pre-6815
+  // unconditional scan (the `pen_count` bitmap words are then simply unused).
+  const penaltyScan = opts.penaltyBlockFilter !== false
+    ? `  if (params.penalty > 1.0) {
+    let gblk = (params.row_base >> 6u) + wid.x;
+    let dw = pen_count[1u + (gblk >> 5u)];
+    if (((dw >> (gblk & 31u)) & 1u) != 0u) {
+      let n_pen = pen_count[0];
+      let blockBase = wid.x * 64u;
+      for (var e: u32 = lin; e < n_pen; e = e + 256u) {
+        let lrow = pen_tokens[e] - params.row_base;
+        if (lrow >= blockBase && lrow < blockBase + 64u) {
+          let rel = lrow - blockBase;
+          atomicOr(&pen_mask[rel >> 5u], 1u << (rel & 31u));
+        }
+      }
+    }
+  }`
+    : `  if (params.penalty > 1.0) {
+    let n_pen = pen_count[0];
+    let blockBase = wid.x * 64u;
+    for (var e: u32 = lin; e < n_pen; e = e + 256u) {
+      let lrow = pen_tokens[e] - params.row_base;
+      if (lrow >= blockBase && lrow < blockBase + 64u) {
+        let rel = lrow - blockBase;
+        atomicOr(&pen_mask[rel >> 5u], 1u << (rel & 31u));
+      }
+    }
+  }`;
 
   // Task 6245: `x_row_base` selects the activation row for fused multi-row
   // verification (0 for the single-token decode path).
@@ -4696,7 +5481,7 @@ struct LmHeadParams {
 @group(0) @binding(4) var<storage, read_write> out_vals: array<f32>;
 @group(0) @binding(5) var<uniform> params: LmHeadParams;
 @group(0) @binding(6) var<storage, read> pen_count: array<u32>;
-${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}${emitLoaders('3', 'w_buf')}${emitLoaders('4', 'w_buf')}
+${emitLoaders('', 'w_buf')}${emitLoaders('2', 'w_buf')}${emitLoaders('3', 'w_buf')}${emitLoaders('4', 'w_buf')}${pairHelper}
 
 var<workgroup> x_smem: array<${f16 ? 'f16' : 'f32'}, 2048>;
 var<workgroup> redv: array<vec4<f32>, 256>;${useSg ? `\nvar<workgroup> part: array<f32, 128>;` : ''}
@@ -4738,17 +5523,16 @@ fn main(
   // slice, so the total work per workgroup is O(n_pen), not 64 * n_pen). A token
   // that falls inside this block sets its bit in pen_mask; rows outside the
   // list are untouched. Skipped entirely when the penalty is inactive.
-  if (params.penalty > 1.0) {
-    let n_pen = pen_count[0];
-    let blockBase = wid.x * 64u;
-    for (var e: u32 = lin; e < n_pen; e = e + 256u) {
-      let lrow = pen_tokens[e] - params.row_base;
-      if (lrow >= blockBase && lrow < blockBase + 64u) {
-        let rel = lrow - blockBase;
-        atomicOr(&pen_mask[rel >> 5u], 1u << (rel & 31u));
-      }
-    }
-  }
+  //
+  // Task 6815: the penalty_tokens kernel also marks every 64-row vocab block
+  // that holds at least one recent token in pen_count[1 + w], so a workgroup
+  // whose block is clear skips the whole O(n_pen) scan after ONE word load. The
+  // mark is a superset filter (the per-row membership test below is unchanged),
+  // so the staged pen_mask -- and therefore every emitted id/value -- is
+  // bit-identical. Chunk row_bases are 64-aligned, so the global block index
+  // is row_base / 64 + wid.x. penaltyBlockFilter: false restores the exact
+  // pre-6815 unconditional scan for A/B diagnostics.
+${penaltyScan}
   workgroupBarrier();
 
   var accA: f32 = 0.0;
@@ -4955,8 +5739,15 @@ export function dequantBlockRef(kind, buf, base) {
 }
 
 // Word-mapped dequant mirroring the optimized WGSL lane assignment.
+// Task 5674: q8_0 mirrors a 256-column super-block made of `blocks` 34-byte
+// sub-blocks, so its output has to span `blocks * 32` columns. It used to
+// allocate a single 32-column block, which silently dropped every column past
+// the first sub-block for `blocks > 1` (the prefill q8_0 tile dequantises a
+// whole 272-byte super-block in one call). The K-quants are one 256-column
+// block regardless of `blocks`.
 export function dequantBlockWord(kind, buf, base, blocks = 1) {
-  const out = new Float32Array(QUANT_BLOCKS[kind].cols);
+  const outCols = kind === 'q8_0' ? blocks * QUANT_BLOCKS[kind].cols : QUANT_BLOCKS[kind].cols;
+  const out = new Float32Array(outCols);
   if (kind === 'q8_0') {
     const nb = blocks;
     for (let lane = 0; lane < 32; lane++) {
@@ -5142,7 +5933,28 @@ export function dotBlockWord(kind, buf, base, x, blocks = 1) {
 // the row sum uses subgroupAdd when a 16/32/64-lane subgroup is available,
 // otherwise the 8-stage shared-memory tree. The second (write) pass reuses the
 // same vec4 grouping for x and the per-column norm weight.
+// Task 6725: elementwise / norm fusion. The standalone RMSNorm used to read the
+// whole source row TWICE -- once to accumulate the sum of squares, once to apply
+// the normalised write. The sum pass now stages each lane's vec4 into workgroup
+// memory (`srow`) so the write pass reads it back from shared memory instead of
+// issuing a second full-width global load. This is the same staging the fused
+// res_add_norm / res_post_norm kernels already use, applied to the two remaining
+// standalone norm dispatches (the layer-0 attn norm and the per-row output norm
+// that tiles one workgroup per chunk row). Rows wider than
+// RES_ADD_NORM_STAGE_MAX fall back to the exact global re-read so the fixed
+// 16 KiB workgroup budget is never exceeded.
+//
+// The reduction tree also starts at the highest power of two below the number of
+// lanes that actually hold a partial (`max(nvec, n - tail)`): the zero-padded
+// lanes above that width only ever add exact 0.0, so starting the tree higher
+// adds zero stages. Dropping them is bit-identical and removes redundant
+// `workgroupBarrier()`s for narrow rows (no-op for E >= 512, where every lane is
+// active). `{ disableNormFusion: true }` restores the pre-6725 two-read /
+// full-width-tree form as the diagnostic reference.
 export function buildRmsNormWgsl(opts = {}) {
+  const fuse = opts.disableNormFusion !== true;
+  const stageRow = fuse;
+  const trimReduce = fuse;
   const sgMode = opts.subgroups
     ? chooseReductionSubgroupMode({
         hasSubgroups: true,
@@ -5157,6 +5969,39 @@ export function buildRmsNormWgsl(opts = {}) {
   @builtin(subgroup_invocation_id) sg_id: u32`
     : '';
   const enable = emitEnableDirectives(useSg, false);
+  const srowDecl = stageRow
+    ? `
+// Task 6725: per-lane row staging so the norm epilogue reads the source row from
+// shared memory instead of re-loading x_in from global memory.
+var<workgroup> srow: array<f32, ${RES_ADD_NORM_STAGE_MAX}>;`
+    : '';
+  const stagedDecl = stageRow ? `\n  let staged = n <= ${RES_ADD_NORM_STAGE_MAX}u;` : '';
+  const stageVec = stageRow
+    ? `
+    if (staged) {
+      srow[i] = v4.x;
+      srow[i + 1u] = v4.y;
+      srow[i + 2u] = v4.z;
+      srow[i + 3u] = v4.w;
+    }`
+    : '';
+  const stageTail = stageRow ? '\n    if (staged) { srow[i] = x; }' : '';
+  const writeVec = stageRow
+    ? `    var x4: vec4<f32>;
+    if (staged) {
+      x4 = vec4<f32>(srow[i], srow[i + 1u], srow[i + 2u], srow[i + 3u]);
+    } else {
+      x4 = vec4<f32>(x_in[p], x_in[p + 1u], x_in[p + 2u], x_in[p + 3u]);
+    }`
+    : `    let x4 = vec4<f32>(x_in[p], x_in[p + 1u], x_in[p + 2u], x_in[p + 3u]);`;
+  const writeTail = stageRow
+    ? `    var xv: f32;
+    if (staged) {
+      xv = srow[i];
+    } else {
+      xv = x_in[in_base + i];
+    }`
+    : `    let xv = x_in[in_base + i];`;
   return /* wgsl */ `${enable}
 struct NormParams {
   n: u32,
@@ -5169,7 +6014,7 @@ struct NormParams {
 @group(0) @binding(2) var<storage, read_write> y_out: array<f32>;
 @group(0) @binding(3) var<uniform> params: NormParams;
 
-var<workgroup> smem: array<f32, 256>;
+var<workgroup> smem: array<f32, 256>;${srowDecl}
 
 @compute @workgroup_size(256, 1, 1)
 fn main(
@@ -5189,24 +6034,24 @@ fn main(
   // Task 6440: one tail base for both passes so the scalar column offset is
   // computed once, and one row pointer per vec4 group so the four components
   // share p instead of repeating in_base + i in every index.
-  let tail = nvec << 2u;
+  let tail = nvec << 2u;${stagedDecl}
   var ss: f32 = 0.0;
   for (var v: u32 = tid; v < nvec; v = v + 256u) {
     let i = v << 2u;
     let p = in_base + i;
     let v4 = vec4<f32>(x_in[p], x_in[p + 1u], x_in[p + 2u], x_in[p + 3u]);
-    ss = ss + dot(v4, v4);
+    ss = ss + dot(v4, v4);${stageVec}
   }
   for (var i: u32 = tail + tid; i < n; i = i + 256u) {
     let x = x_in[in_base + i];
-    ss = ss + x * x;
+    ss = ss + x * x;${stageTail}
   }
-${emitFullReduce('ss', useSg, 'smem')}
+${emitFullReduce('ss', useSg, 'smem', 256, trimReduce ? 'max(nvec, n - tail)' : null)}
   let inv = inverseSqrt(smem[0] / f32(n) + params.eps);
   for (var v: u32 = tid; v < nvec; v = v + 256u) {
     let i = v << 2u;
     let p = in_base + i;
-    let x4 = vec4<f32>(x_in[p], x_in[p + 1u], x_in[p + 2u], x_in[p + 3u]);
+${writeVec}
     let w4 = vec4<f32>(w_norm[i], w_norm[i + 1u], w_norm[i + 2u], w_norm[i + 3u]);
     let y4 = x4 * inv * w4;
     let q = base + i;
@@ -5216,7 +6061,8 @@ ${emitFullReduce('ss', useSg, 'smem')}
     y_out[q + 3u] = y4.w;
   }
   for (var i: u32 = tail + tid; i < n; i = i + 256u) {
-    y_out[base + i] = x_in[in_base + i] * inv * w_norm[i];
+${writeTail}
+    y_out[base + i] = xv * inv * w_norm[i];
   }
 }
 `;
@@ -5476,7 +6322,7 @@ export function buildGdnStepWgsl(opts = {}) {
   const enable = emitEnableDirectives(useSg, false);
   const qReduce = emitFullReduce('q_raw * q_raw', useSg, 'red', 128);
   const kReduce = emitFullReduce('k_raw * k_raw', useSg, 'red', 128);
-  const oReduce = emitFullReduce('dot(out4, out4)', useSg, 'red', 128);
+  const oReduce = emitFullReduce('dot(out4, out4)', useSg, 'red', 128, '(dv + 3u) >> 2u');
   // Task 6605: hoisted chunk-wide decay/beta + token-invariant L2 scale.
   const { chunkGates, gateArrays, gatePre, gateLane0, gatePick, gateBind, dkRsqrt } = gdnGatePieces(opts);
   // Task 6660: the loop-tail barrier is only needed by the subgroup reduction.
@@ -5517,6 +6363,10 @@ ${kReduce}
   sk[j] = k_raw * k_raw;
   workgroupBarrier();
   var stride: u32 = 64u;
+  // Task 6705: only lanes j < dk staged a real q/k partial; every j >= dk wrote
+  // an exact 0.0, so trim the zero-padding stages (bit-identical, fewer
+  // barriers). max(dk, 1u) preserves the loop-termination guarantee.
+  while (stride >= max(dk, 1u)) { stride = stride >> 1u; }
   while (stride > 0u) {
     if (j < stride) {
       sq[j] = sq[j] + sq[j + stride];
@@ -5869,7 +6719,27 @@ fn main(
 // to the `ssm_const` buffer at `params.convBase` (= 2*nv + dv), so this kernel
 // needs no extra binding beyond the existing ssm_const one; conv_state is the
 // only new storage buffer versus buildGdnStepWgsl (conv_out is gone).
+//
+// Task 6835 (M == 1 decode memory coalescing): the delta-rule matrix state is
+// the hottest global object of the whole decode loop -- every generated token
+// reads and rewrites the entire `nv * dk * dv` slab of every GDN layer (18 of
+// 24 layers on Qwen3.5-0.8B/2B). The scalar emission above builds each 4-column
+// tile from four `gdn_state[i]` loads and writes it back as four scalar stores,
+// so a 32-lane warp issues 4 strided 4-byte instructions per row where the
+// addresses are in fact 16-byte contiguous per lane. `opts.vec4State` (the
+// engine default when the shape allows it, `disableGdnVec4State` is the escape
+// hatch) binds the SAME `gdn_state` buffer a second time at binding 8 as
+// `array<vec4<f32>>`, offset to the ssm half, so one lane-row becomes exactly
+// one 16-byte load/store. Arithmetic order, barriers and register usage of the
+// conv/gate path are unchanged; only the access width differs, so the numerics
+// stay bit-identical (tests pin < 1e-5 against the scalar reference). Alignment
+// requirements: the ssm half must start on a 256-byte bind-group offset
+// boundary, `ssm_dv % 4 == 0` and `ssmBytes % 16 == 0`; the host only selects
+// this variant when all three hold, otherwise the scalar kernel above is kept.
 export function buildGdnConvStepWgsl(opts = {}) {
+  // Task 6835: vec4<f32> view of the ssm state (see the block comment above).
+  const vec4State = opts.vec4State === true;
+  const stateStride = vec4State ? 'row4' : 'dv';
   const sgMode = opts.subgroups
     ? chooseReductionSubgroupMode({
         hasSubgroups: true,
@@ -5886,7 +6756,7 @@ export function buildGdnConvStepWgsl(opts = {}) {
   const enable = emitEnableDirectives(useSg, false);
   const qReduce = emitFullReduce('q_raw * q_raw', useSg, 'red', 128);
   const kReduce = emitFullReduce('k_raw * k_raw', useSg, 'red', 128);
-  const oReduce = emitFullReduce('dot(out4, out4)', useSg, 'red', 128);
+  const oReduce = emitFullReduce('dot(out4, out4)', useSg, 'red', 128, '(dv + 3u) >> 2u');
   // Task 6605: same token-invariant hoists as buildGdnStepWgsl -- the q L2
   // scale's `inverseSqrt(f32(dk))` becomes one register, and `opts.chunkGates`
   // moves the per-token decay/beta off the token-loop critical path into a
@@ -5921,6 +6791,10 @@ ${kReduce}
   sk[j] = k_raw * k_raw;
   workgroupBarrier();
   var stride: u32 = 64u;
+  // Task 6705: only lanes j < dk staged a real q/k partial; every j >= dk wrote
+  // an exact 0.0, so trim the zero-padding stages (bit-identical, fewer
+  // barriers). max(dk, 1u) preserves the loop-termination guarantee.
+  while (stride >= max(dk, 1u)) { stride = stride >> 1u; }
   while (stride > 0u) {
     if (j < stride) {
       sq[j] = sq[j] + sq[j + stride];
@@ -5937,19 +6811,25 @@ ${gateBind}
     sq[j] = q_raw * q_inv;
     sk[j] = k_raw * k_inv;
     workgroupBarrier();`;
-  const tileDecls = [1, 2, 3].map((i) => `        let i${i} = i${i - 1} + dv;`).join('\n');
+  const tileDecls = [1, 2, 3].map((i) => `        let i${i} = i${i - 1} + ${stateStride};`).join('\n');
   const p1Rows = [0, 1, 2, 3]
     .map((i) => {
       const idx = i === 0 ? 'i0' : `i${i}`;
       const c = 'xyzw'[i];
-      return `        sk_dot = sk_dot + sk4p1.${c} * vec4<f32>(gdn_state[${idx}], gdn_state[${idx} + 1u], gdn_state[${idx} + 2u], gdn_state[${idx} + 3u]);`;
+      return vec4State
+        ? `        sk_dot = sk_dot + sk4p1.${c} * ssm4[${idx}];`
+        : `        sk_dot = sk_dot + sk4p1.${c} * vec4<f32>(gdn_state[${idx}], gdn_state[${idx} + 1u], gdn_state[${idx} + 2u], gdn_state[${idx} + 3u]);`;
     })
     .join('\n');
   const p2Rows = [0, 1, 2, 3]
     .map((i) => {
       const idx = i === 0 ? 'i0' : `i${i}`;
       const c = 'xyzw'[i];
-      return `        let sv${i} = vec4<f32>(gdn_state[${idx}], gdn_state[${idx} + 1u], gdn_state[${idx} + 2u], gdn_state[${idx} + 3u]) * eg + sk4p2.${c} * delta;
+      return vec4State
+        ? `        let sv${i} = ssm4[${idx}] * eg + sk4p2.${c} * delta;
+        ssm4[${idx}] = sv${i};
+        out4 = out4 + sq4p2.${c} * sv${i};`
+        : `        let sv${i} = vec4<f32>(gdn_state[${idx}], gdn_state[${idx} + 1u], gdn_state[${idx} + 2u], gdn_state[${idx} + 3u]) * eg + sk4p2.${c} * delta;
         gdn_state[${idx}] = sv${i}.x;
         gdn_state[${idx} + 1u] = sv${i}.y;
         gdn_state[${idx} + 2u] = sv${i}.z;
@@ -5957,6 +6837,37 @@ ${gateBind}
         out4 = out4 + sq4p2.${c} * sv${i};`;
     })
     .join('\n');
+  // Task 6835: scalar-tail (dk % 4 != 0) state access, vec4 or scalar per row.
+  const tailLoad = (idxExpr) =>
+    vec4State
+      ? `ssm4[${idxExpr}]`
+      : `vec4<f32>(gdn_state[${idxExpr}], gdn_state[${idxExpr} + 1u], gdn_state[${idxExpr} + 2u], gdn_state[${idxExpr} + 3u])`;
+  const tailPass1 = vec4State
+    ? `      for (var r: u32 = dk_tile; r < dk; r = r + 1u) {
+        let svA = ${tailLoad('ssmOff + r * row4')};
+        sk_dot = sk_dot + sk[r] * svA;
+      }`
+    : `      for (var r: u32 = dk_tile; r < dk; r = r + 1u) {
+        let idxA = ssmOff + r * dv;
+        let svA = ${tailLoad('idxA')};
+        sk_dot = sk_dot + sk[r] * svA;
+      }`;
+  const tailPass2 = vec4State
+    ? `      for (var r: u32 = dk_tile; r < dk; r = r + 1u) {
+        let idxB = ssmOff + r * row4;
+        let svB = ssm4[idxB] * eg + sk[r] * delta;
+        ssm4[idxB] = svB;
+        out4 = out4 + sq[r] * svB;
+      }`
+    : `      for (var r: u32 = dk_tile; r < dk; r = r + 1u) {
+        let idxB = ssmOff + r * dv;
+        let svB = ${tailLoad('idxB')} * eg + sk[r] * delta;
+        gdn_state[idxB] = svB.x;
+        gdn_state[idxB + 1u] = svB.y;
+        gdn_state[idxB + 2u] = svB.z;
+        gdn_state[idxB + 3u] = svB.w;
+        out4 = out4 + sq[r] * svB;
+      }`;
   // Depthwise conv over one channel: read the ring buffer, fold the new sample,
   // shift the history, write the new sample, return silu(acc). Kept as an inline
   // expansion (no helper fn) so `cv`/`acc` are distinct per channel.
@@ -6118,7 +7029,9 @@ struct GdnParams {
 @group(0) @binding(5) var<storage, read_write> gdn_state: array<f32>;
 @group(0) @binding(6) var<storage, read_write> gdn_y: array<f32>;
 @group(0) @binding(7) var<uniform> params: GdnParams;
-
+${vec4State ? `// Task 6835: 16-byte-wide view of the same gdn_state buffer, offset to the
+// delta-rule matrix half (ssm4[0] == gdn_state[ssmBase]).
+@group(0) @binding(8) var<storage, read_write> ssm4: array<vec4<f32>>;` : ''}
 var<workgroup> sq: array<f32, 128>;
 var<workgroup> sk: array<f32, 128>;
 var<workgroup> red: array<f32, 128>;
@@ -6152,7 +7065,10 @@ fn main(
   // Task 6660: hoist this lane's recurrence state base (delta-rule matrix slice
   // + first owned column) into one register, so a row is ssmOff + r * dv
   // instead of ssmBase + s_base + r * dv + c0 at every load/store site.
-  let ssmOff = ssmBase + s_base + c0;
+  // Task 6835: the vec4 view is offset to the ssm half, so its base drops
+  // ssmBase and its row stride is dv / 4 vec4 elements.
+${vec4State ? `  let row4 = dv >> 2u;
+  let ssmOff = (s_base + c0) >> 2u;` : `  let ssmOff = ssmBase + s_base + c0;`}
   // Task 6605: token-invariant q L2 scale, hoisted out of the token loop.
   let dk_rsqrt = inverseSqrt(f32(dk));
 
@@ -6211,38 +7127,20 @@ ${qkReduce}
       let dk_tile = dk - (dk % 4u);
       for (var r: u32 = 0u; r < dk_tile; r = r + 4u) {
         let sk4p1 = vec4<f32>(sk[r], sk[r + 1u], sk[r + 2u], sk[r + 3u]);
-        let i0 = ssmOff + r * dv;
+        let i0 = ssmOff + r * ${stateStride};
 ${tileDecls}
 ${p1Rows}
       }
-      for (var r: u32 = dk_tile; r < dk; r = r + 1u) {
-        let idxA = ssmOff + r * dv;
-        let svA = vec4<f32>(
-          gdn_state[idxA], gdn_state[idxA + 1u],
-          gdn_state[idxA + 2u], gdn_state[idxA + 3u],
-        );
-        sk_dot = sk_dot + sk[r] * svA;
-      }
+${tailPass1}
       let delta = b * (v4 - sk_dot * eg);
       for (var r: u32 = 0u; r < dk_tile; r = r + 4u) {
         let sk4p2 = vec4<f32>(sk[r], sk[r + 1u], sk[r + 2u], sk[r + 3u]);
         let sq4p2 = vec4<f32>(sq[r], sq[r + 1u], sq[r + 2u], sq[r + 3u]);
-        let i0 = ssmOff + r * dv;
+        let i0 = ssmOff + r * ${stateStride};
 ${tileDecls}
 ${p2Rows}
       }
-      for (var r: u32 = dk_tile; r < dk; r = r + 1u) {
-        let idxB = ssmOff + r * dv;
-        let svB = vec4<f32>(
-          gdn_state[idxB], gdn_state[idxB + 1u],
-          gdn_state[idxB + 2u], gdn_state[idxB + 3u],
-        ) * eg + sk[r] * delta;
-        gdn_state[idxB] = svB.x;
-        gdn_state[idxB + 1u] = svB.y;
-        gdn_state[idxB + 2u] = svB.z;
-        gdn_state[idxB + 3u] = svB.w;
-        out4 = out4 + sq[r] * svB;
-      }
+${tailPass2}
     }
 
     // 5. Per-head RMSNorm over dv + SiLU(z) gate.
@@ -6266,7 +7164,377 @@ ${oReduce}
     yoff = yoff + vd;
 ${loopTailBarrier}  }
 ${convPostFast}}
+`; 
+}
+
+// ---- 4c. Task 6780: chunk-resident GDN prefill (ssm state in registers) -----
+// Audit of the `M > 1` GDN prefill path (see REPORT_P6780.md): the fused
+// conv+step kernel (task 6465/6585) already runs the whole chunk in ONE dispatch
+// per layer and keeps the *conv* window in registers, but the delta-rule matrix
+// state (`ssmState`, `ssm_nk * ssm_dk * ssm_dv` f32 per layer) is still read and
+// written in global memory on EVERY token of the chunk: pass 1 reads the whole
+// column strip to form the contraction, pass 2 reads it again to apply the
+// update. For a 16-token chunk that is `M` x (2 reads + 1 write) of a 16 KiB
+// state per head per layer.
+//
+// This kernel re-partitions one head's workgroup so the state can live in
+// registers for the whole chunk:
+//   lane j -> (cg, rg),  cg = j / RG (four contiguous dv columns),
+//                        rg = j % RG (eight contiguous dk rows),
+//                        RG = dk / 8, CG = dv / 4, RG * CG == 128.
+// Each lane then owns an 8x4 `vec4` tile (32 f32) of the matrix state, which is
+// loaded once before the token loop and stored once after it, so the per-chunk
+// global traffic drops from `M` x 3 x state-bytes to exactly 2 x state-bytes.
+// The conv1d + SiLU still runs per channel (lane = channel) into workgroup
+// scratch (`qn`/`kn`/`vcv`), and the two cross-lane reductions the recurrence
+// needs (contraction over dk rows, output accumulation over dk rows, then the
+// gated-RMSNorm sum over dv) run as workgroup trees over the lane groups.
+//
+// Numerics: the per-element state update is the same `s = s * eg + k * delta`
+// f32 expression, but the contraction now sums 8-row partials in a tree instead
+// of strictly ascending rows, so the result matches the sequential reference to
+// rounding (tests pin < 1e-5). Escape hatch: `gdnChunkResidentSupported(cfg)`
+// only selects this kernel for the exact shape it was designed for (nv == nk,
+// d_conv == 4, dk % 8 == 0, dv % 4 == 0, dv <= 128, RG * CG == 128); every other
+// shape keeps the per-token-loop fused kernel unchanged.
+export function gdnChunkResidentSupported(cfg) {
+  const dk = Math.floor(Number(cfg && cfg.ssm_dk) || 0);
+  const dv = Math.floor(Number(cfg && cfg.ssm_dv) || 0);
+  const nk = Math.floor(Number(cfg && cfg.ssm_nk) || 0);
+  const nv = Math.floor(Number(cfg && cfg.ssm_nv) || 0);
+  const dc = Math.floor(Number(cfg && cfg.ssm_d_conv) || 0);
+  if (!(dk > 0) || !(dv > 0) || !(nk > 0) || !(nv > 0)) return false;
+  // The fused conv+step kernel's private q/k ownership rule (task 6465) and its
+  // d_conv == 4 register conv window (task 6585) are both required: this kernel
+  // extends the same one-workgroup-per-head decomposition.
+  if (nk !== nv) return false;
+  if (dc !== 4) return false;
+  if (dk % 8 !== 0 || dv % 4 !== 0) return false;
+  if (dv > 128) return false;
+  // Task 5769: the workgroup is 128 lanes and the conv/norm scratch is
+  // `array<f32, 128>` (lane = channel, one q/k channel and one v column group
+  // per lane). `dk > 128` (e.g. dk 256 / dv 16, which still satisfies
+  // RG * CG == 128) would leave q/k channels 128..dk-1 unconvolved and index
+  // qn/kn past their 128 entries, so those shapes must keep the per-token fused
+  // kernel. Real Qwen3.5 heads are dk == 128 and stay on this kernel.
+  if (dk > 128) return false;
+  return (dk / 8) * (dv / 4) === 128;
+}
+
+export function buildGdnConvStepBatchWgsl(opts = {}) {
+  const enable = emitEnableDirectives(false, false);
+  // 8 contiguous dk rows x 4 contiguous dv columns per lane, unrolled so the
+  // tile really stays in registers (a runtime-indexed array would spill).
+  const mLoad = [];
+  const mStore = [];
+  const dotTerms = [];
+  const updTerms = [];
+  for (let r = 0; r < 8; r++) {
+    const off = r === 0 ? 'ssmOff' : `ssmOff + ${r}u * dv`;
+    mLoad.push(`    m${r} = vec4<f32>(gdn_state[${off}], gdn_state[${off} + 1u], gdn_state[${off} + 2u], gdn_state[${off} + 3u]);`);
+    mStore.push(`    gdn_state[${off}] = m${r}.x;
+    gdn_state[${off} + 1u] = m${r}.y;
+    gdn_state[${off} + 2u] = m${r}.z;
+    gdn_state[${off} + 3u] = m${r}.w;`);
+    const row = r === 0 ? 'r0' : `r0 + ${r}u`;
+    dotTerms.push(`    dot = dot + kn[${row}] * m${r};`);
+    updTerms.push(`    m${r} = m${r} * eg + kn[${row}] * delta;
+    o4 = o4 + qn[${row}] * m${r};`);
+  }
+  return /* wgsl */ `${enable}${WGSL_MATH}
+struct GdnParams {
+  nk: u32,
+  nv: u32,
+  dk: u32,
+  dv: u32,
+  eps: f32,
+  m: u32,
+  dconv: u32,
+  convBase: u32,
+}
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read> z_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> alpha_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> beta_buf: array<f32>;
+@group(0) @binding(4) var<storage, read> ssm_const: array<f32>;
+@group(0) @binding(5) var<storage, read_write> gdn_state: array<f32>;
+@group(0) @binding(6) var<storage, read_write> gdn_y: array<f32>;
+@group(0) @binding(7) var<uniform> params: GdnParams;
+
+// Per-channel conv+SiLU scratch (lane = channel), then the two vec4 reduction
+// staging arrays the chunk-wide recurrence needs.
+var<workgroup> qn: array<f32, 128>;
+var<workgroup> kn: array<f32, 128>;
+var<workgroup> vcv: array<f32, 128>;
+var<workgroup> redv: array<vec4<f32>, 128>;
+var<workgroup> dlt: array<vec4<f32>, 128>;
+@compute @workgroup_size(128, 1, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let h = wid.x;
+  let j = lid.x;
+  let dk = params.dk;
+  let dv = params.dv;
+  let nv = params.nv;
+  let kd = params.nk * dk;
+  let vd = nv * dv;
+  let qkv_dim = 2u * kd + vd;
+  let cs = 3u;
+  let ssmBase = qkv_dim * cs;
+  let dk_rsqrt = inverseSqrt(f32(dk));
+  // Lane tiling of the delta-rule matrix: (column group, row group).
+  let RG = dk >> 3u;
+  let CG = dv >> 2u;
+  let cg = j / RG;
+  let rg = j - cg * RG;
+  let c0 = cg * 4u;
+  let r0 = rg * 8u;
+  let ssmOff = ssmBase + r0 * dv + c0;
+
+  // ---- chunk-invariant loads: conv windows/weights, state tile, norm weight --
+  var cq0: f32 = 0.0;
+  var cq1: f32 = 0.0;
+  var cq2: f32 = 0.0;
+  var wq0: f32 = 0.0;
+  var wq1: f32 = 0.0;
+  var wq2: f32 = 0.0;
+  var wq3: f32 = 0.0;
+  var ck0: f32 = 0.0;
+  var ck1: f32 = 0.0;
+  var ck2: f32 = 0.0;
+  var wk0: f32 = 0.0;
+  var wk1: f32 = 0.0;
+  var wk2: f32 = 0.0;
+  var wk3: f32 = 0.0;
+  var cv0: f32 = 0.0;
+  var cv1: f32 = 0.0;
+  var cv2: f32 = 0.0;
+  var wv0: f32 = 0.0;
+  var wv1: f32 = 0.0;
+  var wv2: f32 = 0.0;
+  var wv3: f32 = 0.0;
+  var nrm4 = vec4<f32>(0.0);
+  var m0 = vec4<f32>(0.0);
+  var m1 = vec4<f32>(0.0);
+  var m2 = vec4<f32>(0.0);
+  var m3 = vec4<f32>(0.0);
+  var m4 = vec4<f32>(0.0);
+  var m5 = vec4<f32>(0.0);
+  var m6 = vec4<f32>(0.0);
+  var m7 = vec4<f32>(0.0);
+  if (j < dk) {
+    let qb = (h * dk + j) * cs;
+    cq0 = gdn_state[qb];
+    cq1 = gdn_state[qb + 1u];
+    cq2 = gdn_state[qb + 2u];
+    let qw = params.convBase + (h * dk + j) * 4u;
+    wq0 = ssm_const[qw];
+    wq1 = ssm_const[qw + 1u];
+    wq2 = ssm_const[qw + 2u];
+    wq3 = ssm_const[qw + 3u];
+    let kb = (kd + h * dk + j) * cs;
+    ck0 = gdn_state[kb];
+    ck1 = gdn_state[kb + 1u];
+    ck2 = gdn_state[kb + 2u];
+    let kw = params.convBase + (kd + h * dk + j) * 4u;
+    wk0 = ssm_const[kw];
+    wk1 = ssm_const[kw + 1u];
+    wk2 = ssm_const[kw + 2u];
+    wk3 = ssm_const[kw + 3u];
+  }
+  if (j < dv) {
+    let vb = (2u * kd + h * dv + j) * cs;
+    cv0 = gdn_state[vb];
+    cv1 = gdn_state[vb + 1u];
+    cv2 = gdn_state[vb + 2u];
+    let vw = params.convBase + (2u * kd + h * dv + j) * 4u;
+    wv0 = ssm_const[vw];
+    wv1 = ssm_const[vw + 1u];
+    wv2 = ssm_const[vw + 2u];
+    wv3 = ssm_const[vw + 3u];
+  }
+  if (rg == 0u) {
+    nrm4 = vec4<f32>(
+      ssm_const[2u * nv + c0],
+      ssm_const[2u * nv + c0 + 1u],
+      ssm_const[2u * nv + c0 + 2u],
+      ssm_const[2u * nv + c0 + 3u],
+    );
+  }
+  // Task 6780: the whole 8x4 state tile is loaded ONCE for the chunk.
+${mLoad.join('\n')}
+
+  var toff: u32 = 0u;
+  var yoff: u32 = h * dv + c0;
+  for (var mi: u32 = 0u; mi < params.m; mi = mi + 1u) {
+    // 1. Depthwise conv1d + SiLU, one channel per lane, into workgroup scratch.
+    if (j < dk) {
+      let curq = qkv[toff + h * dk + j];
+      let accq = wq0 * cq0 + wq1 * cq1 + wq2 * cq2 + wq3 * curq;
+      cq0 = cq1;
+      cq1 = cq2;
+      cq2 = curq;
+      let curk = qkv[toff + kd + h * dk + j];
+      let acck = wk0 * ck0 + wk1 * ck1 + wk2 * ck2 + wk3 * curk;
+      ck0 = ck1;
+      ck1 = ck2;
+      ck2 = curk;
+      qn[j] = silu(accq);
+      kn[j] = silu(acck);
+    }
+    if (j < dv) {
+      let curv = qkv[toff + 2u * kd + h * dv + j];
+      let accv = wv0 * cv0 + wv1 * cv1 + wv2 * cv2 + wv3 * curv;
+      cv0 = cv1;
+      cv1 = cv2;
+      cv2 = curv;
+      vcv[j] = silu(accv);
+    }
+    workgroupBarrier();
+    // 2. q/k L2 norms over this head's dk channels (one fused 128-lane tree).
+    var qsq: f32 = 0.0;
+    var ksq: f32 = 0.0;
+    if (j < dk) {
+      qsq = qn[j] * qn[j];
+      ksq = kn[j] * kn[j];
+    }
+    redv[j] = vec4<f32>(qsq, ksq, 0.0, 0.0);
+    workgroupBarrier();
+    {
+      var stq: u32 = 64u;
+      while (stq > 0u) {
+        if (j < stq) { redv[j] = redv[j] + redv[j + stq]; }
+        workgroupBarrier();
+        stq = stq >> 1u;
+      }
+    }
+    let q_inv = inverseSqrt(redv[0].x + params.eps) * dk_rsqrt;
+    let k_inv = inverseSqrt(redv[0].y + params.eps);
+    workgroupBarrier();
+    if (j < dk) {
+      qn[j] = qn[j] * q_inv;
+      kn[j] = kn[j] * k_inv;
+    }
+    workgroupBarrier();
+    // 3. Delta-rule contraction over this lane's 8 state rows, tree over RG.
+    let eg = exp(ssm_const[h] * softplus(alpha_buf[mi * nv + h] + ssm_const[nv + h]));
+    let b = sigmoid(beta_buf[mi * nv + h]);
+    var dot = vec4<f32>(0.0);
+${dotTerms.join('\n')}
+    redv[j] = dot;
+    workgroupBarrier();
+    {
+      var stp: u32 = RG >> 1u;
+      while (stp > 0u) {
+        if (rg < stp) { redv[j] = redv[j] + redv[j + stp]; }
+        workgroupBarrier();
+        stp = stp >> 1u;
+      }
+    }
+    if (rg == 0u) {
+      let v4 = vec4<f32>(vcv[c0], vcv[c0 + 1u], vcv[c0 + 2u], vcv[c0 + 3u]);
+      dlt[j] = b * (v4 - eg * redv[j]);
+    }
+    workgroupBarrier();
+    let delta = dlt[cg * RG];
+    // 4. State update (registers) + output accumulation over the 8 rows.
+    var o4 = vec4<f32>(0.0);
+${updTerms.join('\n')}
+    redv[j] = o4;
+    workgroupBarrier();
+    {
+      var stp2: u32 = RG >> 1u;
+      while (stp2 > 0u) {
+        if (rg < stp2) { redv[j] = redv[j] + redv[j + stp2]; }
+        workgroupBarrier();
+        stp2 = stp2 >> 1u;
+      }
+    }
+    var ot = vec4<f32>(0.0);
+    var osq: f32 = 0.0;
+    if (rg == 0u) {
+      ot = redv[j];
+      osq = ot.x * ot.x + ot.y * ot.y + ot.z * ot.z + ot.w * ot.w;
+    }
+    dlt[j] = vec4<f32>(osq, 0.0, 0.0, 0.0);
+    workgroupBarrier();
+    {
+      var stc: u32 = CG >> 1u;
+      while (stc > 0u) {
+        if (cg < stc) { dlt[j] = dlt[j] + dlt[j + stc * RG]; }
+        workgroupBarrier();
+        stc = stc >> 1u;
+      }
+    }
+    let inv = inverseSqrt(dlt[0].x / f32(dv) + params.eps);
+    workgroupBarrier();
+    // 5. Per-head gated RMSNorm over dv + SiLU(z), one column group per lane.
+    if (rg == 0u) {
+      let z4 = vec4<f32>(
+        z_buf[yoff],
+        z_buf[yoff + 1u],
+        z_buf[yoff + 2u],
+        z_buf[yoff + 3u],
+      );
+      let y4 = ot * inv * nrm4 * vec4<f32>(silu(z4.x), silu(z4.y), silu(z4.z), silu(z4.w));
+      gdn_y[yoff] = y4.x;
+      gdn_y[yoff + 1u] = y4.y;
+      gdn_y[yoff + 2u] = y4.z;
+      gdn_y[yoff + 3u] = y4.w;
+    }
+    toff = toff + qkv_dim;
+    yoff = yoff + vd;
+    workgroupBarrier();
+  }
+  // Task 6780: the advanced conv windows and the state tile are written back
+  // ONCE after the chunk (the conv ring buffer is the register window here).
+  if (j < dk) {
+    let qb = (h * dk + j) * cs;
+    gdn_state[qb] = cq0;
+    gdn_state[qb + 1u] = cq1;
+    gdn_state[qb + 2u] = cq2;
+    let kb = (kd + h * dk + j) * cs;
+    gdn_state[kb] = ck0;
+    gdn_state[kb + 1u] = ck1;
+    gdn_state[kb + 2u] = ck2;
+  }
+  if (j < dv) {
+    let vb = (2u * kd + h * dv + j) * cs;
+    gdn_state[vb] = cv0;
+    gdn_state[vb + 1u] = cv1;
+    gdn_state[vb + 2u] = cv2;
+  }
+${mStore.join('\n')}
+}
 `;
+}
+
+// ---- Task 5719: rotary-dimension normalisation -----------------------------
+//
+// The full_prep RoPE pass rotates PAIRS of columns and indexes a per-workgroup
+// cos/sin table sized `ceil(max(wgSize, dh) / 2)`. Two manifest values used to
+// reach the shader unchanged and break that contract silently:
+//   * an ODD n_rot: the NeoX split-half rotation reads `rope_sh[d - half_rot]`
+//     and `rope_c[d - half_rot]` for every `d < n_rot`. With `half_rot =
+//     n_rot >> 1` the last column `d = 2 * half_rot` maps to index `half_rot`,
+//     i.e. ONE PAST the filled table -- an uninitialised workgroup read, so the
+//     emitted value was nondeterministic. The interleaved layout likewise paired
+//     the last rotary column with the first non-rotary one.
+//   * n_rot > head_dim: the table fill writes `half_rot` entries, but the table
+//     is only `ceil(smem / 2)` wide, so the tail of the fill is dropped (the
+//     rotation then uses stale/zero entries) and the interleaved pairing reads
+//     columns of the NEXT head.
+// Both are unrepresentable configurations (RoPE always rotates an even number
+// of columns inside one head), so normalise once at the boundary: clamp to the
+// head dim and round DOWN to an even count. For every real model (even n_rot <=
+// head_dim) this is the identity, so all emitted values stay bit-identical.
+export function normalizeRotaryDim(nRot, dh) {
+  const d = Math.floor(Number(dh) || 0);
+  const n = Math.floor(Number(nRot) || 0);
+  if (!(d > 0) || !(n > 0)) return 0;
+  return Math.min(n, d) & ~1;
 }
 
 // ---- 5. Full Attention: QK-Norm + Partial Interleaved RoPE + KV Write -----------
@@ -6395,6 +7663,29 @@ export function buildFullPrepWgsl(packKv = true, opts = {}) {
       kv_k[off] = vec_sh[d];
       kv_v[off] = v_in[k_off + d]${vBiasTail};`;
 
+  // Task 6750: the NeoX split-half rotation reads a partner column that lives in
+  // ANOTHER lane, so it needs a pre-rotation snapshot of vec_sh. Instead of a
+  // second strided `vec_sh -> rope_sh` copy pass after the step-1 barrier (and
+  // the barrier that separated that copy from the rotation), the snapshot is
+  // written here from the SAME registers step 1 just computed, so ONE barrier
+  // covers both the staged vec_sh and the rope shadow. `ropeShadow: false`
+  // restores the pre-6750 copy pass byte-for-byte.
+  const ropeShadow = opts.ropeShadow !== false;
+  const shadow4 = (indent) =>
+    ropeShadow && ropeNeox
+      ? `
+${indent}rope_sh[d4] = n4.x;
+${indent}rope_sh[d4 + 1u] = n4.y;
+${indent}rope_sh[d4 + 2u] = n4.z;
+${indent}rope_sh[d4 + 3u] = n4.w;`
+      : '';
+  const shadowTail = (indent) => (ropeShadow && ropeNeox ? `\n${indent}rope_sh[d] = nv;` : '');
+  // One scalar staging-column store; with the NeoX shadow the same `let nv` is
+  // also written to rope_sh, so the tail lane never needs the copy pass either.
+  const tailStore = (expr, indent) => {
+    const sh = shadowTail(indent);
+    return sh ? `${indent}let nv = ${expr};\n${indent}vec_sh[d] = nv;${sh}` : `${indent}vec_sh[d] = ${expr};`;
+  };
   // Step 1: per-head QK-norm (aux_w = [q_norm | k_norm]) or bias add
   // (aux_w = [q_bias | k_bias | v_bias]). Both write normalized/biased values
   // into the vec_sh staging buffer for RoPE.
@@ -6438,12 +7729,12 @@ ${emitFullReduce('ss', useSg, 'red', wgSize)}
     vec_sh[d4] = n4.x;
     vec_sh[d4 + 1u] = n4.y;
     vec_sh[d4 + 2u] = n4.z;
-    vec_sh[d4 + 3u] = n4.w;
+    vec_sh[d4 + 3u] = n4.w;${shadow4('    ')}
   } else {
     let d = tstart + (tid - nvec);
     if (d < dh) {
       let nw = select(aux_w[dh + d], aux_w[d], is_q);
-      vec_sh[d] = rawT * inv * nw;
+${tailStore('rawT * inv * nw', '      ')}
     }
   }
   workgroupBarrier();
@@ -6457,7 +7748,7 @@ ${emitFullReduce('ss', useSg, 'red', wgSize)}
       vec_sh[d4] = n4.x;
       vec_sh[d4 + 1u] = n4.y;
       vec_sh[d4 + 2u] = n4.z;
-      vec_sh[d4 + 3u] = n4.w;
+      vec_sh[d4 + 3u] = n4.w;${shadow4('      ')}
     } else {
       let o = k_off + d4;
       let bo = kb_off + d4;
@@ -6466,15 +7757,15 @@ ${emitFullReduce('ss', useSg, 'red', wgSize)}
       vec_sh[d4] = n4.x;
       vec_sh[d4 + 1u] = n4.y;
       vec_sh[d4 + 2u] = n4.z;
-      vec_sh[d4 + 3u] = n4.w;
+      vec_sh[d4 + 3u] = n4.w;${shadow4('      ')}
     }
   } else {
     let d = tstart + (tid - nvec);
     if (d < dh) {
       if (is_q) {
-        vec_sh[d] = qg_buf[qg_off + d] + aux_w[hbase + d];
+${tailStore('qg_buf[qg_off + d] + aux_w[hbase + d]', '        ')}
       } else {
-        vec_sh[d] = k_in[k_off + d] + aux_w[kb_off + d];
+${tailStore('k_in[k_off + d] + aux_w[kb_off + d]', '        ')}
       }
     }
   }
@@ -6483,27 +7774,34 @@ ${emitFullReduce('ss', useSg, 'red', wgSize)}
 
   // Step 2: RoPE. NeoX pairs (d, d+half_rot); the interleaved path pairs (2p, 2p+1).
   // NEVER name a WGSL identifier `half` (reserved word) -- use `half_rot`.
-  const step2 = ropeNeox
-    ? /* wgsl */ `  // 2. NeoX split-half RoPE: pair (d, d + half_rot). Snapshot the head first so
-  //    a lane never reads a partner column another lane is concurrently rotating.
-  //    Task 6275: cos/sin depend only on (pos, j) and the split-half pairing reads
-  //    the SAME j from both halves, so each j's rotation entry is computed ONCE
-  //    per workgroup into rope_c/rope_s instead of twice per lane (the old code
-  //    recomputed pow+cos+sin for both d and its +/- half_rot partner). posf is
-  //    hoisted to one f32(pos) per invocation, shared by both halves and the tail.
-  if (params.rope_theta > 0.0) {
-    let half_rot = params.n_rot >> 1u;
+  //
+  // Task 6750: the cos/sin table depends only on (pos, j) -- never on the
+  // projection / QK-norm / bias values -- so the fill is emitted by `ropePrelude`
+  // BEFORE the step-1 barrier, and the single barrier that already stages vec_sh
+  // also publishes rope_c / rope_s. The rotation body is unchanged; only the
+  // fill and its private barrier moved out of this pass.
+  const ropeFill = ropeNeox
+    ? /* wgsl */ `    let half_rot = params.n_rot >> 1u;
     let rope_theta = params.rope_theta;
     for (var j: u32 = tid; j < half_rot; j = j + ${wgSize}u) {
       let ang = posf * pow(rope_theta, -2.0 * f32(j) / f32(params.n_rot));
       rope_c[j] = cos(ang);
       rope_s[j] = sin(ang);
     }
-    for (var i: u32 = tid; i < dh; i = i + ${wgSize}u) {
-      rope_sh[i] = vec_sh[i];
+`
+    : /* wgsl */ `    let npair = (params.n_rot + 1u) >> 1u;
+    let rope_theta = params.rope_theta;
+    let n_rotf = f32(params.n_rot);
+    for (var p: u32 = tid; p < npair; p = p + ${wgSize}u) {
+      let ang = posf * pow(rope_theta, -2.0 * f32(p) / n_rotf);
+      rope_c[p] = cos(ang);
+      rope_s[p] = sin(ang);
     }
-    workgroupBarrier();
-    if (tid < nvec) {
+`;
+  // NeoX rotation: each lane rotates its own four columns, reading the
+  // pre-rotation partner column from the `rope_sh` snapshot (another lane owns
+  // it), so a lane never observes a half-rotated neighbour.
+  const ropeRotNeox = /* wgsl */ `    if (tid < nvec) {
       for (var k: u32 = 0u; k < 4u; k = k + 1u) {
         let d = d4 + k;
         if (d < params.n_rot) {
@@ -6537,27 +7835,11 @@ ${emitFullReduce('ss', useSg, 'red', wgSize)}
         }
       }
     }
-    workgroupBarrier();
-  }
-`
-    : /* wgsl */ `  // 2. Interleaved RoPE on pairs (2*p, 2*p+1). Task 6440: a pair's cos/sin
-  //    depends only on (pos, p), so the workgroup computes every pair entry
-  //    ONCE into rope_c/rope_s before rotating. Each lane then reads the table
-  //    instead of running pow+cos+sin per pair, and the partial-group / tail
-  //    columns reuse one entry for both components of a pair. Pairs are
-  //    lane-disjoint (d4 is a multiple of 4), so each lane snapshots its four
-  //    columns before storing and no cross-lane half-rotation is observable.
-  if (params.rope_theta > 0.0) {
-    let npair = (params.n_rot + 1u) >> 1u;
-    let rope_theta = params.rope_theta;
-    let n_rotf = f32(params.n_rot);
-    for (var p: u32 = tid; p < npair; p = p + ${wgSize}u) {
-      let ang = posf * pow(rope_theta, -2.0 * f32(p) / n_rotf);
-      rope_c[p] = cos(ang);
-      rope_s[p] = sin(ang);
-    }
-    workgroupBarrier();
-    if (tid < nvec) {
+`;
+  // Interleaved rotation: pairs (2p, 2p+1) are lane-disjoint (d4 is a multiple
+  // of 4), so each lane snapshots its own four columns and never reads a
+  // partner column another lane is rewriting.
+  const ropeRotInter = /* wgsl */ `    if (tid < nvec) {
       let x0 = vec_sh[d4];
       let x1 = vec_sh[d4 + 1u];
       let x2 = vec_sh[d4 + 2u];
@@ -6620,6 +7902,58 @@ ${emitFullReduce('ss', useSg, 'red', wgSize)}
         if (k < tlen) { vec_sh[tstart + k] = ttmp[k]; }
       }
     }
+`;
+  const ropeRot = ropeNeox ? ropeRotNeox : ropeRotInter;
+  // In shadow mode the fill and the rotation sit in two separate
+  // `if (rope_theta > 0.0)` scopes, so the split-half constant is re-declared
+  // for the rotation block (it is otherwise scoped to the fill block).
+  const ropeRotDecl = ropeNeox && ropeShadow ? '    let half_rot = params.n_rot >> 1u;\n' : '';
+  // Task 6750: table fill hoisted above the step-1 barrier (see ropePrelude).
+  const ropePrelude = ropeShadow
+    ? /* wgsl */ `  // Task 6750: the per-position cos/sin table is independent of the projection
+  // and QK-norm / bias values, so it is filled BEFORE the single step-1 barrier
+  // instead of after it. One workgroupBarrier() then publishes both the staged
+  // vec_sh / rope_sh shadow and rope_c / rope_s, removing a barrier from every
+  // (token, head) pass of every full-attention layer.
+  if (params.rope_theta > 0.0) {
+${ropeFill}  }
+`
+    : '';
+  const step2 = ropeShadow
+    ? /* wgsl */ `  // 2. RoPE rotation (task 6750: table already filled, vec_sh + rope_sh already
+  //    published by the step-1 barrier, so this pass is a single barrier round).
+  if (params.rope_theta > 0.0) {
+${ropeRotDecl}${ropeRot}
+    workgroupBarrier();
+  }
+`
+    : ropeNeox
+      ? /* wgsl */ `  // 2. NeoX split-half RoPE: pair (d, d + half_rot). Snapshot the head first so
+  //    a lane never reads a partner column another lane is concurrently rotating.
+  //    Task 6275: cos/sin depend only on (pos, j) and the split-half pairing reads
+  //    the SAME j from both halves, so each j's rotation entry is computed ONCE
+  //    per workgroup into rope_c/rope_s instead of twice per lane (the old code
+  //    recomputed pow+cos+sin for both d and its +/- half_rot partner). posf is
+  //    hoisted to one f32(pos) per invocation, shared by both halves and the tail.
+  if (params.rope_theta > 0.0) {
+${ropeFill}    for (var i: u32 = tid; i < dh; i = i + ${wgSize}u) {
+      rope_sh[i] = vec_sh[i];
+    }
+    workgroupBarrier();
+${ropeRot}
+    workgroupBarrier();
+  }
+`
+      : /* wgsl */ `  // 2. Interleaved RoPE on pairs (2*p, 2*p+1). Task 6440: a pair's cos/sin
+  //    depends only on (pos, p), so the workgroup computes every pair entry
+  //    ONCE into rope_c/rope_s before rotating. Each lane then reads the table
+  //    instead of running pow+cos+sin per pair, and the partial-group / tail
+  //    columns reuse one entry for both components of a pair. Pairs are
+  //    lane-disjoint (d4 is a multiple of 4), so each lane snapshots its four
+  //    columns before storing and no cross-lane half-rotation is observable.
+  if (params.rope_theta > 0.0) {
+${ropeFill}    workgroupBarrier();
+${ropeRot}
     workgroupBarrier();
   }
 `;
@@ -6660,8 +7994,7 @@ struct FullPrepParams {
 
 var<workgroup> vec_sh: array<f32, ${smem}>;
 var<workgroup> red: array<f32, ${wgSize}>;
-var<workgroup> rope_sh: array<f32, ${smem}>;
-${ropeTables}
+${ropeNeox ? `var<workgroup> rope_sh: array<f32, ${smem}>;\n` : ''}${ropeTables}
 @compute @workgroup_size(${wgSize}, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
@@ -6697,7 +8030,7 @@ fn main(
   let kb_off = q_dim + hbase;
   let vb_off = v_bias_base + hbase;
 
-${step1}
+${ropePrelude}${step1}
 ${step2}
   // 3. Write q_out / KV. q is dense vec4; KV is either packed f16 pairs or f32.
   //    Task 6560: the row bases are hoisted, and an aligned head dim writes the
@@ -6765,12 +8098,18 @@ ${indent});
 // Tail-lane vec4 K/V read at the four lane columns. `row` is the row base
 // WITHOUT c0. Packed f16 picks the half-word by column parity, so an odd head dim
 // (rows not word-aligned) stays exact instead of reading the wrong word.
-function attnTailKvExpr(arr, row, packed) {
-  const idx = ['c0', 'c1', 'c2', 'c3'].map((c) => `${row} + ${c}`);
-  if (!packed) return `vec4<f32>(${idx.map((i) => `${arr}[${i}]`).join(', ')})`;
-  const half = (i) =>
-    `select(unpack2x16float(${arr}[(${i}) >> 1u]).y, unpack2x16float(${arr}[(${i}) >> 1u]).x, ((${i}) & 1u) == 0u)`;
-  return `vec4<f32>(${idx.map(half).join(', ')})`;
+// Task 6760: the word is unpacked ONCE per column into a temporary and both
+// halves are read from it. The previous form called `unpack2x16float` twice per
+// column (once for `.x`, once for `.y`), i.e. eight unpack builtins per lane for
+// four columns; this emits four, halving the ALU work on the odd-dh path while
+// the loaded words (and therefore the values) are unchanged.
+function attnTailKvExpr(arr, row, packed, dest, tag = 't') {
+  const cols = ['c0', 'c1', 'c2', 'c3'];
+  const idx = cols.map((c) => `${row} + ${c}`);
+  if (!packed) return `${dest} = vec4<f32>(${idx.map((i) => `${arr}[${i}]`).join(', ')});`;
+  const lets = idx.map((i, n) => `let ${tag}${n} = unpack2x16float(${arr}[(${i}) >> 1u]);`).join('\n      ');
+  const parts = idx.map((i, n) => `select(${tag}${n}.y, ${tag}${n}.x, ((${i}) & 1u) == 0u)`);
+  return `${lets}\n      ${dest} = vec4<f32>(${parts.join(', ')});`;
 }
 
 // Task 6580: vectorised KV-cache READ for an aligned head dim. The full_prep
@@ -6798,14 +8137,23 @@ export function attnKvArrayType(packKv, dhAligned) {
 
 // att_out stores for one lane: four plain writes when aligned, per-column guarded
 // writes otherwise so a straddling lane never touches a column past dh - 1.
-function attnStore4(aligned, indent, obase, y) {
-  const out = [`${indent}att_out[${obase}] = ${y}.x;`];
+//
+// Task 6840: when the head dim is 4-aligned the caller binds `att_out` as
+// `array<vec4<f32>>` (`opts.vec4`), so the four contiguous columns this lane owns
+// are ONE 16-byte vector store instead of four scalar 4-byte stores. `obase` is a
+// column index (`mi * q_dim + h * dh + c0`), always a multiple of four on that
+// path, so `obase >> 2u` is the exact vector index. `opts.arr` overrides the
+// binding name (default `att_out`).
+function attnStore4(aligned, indent, obase, y, opts = {}) {
+  const arr = opts.arr || 'att_out';
+  if (opts.vec4) return `${indent}${arr}[${obase} >> 2u] = ${y};`;
+  const out = [`${indent}${arr}[${obase}] = ${y}.x;`];
   const rest = [['1u', 'y'], ['2u', 'z'], ['3u', 'w']];
   for (const [off, comp] of rest) {
     out.push(
       aligned
-        ? `${indent}att_out[${obase} + ${off}] = ${y}.${comp};`
-        : `${indent}if (c0 + ${off} < dh) { att_out[${obase} + ${off}] = ${y}.${comp}; }`,
+        ? `${indent}${arr}[${obase} + ${off}] = ${y}.${comp};`
+        : `${indent}if (c0 + ${off} < dh) { ${arr}[${obase} + ${off}] = ${y}.${comp}; }`,
     );
   }
   return out.join('\n');
@@ -6833,25 +8181,38 @@ export function buildFullAttnWgsl(packKv = true, opts = {}) {
   // and broadcasts the sum, so the KV scan runs with zero barriers per position.
   const useSg = opts.subgroups === true && Number(opts.subgroupSize) === wgSize;
   const enable = emitEnableDirectives(useSg, false);
-  const kvType = packKv ? 'array<u32>' : 'array<f32>';
+  // `kvVecRead: false` restores the pre-6760 two-word scalar read for auditing.
+  const kvVec = dhOpt > 0 && dhAligned && opts.kvVecRead !== false;
+  // Task 6760: an aligned, KNOWN head dim declares the same vector KV view the
+  // full_prep writer stores through (`array<vec2<u32>>` packed f16 /
+  // `array<vec4<f32>>`), so a lane's four columns come from ONE 8-byte (or
+  // 16-byte) vector load instead of two u32 loads. `base = t*kv_dim + kvh*dh + c0`
+  // is 4-column aligned when dh % 4 == 0, so `base >> 2u` is exact. An unknown
+  // head dim (dhOpt == 0) keeps the scalar `array<u32>` declaration and the
+  // two-word read, because only word (not 4-column) alignment is guaranteed.
+  const kvType = attnKvArrayType(packKv, kvVec);
   // Each lane owns four contiguous head-dim columns. Packed KV stores two f16
   // values per u32 word, so a vec4 spans two words (w0 holds columns c0,c0+1).
   // Task 6435: a non-multiple-of-4 head dim reads the clamped tail columns so a
   // straddling lane never touches the next KV row.
-  const kLoad = dhAligned
-    ? packKv
-      ? /* wgsl */ `let w0 = unpack2x16float(kv_k[base >> 1u]);
+  const kLoad = kvVec
+    ? attnVecKvLoadExpr('kv_k', 'base', 'k4', packKv, 'k')
+    : dhAligned
+      ? packKv
+        ? /* wgsl */ `let w0 = unpack2x16float(kv_k[base >> 1u]);
       let w1 = unpack2x16float(kv_k[(base >> 1u) + 1u]);
       k4 = vec4<f32>(w0.x, w0.y, w1.x, w1.y);`
-      : /* wgsl */ `k4 = vec4<f32>(kv_k[base], kv_k[base + 1u], kv_k[base + 2u], kv_k[base + 3u]);`
-    : /* wgsl */ `k4 = ${attnTailKvExpr('kv_k', 'rb', packKv)};`;
-  const vLoad = dhAligned
-    ? packKv
-      ? /* wgsl */ `let u0 = unpack2x16float(kv_v[base >> 1u]);
+        : /* wgsl */ `k4 = vec4<f32>(kv_k[base], kv_k[base + 1u], kv_k[base + 2u], kv_k[base + 3u]);`
+      : attnTailKvExpr('kv_k', 'rb', packKv, 'k4', 'k');
+  const vLoad = kvVec
+    ? attnVecKvLoadExpr('kv_v', 'base', 'v4', packKv, 'v')
+    : dhAligned
+      ? packKv
+        ? /* wgsl */ `let u0 = unpack2x16float(kv_v[base >> 1u]);
       let u1 = unpack2x16float(kv_v[(base >> 1u) + 1u]);
       v4 = vec4<f32>(u0.x, u0.y, u1.x, u1.y);`
-      : /* wgsl */ `v4 = vec4<f32>(kv_v[base], kv_v[base + 1u], kv_v[base + 2u], kv_v[base + 3u]);`
-    : /* wgsl */ `v4 = ${attnTailKvExpr('kv_v', 'rb', packKv)};`;
+        : /* wgsl */ `v4 = vec4<f32>(kv_v[base], kv_v[base + 1u], kv_v[base + 2u], kv_v[base + 3u]);`
+      : attnTailKvExpr('kv_v', 'rb', packKv, 'v4', 'v');
   // Binding layout: qwen35 keeps qg_buf (sigmoid gate); standard qwen2/llama/qwen3
   // drop it -> 5 bindings total (q, kv_k, kv_v, att_out, params).
   const qgBinding = hasAttnGate
@@ -7025,12 +8386,18 @@ export function buildFullAttnGqaWgsl(packKv = true, opts = {}) {
   // writer stores through (vec2<u32> packed f16 / vec4<f32>), so one vector load
   // covers a lane's four columns; the odd-dh fallback keeps the scalar array.
   const kvType = attnKvArrayType(packKv, dhAligned);
+  // Task 6840: 4-aligned head dim -> the lane's four output columns are ONE
+  // `array<vec4<f32>>` store (see attnStore4). `opts.vec4Out === false` restores
+  // the four scalar stores (escape hatch / A-B); the odd-dh tail path keeps the
+  // per-column guarded scalar stores either way.
+  const vec4Out = dhAligned && opts.vec4Out !== false;
+  const outType = vec4Out ? 'array<vec4<f32>>' : 'array<f32>';
   const kLoad = dhAligned
     ? attnVecKvLoadExpr('kv_k', 'base', 'k4', packKv, 'k')
-    : /* wgsl */ `k4 = ${attnTailKvExpr('kv_k', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_k', 'rb', packKv, 'k4', 'k');
   const vLoad = dhAligned
     ? attnVecKvLoadExpr('kv_v', 'base', 'v4', packKv, 'v')
-    : /* wgsl */ `v4 = ${attnTailKvExpr('kv_v', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_v', 'rb', packKv, 'v4', 'v');
   const qgBinding = hasAttnGate ? '@group(0) @binding(1) var<storage, read> qg_buf: array<f32>;\n' : '';
   const kvKBinding = hasAttnGate
     ? '@group(0) @binding(2) var<storage, read> kv_k: '
@@ -7039,8 +8406,8 @@ export function buildFullAttnGqaWgsl(packKv = true, opts = {}) {
     ? '@group(0) @binding(3) var<storage, read> kv_v: '
     : '@group(0) @binding(2) var<storage, read> kv_v: ';
   const outBinding = hasAttnGate
-    ? '@group(0) @binding(4) var<storage, read_write> att_out: array<f32>;\n@group(0) @binding(5) var<uniform> params: FullAttnParams;'
-    : '@group(0) @binding(3) var<storage, read_write> att_out: array<f32>;\n@group(0) @binding(4) var<uniform> params: FullAttnParams;';
+    ? `@group(0) @binding(4) var<storage, read_write> att_out: ${outType};\n@group(0) @binding(5) var<uniform> params: FullAttnParams;`
+    : `@group(0) @binding(3) var<storage, read_write> att_out: ${outType};\n@group(0) @binding(4) var<uniform> params: FullAttnParams;`;
   const qgDimDecl = hasAttnGate ? '  let qg_dim = params.n_head * 2u * dh;\n' : '';
 
   const slots = [...Array(gTile).keys()];
@@ -7136,8 +8503,8 @@ ${scoreDecl}`;
       } else {
         // Task 6435: clamped tail columns (rb${i} excludes c0).
         kvLoadBlocks.push(`      let rb${i} = (t + ${i}u) * kv_dim + kvOff;
-      k4_${i} = ${attnTailKvExpr('kv_k', `rb${i}`, packKv)};
-      v4_${i} = ${attnTailKvExpr('kv_v', `rb${i}`, packKv)};`);
+      ${attnTailKvExpr('kv_k', `rb${i}`, packKv, `k4_${i}`, `k${i}`)}
+      ${attnTailKvExpr('kv_v', `rb${i}`, packKv, `v4_${i}`, `v${i}`)}`);
       }
     }
     for (const g of slots) {
@@ -7231,7 +8598,7 @@ ${singleStepLoop(`(t_len / ${T_STEP}u) * ${T_STEP}u`)}`
       let inv${g} = select(0.0, 1.0 / sum${g}, sum${g} > 0.0);
 ${gate}
       let ob${g} = mi * q_dim + h${g} * dh + c0;
-${attnStore4(dhAligned, '      ', `ob${g}`, `y${g}`)}
+${attnStore4(dhAligned, '      ', `ob${g}`, `y${g}`, { vec4: vec4Out })}
     }`;
     })
     .join('\n');
@@ -7357,12 +8724,19 @@ export function buildFullAttnGqaSplitKWgsl(packKv = true, opts = {}) {
   const enable = emitEnableDirectives(useSg, false);
   // Task 6580: same vector KV view as the 1-pass GQA kernel (see attnKvArrayType).
   const kvType = attnKvArrayType(packKv, dhAligned);
+  // Task 6840: 4-aligned head dim -> the per-split weighted-V partial this lane
+  // owns is ONE `array<vec4<f32>>` store instead of four scalar stores (the
+  // combine pass reads the same view). `opts.vec4Pacc === false` restores the
+  // scalar emission (escape hatch / A-B); the odd-dh tail path is scalar either
+  // way.
+  const vec4Pacc = dhAligned && opts.vec4Pacc !== false;
+  const paccType = vec4Pacc ? 'array<vec4<f32>>' : 'array<f32>';
   const kLoad = dhAligned
     ? attnVecKvLoadExpr('kv_k', 'base', 'k4', packKv, 'k')
-    : /* wgsl */ `k4 = ${attnTailKvExpr('kv_k', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_k', 'rb', packKv, 'k4', 'k');
   const vLoad = dhAligned
     ? attnVecKvLoadExpr('kv_v', 'base', 'v4', packKv, 'v')
-    : /* wgsl */ `v4 = ${attnTailKvExpr('kv_v', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_v', 'rb', packKv, 'v4', 'v');
 
   const slots = [...Array(gTile).keys()];
   const headDecl = slots
@@ -7423,11 +8797,84 @@ ${treeBody}
     }
 ${scoreDecl}`;
 
-  const loopBody = `  let t_len = pos + 1u;
+  // ---- Task 6715: T_STEP-way KV unroll (default barrier path) ----------------
+  // The 1-pass GQA decode kernel (`buildFullAttnGqaWgsl`, task 6260) already
+  // batches T_STEP KV positions into ONE shared reduction tree, but the split-K
+  // pass -- the exact kernel the long-context (300-1500 token) TinySwallow /
+  // Qwen3.5 decode swaps in -- still ran one full barrier tree per KV position.
+  // That is the redundant-barrier audit finding for task 6715. This mirrors the
+  // proven 1-pass unroll: load T_STEP KV rows, pack T_STEP * G_TILE partial dots
+  // into ONE tree, then apply an exact T_STEP-way online-softmax update per slot.
+  // Barriers per T_STEP positions drop from T_STEP * (1 + log2(wgSize) + 1) to
+  // (1 + log2(wgSize) + 1). The per-chunk tail (chunk length not a multiple of
+  // T_STEP) runs the exact 1-step loop, so any kvLen / split boundary stays
+  // correct. `opts.kvUnroll === false` restores the pre-6715 per-position
+  // emission for comparison; the subgroup path already costs zero barriers per
+  // position so it keeps T_STEP = 1.
+  const T_STEP =
+    opts.kvUnroll === false || useSg
+      ? 1
+      : Math.max(1, Math.min(4, Math.floor((16 * 1024) / (gTile * wgSize * 4))));
+  const unroll = T_STEP >= 2;
+
+  const kvVarDecl = [];
+  const kvLoadBlocks = [];
+  const uPartials = [];
+  const uRedWrite = [];
+  const uTree = [];
+  const uScores = [];
+  const uSoft = [];
+  if (unroll) {
+    for (let i = 0; i < T_STEP; i++) {
+      kvVarDecl.push(`    var k4_${i} = vec4<f32>(0.0);\n    var v4_${i} = vec4<f32>(0.0);`);
+      if (dhAligned) {
+        kvLoadBlocks.push(`      let kb${i} = (t + ${i}u) * kv_dim + kvOff;
+      ${attnVecKvLoadExpr('kv_k', `kb${i}`, `k4_${i}`, packKv, `k${i}`)}
+      ${attnVecKvLoadExpr('kv_v', `kb${i}`, `v4_${i}`, packKv, `v${i}`)}`);
+      } else {
+        kvLoadBlocks.push(`      let rb${i} = (t + ${i}u) * kv_dim + kvOff;
+      ${attnTailKvExpr('kv_k', `rb${i}`, packKv, `k4_${i}`, `k${i}`)}
+      ${attnTailKvExpr('kv_v', `rb${i}`, packKv, `v4_${i}`, `v${i}`)}`);
+      }
+    }
+    for (const g of slots) {
+      for (let i = 0; i < T_STEP; i++) uPartials.push(`    let p_${g}_${i} = dot(q${g}, k4_${i});`);
+    }
+    for (let i = 0; i < T_STEP; i++) {
+      for (const g of slots) {
+        const r = (i * gTile + g) * wgSize;
+        uRedWrite.push(`    red[${r}u + j] = select(0.0, p_${g}_${i}, is_active);`);
+        uTree.push(`        red[${r}u + j] = red[${r}u + j] + red[${r}u + j + s];`);
+      }
+    }
+    for (const g of slots) {
+      const terms = [];
+      for (let i = 0; i < T_STEP; i++) {
+        const r = (i * gTile + g) * wgSize;
+        uScores.push(`    let sc_${g}_${i} = red[${r}u];`);
+        terms.push(`sc_${g}_${i}`);
+      }
+      let m4 = terms[0];
+      for (let k = 1; k < terms.length; k++) m4 = `max(${m4}, ${terms[k]})`;
+      const wDecl = terms.map((_, i) => `    let w${g}_${i} = exp(sc_${g}_${i} - nm${g});`).join('\n');
+      const wSum = terms.map((_, i) => `w${g}_${i}`).join(' + ');
+      const accSum = terms.map((_, i) => `w${g}_${i} * v4_${i}`).join(' + ');
+      uSoft.push(`    let nm${g} = max(max${g}, ${m4});
+    let corr${g} = exp(max${g} - nm${g});
+${wDecl}
+    max${g} = nm${g};
+    sum${g} = sum${g} * corr${g} + ${wSum};
+    acc${g} = acc${g} * corr${g} + ${accSum};`);
+    }
+  }
+
+  const splitPrologue = `  let t_len = pos + 1u;
   let chunk = (t_len + ${splits}u - 1u) / ${splits}u;
   let t0 = sp * chunk;
-  let t1 = min(t0 + chunk, t_len);
-  for (var t: u32 = t0; t < t1; t = t + 1u) {
+  let t1 = min(t0 + chunk, t_len);`;
+  // Exact 1-step loop over [startExpr, t1): the scalar tail of the unrolled
+  // chunk and the whole loop when T_STEP collapses to 1.
+  const singleStepLoop = (startExpr) => `  for (var t: u32 = ${startExpr}; t < t1; t = t + 1u) {
 ${dhAligned ? '    let base = t * kv_dim + kvOff;' : '    let rb = t * kv_dim + kvOff;'}
     var k4 = vec4<f32>(0.0);
     var v4 = vec4<f32>(0.0);
@@ -7440,6 +8887,39 @@ ${reduceBlock}
 ${softmax}
 ${useSg ? '' : '    workgroupBarrier();'}
   }`;
+  const unrolledLoop = `  // ${T_STEP}-step KV unroll: batch ${T_STEP} * G_TILE partial dots into ONE tree,
+  // then an exact ${T_STEP}-way online-softmax update per slot.
+  for (var t: u32 = t0; t + ${T_STEP}u <= t1; t = t + ${T_STEP}u) {
+${kvVarDecl.join('\n')}
+    if (is_active) {
+${kvLoadBlocks.join('\n')}
+    }
+${uPartials.join('\n')}
+${uRedWrite.join('\n')}
+    workgroupBarrier();
+    for (var s: u32 = ${redHalf}u; s > 0u; s = s >> 1u) {
+      if (j < s) {
+${uTree.join('\n')}
+      }
+      workgroupBarrier();
+    }
+${uScores.join('\n')}
+${uSoft.join('\n')}
+    workgroupBarrier();
+  }
+  // Exact scalar tail for the remaining positions of this split's chunk.
+  // Task 5684: the tail start is t0 + floor((t1 - t0) / T_STEP) * T_STEP, but
+  // that subtraction is u32 in WGSL. When a split is empty (t0 > t1, only
+  // possible if splits exceeds the chunk count) t1 - t0 wraps and the product
+  // can land below t1, making the scalar loop re-scan (and read past the split)
+  // instead of being skipped. The engine's fixed splits=4 / kvLen>=256 selection
+  // never produces an empty split, but the generator is exported and takes
+  // arbitrary splits, so guard the start with select: when t1 >= t0 it is the
+  // exact loop end, otherwise it clamps to t0 so the t < t1 bound skips the
+  // empty chunk. The guard is byte-identical on the reachable path.
+${singleStepLoop(`select(t0, t0 + ((t1 - t0) / ${T_STEP}u) * ${T_STEP}u, t1 >= t0)`)}`;
+  const loopBody = `${splitPrologue}
+${unroll ? unrolledLoop : singleStepLoop('t0')}`;
 
   const statWrites = slots
     .map(
@@ -7449,6 +8929,10 @@ ${useSg ? '' : '    workgroupBarrier();'}
   const accWrites = slots
     .map((g) => {
       const comps = [['x', '0u'], ['y', '1u'], ['z', '2u'], ['w', '3u']];
+      if (vec4Pacc) {
+        // Task 6840: one 16-byte store for the lane's four columns.
+        return `    let pb${g} = (wid.x * ${gTile}u + ${g}u) * dh + c0;\n      pacc[pb${g} >> 2u] = acc${g};`;
+      }
       const lines = comps.map(([c, off]) => {
         if (off === '0u') return `      pacc[pb${g}] = acc${g}.${c};`;
         return dhAligned
@@ -7474,11 +8958,11 @@ struct FullAttnParams {
 @group(0) @binding(0) var<storage, read> q_buf: array<f32>;
 @group(0) @binding(1) var<storage, read> kv_k: ${kvType};
 @group(0) @binding(2) var<storage, read> kv_v: ${kvType};
-@group(0) @binding(3) var<storage, read_write> pacc: array<f32>;
+@group(0) @binding(3) var<storage, read_write> pacc: ${paccType};
 @group(0) @binding(4) var<storage, read_write> pstats: array<f32>;
 @group(0) @binding(5) var<uniform> params: FullAttnParams;
 
-${useSg ? '' : `var<workgroup> red: array<f32, ${gTile * wgSize}>;`}
+${useSg ? '' : `var<workgroup> red: array<f32, ${gTile * wgSize * T_STEP}>;`}
 
 @compute @workgroup_size(${wgSize}, 1, 1)
 fn main(
@@ -7535,6 +9019,14 @@ export function buildFullAttnGqaSplitKCombineWgsl(packKv = true, opts = {}) {
   const { wgSize, gTile, splits, dhAligned } = splitKDims(opts);
   const hasAttnGate = opts.hasAttnGate !== false;
   const enable = emitEnableDirectives(false, false);
+  // Task 6840: 4-aligned head dim -> the merge pass reads each split's weighted-V
+  // partial with ONE `array<vec4<f32>>` load (the view pass 1 stores through) and
+  // writes its own four output columns with one vector store. `opts.vec4Pacc ===
+  // false` / `opts.vec4Out === false` restore the scalar emission independently.
+  const vec4Pacc = dhAligned && opts.vec4Pacc !== false;
+  const vec4Out = dhAligned && opts.vec4Out !== false;
+  const paccType = vec4Pacc ? 'array<vec4<f32>>' : 'array<f32>';
+  const outType = vec4Out ? 'array<vec4<f32>>' : 'array<f32>';
   const qgBinding = hasAttnGate ? '@group(0) @binding(0) var<storage, read> qg_buf: array<f32>;\n' : '';
   const paccBind = hasAttnGate ? 1 : 0;
   const pstatBind = paccBind + 1;
@@ -7547,9 +9039,11 @@ export function buildFullAttnGqaSplitKCombineWgsl(packKv = true, opts = {}) {
     .join('\n');
   const validDecl = slots.map((g) => `  let a${g} = gbase + ${g}u < group;`).join('\n');
   const paccRead = (g) =>
-    dhAligned
-      ? `vec4<f32>(pacc[ab${g}], pacc[ab${g} + 1u], pacc[ab${g} + 2u], pacc[ab${g} + 3u])`
-      : `vec4<f32>(pacc[ab${g}], pacc[ab${g} + min(1u, dh - 1u - c0)], pacc[ab${g} + min(2u, dh - 1u - c0)], pacc[ab${g} + min(3u, dh - 1u - c0)])`;
+    vec4Pacc
+      ? `pacc[ab${g} >> 2u]`
+      : dhAligned
+        ? `vec4<f32>(pacc[ab${g}], pacc[ab${g} + 1u], pacc[ab${g} + 2u], pacc[ab${g} + 3u])`
+        : `vec4<f32>(pacc[ab${g}], pacc[ab${g} + min(1u, dh - 1u - c0)], pacc[ab${g} + min(2u, dh - 1u - c0)], pacc[ab${g} + min(3u, dh - 1u - c0)])`;
   const slotBodies = slots
     .map((g) => {
       const gate = hasAttnGate
@@ -7587,7 +9081,7 @@ export function buildFullAttnGqaSplitKCombineWgsl(packKv = true, opts = {}) {
     let inv${g} = select(0.0, 1.0 / gsum${g}, gsum${g} > 0.0);
 ${gate}
     let ob${g} = mi * q_dim + h${g} * dh + c0;
-${attnStore4(dhAligned, '    ', `ob${g}`, `y${g}`)}
+${attnStore4(dhAligned, '    ', `ob${g}`, `y${g}`, { vec4: vec4Out })}
   }`;
     })
     .join('\n');
@@ -7604,9 +9098,9 @@ struct FullAttnParams {
   dh: u32,
   _p1: u32,
 }
-${qgBinding}@group(0) @binding(${paccBind}) var<storage, read> pacc: array<f32>;
+${qgBinding}@group(0) @binding(${paccBind}) var<storage, read> pacc: ${paccType};
 @group(0) @binding(${pstatBind}) var<storage, read> pstats: array<f32>;
-@group(0) @binding(${outBind}) var<storage, read_write> att_out: array<f32>;
+@group(0) @binding(${outBind}) var<storage, read_write> att_out: ${outType};
 @group(0) @binding(${paramBind}) var<uniform> params: FullAttnParams;
 
 @compute @workgroup_size(${wgSize}, 1, 1)
@@ -7693,9 +9187,52 @@ function wgslSameBlockRedeclarations(src) {
   return dups;
 }
 
+// Task 6675: collect every `let <name> = lid.y;` alias. A 2D workgroup's y lane
+// is a lane-varying builtin exactly like `lid.x` (j / tid), so it must be part of
+// the non-uniform / divergence / WAR analysis. Without this the linters treated
+// `g` as a uniform value and missed barriers or reduction writes placed under a
+// per-row branch.
+//
+// Task 5609: the original regex only matched the bare `let g = lid.y;` form. A
+// refactor to `var g = lid.y;`, a typed `let g: u32 = lid.y;`, or a chained
+// alias (`let g = lid.y; let row = g;`) silently produced an EMPTY alias set,
+// which disabled the whole 2D race pass (it early-returns when it sees no
+// alias). That is a permanent hole: the lint would pass a genuine cross-row
+// race after an innocuous rename. Match every declaration form and propagate
+// aliases of aliases to a fixed point.
+function wgslYLaneAliases(src) {
+  const code = wgslStripComments(src);
+  const names = new Set();
+  const re = /\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;{}]*?)?=\s*lid\s*\.\s*y\b/g;
+  let m;
+  while ((m = re.exec(code)) !== null) names.add(m[1]);
+  // Propagate `let <name> = <alias>;` chains to a fixed point.
+  let grew = true;
+  while (grew && names.size > 0) {
+    grew = false;
+    const alt = [...names].join('|');
+    const chain = new RegExp(`\\b(?:let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?::[^=;{}]*?)?=\\s*(?:${alt})\\s*;`, 'g');
+    while ((m = chain.exec(code)) !== null) {
+      if (!names.has(m[1])) {
+        names.add(m[1]);
+        grew = true;
+      }
+    }
+  }
+  return names;
+}
+
+// Task 5609: does the shader touch `lid.y` at all (alias or directly)? A 2D
+// kernel that indexes `red[lid.y * 32u + j]` without ever declaring an alias
+// used to slip past `wgsl2dWorkgroupRace`, which bailed out on an empty alias
+// set. The race pass now runs whenever the row builtin is referenced.
+function wgslUsesLidY(src) {
+  return /\blid\s*\.\s*y\b/.test(wgslStripComments(src));
+}
+
 // A barrier is only legal under uniform control flow. Flag any workgroupBarrier
 // lexically enclosed by an `if (...)` whose condition depends on the local
-// invocation id (lid / tid / j / sg_id / local_invocation_id).
+// invocation id (lid / tid / j / sg_id / local_invocation_id) or a `lid.y` alias.
 function wgslNonUniformBarriers(src) {
   const toks = wgslLintTokens(src);
   const stack = []; // { nonUniform }
@@ -7703,6 +9240,7 @@ function wgslNonUniformBarriers(src) {
   let pendingIf = null; // nonUniform flag for the next block
   let pendingNonUniform = false;
   const nonUniformId = new Set(['lid', 'tid', 'j', 'sg_id', 'local_invocation_id', 'local_index']);
+  for (const n of wgslYLaneAliases(src)) nonUniformId.add(n);
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
     if (t === 'if' || t === 'for' || t === 'while') {
@@ -7746,6 +9284,7 @@ function wgslDivergentSubgroupAdds(src) {
   const bad = [];
   let pendingNonUniform = false;
   const nonUniformId = new Set(['lid', 'tid', 'j', 'sg_id', 'local_invocation_id', 'local_index']);
+  for (const n of wgslYLaneAliases(src)) nonUniformId.add(n);
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
     if (t === 'if' || t === 'for' || t === 'while') {
@@ -7806,6 +9345,25 @@ function wgslWorkgroupWarHazards(src) {
   }
   if (arrays.size === 0 && scalars.size === 0) return [];
 
+  // Task 5624: resolve a uniform integer alias so an indirect index such as
+  // `let base = 0u; ... sh[base]` is recognised as the same broadcast slot as
+  // `sh[0]`. Only immutable `let`/`const` bindings to a bare integer literal are
+  // tracked; a name that is bound to two different literals in one source is
+  // dropped (treated as unknown) so this can never fabricate a constant index.
+  const uniformConsts = new Map();
+  {
+    const aliasRe = /\b(?:let|const)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;{}]*?)?=\s*(\d+)\s*[ui]?\s*;/g;
+    const seen = new Map();
+    let am;
+    while ((am = aliasRe.exec(code)) !== null) {
+      const name = am[1];
+      const val = Number(am[2]);
+      if (seen.has(name) && seen.get(name) !== val) seen.set(name, null);
+      else if (!seen.has(name)) seen.set(name, val);
+    }
+    for (const [name, val] of seen) if (val !== null) uniformConsts.set(name, val);
+  }
+
   const toks = [];
   {
     const re = /[A-Za-z_][A-Za-z0-9_]*|[{}()<>\[\]]|[^\s]/g;
@@ -7819,6 +9377,33 @@ function wgslWorkgroupWarHazards(src) {
   const stack = [];
   let pending = false;
   const laneIds = new Set(['lid', 'tid', 'j', 'sg_id', 'local_invocation_id', 'local_index']);
+  for (const n of wgslYLaneAliases(src)) laneIds.add(n);
+  // Task 5624: a `for` induction variable declared with a uniform initializer
+  // (`for (var j = 0u; ...)`) is uniform across the workgroup even when its name
+  // collides with the hardcoded lane-id heuristic (`j`). Excluding it lets a
+  // nested-loop WAR be seen; an induction var seeded from a lane id
+  // (`for (var j = tid; ...)`) stays lane-varying.
+  const condIsLaneVarying = (kw, cond) => {
+    let ids = laneIds;
+    if (kw === 'for') {
+      let vi = cond.indexOf('var');
+      if (vi < 0) vi = cond.indexOf('let');
+      if (vi >= 0 && vi + 1 < cond.length && /^[A-Za-z_][A-Za-z0-9_]*$/.test(cond[vi + 1])) {
+        const name = cond[vi + 1];
+        const eq = cond.indexOf('=', vi + 2);
+        if (eq >= 0) {
+          let semi = cond.indexOf(';', eq + 1);
+          if (semi < 0) semi = cond.length;
+          const init = cond.slice(eq + 1, semi);
+          if (!init.some((u) => laneIds.has(u))) {
+            ids = new Set(laneIds);
+            ids.delete(name);
+          }
+        }
+      }
+    }
+    return cond.some((u) => ids.has(u));
+  };
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
     if (t === 'if' || t === 'for' || t === 'while') {
@@ -7832,7 +9417,7 @@ function wgslWorkgroupWarHazards(src) {
         if (depth >= 1) cond.push(u);
         k++;
       }
-      pending = cond.some((u) => laneIds.has(u));
+      pending = condIsLaneVarying(t, cond);
       i = k;
       continue;
     }
@@ -7841,10 +9426,18 @@ function wgslWorkgroupWarHazards(src) {
     if (stack.some(Boolean)) nonUniform[i] = true;
   }
 
-  // A constant index is a bare integer literal (optionally `u`-suffixed).
+  // A constant index is a bare integer literal (optionally `u`/`i`-suffixed) or
+  // a uniform alias bound to one (`let base = 0u;`). Anything else is treated as
+  // lane-varying / an expression.
   const constantIndex = (inner) => {
-    if (inner.length === 1 && /^\d+$/.test(inner[0])) return Number(inner[0]);
-    if (inner.length === 2 && /^\d+$/.test(inner[0]) && inner[1] === 'u') return Number(inner[0]);
+    if (inner.length === 1) {
+      if (/^\d+$/.test(inner[0])) return Number(inner[0]);
+      if (uniformConsts.has(inner[0])) return uniformConsts.get(inner[0]);
+      return null;
+    }
+    if (inner.length === 2 && /^\d+$/.test(inner[0]) && (inner[1] === 'u' || inner[1] === 'i')) {
+      return Number(inner[0]);
+    }
     return null; // lane-varying / expression
   };
   const isAssign = (a, b) =>
@@ -7987,6 +9580,357 @@ function wgslWorkgroupBytes(src) {
   return total;
 }
 
+// Names of every `var<workgroup> ... : array<...>` declaration.
+function wgslWorkgroupArrays(code) {
+  const arrays = new Set();
+  const re = /var<workgroup>\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*array\s*</g;
+  let m;
+  while ((m = re.exec(code)) !== null) arrays.add(m[1]);
+  return arrays;
+}
+
+// Tokenise into identifiers and the bracket / brace / paren delimiters so the
+// structural passes below can match a workgroup-array access and its enclosing
+// control-flow guards without being fooled by comments (already stripped).
+function wgslStructuralTokens(code) {
+  const toks = [];
+  const re = /[A-Za-z_][A-Za-z0-9_]*|[{}()\[\]]|[^\s]/g;
+  let m;
+  while ((m = re.exec(code)) !== null) toks.push(m[0]);
+  return toks;
+}
+
+// Task 6675: general 2D-workgroup shared-memory write race.
+//
+// A `@workgroup_size(X, Y, 1)` shader (Y > 1) runs Y rows of X lanes that the
+// driver may schedule as independent async warps (Apple GPU: 4x SIMD32 warps per
+// 128-lane threadgroup). Any workgroup-array STORE whose index does not contain
+// the `lid.y` row id aliases the same shared slot across rows and is an
+// unsynchronised read-modify-write race. The only legal exception is a store
+// under a uniform-per-row guard that admits a single row, e.g. `if (g == 0u)`
+// (head-0 KV staging), which this pass recognises and exempts.
+function wgsl2dWorkgroupRace(src) {
+  const code = wgslStripComments(src);
+  const wg2d = code.match(/@workgroup_size\s*\(\s*(\d+)\s*,\s*(\d+)/);
+  if (!wg2d || Number(wg2d[2]) <= 1) return [];
+  const yAliases = wgslYLaneAliases(src);
+  // Task 5609: a direct `lid.y` row index is just as lane-varying as an alias;
+  // run the pass whenever the builtin is referenced so a kernel that never
+  // declares an alias cannot bypass the check.
+  if (yAliases.size === 0 && !wgslUsesLidY(src)) return [];
+  const arrays = wgslWorkgroupArrays(code);
+  if (arrays.size === 0) {
+    // Synthetic / partial snippets in the regression tests may omit the
+    // `var<workgroup>` declaration; fall back to any array-shaped store target.
+    const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]*\]\s*(?:\+|-|\*|\/)?=/g;
+    let m;
+    while ((m = re.exec(code)) !== null) arrays.add(m[1]);
+  }
+  if (arrays.size === 0) return [];
+  const toks = wgslStructuralTokens(code);
+
+  // Build the enclosing-`if` guard condition stack for every token.
+  const guardAt = new Array(toks.length).fill(null);
+  const stack = [];
+  let pending = null;
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t === 'if') {
+      let depth = 0;
+      let k = i + 1;
+      const cond = [];
+      while (k < toks.length) {
+        const u = toks[k];
+        if (u === '(') { depth++; if (depth === 1) { k++; continue; } }
+        if (u === ')') { depth--; if (depth === 0) break; }
+        if (depth >= 1) cond.push(u);
+        k++;
+      }
+      pending = cond;
+      i = k;
+      continue;
+    }
+    if (t === '{') { stack.push(pending); pending = null; continue; }
+    if (t === '}') { stack.pop(); continue; }
+    if (stack.length) guardAt[i] = stack.slice();
+  }
+
+  const yZeroGuard = (conds) => {
+    if (!conds) return false;
+    for (const cond of conds) {
+      if (!cond) continue;
+      const s = cond.join('');
+      for (const y of yAliases) {
+        if (new RegExp(`\\b${y}==0u?\\b`).test(s)) return true;
+      }
+    }
+    return false;
+  };
+  const isAssign = (a, b) =>
+    (a === '=' && b !== '=') ||
+    ((a === '+' || a === '-' || a === '*' || a === '/') && b === '=');
+
+  const out = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (!arrays.has(t) || toks[i + 1] !== '[') continue;
+    let depth = 0;
+    let j = i + 1;
+    for (; j < toks.length; j++) {
+      if (toks[j] === '[') depth++;
+      else if (toks[j] === ']') { depth--; if (depth === 0) break; }
+    }
+    if (j >= toks.length) continue;
+    if (!isAssign(toks[j + 1], toks[j + 2])) { i = j; continue; }
+    const idx = toks.slice(i + 2, j);
+    const rowIndexed = idx.some(
+      (u, k) =>
+        yAliases.has(u) || (u === 'lid' && idx[k + 1] === '.' && idx[k + 2] === 'y'),
+    );
+    if (!rowIndexed && !yZeroGuard(guardAt[i])) {
+      out.push({
+        rule: 'batch-gqa-2d-red-race',
+        detail: `${t}[...] written without the lid.y row index in a 2D workgroup (Y=${Number(wg2d[2])})`,
+      });
+    }
+    i = j;
+  }
+  return out;
+}
+
+// Task 5609: cross-lid.y row aliasing.
+//
+// In a 2D workgroup every `lid.y` row owns a contiguous slice of the shared
+// reduction array, addressed as `<rowTerm> * STRIDE + <lane>`. A reduction stage
+// that adds a constant offset >= STRIDE to the lane index (`red[row * 32u + j +
+// 32u]`, or the same shape as a read in the tree) reaches into the NEXT row's
+// slice. Under async warps that is the same unsynchronised cross-row RMW race
+// the uTree fix removed, just expressed as an out-of-row offset instead of a
+// missing row index -- and the store-only `wgsl2dWorkgroupRace` pass cannot see
+// it because the index still contains the row id. This pass pins the row
+// partition structurally: for any workgroup-array access whose index carries a
+// `lid.y` row term multiplied by a literal STRIDE, a trailing `+ <const>` lane
+// offset must stay strictly inside that stride.
+function wgsl2dRowCrossHazards(src) {
+  const code = wgslStripComments(src);
+  const wg2d = code.match(/@workgroup_size\s*\(\s*(\d+)\s*,\s*(\d+)/);
+  if (!wg2d || Number(wg2d[2]) <= 1) return [];
+  const yAliases = wgslYLaneAliases(src);
+  if (yAliases.size === 0 && !wgslUsesLidY(src)) return [];
+  const arrays = wgslWorkgroupArrays(code);
+  if (arrays.size === 0) return [];
+  // Number literals must stay one token (`32u`, not `3`,`2`,`u`) or a row stride
+  // is parsed as its leading digit.
+  const toks = [];
+  {
+    const re = /[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?[a-zA-Z]?|[{}()[\]]|[^\s]/g;
+    let m;
+    while ((m = re.exec(code)) !== null) toks.push(m[0]);
+  }
+  const num = (t) => (/^(\d+)/.test(t || '') ? Number(/^(\d+)/.exec(t)[1]) : null);
+  const laneNames = new Set(['j', 'tid']);
+  const isYIn = (arr, k) =>
+    yAliases.has(arr[k]) || (arr[k] === 'lid' && arr[k + 1] === '.' && arr[k + 2] === 'y');
+
+  const out = [];
+  for (let i = 0; i < toks.length; i++) {
+    const name = toks[i];
+    if (!arrays.has(name) || toks[i + 1] !== '[') continue;
+    let depth = 0;
+    let j = i + 1;
+    for (; j < toks.length; j++) {
+      if (toks[j] === '[') depth++;
+      else if (toks[j] === ']') { depth--; if (depth === 0) break; }
+    }
+    if (j >= toks.length) { continue; }
+    const idx = toks.slice(i + 2, j);
+    // Row stride: `y * N` or `(... + y) * N`.
+    let stride = null;
+    for (let k = 0; k < idx.length; k++) {
+      if (!isYIn(idx, k)) continue;
+      let p = k + 1;
+      if (idx[p] === ')') p++;
+      if (idx[p] === '*' && num(idx[p + 1]) !== null) {
+        stride = num(idx[p + 1]);
+        break;
+      }
+    }
+    if (stride !== null) {
+      // Trailing constant lane offset: `<lane> + N`.
+      for (let k = 0; k < idx.length; k++) {
+        if (!laneNames.has(idx[k])) continue;
+        if (idx[k + 1] === '+' && num(idx[k + 2]) !== null) {
+          const off = num(idx[k + 2]);
+          if (off >= stride) {
+            out.push({
+              rule: 'workgroup-2d-row-cross',
+              detail: `${name}[... + ${idx[k]} + ${off}u] crosses the ${stride}-lane lid.y row partition`,
+            });
+          }
+        }
+      }
+    }
+    i = j;
+  }
+  return out;
+}
+
+// Task 6675: shared-memory write-after-write (WAW) hazard.
+//
+// Two UNIFORM writes to the same constant-indexed workgroup slot inside one
+// barrier-delimited epoch mean the later store clobbers the earlier one with no
+// ordering guarantee across async warps (and, in a loop, across the back edge).
+// Lane-varying stores are skipped: a lane overwriting its own slot is ordered
+// within that lane. Per-lane branches are exempt for the same reason as the WAR
+// pass. This catches the class the 2D uTree bug would degrade into if the index
+// scheme were "fixed" by letting every row write row 0's slot.
+function wgslWorkgroupWawHazards(src) {
+  const code = wgslStripComments(src);
+  const arrays = wgslWorkgroupArrays(code);
+  if (arrays.size === 0) return [];
+  const toks = wgslStructuralTokens(code);
+
+  const nonUniform = new Array(toks.length).fill(false);
+  const stack = [];
+  let pending = false;
+  const laneIds = new Set(['lid', 'tid', 'j', 'sg_id', 'local_invocation_id', 'local_index']);
+  for (const n of wgslYLaneAliases(src)) laneIds.add(n);
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t === 'if' || t === 'for' || t === 'while') {
+      let depth = 0;
+      let k = i + 1;
+      const cond = [];
+      while (k < toks.length) {
+        const u = toks[k];
+        if (u === '(') { depth++; if (depth === 1) { k++; continue; } }
+        if (u === ')') { depth--; if (depth === 0) break; }
+        if (depth >= 1) cond.push(u);
+        k++;
+      }
+      pending = cond.some((u) => laneIds.has(u));
+      i = k;
+      continue;
+    }
+    if (t === '{') { stack.push(pending); pending = false; continue; }
+    if (t === '}') { stack.pop(); continue; }
+    if (stack.some(Boolean)) nonUniform[i] = true;
+  }
+
+  const constantIndex = (inner) => {
+    if (inner.length === 1 && /^\d+$/.test(inner[0])) return Number(inner[0]);
+    if (inner.length === 2 && /^\d+$/.test(inner[0]) && inner[1] === 'u') return Number(inner[0]);
+    return null;
+  };
+  const isAssign = (a, b) =>
+    (a === '=' && b !== '=') ||
+    ((a === '+' || a === '-' || a === '*' || a === '/') && b === '=');
+  const classify = (i) => {
+    const t = toks[i];
+    if (!arrays.has(t) || toks[i + 1] !== '[') return null;
+    let depth = 0;
+    let j = i + 1;
+    for (; j < toks.length; j++) {
+      if (toks[j] === '[') depth++;
+      else if (toks[j] === ']') { depth--; if (depth === 0) break; }
+    }
+    if (j >= toks.length) return null;
+    if (!isAssign(toks[j + 1], toks[j + 2])) return null;
+    return { name: t, cidx: constantIndex(toks.slice(i + 2, j)), end: j };
+  };
+
+  const violations = [];
+  // Pass 1: two uniform constant-slot writes inside one barrier epoch.
+  let writes = new Set();
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i] === 'workgroupBarrier') { writes = new Set(); continue; }
+    const c = classify(i);
+    if (!c) continue;
+    if (!nonUniform[i] && c.cidx !== null) {
+      const key = `${c.name}#${c.cidx}`;
+      if (writes.has(key)) {
+        violations.push({
+          rule: 'workgroup-waw',
+          detail: `${c.name}[${c.cidx}] written twice without workgroupBarrier()`,
+        });
+      }
+      writes.add(key);
+    }
+    i = c.end;
+  }
+
+  // Pass 2: loop-carried WAW across the back edge.
+  const match = new Array(toks.length).fill(-1);
+  {
+    const st = [];
+    for (let i = 0; i < toks.length; i++) {
+      if (toks[i] === '{') st.push(i);
+      else if (toks[i] === '}') {
+        const o = st.pop();
+        if (o !== undefined) { match[o] = i; match[i] = o; }
+      }
+    }
+  }
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i] !== 'for' && toks[i] !== 'while') continue;
+    let b = i + 1;
+    while (b < toks.length && toks[b] !== '{') b++;
+    if (b >= toks.length || match[b] < 0) continue;
+    const e = match[b];
+    const bars = [];
+    for (let k = b + 1; k < e; k++) if (toks[k] === 'workgroupBarrier') bars.push(k);
+    const firstBar = bars.length ? bars[0] : e;
+    const lastBar = bars.length ? bars[bars.length - 1] : b;
+    const pro = new Set();
+    for (let k = b + 1; k < firstBar; k++) {
+      const c = classify(k);
+      if (c && !nonUniform[k] && c.cidx !== null) { pro.add(`${c.name}#${c.cidx}`); k = c.end; }
+    }
+    if (pro.size === 0) continue;
+    for (let k = lastBar + 1; k < e; k++) {
+      const c = classify(k);
+      if (c && !nonUniform[k] && c.cidx !== null) {
+        const key = `${c.name}#${c.cidx}`;
+        if (pro.has(key)) {
+          violations.push({
+            rule: 'workgroup-waw',
+            detail: `${c.name}[${c.cidx}] written after the loop-tail barrier and again at the loop head without an intervening barrier`,
+          });
+        }
+        k = c.end;
+      }
+    }
+  }
+  return violations;
+}
+
+// Task 6675: shared-memory bank-conflict detector.
+//
+// A workgroup array access `arr[lane * STRIDE]` where STRIDE is a positive
+// multiple of 32 words maps every lane of a 32-wide warp to bank 0, i.e. a
+// full 32-way serialisation. This is the pathological stride-32 pattern the
+// audit looks for; the real kernels use `arr[lane]` or a permuted tile.
+function wgslWorkgroupBankConflicts(src) {
+  const code = wgslStripComments(src);
+  const arrays = wgslWorkgroupArrays(code);
+  if (arrays.size === 0) return [];
+  const out = [];
+  for (const name of arrays) {
+    const re = new RegExp(`\\b${name}\\s*\\[\\s*(j|tid)\\s*\\*\\s*(\\d+)u?\\s*[+\\]]`, 'g');
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      const stride = Number(m[2]);
+      if (stride > 0 && stride % 32 === 0) {
+        out.push({
+          rule: 'workgroup-bank-conflict',
+          detail: `${name}[${m[1]} * ${stride}] is a ${32}-way bank conflict (stride multiple of 32)`,
+        });
+      }
+    }
+  }
+  return out;
+}
+
 export function lintWgslHygiene(src) {
   const violations = [];
   const code = wgslStripComments(src);
@@ -8031,21 +9975,22 @@ export function lintWgslHygiene(src) {
     }
   }
 
-  // Apple GPU (2D workgroup) regression guard: when a compute shader uses a 2D
-  // workgroup (`@workgroup_size(X, Y, 1)` with Y > 1) and `g = lid.y`, a
-  // shared-memory reduction write `red[<const> * ... + j] =` without `g` causes
-  // a Y-way unsynchronized RMW data race across concurrent SIMD32 warps.
-  {
-    const wg2d = code.match(/@workgroup_size\s*\(\s*(\d+)\s*,\s*(\d+)/);
-    if (wg2d && Number(wg2d[2]) > 1 && /\blet\s+g\s*=\s*lid\.y\b/.test(code)) {
-      if (/\bred\[\s*\d+\s*\*\s*\d+u\s*\+\s*j\s*\]\s*=/.test(code)) {
-        violations.push({
-          rule: 'batch-gqa-2d-red-race',
-          detail: '2D workgroup reduction writes constant-slot red[r * wg + j] across all lid.y lanes instead of indexing by g',
-        });
-      }
-    }
-  }
+  // Apple GPU (2D workgroup) regression guard: a compute shader with a 2D
+  // workgroup (`@workgroup_size(X, Y, 1)`, Y > 1) may schedule each `lid.y` row
+  // as an independent async warp. Task 6675 generalises the original
+  // constant-slot `red[r * wg + j]` check to EVERY workgroup-array store: the
+  // index must carry the `lid.y` row id (or sit under an `if (g == 0u)` single
+  // row guard), otherwise concurrent rows alias the same shared slot.
+  for (const v of wgsl2dWorkgroupRace(src)) violations.push(v);
+  // Task 5609: a row-indexed access can still cross into the next lid.y row's
+  // shared slice when its constant lane offset reaches the row stride.
+  for (const v of wgsl2dRowCrossHazards(src)) violations.push(v);
+
+  // Task 6675: shared-memory WAW (two uniform constant-slot writes per barrier
+  // epoch, or a loop-carried write across the back edge) and the pathological
+  // stride-32 bank conflict. Both are checked on every emitted shader.
+  for (const v of wgslWorkgroupWawHazards(src)) violations.push(v);
+  for (const v of wgslWorkgroupBankConflicts(src)) violations.push(v);
 
   // Operator-precedence regression guard: residual-epilogue decode MatVec must
   // parenthesise `(red[...] + red[... + 1u])` when multiplying by `scale`.
@@ -8171,6 +10116,11 @@ export function lintAllEngineShaders(opts = {}) {
     // the same full-matrix hygiene coverage (workgroup staging, 5 storage
     // bindings, uniform barrier).
     check(`embed_norm/${kind}`, () => buildEmbedNormWgsl(kind));
+    // Task 6815: the penalty block-filter escape hatch must stay lint-clean too.
+    check(`lm_head_nofilter/${kind}`, () => buildLmHeadFusedTopkWgsl(kind, { penaltyBlockFilter: false }));
+    // Task 6830: the pre-6830 quadratic penalty_tokens dedupe (escape hatch)
+    // must stay lint-clean alongside the default hash kernel.
+    if (kind === kinds[0]) check('penalty_tokens_scan', () => buildPenaltyTokensWgsl({ penaltyHashDedupe: false }));
     for (const sg of sgModes) {
       for (const f16 of [false, true]) {
         for (const gate of [false, true]) {
@@ -8212,6 +10162,13 @@ export function lintAllEngineShaders(opts = {}) {
       check(`res_post_norm_prefill/${tag}`, () => buildResidualPostNormPrefillWgsl(sg.opts));
       check(`gdn_step/${tag}`, () => buildGdnStepWgsl(sg.opts));
       check(`gdn_conv_step_fused/${tag}`, () => buildGdnConvStepWgsl(sg.opts));
+      // Task 6835: the vec4 ssm-state view (binding 8) must stay just as
+      // lint-clean on every subgroup axis.
+      check(`gdn_conv_step_fused_vec4_state/${tag}`, () => buildGdnConvStepWgsl({ ...sg.opts, vec4State: true }));
+      // Task 6780: the chunk-resident prefill kernel is linted on the same
+      // subgroup/f16 matrix (it emits no subgroup path today, so the axis is a
+      // no-op there, but it keeps the whole GDN family covered uniformly).
+      check(`gdn_conv_step_batch/${tag}`, () => buildGdnConvStepBatchWgsl(sg.opts));
       check(`gdn_conv/${tag}`, () => buildGdnConvWgsl(sg.opts));
       check(`topk_cand/${tag}`, () => buildTopkCandWgsl(sg.opts));
       check(`greedy_argmax/${tag}`, () => buildGreedyArgmaxWgsl());
@@ -8224,7 +10181,7 @@ export function lintAllEngineShaders(opts = {}) {
   // reductions) plus the log-sum-exp merge pass -- for the aligned and clamped
   // tail head dims. These are the two shaders the long-context decode path
   // swaps in, so they must be covered by the same workgroup-WAR audit.
-  for (const o of [{ dh: 128 }, { dh: 130 }, { dh: 128, group: 4 }, { dh: 128, subgroups: true, subgroupSize: 32 }]) {
+  for (const o of [{ dh: 128 }, { dh: 130 }, { dh: 128, group: 4 }, { dh: 128, subgroups: true, subgroupSize: 32 }, { dh: 128, kvUnroll: false }]) {
     check(`full_attn_splitk/${JSON.stringify(o)}`, () => buildFullAttnGqaSplitKWgsl(true, o));
     check(`full_attn_splitk_combine/${JSON.stringify(o)}`, () => buildFullAttnGqaSplitKCombineWgsl(true, o));
   }
@@ -8286,10 +10243,10 @@ export function buildFullAttnBatchWgsl(packKv = true, opts = {}) {
   const kvType = attnKvArrayType(packKv, dhAligned);
   const kLoad = dhAligned
     ? attnVecKvLoadExpr('kv_k', 'base', 'k4', packKv, 'k')
-    : /* wgsl */ `k4 = ${attnTailKvExpr('kv_k', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_k', 'rb', packKv, 'k4', 'k');
   const vLoad = dhAligned
     ? attnVecKvLoadExpr('kv_v', 'base', 'v4', packKv, 'v')
-    : /* wgsl */ `v4 = ${attnTailKvExpr('kv_v', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_v', 'rb', packKv, 'v4', 'v');
   // Bindings: q_buf, optional qg_buf, kv_k, kv_v, att_out, params (<= 6 storage).
   const qgBinding = hasAttnGate ? '@group(0) @binding(1) var<storage, read> qg_buf: array<f32>;\n' : '';
   const kvKBinding = hasAttnGate
@@ -8469,9 +10426,15 @@ ${attnStore4(dhAligned, '      ', 'obase', 'y4')}
 //   - head 0's lanes load each KV position's k4/v4 ONCE into `kstage`/`vstage`
 //     workgroup memory and every head reads them back, so the global KV
 //     bandwidth drops by up to G_TILE x,
+//   - task 6785: those staged rows form a KV TILE of `attnPrefillKvTileFor()`
+//     positions (1..MAX_ATTN_PREFILL_KV_TILE, budget-derived, <= 16 KiB with
+//     kstage + vstage + red). One tile is staged with a single barrier, reused
+//     by every head and every query slot, and its scores share one reduction
+//     tree, so the per-position barrier cost is amortised over the tile depth,
 //   - each lane keeps only its OWN head's M-slot softmax state in registers
 //     (qreg/acc/max_s/sum_p of 16 slots, exactly like the per-head batch
-//     kernel), so register pressure is unchanged,
+//     kernel); the KV tile adds only `tile` score / weight scalars (<= 24 at
+//     the default depth 8) that live between the reduction and the update,
 //   - the reduction tree is indexed `red[g * wgSize + j]`, so all heads reduce
 //     in one barrier tree per position instead of G_TILE separate ones.
 // Workgroups launched = n_kv_head * ceil(group / G_TILE); with the default tile
@@ -8486,23 +10449,39 @@ export function gqaBatchTileFor(group, wgSize) {
   return Math.max(1, Math.min(want, maxTile));
 }
 
-// Task 6260: KV-unroll step for the GQA batched prefill attention. Unrolling
-// T_STEP positions needs T_STEP copies of the staged k4/v4 tile plus one
-// T_STEP-way reduction buffer:
-//   red    = T_STEP * gTile * wgSize * 4 B
-//   kstage = T_STEP * wgSize * 16 B
-//   vstage = T_STEP * wgSize * 16 B
-// => T_STEP * wgSize * (gTile * 4 + 32) bytes. The largest step that keeps the
-// total workgroup memory strictly <= 16384 B is returned, clamped to [1, maxStep].
-// wgSize = 256 (dh > 256) only fits T_STEP = 1, so those shapes keep the plain
+// Task 6785: KV-tile depth for the GQA batched prefill attention.
+//
+// The staged KV tile IS the unroll depth of task 6260: `tile` KV positions are
+// loaded from global storage ONCE per tile (head 0 stages them), reused by all
+// gTile query heads AND all M query slots of the workgroup, and their `tile`
+// scores share ONE workgroup reduction tree. Per-KV-position barrier cost
+// therefore drops from (1 + m*(log2(wgSize)+2)) to that divided by `tile`.
+//
+// Depth is the largest that keeps the total workgroup memory inside the
+// portable 16 KiB ceiling (Metal on Apple GPUs is the tightest shipping
+// target):
+//   red    = tile * gTile * wgSize * 4 B
+//   kstage = tile * wgSize * 16 B
+//   vstage = tile * wgSize * 16 B
+// => tile * wgSize * (gTile * 4 + 32) <= 16384
+// capped at MAX_ATTN_PREFILL_KV_TILE. A shape where even one position does not
+// fit (wgSize = 256, i.e. dh > 256) returns 1 and keeps the plain
 // per-position loop.
-export function gqaBatchKvUnrollStep(wgSize, gTile, maxStep = 4) {
+export const MAX_ATTN_PREFILL_KV_TILE = 8;
+export function attnPrefillKvTileFor(wgSize, gTile, maxTile = MAX_ATTN_PREFILL_KV_TILE) {
   const wg = Math.max(1, Math.floor(Number(wgSize) || 1));
   const gt = Math.max(1, Math.floor(Number(gTile) || 1));
-  const perStep = wg * (gt * 4 + 32);
-  const fit = Math.floor((16 * 1024) / perStep);
-  const cap = Math.max(1, Math.floor(Number(maxStep) || 1));
+  const perTile = wg * (gt * 4 + 32);
+  const fit = Math.floor((16 * 1024) / perTile);
+  const cap = Math.max(1, Math.floor(Number(maxTile) || 1));
   return Math.max(1, Math.min(cap, fit));
+}
+
+// Task 6260: KV-unroll step for the GQA batched prefill attention -- now an alias
+// of the task-6785 tile sizing so the builder, the engine and the task-6260
+// call sites (and their tests) all agree on the emitted depth.
+export function gqaBatchKvUnrollStep(wgSize, gTile, maxStep = MAX_ATTN_PREFILL_KV_TILE) {
+  return attnPrefillKvTileFor(wgSize, gTile, maxStep);
 }
 
 export function buildFullAttnBatchGqaWgsl(packKv = true, opts = {}) {
@@ -8518,10 +10497,23 @@ export function buildFullAttnBatchGqaWgsl(packKv = true, opts = {}) {
     ),
   );
   const useSg = opts.subgroups === true && Number(opts.subgroupSize) === wgSize;
-  // Task 6260: on the default barrier path unroll T_STEP KV positions per shared
-  // reduction tree. `useSg` keeps the single-position loop (the subgroupAdd path
-  // already costs zero barriers per position).
-  const T_STEP = useSg ? 1 : gqaBatchKvUnrollStep(wgSize, gTile);
+  // Task 6260/6785: on the default barrier path unroll `kvTile` KV positions per
+  // shared reduction tree (a workgroup-memory KV tile staged once and reused by
+  // every head and every query slot). The depth is budget-derived, so it grows
+  // with the lane count / head tile and collapses to 1 when nothing fits.
+  // `useSg` keeps the single-position loop (the subgroupAdd path already costs
+  // zero barriers per position) and `disableKvTile` is the A/B escape hatch.
+  const kvTileOpt = Number(opts.kvTile) > 0 ? Math.floor(Number(opts.kvTile)) : 0;
+  // Task 5769: an explicit `kvTile` is clamped to the SAME 16 KiB fit the
+  // default uses. Before this, `kvTile: 8` on a dh=256 / group=4 shape
+  // (wgSize 64, gTile 4, fit 5) emitted 24576 B of workgroup memory -- over the
+  // portable ceiling and unpipelineable on Metal. The default path was already
+  // fit-derived; only the explicit override could leave the budget.
+  const kvTileFit = attnPrefillKvTileFor(wgSize, gTile);
+  const T_STEP =
+    useSg || opts.disableKvTile
+      ? 1
+      : Math.min(kvTileFit, kvTileOpt > 0 ? kvTileOpt : MAX_ATTN_PREFILL_KV_TILE);
   const unroll = !useSg && T_STEP >= 2;
   const enable = emitEnableDirectives(useSg, false);
   // Task 6435: dh % 4 != 0 -> clamped tail lane + qmask (see attnTailLaneDecl).
@@ -8530,21 +10522,21 @@ export function buildFullAttnBatchGqaWgsl(packKv = true, opts = {}) {
   const kvType = attnKvArrayType(packKv, dhAligned);
   const kLoad = dhAligned
     ? attnVecKvLoadExpr('kv_k', 'base', 'k4', packKv, 'k')
-    : /* wgsl */ `k4 = ${attnTailKvExpr('kv_k', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_k', 'rb', packKv, 'k4', 'k');
   const vLoad = dhAligned
     ? attnVecKvLoadExpr('kv_v', 'base', 'v4', packKv, 'v')
-    : /* wgsl */ `v4 = ${attnTailKvExpr('kv_v', 'rb', packKv)};`;
+    : /* wgsl */ attnTailKvExpr('kv_v', 'rb', packKv, 'v4', 'v');
   // Unrolled staging: `b` is the per-step base expression (`lb${i}`), declared in
   // its own `{ }` block so k4/v4 and the unpack temporaries never shadow across
   // steps.
   const kLoadAt = (b, tag) =>
     dhAligned
       ? attnVecKvLoadExpr('kv_k', b, 'k4', packKv, tag)
-      : `k4 = ${attnTailKvExpr('kv_k', b, packKv)};`;
+      : attnTailKvExpr('kv_k', b, packKv, 'k4', tag);
   const vLoadAt = (b, tag) =>
     dhAligned
       ? attnVecKvLoadExpr('kv_v', b, 'v4', packKv, tag)
-      : `v4 = ${attnTailKvExpr('kv_v', b, packKv)};`;
+      : attnTailKvExpr('kv_v', b, packKv, 'v4', tag);
   // Bindings mirror buildFullAttnBatchWgsl exactly (q, optional qg, kv_k, kv_v,
   // att_out, params), so the engine reuses the batched-prefill uniform + buffers.
   const qgBinding = hasAttnGate ? '@group(0) @binding(1) var<storage, read> qg_buf: array<f32>;\n' : '';
@@ -8955,7 +10947,7 @@ fn main(
     for (var i: u32 = (nvec << 2u) + tid; i < n; i = i + 256u) {
       dsum = dsum + x_buf[base + i] * refusal_dirs[r_base + i];
     }
-${emitFullReduce('dsum', useSg, 'red')}
+${emitFullReduce('dsum', useSg, 'red', 256, 'max(nvec, n - (nvec << 2u))')}
     if (ablit > 0.0) {
       let coef = ablit * red[0];
       for (var v: u32 = tid; v < nvec; v = v + 256u) {
@@ -9001,7 +10993,7 @@ ${emitFullReduce('dsum', useSg, 'red')}
       capture_buf[r_base + i] = v;
     }
   }
-${emitFullReduce('ss', useSg, 'red')}
+${emitFullReduce('ss', useSg, 'red', 256, 'max(nvec, n - (nvec << 2u))')}
   if (tid == 0u && is_last) {
     layer_rms[li] = sqrt(red[0] / f32(n));
   }
@@ -9114,7 +11106,7 @@ fn main(
     for (var i: u32 = tail + tid; i < n; i = i + 256u) {
       dsum = dsum + x_buf[base + i] * refusal_dirs[r_base + i];
     }
-${emitFullReduce('dsum', useSg, 'red')}
+${emitFullReduce('dsum', useSg, 'red', 256, 'max(nvec, n - tail)')}
     if (ablit > 0.0) {
       let coef = ablit * red[0];
       for (var v: u32 = tid; v < nvec; v = v + 256u) {
@@ -9165,7 +11157,7 @@ ${emitFullReduce('dsum', useSg, 'red')}
       capture_buf[r_base + i] = v;
     }
   }
-${emitFullReduce('ss', useSg, 'red')}
+${emitFullReduce('ss', useSg, 'red', 256, 'max(nvec, n - tail)')}
   if (tid == 0u) {
     layer_rms[li] = sqrt(red[0] / f32(n));
   }
@@ -9298,9 +11290,19 @@ fn main(
     x_buf[p + 1u] = r4.y;
     x_buf[p + 2u] = r4.z;
     x_buf[p + 3u] = r4.w;
+    // Task 6725: stage the post-residual row now; the abliteration write (when
+    // it runs) refreshes it, so the RMS-sum pass never re-reads x_buf.
+    if (staged) {
+      srow[i] = r4.x;
+      srow[i + 1u] = r4.y;
+      srow[i + 2u] = r4.z;
+      srow[i + 3u] = r4.w;
+    }
   }
   for (var i: u32 = tail + tid; i < n; i = i + 256u) {
-    x_buf[base + i] = x_buf[base + i] + scale * delta_buf[base + i];
+    let v = x_buf[base + i] + scale * delta_buf[base + i];
+    x_buf[base + i] = v;
+    if (staged) { srow[i] = v; }
   }
   workgroupBarrier();
 
@@ -9319,7 +11321,7 @@ fn main(
     for (var i: u32 = tail + tid; i < n; i = i + 256u) {
       dsum = dsum + x_buf[base + i] * refusal_dirs[r_base + i];
     }
-${emitFullReduce('dsum', useSg, 'red')}
+${emitFullReduce('dsum', useSg, 'red', 256, 'max(nvec, n - tail)')}
     if (ablit > 0.0) {
       let coef = ablit * red[0];
       for (var v: u32 = tid; v < nvec; v = v + 256u) {
@@ -9334,9 +11336,19 @@ ${emitFullReduce('dsum', useSg, 'red')}
         x_buf[p + 1u] = y4.y;
         x_buf[p + 2u] = y4.z;
         x_buf[p + 3u] = y4.w;
+        // Task 6725: refresh the staged row with the abliterated value so the
+        // RMS-sum pass reads it back from shared memory, not global.
+        if (staged) {
+          srow[i] = y4.x;
+          srow[i + 1u] = y4.y;
+          srow[i + 2u] = y4.z;
+          srow[i + 3u] = y4.w;
+        }
       }
       for (var i: u32 = tail + tid; i < n; i = i + 256u) {
-        x_buf[base + i] = x_buf[base + i] - coef * refusal_dirs[r_base + i];
+        let v = x_buf[base + i] - coef * refusal_dirs[r_base + i];
+        x_buf[base + i] = v;
+        if (staged) { srow[i] = v; }
       }
     }
     workgroupBarrier();
@@ -9348,14 +11360,15 @@ ${emitFullReduce('dsum', useSg, 'red')}
   for (var v: u32 = tid; v < nvec; v = v + 256u) {
     let i = v << 2u;
     let p = base + i;
-    let x4 = vec4<f32>(x_buf[p], x_buf[p + 1u], x_buf[p + 2u], x_buf[p + 3u]);
-    ss = ss + dot(x4, x4);
+    // Task 6725: the row is already staged by the residual / abliteration pass,
+    // so read it back from shared memory instead of re-loading x_buf.
+    var x4: vec4<f32>;
     if (staged) {
-      srow[i] = x4.x;
-      srow[i + 1u] = x4.y;
-      srow[i + 2u] = x4.z;
-      srow[i + 3u] = x4.w;
+      x4 = vec4<f32>(srow[i], srow[i + 1u], srow[i + 2u], srow[i + 3u]);
+    } else {
+      x4 = vec4<f32>(x_buf[p], x_buf[p + 1u], x_buf[p + 2u], x_buf[p + 3u]);
     }
+    ss = ss + dot(x4, x4);
     if (is_last && params.capture_flag != 0u) {
       capture_buf[r_base + i] = x4.x;
       capture_buf[r_base + i + 1u] = x4.y;
@@ -9364,14 +11377,14 @@ ${emitFullReduce('dsum', useSg, 'red')}
     }
   }
   for (var i: u32 = tail + tid; i < n; i = i + 256u) {
-    let v = x_buf[base + i];
+    var v: f32;
+    if (staged) { v = srow[i]; } else { v = x_buf[base + i]; }
     ss = ss + v * v;
-    if (staged) { srow[i] = v; }
     if (is_last && params.capture_flag != 0u) {
       capture_buf[r_base + i] = v;
     }
   }
-${emitFullReduce('ss', useSg, 'red')}
+${emitFullReduce('ss', useSg, 'red', 256, 'max(nvec, n - tail)')}
   if (is_last && tid == 0u) {
     layer_rms[li] = sqrt(red[0] / f32(n));
   }
@@ -9654,7 +11667,7 @@ fn main(
     if (staged) { srow[i] = v; }
     ss = ss + v * v;
   }
-${emitFullReduce('ss', useSg, 'red')}
+${emitFullReduce('ss', useSg, 'red', 256, 'max(nvec, n - tail)')}
   let inv = inverseSqrt(red[0] / f32(n) + params.eps);
   for (var v: u32 = tid; v < nvec; v = v + 256u) {
     let i = v << 2u;
@@ -9810,8 +11823,44 @@ fn main(
 // lm_head then folds the penalty in by testing membership against this short list
 // (see buildLmHeadFusedTopkWgsl), so the penalty cost is O(unique recent tokens)
 // rather than O(VOCAB), and nothing VOCAB-sized is scanned or cleared.
-const WGSL_PENALTY_TOKENS = /* wgsl */ `
-${WGSL_STEP_HDR}struct PenParams {
+// Task 5774: the scan length comes from TWO live sources and the shader must
+// honour both. The fused single-pass decode / prefill head feeds the SHARED
+// step header (`step.hist_len`, one 16 B upload per encode, no per-row cost),
+// while the batched speculative verify head feeds a PER-ROW `PenParams`
+// (`params.hist_len`, one uniform per verified position) because a single
+// compute pass cannot vary the shared header per dispatch. Reading only
+// `step.hist_len` silently disabled the repeat penalty for every verified row:
+// a verify encode builds no repeat-penalty plan, so the header carries 0.
+// Task 6830: workgroup-parallel `penalty_tokens` dedupe.
+//
+// The pre-6830 kernel walked the history window with ONE 256-lane workgroup and
+// deduped every index by rescanning `history[0..i)` for an earlier match, i.e.
+// O(hist_len^2) history reads per decode token (up to ~2.1M comparisons at
+// max_ctx = 2048). Task 6815 fixed the lm_head side with the block bitmap, but
+// this kernel itself stayed quadratic.
+//
+// The default kernel now dedupes with a 4096-entry workgroup-shared open-address
+// hash table (16 KiB, exactly the portable WebGPU workgroup-storage limit). Each
+// in-range token is packed as `(tok << 11) | first_index`; a lane claims a free
+// slot with atomicCompareExchangeWeak and folds later duplicates in with
+// atomicMin, so each slot keeps the FIRST index of its token. A second strided
+// pass lets the lane that owns that first index emit the token once (block
+// bitmap OR + unique-count atomicAdd), producing the exact same unique-token SET
+// and block bitmap as the old scan. Expected cost is O(hist_len), not
+// O(hist_len^2).
+//
+// Portable-browser safety: no subgroups, no f16, no per-lane barrier -- the two
+// workgroupBarrier() calls sit at the top level of the UNIFORM
+// `scan_len <= 2048u` branch, so Apple GPU SIMD32 async warps cannot desync.
+// Histories longer than the 2048-token window fall back to the original
+// first-index-wins quadratic scan (still bit-identical, just slower), so any
+// max_ctx stays correct. `penaltyHashDedupe: false` emits the exact pre-6830
+// scan as the A/B escape hatch.
+export const PENALTY_HASH_WORDS = 4096;
+export const PENALTY_HASH_MASK = 4095;
+export const PENALTY_HASH_CAP = 2048;
+
+const PENALTY_TOKENS_HEADER = /* wgsl */ `${WGSL_STEP_HDR}struct PenParams {
   hist_len: u32,
   vocab_size: u32,
   max_tokens: u32,
@@ -9822,11 +11871,21 @@ ${WGSL_STEP_HDR}struct PenParams {
 @group(0) @binding(2) var<storage, read_write> count: array<atomic<u32>>;
 @group(0) @binding(3) var<uniform> params: PenParams;
 @group(0) @binding(4) var<uniform> step: StepHdr;
+`;
 
+// Task 6830: `penaltyHashDedupe: false` restores the exact pre-6830 single-lane
+// quadratic scan (first-index-wins), used by the A/B and lint catalogues.
+export function buildPenaltyTokensWgsl(opts = {}) {
+  const hashDedupe = opts.penaltyHashDedupe !== false;
+  if (!hashDedupe) {
+    return `${PENALTY_TOKENS_HEADER}
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lane = gid.x;
-  for (var i: u32 = lane; i < step.hist_len; i = i + 256u) {
+  // Exactly one of the two sources is non-zero: the shared header on the
+  // single-pass decode / prefill path, the per-row params on the verify path.
+  let scan_len = max(step.hist_len, params.hist_len);
+  for (var i: u32 = lane; i < scan_len; i = i + 256u) {
     let tok = history[i];
     if (tok >= params.vocab_size) { continue; }
     // Only the first occurrence of a token is emitted; later duplicates skip.
@@ -9835,11 +11894,115 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (history[j] == tok) { dup = true; break; }
     }
     if (dup) { continue; }
+    atomicOr(&count[1u + (tok >> 11u)], 1u << ((tok >> 6u) & 31u));
     let slot = atomicAdd(&count[0], 1u);
     if (slot < params.max_tokens) { tokens[slot] = tok; }
   }
 }
 `;
+  }
+  return `${PENALTY_TOKENS_HEADER}
+// Task 6830: shared open-address hash table. 4096 words = 16 KiB, the portable
+// WebGPU workgroup-storage ceiling. Word value = (tok << 11) | first_index, or
+// PEN_EMPTY for a free slot. A real token (<= 248320) always fits the high bits,
+// so the packed sentinel 0xFFFFFFFF is unambiguous.
+var<workgroup> pen_tbl: array<atomic<u32>, ${PENALTY_HASH_WORDS}>;
+
+const PEN_EMPTY: u32 = 0xFFFFFFFFu;
+
+fn pen_hash(x: u32) -> u32 {
+  var h: u32 = x;
+  h = h ^ (h >> 16u);
+  h = h * 0x7feb352du;
+  h = h ^ (h >> 15u);
+  h = h * 0x846ca68bu;
+  h = h ^ (h >> 16u);
+  return h;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let lane = gid.x;
+  // Exactly one of the two sources is non-zero: the shared header on the
+  // single-pass decode / prefill path, the per-row params on the verify path.
+  let scan_len = max(step.hist_len, params.hist_len);
+  if (scan_len <= ${PENALTY_HASH_CAP}u) {
+    // Phase 0: clear the table cooperatively (16 words per lane).
+    for (var c: u32 = lane; c < ${PENALTY_HASH_WORDS}u; c = c + 256u) {
+      atomicStore(&pen_tbl[c], PEN_EMPTY);
+    }
+    workgroupBarrier();
+    // Phase 1: claim each token's slot and keep the MIN first index. The table
+    // is at most half full (scan_len <= 2048 over 4096 slots), so linear probing
+    // terminates quickly and a free slot always exists.
+    for (var i: u32 = lane; i < scan_len; i = i + 256u) {
+      let tok = history[i];
+      if (tok >= params.vocab_size) { continue; }
+      let packed = (tok << 11u) | i;
+      var hsl = pen_hash(tok) & ${PENALTY_HASH_MASK}u;
+      for (var probe: u32 = 0u; probe < ${PENALTY_HASH_WORDS}u; probe = probe + 1u) {
+        let cur = atomicLoad(&pen_tbl[hsl]);
+        if (cur == PEN_EMPTY) {
+          let res = atomicCompareExchangeWeak(&pen_tbl[hsl], PEN_EMPTY, packed);
+          if (res.exchanged) { break; }
+          // Lost the race: either the same token landed here (fold the index
+          // in) or a different token claimed the slot (keep probing).
+          if ((res.old_value >> 11u) == tok) {
+            atomicMin(&pen_tbl[hsl], packed);
+            break;
+          }
+        } else if ((cur >> 11u) == tok) {
+          atomicMin(&pen_tbl[hsl], packed);
+          break;
+        }
+        hsl = (hsl + 1u) & ${PENALTY_HASH_MASK}u;
+      }
+    }
+    workgroupBarrier();
+    // Phase 2: only the lane that owns a token's first index emits it, so every
+    // unique token is appended exactly once (bit-identical unique set + bitmap).
+    for (var i: u32 = lane; i < scan_len; i = i + 256u) {
+      let tok = history[i];
+      if (tok >= params.vocab_size) { continue; }
+      var hsl = pen_hash(tok) & ${PENALTY_HASH_MASK}u;
+      for (var probe: u32 = 0u; probe < ${PENALTY_HASH_WORDS}u; probe = probe + 1u) {
+        let cur = atomicLoad(&pen_tbl[hsl]);
+        if (cur == PEN_EMPTY) { break; }
+        if ((cur >> 11u) == tok) {
+          if ((cur & 2047u) == i) {
+            // Task 6815: mark the 64-row vocabulary block this token falls in so
+            // the fused lm_head can skip its O(n_pen) scan for clear blocks.
+            // Word 0 stays the unique count; bitmap starts at word 1.
+            atomicOr(&count[1u + (tok >> 11u)], 1u << ((tok >> 6u) & 31u));
+            let slot = atomicAdd(&count[0], 1u);
+            if (slot < params.max_tokens) { tokens[slot] = tok; }
+          }
+          break;
+        }
+        hsl = (hsl + 1u) & ${PENALTY_HASH_MASK}u;
+      }
+    }
+  } else {
+    // Fallback for scan_len > PENALTY_HASH_CAP: the exact pre-6830 quadratic
+    // first-index-wins scan (correct for any max_ctx, just slower).
+    for (var i: u32 = lane; i < scan_len; i = i + 256u) {
+      let tok = history[i];
+      if (tok >= params.vocab_size) { continue; }
+      var dup: bool = false;
+      for (var j: u32 = 0u; j < i; j = j + 1u) {
+        if (history[j] == tok) { dup = true; break; }
+      }
+      if (dup) { continue; }
+      atomicOr(&count[1u + (tok >> 11u)], 1u << ((tok >> 6u) & 31u));
+      let slot = atomicAdd(&count[0], 1u);
+      if (slot < params.max_tokens) { tokens[slot] = tok; }
+    }
+  }
+}
+`;
+}
+
+export const WGSL_PENALTY_TOKENS = buildPenaltyTokensWgsl();
 
 // Parallel 256-lane top-K reduction over the compact lm_head candidate buffer.
 //
@@ -10202,6 +12365,9 @@ export function shaderSources() {
     rep_penalty: WGSL_REPEAT_PENALTY,
     topk: WGSL_TOPK_REDUCE,
     penalty_tokens: WGSL_PENALTY_TOKENS,
+    // Task 6830: the pre-6830 quadratic dedupe scan (escape hatch) stays in the
+    // lint catalogue so `penaltyHashDedupe: false` can never rot.
+    penalty_tokens_scan: buildPenaltyTokensWgsl({ penaltyHashDedupe: false }),
     topk_cand: WGSL_TOPK_CAND,
     greedy_argmax: WGSL_GREEDY_ARGMAX,
     lm_head_q4k: buildLmHeadWgsl('q4k'),
@@ -10210,6 +12376,10 @@ export function shaderSources() {
     lm_head_q8_0: buildLmHeadWgsl('q8_0'),
     lm_head_f32: buildLmHeadWgsl('f32'),
     lm_head_q4k_sg32: buildLmHeadWgsl('q4k', { subgroups: true, subgroupSize: 32 }),
+    // Task 6815: the pre-6815 unconditional per-workgroup penalty scan (the
+    // `disablePenaltyBlockFilter` escape hatch) stays in the lint catalogue.
+    lm_head_q4k_nofilter: buildLmHeadWgsl('q4k', { penaltyBlockFilter: false }),
+    lm_head_q6k_nofilter: buildLmHeadWgsl('q6k', { penaltyBlockFilter: false }),
     embed_lookup_q4k: buildEmbedLookupWgsl('q4k'),
     embed_lookup_q5k: buildEmbedLookupWgsl('q5k'),
     embed_lookup_q6k: buildEmbedLookupWgsl('q6k'),
@@ -10455,19 +12625,29 @@ export function verifyDraftStepStochastic(draftToken, topKIds, topKLogits, sampl
 //              available match (up to `nMax`) always wins.
 //   nMax     : longest suffix n-gram to consider (default 4). The legacy
 //              `speculative` path passes 3 to keep its exact old drafts.
-export function proposeNgramDraft(history, maxDraft = 4, minMatch = 3, nMax = 4) {
+export function proposeNgramDraft(history, maxDraft = 4, minMatch = 3, nMax = 4, out = []) {
   const n = history ? history.length : 0;
   const cap = Math.max(0, Math.trunc(maxDraft));
-  if (n < 2 || cap === 0) return [];
+  // Task 6720: the steady decode loop passes a reusable `out` array so the
+  // drafter allocates nothing per token; every early exit still clears it so a
+  // previous draft can never leak into this call.
+  out.length = 0;
+  if (n < 2 || cap === 0) return out;
   const lo = Math.max(1, Math.trunc(minMatch));
   const hi = Math.max(lo, Math.trunc(nMax));
-  const out = [];
   for (let len = Math.min(hi, n - 1); len >= lo; len--) {
     const tailStart = n - len;
+    // Task 6825: reject candidates on the most recent tail token FIRST. The
+    // final token of an n-gram is the most discriminative, so this skips most
+    // of the history with one compare instead of walking every candidate from
+    // t = 0. Same match set, same drafts -- strictly fewer comparisons, and
+    // still zero allocation (no index / hash table is built).
+    const tailLast = history[tailStart + len - 1] >>> 0;
     // Most-recent-first scan over earlier occurrences of the tail n-gram.
     for (let j = tailStart - len; j >= 0; j--) {
+      if ((history[j + len - 1] >>> 0) !== tailLast) continue;
       let match = true;
-      for (let t = 0; t < len; t++) {
+      for (let t = 0; t < len - 1; t++) {
         if ((history[j + t] >>> 0) !== (history[tailStart + t] >>> 0)) { match = false; break; }
       }
       if (!match) continue;
@@ -10477,7 +12657,93 @@ export function proposeNgramDraft(history, maxDraft = 4, minMatch = 3, nMax = 4)
       if (out.length > 0) return out;
     }
   }
-  return [];
+  return out;
+}
+
+// ---- Adaptive speculative draft backoff (task 6825) --------------------------
+// A prompt-lookup draft that keeps getting rejected is pure overhead: every
+// rejected verify pass still runs a full M-token forward and then has to rewind
+// the GDN recurrence. The backoff below watches the acceptance of each verify
+// pass and, after a run of FULLY rejected passes, stops drafting for a cooldown
+// of decode tokens before probing again. Repeated trips double the cooldown
+// (capped), and any accepted draft clears the streak immediately.
+//
+// Lossless by construction: the heuristic only chooses BETWEEN a verify pass and
+// plain 1-token decode. It never changes which token is emitted (both paths are
+// exact), and it never shrinks the draft length, because a shorter `k` would
+// change how many RNG draws the rejection sampler consumes and could perturb the
+// sampled stream. Skipping the pass consumes the RNG exactly like sequential
+// decode does.
+export const SPEC_BACKOFF_TRIGGER_STREAK = 8; // consecutive all-reject verify passes
+export const SPEC_BACKOFF_BASE_COOLDOWN = 8;  // decode tokens skipped on the 1st trip
+export const SPEC_BACKOFF_MAX_COOLDOWN = 64;  // hard cap on the exponential cooldown
+export const SPEC_BACKOFF_EMA_ALPHA = 0.25;   // acceptance-rate smoothing for telemetry
+
+export class SpecDraftBackoff {
+  constructor(opts = {}) {
+    const trigger = Math.trunc(Number(opts.triggerStreak));
+    const base = Math.trunc(Number(opts.baseCooldown));
+    const maxCd = Math.trunc(Number(opts.maxCooldown));
+    this.triggerStreak = trigger > 0 ? trigger : SPEC_BACKOFF_TRIGGER_STREAK;
+    this.baseCooldown = base > 0 ? base : SPEC_BACKOFF_BASE_COOLDOWN;
+    this.maxCooldown = maxCd >= this.baseCooldown ? maxCd : SPEC_BACKOFF_MAX_COOLDOWN;
+    this.reset();
+  }
+
+  reset() {
+    this.ema = -1;        // smoothed acceptance rate, -1 until the first sample
+    this.rejectStreak = 0; // consecutive verify passes with zero accepted drafts
+    this.cooldown = 0;    // remaining decode steps to skip drafting
+    this.trips = 0;       // times the backoff engaged this turn
+    this.skips = 0;       // decode steps that skipped drafting
+    this.probes = 0;      // verify passes observed
+    this.offers = 0;      // draft tokens observed
+    this.accepts = 0;     // draft tokens accepted
+  }
+
+  // Feed one verify pass: `offered` draft tokens, `accepted` that survived.
+  observe(offered, accepted) {
+    const o = offered | 0;
+    const a = accepted | 0;
+    if (o <= 0) return this;
+    this.probes += 1;
+    this.offers += o;
+    this.accepts += a;
+    const rate = Math.max(0, Math.min(1, a / o));
+    this.ema = this.ema < 0 ? rate : this.ema + SPEC_BACKOFF_EMA_ALPHA * (rate - this.ema);
+    if (a > 0) {
+      this.rejectStreak = 0;
+      this.cooldown = 0;
+      return this;
+    }
+    this.rejectStreak += 1;
+    if (this.rejectStreak >= this.triggerStreak) {
+      this.trips += 1;
+      const shift = Math.min(4, this.trips - 1);
+      const steps = Math.min(this.maxCooldown, this.baseCooldown * (1 << shift));
+      this.cooldown = Math.max(this.cooldown, steps);
+      // Restart the window: the next trip needs another full reject streak, so a
+      // single unlucky probe after a cooldown cannot keep escalating the backoff.
+      this.rejectStreak = 0;
+    }
+    return this;
+  }
+
+  // Draft cap for the next decode step: 0 while cooling down, else `cap`.
+  maxDraft(cap) {
+    const c = Math.max(0, cap | 0);
+    if (c === 0) return 0;
+    if (this.cooldown > 0) {
+      this.cooldown -= 1;
+      this.skips += 1;
+      return 0;
+    }
+    return c;
+  }
+
+  throttled() {
+    return this.cooldown > 0;
+  }
 }
 
 // ---- Prefill chunk planner ----------------------------------------------------
@@ -10626,6 +12892,121 @@ export function buildUniquePenaltyTokens(history, vocab = Infinity) {
     out.push(tok);
   }
   return out;
+}
+
+// Task 6830: JS mirror of the workgroup-parallel `penalty_tokens` hash dedupe.
+//
+// Reproduces the default kernel bit-for-bit: a 4096-slot open-address table that
+// packs each in-range token as `(tok << 11) | first_index` (min index wins), then
+// a second pass emits a token exactly when its stored first index is the current
+// index. The GPU appends unique ids in a lane-race order, so the SET and block
+// bitmap are what must match -- `tokens` here is in first-occurrence order, which
+// is a valid member of that equivalence class. Histories longer than
+// PENALTY_HASH_CAP take the original first-index-wins scan (the kernel's
+// fallback). Returns `{ count, tokens, words }` mirroring the `pen_count`
+// buffer (word 0 is `count`, words 1.. the 64-row block bitmap).
+export function penaltyHash32(x) {
+  let h = x >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  h = Math.imul(h, 0x7feb352d) >>> 0;
+  h = (h ^ (h >>> 15)) >>> 0;
+  h = Math.imul(h, 0x846ca68b) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h >>> 0;
+}
+
+export function simulatePenaltyHashDedupe(history, vocab, opts = {}) {
+  const v = Number.isFinite(vocab) ? Math.max(0, Math.floor(vocab)) : Infinity;
+  const cap = opts.cap == null ? PENALTY_HASH_CAP : Math.max(0, Math.floor(opts.cap));
+  const H = opts.words == null ? PENALTY_HASH_WORDS : Math.max(1, Math.floor(opts.words));
+  const mask = H - 1;
+  const n = history ? history.length : 0;
+  const tokens = [];
+  const words = new Uint32Array(penaltyBlockWords(Number.isFinite(v) ? v : 0));
+  let count = 0;
+  const emit = (tok) => {
+    count += 1;
+    const w = penaltyBlockIndex(tok) >>> 5;
+    if (w < words.length) words[w] = (words[w] | (1 << penaltyDirtyBit(tok))) >>> 0;
+    tokens.push(tok);
+  };
+  if (n <= cap) {
+    const EMPTY = 0xffffffff;
+    const tbl = new Uint32Array(H).fill(EMPTY);
+    const hashDedupe = opts.penaltyHashDedupe !== false;
+    if (hashDedupe) {
+      const insertOrder = opts.insertOrder === 'reverse' ? -1 : 1;
+      const start = insertOrder < 0 ? n - 1 : 0;
+      for (let k = 0; k < n; k++) {
+        const i = start + insertOrder * k;
+        const tok = history[i] >>> 0;
+        if (tok >= v) continue;
+        const packed = (((tok << 11) | (i & 2047)) >>> 0);
+        let slot = penaltyHash32(tok) & mask;
+        for (let p = 0; p < H; p++) {
+          const cur = tbl[slot] >>> 0;
+          if (cur === EMPTY) {
+            tbl[slot] = packed;
+            break;
+          } else if ((cur >>> 11) === tok) {
+            if (packed < (cur >>> 0)) tbl[slot] = packed;
+            break;
+          }
+          slot = (slot + 1) & mask;
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        const tok = history[i] >>> 0;
+        if (tok >= v) continue;
+        let slot = penaltyHash32(tok) & mask;
+        for (let p = 0; p < H; p++) {
+          const cur = tbl[slot] >>> 0;
+          if (cur === EMPTY) break;
+          if ((cur >>> 11) === tok) {
+            if ((cur & 2047) === i) emit(tok);
+            break;
+          }
+          slot = (slot + 1) & mask;
+        }
+      }
+      return { count, tokens, words };
+    }
+  }
+  // Fallback: the original first-index-wins quadratic scan.
+  const seen = new Set();
+  for (let i = 0; i < n; i++) {
+    const tok = history[i] >>> 0;
+    if (tok >= v || seen.has(tok)) continue;
+    seen.add(tok);
+    emit(tok);
+  }
+  return { count, tokens, words };
+}
+
+// Task 6830: static work accounting for the dedupe rewrite. The pre-6830 kernel
+// did `histLen * (histLen - 1) / 2` history comparisons (the inner `j < i` scan)
+// on the single workgroup; the hash kernel does one clear of the 4096-slot table
+// plus `2 * histLen` expected probe visits (insert + emit) at load `histLen/4096`.
+// `hashWork` is the expected visit count, `scanComparisons` the old quadratic
+// count -- the ratio shows the removed quadratic stall on long multi-turn runs.
+export function auditPenaltyDedupeWork(opts = {}) {
+  const histLen = Math.max(0, Math.floor(Number(opts.histLen) || 0));
+  const scanComparisons = (histLen * (histLen - 1)) / 2;
+  const usesHash = histLen <= PENALTY_HASH_CAP;
+  const load = histLen / PENALTY_HASH_WORDS;
+  const expectedProbes = usesHash ? Math.ceil(2 * histLen * (1 + load)) : scanComparisons;
+  const hashWork = usesHash ? PENALTY_HASH_WORDS + expectedProbes : scanComparisons;
+  return {
+    histLen,
+    usesHash,
+    words: PENALTY_HASH_WORDS,
+    cap: PENALTY_HASH_CAP,
+    clearStores: usesHash ? PENALTY_HASH_WORDS : 0,
+    expectedProbes,
+    hashWork,
+    scanComparisons,
+    ratio: scanComparisons > 0 ? +(hashWork / scanComparisons).toFixed(6) : 1,
+  };
 }
 
 // Task 6470: sparse repeat penalty -- apply the baseline math to ONLY the unique
@@ -11081,6 +13462,16 @@ export function createCoalescedTensorReader(readTensorBytes, spans, opts = {}) {
   };
   let current = -1;
 
+  // Task 6670: bounded multi-window prefetch support. `usage[wi]` counts the
+  // span references still to be consumed out of that window; `prefetchSpan` /
+  // `consumeSpan` keep a window resident while the caller overlaps a GPU upload
+  // with the next OPFS read, and `releaseSpan` frees it once its last span has
+  // been written. `loading` dedupes a window that two pipelined spans share so
+  // it is still fetched exactly once.
+  const usage = new Int32Array(windows.length);
+  for (let wi = 0; wi < windows.length; wi++) usage[wi] = windows[wi].indices.length;
+  const loading = new Map();
+
   function releaseWindow(wi) {
     const w = windows[wi];
     if (w && w.data) {
@@ -11092,23 +13483,70 @@ export function createCoalescedTensorReader(readTensorBytes, spans, opts = {}) {
     if (current >= 0) releaseWindow(current);
     current = -1;
   }
-  async function loadWindow(wi) {
+  async function ensureWindow(wi) {
     const w = windows[wi];
-    const len = w.end - w.start;
-    let data = await readTensorBytes(w.start, len);
-    if (data instanceof ArrayBuffer) data = new Uint8Array(data);
-    else if (ArrayBuffer.isView(data)) data = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    if (!data || typeof data.byteLength !== 'number') {
-      throw new Error('readTensorBytes must return a Uint8Array (or a Promise of one)');
+    if (w.data) return w.data;
+    const inflight = loading.get(wi);
+    if (inflight) return inflight;
+    const p = (async () => {
+      const len = w.end - w.start;
+      let data = await readTensorBytes(w.start, len);
+      if (data instanceof ArrayBuffer) data = new Uint8Array(data);
+      else if (ArrayBuffer.isView(data)) data = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (!data || typeof data.byteLength !== 'number') {
+        throw new Error('readTensorBytes must return a Uint8Array (or a Promise of one)');
+      }
+      if (data.byteLength !== len) {
+        throw new Error(`readTensorBytes(${w.start}, ${len}) returned ${data.byteLength} bytes`);
+      }
+      stats.readCalls += 1;
+      if (len > stats.peakWindowBytes) stats.peakWindowBytes = len;
+      w.data = data;
+      stats.liveWindowBytes += data.byteLength;
+      if (stats.liveWindowBytes > stats.peakLiveWindowBytes) stats.peakLiveWindowBytes = stats.liveWindowBytes;
+      return data;
+    })();
+    loading.set(wi, p);
+    try {
+      return await p;
+    } finally {
+      loading.delete(wi);
     }
-    if (data.byteLength !== len) {
-      throw new Error(`readTensorBytes(${w.start}, ${len}) returned ${data.byteLength} bytes`);
-    }
-    stats.readCalls += 1;
-    if (len > stats.peakWindowBytes) stats.peakWindowBytes = len;
-    w.data = data;
-    stats.liveWindowBytes += data.byteLength;
-    if (stats.liveWindowBytes > stats.peakLiveWindowBytes) stats.peakLiveWindowBytes = stats.liveWindowBytes;
+  }
+  async function loadWindow(wi) {
+    await ensureWindow(wi);
+  }
+  // Task 6670: load the window backing `index` without releasing any other
+  // resident window, so the upload pipeline can keep two windows live at once.
+  async function prefetchSpan(index) {
+    if (!(index >= 0 && index < list.length)) throw new RangeError(`span index ${index} out of range`);
+    const wi = spanWindow[index];
+    await ensureWindow(wi);
+    return wi;
+  }
+  // Return `index`'s exact bytes as a sub-view of its (now resident) window
+  // WITHOUT releasing it; the caller must call `releaseSpan(index)` once the
+  // bytes have been consumed.
+  async function consumeSpan(index) {
+    if (!(index >= 0 && index < list.length)) throw new RangeError(`span index ${index} out of range`);
+    const wi = spanWindow[index];
+    await ensureWindow(wi);
+    const s = list[index];
+    const w = windows[wi];
+    const rel = s.off - w.start;
+    let view = w.data.subarray(rel, rel + s.bytes);
+    if ((view.byteOffset & 3) !== 0) view = view.slice();
+    return view;
+  }
+  function releaseSpan(index) {
+    if (!(index >= 0 && index < list.length)) return;
+    const wi = spanWindow[index];
+    if (wi < 0) return;
+    if (usage[wi] > 0) usage[wi] -= 1;
+    if (usage[wi] === 0) releaseWindow(wi);
+  }
+  function releaseAll() {
+    for (let wi = 0; wi < windows.length; wi++) releaseWindow(wi);
   }
   async function read(index) {
     if (!(index >= 0 && index < list.length)) throw new RangeError(`span index ${index} out of range`);
@@ -11137,7 +13575,18 @@ export function createCoalescedTensorReader(readTensorBytes, spans, opts = {}) {
       release();
     }
   }
-  return { spans: list, windows, stats, read, readAll, release };
+  return {
+    spans: list,
+    windows,
+    stats,
+    read,
+    readAll,
+    release,
+    prefetchSpan,
+    consumeSpan,
+    releaseSpan,
+    releaseAll,
+  };
 }
 
 // Task 6355: write `bytes` into `buf` at `byteOffset`, enforcing WebGPU's strict
@@ -11161,6 +13610,155 @@ export function writeAlignedBufferSlice(device, buf, byteOffset, bytes) {
   padded.set(src);
   device.queue.writeBuffer(buf, byteOffset, padded, 0, padded.byteLength);
   return padded.byteLength;
+}
+
+// ---- Task 6670: bounded double-buffered streaming upload -------------------
+// br6345/6355 streamed one tensor window, wrote it into its GPU buffer, and only
+// then issued the next OPFS read, so a cold model init serialised
+// (read -> upload -> read -> upload ...). This helper overlaps the NEXT read
+// with the CURRENT upload while keeping two hard bounds that matter on iPhone
+// Safari:
+//   * at most `concurrency` (2) reads are ever in flight, and
+//   * the sum of live (resolved, not yet consumed) + in-flight slice bytes never
+//     exceeds `maxLiveBytes` (32 MiB) -- unless a SINGLE slice is itself larger,
+//     in which case only that one slice is allowed (the pre-6670 peak), so this
+//     can never raise the peak memory a sequential upload would have used.
+//
+// `steps` is an ordered array of `{ bytes, read?, write }`. Steps without `read`
+// (the small f32 constants that live in WASM memory) are written inline in
+// order. Writes always run in step order, so GPU buffer creation order -- and
+// therefore the prefetch map the resource build later consumes -- is identical
+// to the sequential path. A rejected read aborts the pipeline, drains every
+// outstanding read (no unhandled rejection, no read left racing teardown) and
+// rethrows so the caller can destroy the partially built GPU state.
+export const STREAM_PIPELINE_CONCURRENCY = 2;
+export const STREAM_PIPELINE_MAX_LIVE_BYTES = 32 * 1024 * 1024;
+
+export async function runPipelinedUpload(steps, opts = {}) {
+  const list = Array.isArray(steps) ? steps : [];
+  const concurrency = Math.max(1, Math.floor(Number(opts.concurrency) || STREAM_PIPELINE_CONCURRENCY));
+  const maxLiveBytes =
+    opts.maxLiveBytes != null ? Math.max(0, Number(opts.maxLiveBytes) || 0) : STREAM_PIPELINE_MAX_LIVE_BYTES;
+  const measure = typeof opts.measureLiveBytes === 'function' ? opts.measureLiveBytes : null;
+  const stats = {
+    steps: list.length,
+    readSteps: 0,
+    peakConcurrentReads: 0,
+    peakLiveBytes: 0,
+    peakInFlightBytes: 0,
+    aborted: false,
+  };
+  const pending = new Map();
+  let nextLaunch = 0;
+  let inFlight = 0;
+  let inFlightBytes = 0;
+  let liveBytes = 0;
+
+  // Sample the true live footprint: the pipeline's own slice accounting plus,
+  // when supplied, an external gauge (the coalesced reader's resident windows,
+  // which can be larger than the individual span bytes they serve).
+  const noteLive = (n) => {
+    let v = n;
+    if (measure) {
+      const m = Number(measure());
+      if (Number.isFinite(m) && m > v) v = m;
+    }
+    if (v > stats.peakLiveBytes) stats.peakLiveBytes = v;
+  };
+  const canLaunch = (i) => {
+    const step = list[i];
+    if (typeof step.read !== 'function') return false;
+    if (inFlight >= concurrency) return false;
+    const bytes = Number(step.bytes) || 0;
+    const resident = liveBytes + inFlightBytes;
+    // Nothing else is resident: always allow the first read, and allow a single
+    // slice larger than the budget to run alone (the pre-6670 peak). This must
+    // be gated on `resident === 0`, not `inFlight === 0`: a previously resolved
+    // slice that is still awaiting its write lives in `liveBytes`, so launching
+    // on `inFlight === 0` alone could stack a new read on top of it and blow the
+    // budget.
+    if (resident === 0) return true;
+    // A slice that is itself larger than the budget must never overlap another
+    // resident slice; otherwise the live + in-flight sum must stay in budget.
+    if (bytes > maxLiveBytes) return false;
+    return resident + bytes <= maxLiveBytes;
+  };
+  const launch = (i) => {
+    const step = list[i];
+    const bytes = Number(step.bytes) || 0;
+    inFlight += 1;
+    inFlightBytes += bytes;
+    stats.readSteps += 1;
+    if (inFlight > stats.peakConcurrentReads) stats.peakConcurrentReads = inFlight;
+    if (inFlightBytes > stats.peakInFlightBytes) stats.peakInFlightBytes = inFlightBytes;
+    const p = Promise.resolve()
+      .then(() => step.read(i))
+      .then(
+        (data) => {
+          inFlight -= 1;
+          inFlightBytes -= bytes;
+          liveBytes += bytes;
+          noteLive(liveBytes);
+          return data;
+        },
+        (err) => {
+          inFlight -= 1;
+          inFlightBytes -= bytes;
+          throw err;
+        },
+      );
+    pending.set(i, p);
+    // Task 5624: mark the in-flight promise as handled immediately. Writes run in
+    // strict step order, so a read for a LATER step can reject while an EARLIER
+    // (slow) read is still being awaited; without this drain handler that
+    // rejection would surface as an unhandled rejection before the loop ever
+    // awaits it. `await pending.get(i)` still observes the original rejection.
+    p.catch(() => {});
+  };
+
+  try {
+    for (let i = 0; i < list.length; i++) {
+      while (nextLaunch < list.length) {
+        if (typeof list[nextLaunch].read !== 'function') {
+          nextLaunch += 1;
+          continue;
+        }
+        if (!canLaunch(nextLaunch)) break;
+        launch(nextLaunch);
+        nextLaunch += 1;
+      }
+      const step = list[i];
+      if (typeof step.read === 'function') {
+        let data;
+        try {
+          data = await pending.get(i);
+        } finally {
+          pending.delete(i);
+        }
+        await step.write(data, i);
+        liveBytes -= Number(step.bytes) || 0;
+        if (liveBytes < 0) liveBytes = 0;
+      } else {
+        await step.write(null, i);
+      }
+      noteLive(liveBytes);
+    }
+  } catch (err) {
+    stats.aborted = true;
+    await Promise.allSettled(Array.from(pending.values()));
+    pending.clear();
+    // Attach the telemetry snapshot so callers / tests can see what the pipeline
+    // had in flight when it failed (concurrency and live-byte peaks).
+    if (err && typeof err === 'object') {
+      try {
+        err.pipelineStats = stats;
+      } catch (_) {
+        /* frozen error object: ignore */
+      }
+    }
+    throw err;
+  }
+  return stats;
 }
 
 // ---- Task 6290: parallel async compute-pipeline compilation ----------------
@@ -11215,7 +13813,7 @@ export const OPTIMIZATION_CATALOG = Object.freeze([
   'prefill-16row',
   'prefill-weight-reuse-tile8',
   'gqa-grouped-prefill-attn',
-  'gqa-prefill-kv-unroll4',
+  'gqa-prefill-kv-unroll8',
   'vec4-gdn',
   'vec4-elementwise',
   'vec4-swiglu',
@@ -11245,6 +13843,12 @@ export const OPTIMIZATION_CATALOG = Object.freeze([
   'greedy-argmax-sampler',
   'zero-alloc-decode-loop',
   'readback-view-cache',
+  // Task 6740: host-side decode-loop reuse -- one reusable plain array for the
+  // onRms hand-off, per-turn verify scratch / pre-sliced candidate rows, and a
+  // short circuit that stops n-gram drafting once the verifier is unusable.
+  'rms-array-reuse',
+  'spec-scratch-reuse',
+  'spec-ineligible-skip',
   'fused-lm-head',
   'lm-head-8row',
   'lm-head-unroll2',
@@ -11326,6 +13930,53 @@ export function auditNewestKernelIlp() {
   };
 }
 
+// Task 6730: static audit of the fused LM-head decode path. Reports, per quant
+// kind, the per-block/per-row dequant redundancy the fused body removes (one
+// `unpack2x16float` of the packed d|dmin word instead of two, one fused
+// Q4_K/Q5_K scale+min pair unpack instead of two `get_scale_min_k4w` calls, the
+// pre-shifted Q5_K/Q6_K 5th/6th-bit extraction), plus the per-workgroup
+// top-K/readback budget. `opts.fuse === false` audits the pre-6730 form.
+export function auditLmHeadDecode(opts = {}) {
+  const fused = opts.fuse !== false;
+  const kinds = ['q4k', 'q5k', 'q6k', 'q8_0', 'f32'];
+  // The 8-row probe emits each row body once per lexical block scope: the even
+  // block, the odd block and the odd-block tail => 8 rows x 3 scopes.
+  const scopes = 24;
+  const rows = kinds.map((kind) => {
+    const probe = buildLmHeadRowsProbe(kind, { rows: 8, fuse: fused });
+    const body = probe.body;
+    const unpackUses = (body.match(/unpack2x16float\(dqdm/g) || []).length;
+    return {
+      kind,
+      unpackPerBlockRow: unpackUses / scopes,
+      pairScaleUnpack: (body.match(/get_scale_min_k4w_pair\(/g) || []).length > 0,
+      legacyScaleCalls: (body.match(/get_scale_min_k4w\(/g) || []).length,
+      shiftFold: /h5lo/.test(body) || /h5a/.test(body),
+      workgroupBytes: sumWorkgroupBytes(probe.wgsl),
+      storageBindings: countStorageBindings(probe.wgsl),
+      lint: lintWgslHygiene(probe.wgsl).length,
+    };
+  });
+  const kQuant = rows.filter((r) => r.kind === 'q4k' || r.kind === 'q5k');
+  return {
+    fused,
+    quantKinds: kinds.length,
+    rows,
+    // Q4_K / Q5_K carry the packed d|dmin word and the 12-byte scale group.
+    singleScaleUnpack: rows.every((r) => r.unpackPerBlockRow <= 1),
+    pairScaleUnpack: kQuant.every((r) => r.pairScaleUnpack && r.legacyScaleCalls === 0),
+    shiftFoldExtraction: rows.filter((r) => r.kind === 'q5k' || r.kind === 'q6k').every((r) => r.shiftFold),
+    lintClean: rows.every((r) => r.lint === 0),
+    rowsPerWg: LMHEAD_ROWS_PER_WG,
+    candPerWg: 2,
+    // Readback: greedy decode copies 4 B (one u32 argmax id); the ranked path
+    // copies the compact 512-candidate telemetry block, never a VOCAB-sized row.
+    greedyReadbackBytes: 4,
+    rankedReadbackBytes: 256 * 2 * 4 * 2,
+  };
+}
+
+
 // Task 6570: the portable-browser safety defaults the shipping worker passes to
 // createWebGpuEngine() (pages/game_wasm_worker.mjs gpuEngineOptions). The engine
 // itself never flips these on; the audit helper below compares the live mode
@@ -11337,6 +13988,12 @@ export const SHIPPING_WORKER_GPU_DEFAULTS = Object.freeze({
   disableSubgroups: true,
   disableShaderF16: true,
 });
+
+// Task 6790: shared frozen empty hist-lens list. The verify hot path used
+// `(opts && opts.histLens) || []`, which allocated a fresh array on every verify
+// step that carried no per-row history lengths. One module-level frozen array
+// keeps the zero-allocation guarantee for the steady speculative loop.
+export const NO_HIST_LENS = Object.freeze([]);
 
 // ---- Task 6530: per-engine shader-module + bind-group-layout cache --------
 //
@@ -11511,6 +14168,38 @@ export function collectUsedQuantKinds(manifest) {
   return kinds;
 }
 
+// Task 6775: pure architecture-gating view of the eager pipeline set. A
+// pure-attention manifest (qwen2 / llama / qwen3, e.g. TinySwallow-1.5B) has no
+// `gdn` layer, so createWebGpuEngine() must not build the GDN WGSL sources nor
+// compile the GDN pipelines; a hybrid qwen35 manifest must compile exactly one
+// of `gdn_conv_step_fused` (nv == nk) or the `gdn_conv` + `gdn_step` pair.
+// Exported so the JS suite can assert the compiled label set against the
+// manifest architecture without a GPU.
+export function startupPipelineGating(manifest) {
+  const layers = (manifest && manifest.layers) || [];
+  const cfg = (manifest && manifest.cfg) || {};
+  const gdnLayers = layers.filter((ml) => ml && ml.kind === 'gdn').length;
+  const attentionLayers = layers.length - gdnLayers;
+  const nv = Number(cfg.ssm_nv) || 0;
+  const nk = Number(cfg.ssm_nk) || 0;
+  // Mirrors the engine's `gdnVec4 = cfg.ssm_dv % 4 === 0` exactly (a missing
+  // ssm_dv is NaN % 4 -> false, i.e. the scalar step kernel).
+  const vec4 = Number(cfg.ssm_dv) % 4 === 0;
+  return {
+    arch: cfg.arch || 'qwen35',
+    gdnLayers,
+    attentionLayers,
+    // GDN pipelines are built only when a GDN layer exists.
+    compilesGdnPipelines: gdnLayers > 0,
+    // Shape flags that pick WHICH GDN kernels a hybrid manifest needs. They are
+    // independent of the layer gate: `gdnFusedConvStep` keeps its nv == nk
+    // meaning so getOptimizationReport() stays architecture-complete.
+    gdnFusedConvStep: vec4 && nv === nk,
+    gdnKernelLabels:
+      gdnLayers === 0 ? [] : vec4 && nv === nk ? ['gdn_conv_step_fused'] : ['gdn_conv', 'gdn_step'],
+  };
+}
+
 export async function probeWebGpuSupport() {
   if (typeof navigator === 'undefined' || !navigator.gpu) {
     return { available: false, reason: 'navigator.gpu unavailable' };
@@ -11614,6 +14303,53 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // (no dirty tracking). The default coalesced path must stay bit-identical to
   // this reference, which the mock-WebGPU parity test asserts directly.
   const disableUniformCoalescing = !!(options && options.disableUniformCoalescing);
+  // Task 6720: test/diagnostic escape hatch for the per-encode temporary view
+  // cache. Default false uses the pre-allocated step-header / history-delta
+  // views; true restores the pre-6720 `subarray(...)` form and counts each
+  // avoided-then-allocated view in perfStats.hotPathViewAllocs so the CPU gate
+  // can assert the steady decode path allocates none.
+  const disableHotPathViewCache = !!(options && options.disableHotPathViewCache);
+  // Task 6720: test/diagnostic escape hatch for the dead conv-params uniform
+  // skip. With the fused conv+step kernel (or a model with no GDN layer) the
+  // standalone conv kernel is never dispatched, so its params uniform is never
+  // read; the default path skips the write, this flag restores the old
+  // unconditional upload as the byte-identical reference.
+  const disableConvUniformSkip = !!(options && options.disableConvUniformSkip);
+  // Task 6740 test/diagnostic escape hatches for the decode-loop host-overhead
+  // audit. All three default OFF (optimized path on) and restore the pre-6740
+  // allocating / drafting form as the byte-identical reference:
+  //  * disableRmsArrayReuse: emit onRms with a fresh `Array.from(rms)` per call
+  //    instead of filling one reusable plain array.
+  //  * disableSpecScratchReuse: allocate the per-verify-step token / hist-lens /
+  //    row-view / rollback-replay temporaries instead of reusing per-turn scratch.
+  //  * disableSpecIneligibleSkip: keep scanning the history for an n-gram draft
+  //    on every token even after the verifier is known unusable (no fused head
+  //    under sampling, or a failed speculative buffer allocation).
+  const disableRmsArrayReuse = !!(options && options.disableRmsArrayReuse);
+  const disableSpecScratchReuse = !!(options && options.disableSpecScratchReuse);
+  const disableSpecIneligibleSkip = !!(options && options.disableSpecIneligibleSkip);
+  // Task 6825 test/diagnostic escape hatch: keep drafting on every token even
+  // after a long run of fully rejected verify passes. The default now backs the
+  // draft off for a cooldown (see SpecDraftBackoff) so a prompt that produces
+  // no n-gram hits stops paying for wasted verify passes + GDN rollbacks.
+  const disableSpecAdaptiveBackoff = !!(options && options.disableSpecAdaptiveBackoff);
+  // Task 6785 escape hatch: force the GQA batched prefill attention back to the
+  // one-KV-position-per-barrier loop (KV tile depth 1) for A/B measurement. The
+  // tiled path is the default whenever the 16 KiB workgroup budget fits >= 2
+  // positions.
+  const disableAttnPrefillKvTile = !!(options && options.disableAttnPrefillKvTile);
+  // Task 6840 escape hatch: force the GQA decode attention kernels back to four
+  // scalar f32 stores / loads per lane for `att_out` and the split-K `pacc`
+  // partial (the pre-6840 emission) so the vec4 store/load path can be A/B'd on
+  // real hardware. The default emits the single 16-byte access whenever the head
+  // dim is 4-aligned (the odd-dh tail path stays scalar either way).
+  const disableAttnVec4Acc = !!(options && options.disableAttnVec4Acc);
+  // Task 6790 escape hatch: keep the pre-6790 verify form (its dispatches in a
+  // SECOND compute pass opened after the transformer pass ends) as the
+  // byte-identical reference. The default merges them into the transformer pass
+  // (one pass boundary per verify encode) and hoists the per-row penalty uniform
+  // staging above `beginComputePass`.
+  const disableVerifyPassMerge = !!(options && options.disableVerifyPassMerge);
   // Portable-browser safety switches. Task 6105 moved MatVec / lm_head onto 1D
   // workgroups with a runtime sg_size guard, but the shipping worker keeps both
   // paths disabled until the 1D reductions are verified on real Chrome 159 /
@@ -11647,6 +14383,27 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // prefix + layer-0 attn_norm pair (i.e. run the pre-6620 op sequence). Used by
   // the dispatch-count / parity tests as the unfused reference.
   const disableFusedEmbedNorm = !!(options && options.disableFusedEmbedNorm);
+  // Task 6730 test/diagnostic escape hatch: keep the pre-6730 LM-head quant
+  // block body (two `unpack2x16float` calls + two `get_scale_min_k4w` calls per
+  // block per row). Used by the parity tests as the byte-identical reference.
+  const disableLmHeadFuse = !!(options && options.disableLmHeadFuse);
+  // Task 6815 test/diagnostic escape hatch: emit the pre-6815 unconditional
+  // per-workgroup penalty scan (every lm_head workgroup walks the whole compact
+  // recent-token list instead of first testing its 64-row vocab block in the
+  // penalty_tokens occupancy bitmap). The emitted ids/values are identical; this
+  // only restores the old scan for A/B and dispatch-accounting tests.
+  const disablePenaltyBlockFilter = !!(options && options.disablePenaltyBlockFilter);
+  // Task 6830 test/diagnostic escape hatch: emit the pre-6830 single-lane
+  // O(hist_len^2) `penalty_tokens` dedupe scan instead of the workgroup-parallel
+  // hash table. The emitted unique-token set and block bitmap are identical; this
+  // only restores the old quadratic kernel for A/B and dispatch-accounting tests.
+  const disablePenaltyHashDedupe = !!(options && options.disablePenaltyHashDedupe);
+  // Task 6755: calibration fast path (default ON). `calibrateRefusal` prefills
+  // every refuse/benign prompt back-to-back with a KV-preserving soft reset and
+  // one consolidated capture readback, instead of one full state reset + one
+  // mapAsync stall per prompt. `{ disableCalibrationFastPath: true }` reproduces
+  // the pre-6755 per-prompt reset + map path byte-for-byte for A/B verification.
+  const calibrateFastPath = !(options && options.disableCalibrationFastPath);
   // Task 6345: optional streaming weight source. When provided, every quantized
   // weight tensor / packed projection group / lm_head chunk is fetched as one
   // bounded slice from the caller (e.g. `opfsFile.slice(off, off + len)`) and
@@ -11765,12 +14522,18 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // Only trust shader-f16 when the device actually granted it (real adapters
   // reflect granted features via device.features; mocks mirror the request).
   const shaderF16 = hasShaderF16 && requiredFeatures.includes('shader-f16') && deviceHasFeature('shader-f16');
+  // Task 6680: `maxM` sizes the prefill accumulator arrays to the chunk cap.
+  // `requestedMaxBatchCap` is a hard upper bound on BATCH_CAP (the memory guard
+  // below only shrinks it further), so `batch.m <= maxM` always holds. When the
+  // caller did not cap (desktop) this is MAX_PREFILL_B = 16, i.e. the previous
+  // emission. Decode-only builders ignore the extra option.
+  const prefillMaxM = requestedMaxBatchCap == null ? MAX_PREFILL_B : requestedMaxBatchCap;
   const mmOpts =
     subgroupMode === 'subgroup16'
-      ? { subgroups: true, subgroupSize: 16, shaderF16 }
+      ? { subgroups: true, subgroupSize: 16, shaderF16, maxM: prefillMaxM }
       : subgroupMode === 'subgroup32'
-        ? { subgroups: true, subgroupSize: 32, shaderF16 }
-        : { shaderF16 };
+        ? { subgroups: true, subgroupSize: 32, shaderF16, maxM: prefillMaxM }
+        : { shaderF16, maxM: prefillMaxM };
   // Options for the single-row reduction shaders (16/32/64-lane subgroups).
   const normOpts =
     reductionSubgroupMode === 'barrier'
@@ -11861,6 +14624,17 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   const QKV_DIM = cfg.ssm_nk * cfg.ssm_dk * 2 + cfg.ssm_nv * cfg.ssm_dv;
   const VD = cfg.ssm_nv * cfg.ssm_dv;
   const KV_DIM = cfg.n_kv_head * cfg.head_dim;
+  // Task 5729: the packed f16 KV cache puts two columns in one u32 word, so a
+  // column pair must not straddle a word. An ODD head_dim makes the per-head row
+  // base `pos * kv_dim + h * dh` alternate parity, so a pair can land in two
+  // words (and, across a head boundary, two different workgroups) -- the writer
+  // then stores the pair at the wrong half of the wrong word and the parity-aware
+  // reader returns a one-column shift plus an uninitialised half. Keep the packed
+  // layout for every even head dim (all real models: 64 / 128 / 256) and fall
+  // back to the plain f32 KV cache when the head dim is odd. The prep writer,
+  // every attention reader, the KV buffer sizing and the VRAM estimator all key
+  // off this one flag, so the layout can never disagree between them.
+  const kvPacked = kvCachePacked(cfg.head_dim);
   const QG_DIM = cfg.n_head * (hasAttnGate ? 2 : 1) * cfg.head_dim;
   const Q_DIM = cfg.n_head * cfg.head_dim;
   // GQA grouping (task 6190): when n_head > n_kv_head every kv head is shared by
@@ -11891,14 +14665,17 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   const gqaBatchUsable = gqaGrouped && gqaBatchTile >= 2;
   const gqaBatchTiles = gqaBatchUsable ? Math.ceil(attnGroup / gqaBatchTile) : 0;
   const gqaBatchWgX = gqaBatchUsable ? cfg.n_kv_head * gqaBatchTiles : 0;
-  // Task 6260: default (no-subgroup) GQA prefill attention unrolls T_STEP KV
-  // positions per shared reduction tree. The step is smem-budget-derived exactly
-  // like the shader builder, and collapses to 1 on the subgroup path.
+  // Task 6260/6785: default (no-subgroup) GQA prefill attention stages a
+  // workgroup-memory KV tile of `gqaBatchKvStep` positions per shared reduction
+  // tree. The depth is smem-budget-derived exactly like the shader builder
+  // (16 KiB ceiling), collapses to 1 on the subgroup path, and
+  // `disableAttnPrefillKvTile` is the escape hatch that forces the old
+  // one-position loop back on for A/B testing.
   const gqaBatchUseSg =
     normOpts.subgroups === true && Number(normOpts.subgroupSize) === gqaBatchWgSize;
-  const gqaBatchKvStep = gqaBatchUsable
-    ? gqaBatchKvUnrollStep(gqaBatchWgSize, gqaBatchTile, gqaBatchUseSg ? 1 : 4)
-    : 1;
+  const gqaBatchKvStep = !gqaBatchUsable || gqaBatchUseSg || disableAttnPrefillKvTile
+    ? 1
+    : attnPrefillKvTileFor(gqaBatchWgSize, gqaBatchTile);
   const TOPK_GROUPS = 256;
   const TOPK_TOTAL = TOPK_GROUPS * 2; // 512 candidates
   // BATCH_CAP is chosen below from the adapter's real memory limits once the
@@ -11911,18 +14688,70 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // critical path for both the fused (nv == nk) and two-dispatch (nv != nk)
   // paths; the emission stays bit-identical (same f32 formula and inputs).
   const gdnNormOpts = { ...normOpts, chunkGates: true };
-  const gdnStepWgsl = gdnVec4 ? buildGdnStepWgsl(gdnNormOpts) : WGSL_GDN_STEP_SCALAR;
+  // ---- Task 6775: architecture gating for the GDN kernel family ---------------
+  // A manifest whose layer mix contains no `gdn` layer (pure-attention
+  // qwen2/llama/qwen3, e.g. TinySwallow-1.5B) can never dispatch a GDN kernel,
+  // so neither its WGSL source nor its pipeline is built at init. The gate is
+  // derived from the layer KINDS, not from the ssm_* dims: a real qwen2 manifest
+  // still carries ssm_nv == ssm_nk (the Qwen3.5 shapes leak into the GGUF
+  // metadata), which is exactly what used to select `gdn_conv_step_fused` on a
+  // model with zero GDN layers. `gdnFusedConvStep` keeps its shape meaning
+  // (nv == nk) so the optimization report is unchanged.
+  const gdnLayerCount = (manifest.layers || []).filter((ml) => ml && ml.kind === 'gdn').length;
+  const hasGdnLayers = gdnLayerCount > 0;
+  const gdnStepWgsl = !hasGdnLayers
+    ? null
+    : gdnVec4
+      ? buildGdnStepWgsl(gdnNormOpts)
+      : WGSL_GDN_STEP_SCALAR;
   // Task 6465: fuse the depthwise conv1d + SiLU into the delta-rule step in one
   // dispatch when every value head owns a private q/k channel range
   // (ssm_nv == ssm_nk). Saves the gdnConv dispatch and the [M, qkv_dim] conv_out
   // global round-trip per GDN layer per token. Any other head ratio keeps the
   // exact two-dispatch conv + step pair.
   const gdnFusedConvStep = gdnVec4 && cfg.ssm_nv === cfg.ssm_nk;
-  const gdnConvStepWgsl = gdnFusedConvStep ? buildGdnConvStepWgsl(gdnNormOpts) : null;
+  // ---- Task 6835: vec4<f32> view of the delta-rule matrix state --------------
+  // The fused kernel keeps the conv ring buffer and the ssm matrix in ONE
+  // `gdn_state` buffer (conv at [0, convLen), ssm after). The M == 1 decode path
+  // reads + rewrites that whole ssm slab on every token, so the kernel binds the
+  // ssm half a SECOND time at binding 8 as `array<vec4<f32>>` and does one
+  // 16-byte load/store per lane row instead of four strided scalar ones. The
+  // second view is only legal when the ssm half starts on a bind-group offset
+  // boundary (256 B), `ssm_dv % 4 == 0` and the ssm byte size is 16-byte
+  // aligned; otherwise the scalar kernel is kept verbatim.
+  // Escape hatch: `disableGdnVec4State` (tests / A-B).
+  const gdnConvLenBytes = QKV_DIM * (cfg.ssm_d_conv - 1) * 4;
+  const gdnSsmBytes = cfg.ssm_nv * cfg.ssm_dk * cfg.ssm_dv * 4;
+  const gdnVec4State =
+    hasGdnLayers &&
+    gdnFusedConvStep &&
+    !(options && options.disableGdnVec4State) &&
+    gdnVec4 &&
+    gdnConvLenBytes % 256 === 0 &&
+    gdnSsmBytes % 16 === 0;
+  // Task 6835: `vec4State` only affects the fused conv+step emission; the step /
+  // batch builders ignore it, so one options object keeps the wiring simple.
+  gdnNormOpts.vec4State = gdnVec4State;
+  const gdnConvStepWgsl = hasGdnLayers && gdnFusedConvStep ? buildGdnConvStepWgsl(gdnNormOpts) : null;
+  // ---- Task 6780: chunk-resident GDN prefill ---------------------------------
+  // `M > 1` prefill already runs one fused conv+step dispatch per GDN layer per
+  // chunk, but that kernel re-reads and re-writes the delta-rule matrix state in
+  // global memory on every token. The batch kernel re-partitions the head
+  // workgroup into 8-row x 4-column state tiles so the state stays in registers
+  // for the whole chunk: one load before the token loop, one store after.
+  // Selected only for the exact shape it was designed for; every other shape
+  // (and `disableGdnChunkResident`, the escape hatch the tests use) keeps the
+  // per-token-loop fused kernel.
+  const gdnStateResident =
+    hasGdnLayers &&
+    gdnFusedConvStep &&
+    gdnChunkResidentSupported(cfg) &&
+    !(options && options.disableGdnChunkResident);
+  const gdnBatchWgsl = gdnStateResident ? buildGdnConvStepBatchWgsl(gdnNormOpts) : null;
   // Depthwise conv1d vectorizes four contiguous channels when QKV_DIM is
   // 4-aligned, else keeps the scalar-per-channel shader.
   const gdnConvVec4 = QKV_DIM % 4 === 0;
-  const gdnConvWgsl = buildGdnConvWgsl({ vec4: gdnConvVec4 });
+  const gdnConvWgsl = hasGdnLayers ? buildGdnConvWgsl({ vec4: gdnConvVec4 }) : null;
 
   const dataPtr = wasm.denno_model_data_ptr();
   // Total resident weight bytes actually allocated on the GPU (weight tensors,
@@ -12190,49 +15019,72 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   pushSpec('rmsnorm', buildRmsNormWgsl(normOpts));
   // Task 6465: nv == nk selects the single-dispatch conv+SiLU+step kernel, so the
   // separate conv/step pipelines are never dispatched and stay uncompiled.
-  if (gdnFusedConvStep) {
-    pushSpec('gdn_conv_step_fused', gdnConvStepWgsl);
-  } else {
-    pushSpec('gdn_conv', gdnConvWgsl);
-    pushSpec('gdn_step', gdnStepWgsl);
+  // Task 6775: a pure-attention manifest has no GDN layer at all, so the whole
+  // GDN family is skipped instead of compiled and never dispatched.
+  if (hasGdnLayers) {
+    if (gdnFusedConvStep) {
+      pushSpec('gdn_conv_step_fused', gdnConvStepWgsl);
+      // Task 6780: chunk-resident prefill kernel (M > 1 only; decode keeps the
+      // per-token fused kernel).
+      if (gdnStateResident) pushSpec('gdn_conv_step_batch', gdnBatchWgsl);
+    } else {
+      pushSpec('gdn_conv', gdnConvWgsl);
+      pushSpec('gdn_step', gdnStepWgsl);
+    }
   }
-  pushSpec('full_prep', buildFullPrepWgsl(true, { ...normOpts, hasAttnGate, hasQkNorm, ropeNeox, dh: cfg.head_dim }));
-  pushSpec('full_attn', buildFullAttnWgsl(true, { hasAttnGate, dh: cfg.head_dim, ...normOpts }));
-  pushSpec('full_attn_batch', buildFullAttnBatchWgsl(true, { hasAttnGate, dh: cfg.head_dim, ...normOpts }));
+  // Task 5729: `kvPacked` is false for an odd head dim (see KV_DIM above), so the
+  // prep writer and every attention reader share one f32 / packed choice.
+  pushSpec('full_prep', buildFullPrepWgsl(kvPacked, { ...normOpts, hasAttnGate, hasQkNorm, ropeNeox, dh: cfg.head_dim }));
+  pushSpec('full_attn', buildFullAttnWgsl(kvPacked, { hasAttnGate, dh: cfg.head_dim, ...normOpts }));
+  pushSpec('full_attn_batch', buildFullAttnBatchWgsl(kvPacked, { hasAttnGate, dh: cfg.head_dim, ...normOpts }));
   // GQA-grouped decode attention (task 6190): compiled only when the model really
   // shares each kv head across >= 2 query heads; MHA keeps the plain kernel.
+  //
+  // Task 6840: the vec4 accumulator views need the backing storage buffer's byte
+  // size to be a multiple of 16 (`array<vec4<f32>>` element stride). `att` is
+  // `batch * q_dim * 4` bytes and may alias the ffn up/gate slab
+  // (`batch * n_ff * 4`), so both column counts must be multiples of four; the
+  // split-K `pacc` slab is `workgroups * tile * dh * 4`, aligned whenever
+  // `dh % 4 == 0`.
+  const attVec4Out =
+    attnDhAligned(cfg.head_dim) && Q_DIM % 4 === 0 && FF % 4 === 0 && !disableAttnVec4Acc;
+  const splitKVec4Pacc = attnDhAligned(cfg.head_dim) && !disableAttnVec4Acc;
   if (gqaGrouped) {
     pushSpec(
       'full_attn_gqa',
-      buildFullAttnGqaWgsl(true, {
+      buildFullAttnGqaWgsl(kvPacked, {
         hasAttnGate,
         dh: cfg.head_dim,
         group: attnGroup,
         gTile: gqaTile,
         ...normOpts,
+        vec4Out: attVec4Out,
       }),
     );
     // Task 6525: long-context split-K decode pair (partial-softmax pass + merge).
     if (splitKUsable) {
       pushSpec(
         'full_attn_gqa_splitk',
-        buildFullAttnGqaSplitKWgsl(true, {
+        buildFullAttnGqaSplitKWgsl(kvPacked, {
           dh: cfg.head_dim,
           group: attnGroup,
           gTile: gqaTile,
           splits: splitKSplits,
           ...normOpts,
+          vec4Pacc: splitKVec4Pacc,
         }),
       );
       pushSpec(
         'full_attn_gqa_splitk_combine',
-        buildFullAttnGqaSplitKCombineWgsl(true, {
+        buildFullAttnGqaSplitKCombineWgsl(kvPacked, {
           hasAttnGate,
           dh: cfg.head_dim,
           group: attnGroup,
           gTile: gqaTile,
           splits: splitKSplits,
           ...normOpts,
+          vec4Pacc: splitKVec4Pacc,
+          vec4Out: attVec4Out,
         }),
       );
     }
@@ -12243,11 +15095,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   if (gqaBatchUsable) {
     pushSpec(
       'full_attn_batch_gqa',
-      buildFullAttnBatchGqaWgsl(true, {
+      buildFullAttnBatchGqaWgsl(kvPacked, {
         hasAttnGate,
         dh: cfg.head_dim,
         group: attnGroup,
         gTile: gqaBatchTile,
+        kvTile: gqaBatchKvStep,
         ...normOpts,
       }),
     );
@@ -12272,8 +15125,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // buffer and the head quant type is supported; otherwise the generic MatVec
   // path below handles E > 2048 cleanly.
   if (fusedLmHead) {
-    pushSpec('lm_head', buildLmHeadWgsl(TY_KIND[manifest.lm_head.ty] || 'f32', mmOpts));
-    pushSpec('penalty_tokens', WGSL_PENALTY_TOKENS);
+    pushSpec('lm_head', buildLmHeadWgsl(TY_KIND[manifest.lm_head.ty] || 'f32', {
+      ...mmOpts,
+      lmHeadFuse: !disableLmHeadFuse,
+      penaltyBlockFilter: !disablePenaltyBlockFilter,
+    }));
+    pushSpec('penalty_tokens', buildPenaltyTokensWgsl({ penaltyHashDedupe: !disablePenaltyHashDedupe }));
     pushSpec('topk_cand', WGSL_TOPK_CAND);
     pushSpec('greedy_argmax', WGSL_GREEDY_ARGMAX);
   }
@@ -12495,6 +15352,37 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   });
   const small = () => createZeroStorage(SMALL_BYTES);
 
+  // ---- Task 6695: scratch alias plan (computed BEFORE allocation) -----------
+  // Non-overlapping scratch vectors are mapped onto an already-allocated buffer
+  // of equal-or-larger size so the aliased-away buffer is never created at all
+  // (not merely created and then dropped, which would still spike peak VRAM).
+  //
+  // Every pair below has strictly disjoint liveness inside a single layer:
+  //   * gdnY  (written by the GDN step, read once by the SSM out projection)
+  //           is dead before the FFN gate/up MatVecs write `ffnGate`.
+  //   * z     (the GDN gate projection output, read by the step) is dead at the
+  //           same point. `z` and `gdnY` are live together inside the step
+  //           dispatch, so they must NOT share one buffer -- `z` uses `ffnUp`
+  //           when that is full-sized, otherwise it stays standalone.
+  //   * att   (written by full attention, read once by the output projection)
+  //           is dead before the FFN gate/up MatVecs. It only ever coexists
+  //           with `z`/`gdnY` across *different* layers (a layer is either a
+  //           GDN or a full-attention layer), so sharing `ffnGate`/`ffnUp` is
+  //           safe.
+  // No bind group ever binds two of these aliases, and no dispatch reads one
+  // while writing the other (validated by the mock-WebGPU aliasing test).
+  const aliasOn = !disableScratchAliasing;
+  const ffnGateBytes = BATCH_CAP * FF * 4;
+  const ffnUpBytes = BATCH_CAP * FF * 4;
+  const vdBytes = BATCH_CAP * VD * 4;
+  const qDimBytes = BATCH_CAP * Q_DIM * 4;
+  const aliasGdnY = aliasOn && gdnIdx.length > 0 && vdBytes <= ffnGateBytes;
+  const aliasZUp = aliasOn && gdnIdx.length > 0 && gdnNeed.gate && !allFfnFused && vdBytes <= ffnUpBytes;
+  // `z` can fall back to `ffnGate` only when `gdnY` does not already own it.
+  const aliasZGate = aliasOn && gdnIdx.length > 0 && gdnNeed.gate && !aliasZUp && !aliasGdnY && vdBytes <= ffnGateBytes;
+  const aliasAttUp = aliasOn && fullIdx.length > 0 && !allFfnFused && qDimBytes <= ffnUpBytes;
+  const aliasAttGate = aliasOn && fullIdx.length > 0 && !aliasAttUp && qDimBytes <= ffnGateBytes;
+
   // Shared GPU scratch buffers (token-major layout [M, width]).
   //
   // Buffers that are only ever consumed by one layer *kind* are replaced by a
@@ -12507,11 +15395,23 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     xn: createZeroStorage(BATCH_CAP * E * 4),
     attnOut: createZeroStorage(BATCH_CAP * E * 4),
     qkv: gdnIdx.length && gdnNeed.qkv ? createZeroStorage(BATCH_CAP * QKV_DIM * 4) : small(),
-    convOut: gdnIdx.length ? createZeroStorage(BATCH_CAP * QKV_DIM * 4) : small(),
-    z: gdnIdx.length && gdnNeed.gate ? createZeroStorage(BATCH_CAP * VD * 4) : small(),
+    // Task 6695: when the fused conv+step kernel is active (ssm_nv == ssm_nk,
+    // the Qwen3.5 shape) `convOut` is never bound by any dispatch, so it is a
+    // 16-byte placeholder instead of a dead [M, QKV_DIM] allocation.
+    convOut:
+      gdnIdx.length && !gdnFusedConvStep ? createZeroStorage(BATCH_CAP * QKV_DIM * 4) : small(),
+    // Aliased-away vectors are left null (not even a 16-byte placeholder) and
+    // pointed at their target below, so init destroys nothing and peak VRAM is
+    // exactly the target allocation.
+    z:
+      gdnIdx.length && gdnNeed.gate
+        ? aliasZUp || aliasZGate
+          ? null
+          : createZeroStorage(BATCH_CAP * VD * 4)
+        : small(),
     alpha: gdnIdx.length && gdnNeed.alpha ? createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4) : small(),
     beta: gdnIdx.length && gdnNeed.beta ? createZeroStorage(BATCH_CAP * cfg.ssm_nv * 4) : small(),
-    gdnY: gdnIdx.length ? createZeroStorage(BATCH_CAP * VD * 4) : small(),
+    gdnY: gdnIdx.length ? (aliasGdnY ? null : createZeroStorage(BATCH_CAP * VD * 4)) : small(),
     qg: fullIdx.length && fullNeed.q ? createZeroStorage(BATCH_CAP * QG_DIM * 4) : small(),
     // fullPrep writes q_out and fullAttn reads q even when the q/k/v input
     // projections are packed, so q must always be full-sized (not gated by
@@ -12519,7 +15419,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     q: fullIdx.length ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
     k: fullIdx.length && fullNeed.k ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
     v: fullIdx.length && fullNeed.v ? createZeroStorage(BATCH_CAP * KV_DIM * 4) : small(),
-    att: fullIdx.length ? createZeroStorage(BATCH_CAP * Q_DIM * 4) : small(),
+    att: fullIdx.length
+      ? aliasAttUp || aliasAttGate
+        ? null
+        : createZeroStorage(BATCH_CAP * Q_DIM * 4)
+      : small(),
     // Task 6525: long-context split-K decode scratch. `splitKStats` holds
     // (pmax, psum) per (kv head, tile, split, slot); `splitKPacc` holds the
     // per-split weighted-V accumulator (dh per slot). Both are sized once at init
@@ -12528,7 +15432,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     splitKPacc: splitKUsable ? createZeroStorage(splitKPaccLen * 4) : null,
     ffnGate: createZeroStorage(BATCH_CAP * FF * 4),
     ffnUp: allFfnFused ? small() : createZeroStorage(BATCH_CAP * FF * 4),
-    ffnOut: createZeroStorage(BATCH_CAP * E * 4),
+    // Task 6695: `ffnOut` aliases `attnOut`; when aliasing is on the standalone
+    // buffer is never allocated (the old code allocated it and left it resident
+    // after the reference was overwritten, wasting BATCH_CAP * E * 4 bytes).
+    ffnOut: disableScratchAliasing ? createZeroStorage(BATCH_CAP * E * 4) : null,
     logitX: createZeroStorage(E * 4),
     logitXn: createZeroStorage(E * 4),
     logits: fusedLmHead ? small() : createZeroStorage(VOCAB * 4),
@@ -12549,10 +15456,28 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   //            resPost, then dead.
   // No bind group ever references both, and no dispatch reads one while writing
   // the other, so aliasing them cannot create a read+read_write binding overlap
-  // (see the mock-WebGPU aliasing validator in the test suite). Saves
-  // BATCH_CAP * E * 4 bytes of peak scratch VRAM (bigger at B=16).
-  if (!disableScratchAliasing) {
-    scratch.ffnOut = scratch.attnOut;
+  // (see the mock-WebGPU aliasing validator in the test suite).
+  //
+  // Task 6695: the alias targets computed above are applied here. An aliased
+  // entry was allocated as `null`, so no buffer is created and then discarded:
+  // peak VRAM is exactly the target allocation and `allBuffers` (and therefore
+  // getMemorySummary()) never sees a duplicate.
+  const remapScratch = (name, target) => {
+    const old = scratch[name];
+    if (old === target) return;
+    scratch[name] = target;
+    if (old) {
+      allBuffers.delete(old);
+      destroyQuietly(old);
+    }
+  };
+  if (aliasOn) {
+    remapScratch('ffnOut', scratch.attnOut);
+    if (aliasGdnY) remapScratch('gdnY', scratch.ffnGate);
+    if (aliasZUp) remapScratch('z', scratch.ffnUp);
+    else if (aliasZGate) remapScratch('z', scratch.ffnGate);
+    if (aliasAttUp) remapScratch('att', scratch.ffnUp);
+    else if (aliasAttGate) remapScratch('att', scratch.ffnGate);
   }
 
   // Single consolidated readback staging buffer (1 mapAsync per token).
@@ -12600,7 +15525,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     hdr[4] = cfg.n_head;
     hdr[5] = cfg.n_kv_head;
     hdr[6] = cfg.head_dim;
-    hdr[7] = cfg.n_rot;
+    // Task 5719: an odd n_rot (or one wider than the head) makes the NeoX
+    // rotation read one past the cos/sin table, so clamp + round down here.
+    hdr[7] = normalizeRotaryDim(cfg.n_rot, cfg.head_dim);
     hdr[8] = cfg.max_ctx;
     new Float32Array(hdr.buffer)[9] = cfg.rope_theta;
     new Float32Array(hdr.buffer)[10] = cfg.rms_eps;
@@ -12639,6 +15566,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   tokenViews.gdnU32 = new Uint32Array(tokenViews.gdnArr);
   tokenViews.gdnF32 = new Float32Array(tokenViews.gdnArr);
   tokenViews.step = new Uint32Array(tokenViews.stepArr);
+  // Task 6720: the per-encode step-header upload is the 4-word dynamic prefix
+  // (base_pos / hist_len / token / pad). The view is baked ONCE here so a steady
+  // decode token no longer allocates a fresh `Uint32Array.subarray(0, 4)` view
+  // on every encode (see the step-header upload in encodeChunk).
+  tokenViews.stepDyn = new Uint32Array(tokenViews.stepArr, 0, 4);
   const historyUpload = new HistoryUploader(cfg.max_ctx);
   // Task 6590: reusable repeat-penalty history plan object, so the steady decode
   // path allocates nothing in HistoryUploader.plan().
@@ -12651,14 +15583,19 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // boundary. Track the last uploaded bytes per uniform buffer and skip an
   // unchanged write. Cache is invalidated wholesale whenever M changes or the
   // controls/state are reset, so a skipped write can never leave stale data.
-  const perfStats = { writeBufferCalls: 0, skippedWriteBufferCalls: 0, stepHeaderWriteCalls: 0, computePasses: 0, setPipelineCalls: 0, setPipelineSkipped: 0, setBindGroupCalls: 0, setBindGroupSkipped: 0, initUploadMs: 0, initCompileWaitMs: 0,
+  // Task 6790: per-encode command-submission counters. `submitCount` is the
+  // number of `queue.submit` calls a single encode issues (always 1: the whole
+  // step is one command buffer). `verifyUniformWrites` counts the per-row
+  // penalty uniform uploads that actually crossed the boundary after the dirty
+  // cache, so a repeat verify step with an unchanged repeat penalty adds 0.
+  const perfStats = { writeBufferCalls: 0, skippedWriteBufferCalls: 0, submitCount: 0, verifyUniformWrites: 0, stepHeaderWriteCalls: 0, computePasses: 0, setPipelineCalls: 0, setPipelineSkipped: 0, setBindGroupCalls: 0, setBindGroupSkipped: 0, initUploadMs: 0, initCompileWaitMs: 0,
     // Task 6330: multi-turn prefix reuse + delta-only repeat-penalty history
     // upload accounting. `prefixReuseHits` counts turns that continued an exact
     // GPU prefix (reuseLen > 0), `prefixTokensSkipped` sums the tokens that were
     // NOT re-prefilled, and `historyBytesUploaded` is the exact byte count of
     // every queue.writeBuffer into the repeat-penalty history buffer (a steady
     // decode token must contribute exactly 4).
-    prefixReuseHits: 0, prefixTokensSkipped: 0, historyBytesUploaded: 0,
+    prefixReuseHits: 0, prefixTokensSkipped: 0, promptHeadPreservedTokens: 0, historyBytesUploaded: 0,
     // Task 6345: largest single slice requested through `readTensorBytes`
     // (0 when the default WASM-memory upload path is used) and the number of
     // quantized tensors that had to fall back to WASM memory even though a
@@ -12670,17 +15607,32 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // issued -- small adjacent tensors are served from shared 2 MiB windows, so
     // readCalls stays far below tensorCount on a norm/bias-heavy model.
     streamingReadCalls: 0, streamingTensorCount: 0,
+    // Task 6670: bounded double-buffered upload telemetry. MaxInFlight is the
+    // peak number of concurrent readTensorBytes calls (must stay <= 2) and
+    // PeakLiveBytes the peak transient JS slice / window footprint the pipeline
+    // ever held (bounded by STREAM_PIPELINE_MAX_LIVE_BYTES unless one tensor is
+    // itself larger). Both stay 0 on the sequential WASM path.
+    streamingPipelineMaxInFlight: 0, streamingPipelinePeakLiveBytes: 0,
     // Task 6360: exact stochastic speculative verification telemetry. Proposed
     // counts every draft token offered to the verifier, Accepted the ones that
     // survived rejection sampling, and Rollbacks the verify passes whose fed
     // prefix exceeded the committed prefix (GDN checkpoint restore + replay).
     specDraftProposed: 0, specDraftAccepted: 0, specRollbacks: 0,
+    // Task 6825: adaptive draft backoff telemetry. specBackoffTrips counts the
+    // times the backoff engaged this turn (a run of fully rejected verify
+    // passes), specBackoffSkips the decode steps that skipped drafting during a
+    // cooldown. Both stay 0 when every draft is accepted or the escape hatch is
+    // set.
+    specBackoffTrips: 0, specBackoffSkips: 0,
     // Task 6375: batched GPU state reset telemetry. resetClearCalls counts
     // resetState() invocations, resetClearBuffers the state buffers zeroed,
     // resetClearWriteBufferCalls the fallback writeBuffer calls (0 when the
     // adapter's clearBuffer path is used), and resetClearFallbacks the resets
     // that had to take the reusable-zero-chunk fallback.
     resetClearCalls: 0, resetClearBuffers: 0, resetClearWriteBufferCalls: 0, resetClearFallbacks: 0,
+    // Task 6755: resetState({ keepKv: true }) invocations (calibration multi-
+    // prompt loop), i.e. resets that skipped the packed f16 KV cache zeroing.
+    resetKvPreservedCalls: 0,
     // Task 6445: total GPUBindGroups created (init + lazy verify/fullLogits
     // bake). Steady-state decode and prefill reuse them, so this stays flat
     // during generation -- see createBg().
@@ -12691,6 +15643,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     shaderModuleCreates: 0, shaderModuleCacheHits: 0,
     bindGroupLayoutCreates: 0, bindGroupLayoutCacheHits: 0,
     bindGroupCreates: 0,
+    // Task 6775: architecture gating of the eager pipeline set. On a
+    // pure-attention manifest (zero `gdn` layers) the GDN WGSL sources are never
+    // built and `gdnPipelinesCompiled` stays false; the two layer counts mirror
+    // the manifest mix so the audit can verify the gate without a GPU.
+    gdnPipelinesCompiled: hasGdnLayers,
+    gdnLayerCount,
+    attentionLayerCount: N_LAYER - gdnLayerCount,
     // Task 6565: flat-plan walk + readback-view-cache micro-overhead telemetry.
     // `flatPlanDispatches` counts the dispatches issued by the frozen flat walks
     // (decode + prefill), and `mappedViewAllocs` counts how many typed-array
@@ -12702,7 +15661,25 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // path. The engine passes a reusable `out` object per call site, so a steady
     // token contributes ZERO (asserted by the JS suite). A non-zero delta means a
     // caller fell back to the allocating form.
-    readbackResultAllocs: 0 };
+    readbackResultAllocs: 0,
+    // Task 6720: count of temporary typed-array VIEWS allocated inside the
+    // per-encode hot path (the 16 B step-header dynamic prefix). The default path
+    // uploads the pre-allocated view, so a steady decode token and a prefill
+    // chunk contribute ZERO; the `disableHotPathViewCache` reference path counts
+    // each `subarray` it makes.
+    hotPathViewAllocs: 0,
+    // Task 6740: decode-loop host-overhead counters.
+    //  * rmsArrayAllocs: plain `Array` allocations made to hand onRms its RMS
+    //    row. The default fills one reusable array, so a steady token adds ZERO.
+    //  * specScratchAllocs: temporary token-list / hist-lens / row-view /
+    //    rollback-replay allocations in the speculative verify step. The default
+    //    reuses per-turn scratch, so a verify step adds ZERO.
+    //  * specDraftScans: history scans through proposeNgramDraft. The default
+    //    stops scanning once the verifier is provably unusable this turn.
+    //  * specMappedViewAllocs: typed-array windows built over the mapped verify
+    //    readback (2*M row windows once per mapped buffer + one RMS window per
+    //    distinct verified row count). The default never rebuilds them per step.
+    rmsArrayAllocs: 0, specScratchAllocs: 0, specDraftScans: 0, specMappedViewAllocs: 0 };
   const uniformWriteCache = new Map();
   let lastEncodeM = -1;
   function invalidateUniformCache() { uniformWriteCache.clear(); }
@@ -12729,9 +15706,16 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     else device.queue.writeBuffer(buf, offset, data, dataOffset, size);
     perfStats.writeBufferCalls += 1;
   }
+  // Task 6720: the 16 B step-header dynamic prefix used to allocate a fresh
+  // `subarray` view on every encode (once per decode token). The pre-allocated
+  // `tokenViews.stepDyn` view is uploaded instead; `disableHotPathViewCache`
+  // restores the allocating form as the byte-identical reference and counts each
+  // view it makes in perfStats.hotPathViewAllocs.
   function resetPerfStats() {
     perfStats.writeBufferCalls = 0;
     perfStats.skippedWriteBufferCalls = 0;
+    perfStats.submitCount = 0;
+    perfStats.verifyUniformWrites = 0;
     perfStats.stepHeaderWriteCalls = 0;
     perfStats.computePasses = 0;
     // Task 6320: flat decode plan pipeline-set telemetry.
@@ -12745,16 +15729,27 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // Task 6330: prefix reuse + history-upload byte telemetry.
     perfStats.prefixReuseHits = 0;
     perfStats.prefixTokensSkipped = 0;
+    perfStats.promptHeadPreservedTokens = 0;
     perfStats.historyBytesUploaded = 0;
     // Task 6360: speculative verification counters.
     perfStats.specDraftProposed = 0;
     perfStats.specDraftAccepted = 0;
     perfStats.specRollbacks = 0;
+    perfStats.specBackoffTrips = 0;
+    perfStats.specBackoffSkips = 0;
     // Task 6375: batched state-reset telemetry.
     perfStats.resetClearCalls = 0;
     perfStats.resetClearBuffers = 0;
     perfStats.resetClearWriteBufferCalls = 0;
     perfStats.resetClearFallbacks = 0;
+    perfStats.resetKvPreservedCalls = 0;
+    // Task 6720: per-encode temporary view allocations (0 on the cached path).
+    perfStats.hotPathViewAllocs = 0;
+    // Task 6740: decode-loop host-overhead counters (0 on the reuse paths).
+    perfStats.rmsArrayAllocs = 0;
+    perfStats.specScratchAllocs = 0;
+    perfStats.specDraftScans = 0;
+    perfStats.specMappedViewAllocs = 0;
     // NOTE (task 6445): bindGroupCreates is a lifetime allocation counter and is
     // deliberately NOT reset here -- resetPerfStats() clears per-encode telemetry,
     // while bind groups are baked once for the engine's whole lifetime.
@@ -12765,6 +15760,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     vals: new Float32Array(TOPK_TOTAL),
     rms: new Float32Array(N_LAYER),
   };
+  // Task 6740: one reusable plain Array for onRms telemetry. The old path built a
+  // fresh `Array.from(rms)` on every emit (every 2nd token + each verify step);
+  // filling this array in place keeps the exact same values / element type while
+  // allocating nothing. `disableRmsArrayReuse` restores `Array.from` as the
+  // byte-identical reference and counts it in perfStats.rmsArrayAllocs.
+  const rmsEmit = new Array(N_LAYER).fill(0);
   // Views over the mapped telemetry range. WebGPU returns the SAME ArrayBuffer
   // for every mapAsync of one buffer, so the typed-array views are created once
   // and reused across tokens instead of per readback. Task 6565: the fixed-length
@@ -12830,10 +15831,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       throw err;
     }
     return buf;
-  }
-  async function streamPrefetchTensor(w) {
-    const data = await readStreamSlice(w.off, w.bytes);
-    prefetchedPush(prefetchKeyBytes(w.off, w.bytes), writeStreamSlice(w.bytes, data));
   }
   // Mirrors the synchronous prefetch enumeration exactly (same keys), so every
   // upload site in the resource build finds its parked buffer. A rejected
@@ -12932,37 +15929,81 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
 
       perfStats.streamingTensorCount = spans.length + headSpans.length;
       const reader = createCoalescedTensorReader(readTensorBytes, spans);
+      // Task 6670: build the ordered upload step list, then run it through the
+      // bounded double-buffered pipeline. A step's `read` (if any) is prefetched
+      // while the previous step's `write` (GPU buffer create + writeBuffer) is in
+      // flight; writes still execute strictly in step order, so buffer creation
+      // order and the prefetch keys are identical to the sequential path.
+      const steps = [];
       try {
         for (const job of jobs) {
           if (job.kind === 'tensor') {
-            const view = await reader.read(job.spanIndex);
-            prefetchedPush(job.key, writeStreamSlice(job.bytes, view));
+            const spanIndex = job.spanIndex;
+            steps.push({
+              bytes: job.bytes,
+              read: () => reader.consumeSpan(spanIndex),
+              write: (view) => {
+                prefetchedPush(job.key, writeStreamSlice(job.bytes, view));
+                reader.releaseSpan(spanIndex);
+              },
+            });
           } else if (job.kind === 'packed') {
-            const packed = new Uint8Array(pad4(job.totalBytes));
-            let off = 0;
-            for (let k = 0; k < job.count; k++) {
-              const view = await reader.read(job.spanStart + k);
-              packed.set(view, off);
-              off += view.byteLength;
-            }
-            prefetchedPush(job.key, writeStreamSlice(job.totalBytes, packed));
+            steps.push({
+              bytes: job.totalBytes,
+              read: async () => {
+                const packed = new Uint8Array(pad4(job.totalBytes));
+                let off = 0;
+                for (let k = 0; k < job.count; k++) {
+                  const view = await reader.consumeSpan(job.spanStart + k);
+                  packed.set(view, off);
+                  off += view.byteLength;
+                  reader.releaseSpan(job.spanStart + k);
+                }
+                return packed;
+              },
+              write: (packed) => prefetchedPush(job.key, writeStreamSlice(job.totalBytes, packed)),
+            });
           } else if (job.kind === 'f32') {
-            prefetchedPush(job.key, prefetchF32Buffer(job.ptr, job.count));
+            steps.push({ bytes: 0, write: () => prefetchedPush(job.key, prefetchF32Buffer(job.ptr, job.count)) });
           } else if (job.kind === 'packedF32') {
-            prefetchedPush(job.key, prefetchPackedBuffer(job.packed));
+            steps.push({ bytes: 0, write: () => prefetchedPush(job.key, prefetchPackedBuffer(job.packed)) });
           }
         }
+        // lm_head chunks stay one bounded direct read per chunk (never merged
+        // into a coalesced window), so the per-chunk memory bound is unchanged;
+        // they simply join the same pipeline, prefetching the next chunk while
+        // the current one uploads.
+        for (const hs of headSpans) {
+          const key = prefetchKeyBytes(hs.off, hs.bytes);
+          steps.push({
+            bytes: hs.bytes,
+            read: () => readStreamSlice(hs.off, hs.bytes),
+            write: (data) => prefetchedPush(key, writeStreamSlice(hs.bytes, data)),
+          });
+        }
+        // output_norm is uploaded once; the fused head's second norm op reuses
+        // the same weight buffer (task 6805).
+        steps.push({
+          bytes: 0,
+          write: () => prefetchedPush(prefetchKeyF32(manifest.output_norm_ptr, E), prefetchF32Buffer(manifest.output_norm_ptr, E)),
+        });
+        const pipe = await runPipelinedUpload(steps, {
+          concurrency: STREAM_PIPELINE_CONCURRENCY,
+          maxLiveBytes: STREAM_PIPELINE_MAX_LIVE_BYTES,
+          measureLiveBytes: () => reader.stats.liveWindowBytes,
+        });
+        if (pipe.peakConcurrentReads > perfStats.streamingPipelineMaxInFlight) {
+          perfStats.streamingPipelineMaxInFlight = pipe.peakConcurrentReads;
+        }
+        if (pipe.peakLiveBytes > perfStats.streamingPipelinePeakLiveBytes) {
+          perfStats.streamingPipelinePeakLiveBytes = pipe.peakLiveBytes;
+        }
       } finally {
-        // Drop the last resident window before the (small) lm_head reads.
-        reader.release();
-      }
-      perfStats.streamingReadCalls += reader.stats.readCalls;
-      if (reader.stats.peakWindowBytes > peakUploadSliceBytes) peakUploadSliceBytes = reader.stats.peakWindowBytes;
-      for (const hs of headSpans) await streamPrefetchTensor(hs);
-      // output_norm is uploaded twice (logitX and, with the fused head, x).
-      prefetchedPush(prefetchKeyF32(manifest.output_norm_ptr, E), prefetchF32Buffer(manifest.output_norm_ptr, E));
-      if (fusedLmHead) {
-        prefetchedPush(prefetchKeyF32(manifest.output_norm_ptr, E), prefetchF32Buffer(manifest.output_norm_ptr, E));
+        // Free every resident window even on an aborted read, so a failed init
+        // leaves no multi-MiB JS buffer alive behind the teardown.
+        reader.releaseAll();
+        perfStats.streamingReadCalls += reader.stats.readCalls;
+        if (reader.stats.peakWindowBytes > peakUploadSliceBytes) peakUploadSliceBytes = reader.stats.peakWindowBytes;
       }
     } catch (err) {
       destroyPartialInit();
@@ -13052,11 +16093,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         maxBufferSize: maxBuf,
       });
       for (const c of prefetchChunks) prefetchTensor(headW.off + c.rowStart * headRowBytes, c.bytes);
-      // output_norm is uploaded twice (logitX and, with the fused head, x).
+      // output_norm is uploaded once; the fused head's second norm op reuses
+      // the same weight buffer (task 6805).
       prefetchedPush(prefetchKeyF32(manifest.output_norm_ptr, E), prefetchF32Buffer(manifest.output_norm_ptr, E));
-      if (fusedLmHead) {
-        prefetchedPush(prefetchKeyF32(manifest.output_norm_ptr, E), prefetchF32Buffer(manifest.output_norm_ptr, E));
-      }
     });
   }
   perfStats.initUploadMs = Math.round((nowMs() - initUploadStartMs) * 100) / 100;
@@ -13120,6 +16159,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     gdnConv: P.gdn_conv,
     gdnStep: P.gdn_step,
     gdnStepFused: P.gdn_conv_step_fused || null,
+    // Task 6780: chunk-resident prefill variant (same 7 storage + 1 uniform
+    // layout as gdnStepFused, so it reuses the per-layer `fusedStepBg`).
+    gdnStepBatch: P.gdn_conv_step_batch || null,
     fullPrep: P.full_prep,
     fullAttn: P.full_attn,
     fullAttnBatch: P.full_attn_batch,
@@ -13272,7 +16314,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     return {
       pipe,
       bg,
-      wgX: Math.ceil(wGate.rows / 16),
+      wgX: prefillWgCount(wGate.rows),
       decPipe,
       decBg,
       decWgX: decodeFusedWgCount(wGate.rows),
@@ -13280,7 +16322,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   }
 
   function makeNormOp(wPtr, xBuf, yBuf, opts = {}) {
-    const wBuf = uploadF32FromWasmPtr(wPtr, E);
+    // Task 6805: the fused single-pass head builds a second output-norm op over
+    // the SAME output_norm weights as the standalone one. Reuse the already
+    // uploaded buffer instead of duplicating an E-float weight allocation (the
+    // weights are model-static; only the row-offset uniform differs).
+    const wBuf = opts.wBuf || uploadF32FromWasmPtr(wPtr, E);
     const uArr = new ArrayBuffer(16);
     const u32 = new Uint32Array(uArr);
     u32[0] = E;
@@ -13427,17 +16473,35 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   function makePrefillTailNormOp(wBuf, layer) {
     const pipe = pipes.resPostNormPrefill;
     if (!pipe) return null;
-    const uArr = new ArrayBuffer(32);
-    const u32 = new Uint32Array(uArr);
+    const slot = prefillNormOps.length;
+    // Task 6685: stage this layer's params inside the shared slab (stride 256 B)
+    // so the whole set uploads with one writeBuffer per prefill chunk. Without
+    // the slab each op owns a standalone 32 B uniform buffer.
+    const ubOffset = prefillNormUBuf ? slot * PREFILL_NORM_UB_STRIDE : 0;
+    let u32;
+    let f32;
+    let uBuf;
+    if (prefillNormUBuf) {
+      const wordOffset = ubOffset >>> 2;
+      u32 = prefillNormSlab.subarray(wordOffset, wordOffset + 8);
+      u32.fill(0);
+      f32 = new Float32Array(u32.buffer, u32.byteOffset, 8);
+      uBuf = prefillNormUBuf;
+    } else {
+      const uArr = new ArrayBuffer(32);
+      u32 = new Uint32Array(uArr);
+      f32 = new Float32Array(uArr);
+      uBuf = null; // created below once the fields are initialised
+    }
     u32[0] = E;
-    new Float32Array(uArr)[1] = cfg.rms_eps;
+    f32[1] = cfg.rms_eps;
     u32[2] = layer;
     u32[3] = 1; // m
     u32[4] = 0; // refusal_ready
     u32[5] = 0; // capture_flag
-    new Float32Array(uArr)[6] = 1; // scale (ffn)
-    new Float32Array(uArr)[7] = 0; // ablit
-    const uBuf = createUniformU32(new Uint32Array(uArr));
+    f32[6] = 1; // scale (ffn)
+    f32[7] = 0; // ablit
+    if (!uBuf) uBuf = createUniformU32(u32);
     const bg = createBg({
       layout: layoutFor(pipe),
       entries: [
@@ -13448,10 +16512,15 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         { binding: 4, resource: { buffer: scratch.refusalDirs } },
         { binding: 5, resource: { buffer: scratch.telemetry, offset: TELEM_RMS_OFFSET, size: N_LAYER * 4 } },
         { binding: 6, resource: { buffer: scratch.captureBuf } },
-        { binding: 7, resource: { buffer: uBuf } },
+        {
+          binding: 7,
+          resource: prefillNormUBuf
+            ? { buffer: uBuf, offset: ubOffset, size: 32 }
+            : { buffer: uBuf },
+        },
       ],
     });
-    const op = { pipe, bg, wgX: 1, uBuf, u32, f32: new Float32Array(u32.buffer), layer };
+    const op = { pipe, bg, wgX: 1, uBuf, u32, f32, layer };
     prefillNormOps.push(op);
     return op;
   }
@@ -13549,10 +16618,35 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // capture flags and the current needle scale / abliteration can be refreshed in
   // one place before a prefill chunk dispatches them.
   const prefillNormOps = [];
+  // Task 6685: every fused prefill tail-norm op shares ONE uniform slab with a
+  // 256-byte stride (the WebGPU minUniformBufferOffsetAlignment floor), so an
+  // M > 1 prefill chunk refreshes all N_LAYER - 1 layer params with a single
+  // `queue.writeBuffer` instead of one per layer. The slab is only allocated
+  // when the kernel exists and the diagnostic escape hatch is off; with
+  // `disablePrefillUniformBatching` each op keeps its own 32 B uniform buffer
+  // and the pre-6685 per-layer prefill refresh of the decode-only fused-tail
+  // uniforms is restored, i.e. it is the exact pre-6685 reference used by the
+  // count / parity tests.
+  const disablePrefillUniformBatching = !!(options && options.disablePrefillUniformBatching);
+  const PREFILL_NORM_UB_STRIDE = 256;
+  const prefillNormUBuf = disablePrefillUniformBatching || !pipes.resPostNormPrefill
+    ? null
+    : createUniformU32(new Uint32Array(N_LAYER * (PREFILL_NORM_UB_STRIDE >>> 2)));
+  const prefillNormSlab = prefillNormUBuf
+    ? new Uint32Array(N_LAYER * (PREFILL_NORM_UB_STRIDE >>> 2))
+    : null;
   // Buffers zeroed on every resetState(). Task 6375 also folds in the
   // repeat-penalty history window and the consolidated telemetry staging buffer
   // so no stale history / telemetry bytes survive a reset or stage switch.
   const stateBuffersToZero = [scratch.historyBuf, scratch.telemetry];
+  // Task 6755: the per-layer packed f16 KV caches are tracked separately so a
+  // calibration reset can skip zeroing them. A causal attention step only reads
+  // KV rows [0..pos] (`t_len = pos + 1`), and every prefill chunk writes its own
+  // positions before the attention dispatch reads them, so a prompt that starts
+  // again at position 0 never observes a stale row. `stateBuffersToZeroKeepKv`
+  // (built once all layers are registered) is the same list minus these caches.
+  const kvStateBuffers = [];
+  let stateBuffersToZeroKeepKv = stateBuffersToZero;
   // Fusion telemetry counters (reported through engine.capabilities).
   let fusedGdnProjLayers = 0;
   let fusedFullQkvLayers = 0;
@@ -13707,22 +16801,43 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       let convBg = null;
       let stepBg = null;
       let fusedStepBg = null;
+      let fusedStepVec4Bg = null;
       if (gdnFusedConvStep) {
         // Single-dispatch conv+SiLU+step: conv_state is the only new storage
         // buffer versus the step kernel (conv_out and convW are gone).
-        fusedStepBg = createBg({
-          layout: layoutFor(pipes.gdnStepFused),
-          entries: [
-            { binding: 0, resource: gdnProj.res.qkv },
-            { binding: 1, resource: gdnProj.res.gate },
-            { binding: 2, resource: gdnProj.res.alpha },
-            { binding: 3, resource: gdnProj.res.beta },
-            { binding: 4, resource: { buffer: ssmConst } },
-            { binding: 5, resource: { buffer: convState } },
-            { binding: 6, resource: { buffer: scratch.gdnY } },
-            { binding: 7, resource: { buffer: gdnU } },
-          ],
-        });
+        const fusedEntries = [
+          { binding: 0, resource: gdnProj.res.qkv },
+          { binding: 1, resource: gdnProj.res.gate },
+          { binding: 2, resource: gdnProj.res.alpha },
+          { binding: 3, resource: gdnProj.res.beta },
+          { binding: 4, resource: { buffer: ssmConst } },
+          { binding: 5, resource: { buffer: convState } },
+          { binding: 6, resource: { buffer: scratch.gdnY } },
+          { binding: 7, resource: { buffer: gdnU } },
+        ];
+        // Task 6835: the vec4 state view is the SAME gdn_state buffer bound a
+        // second time, offset to the ssm half (ssm4[0] == gdn_state[ssmBase]).
+        // `layout: 'auto'` strips statically unused bindings, so this 9-entry
+        // group belongs to the fused kernel only; the chunk-resident prefill
+        // kernel (task 6780) keeps the 7-entry group below.
+        if (gdnVec4State) {
+          fusedStepVec4Bg = createBg({
+            layout: layoutFor(pipes.gdnStepFused),
+            entries: fusedEntries.concat([
+              { binding: 8, resource: { buffer: convState, offset: ssmOffset, size: ssmBytes } },
+            ]),
+          });
+        }
+        // The 7-entry group is only needed by the batch kernel (or by the fused
+        // kernel when the vec4 view is off), so skip it when the vec4 group is
+        // the only consumer.
+        if (gdnStateResident || !gdnVec4State) {
+          fusedStepBg = createBg({
+            layout: layoutFor(gdnStateResident ? pipes.gdnStepBatch : pipes.gdnStepFused),
+            entries: fusedEntries,
+          });
+        }
+        if (!fusedStepBg) fusedStepBg = fusedStepVec4Bg;
       } else {
         convW = uploadF32FromWasmPtr(ml.conv1d_ptr, QKV_DIM * cfg.ssm_d_conv);
         convBg = createBg({
@@ -13761,6 +16876,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         convBg,
         stepBg,
         fusedStepBg,
+        // Task 6835: 9-entry group (adds the vec4 ssm-state view at binding 8)
+        // for the M == 1 fused kernel; null when the scalar state path is used.
+        fusedStepVec4Bg,
         // Exact-rollback references for speculative decoding: the live GDN state
         // buffers plus their byte sizes (checkpoint/restore is a raw buffer copy).
         convState,
@@ -13810,12 +16928,16 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       const qkNormW = uploadPackedF32(`aux:${li}`, auxPacked);
 
       // Packed f16 KV cache: two columns per u32, halving KV bandwidth + VRAM.
-      const KV_PACKED_WORDS = Math.ceil(KV_DIM / 2);
+      // Task 5729: `kvPacked` is false for an odd head dim, in which case the
+      // cache holds one f32 per column (KV_DIM words/token) instead of two f16
+      // columns per u32 word (ceil(KV_DIM/2) words/token). Identity for even dh.
+      const KV_PACKED_WORDS = kvPacked ? Math.ceil(KV_DIM / 2) : KV_DIM;
       const kvK = createZeroStorage(cfg.max_ctx * KV_PACKED_WORDS * 4);
       const kvV = createZeroStorage(cfg.max_ctx * KV_PACKED_WORDS * 4);
       stateBuffers.add(kvK);
       stateBuffers.add(kvV);
       stateBuffersToZero.push(kvK, kvV);
+      kvStateBuffers.push(kvK, kvV);
 
       const prepBg = createBg({
         layout: layoutFor(pipes.fullPrep),
@@ -13955,7 +17077,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // The row offset uniform selects row 0 (decode) or row M - 1 (prefill tail).
   // Only built when the fused head exists (its sole user).
   const outputNormX = fusedLmHead
-    ? makeNormOp(manifest.output_norm_ptr, scratch.x, scratch.logitXn, { dynamicRowOffset: true })
+    ? makeNormOp(manifest.output_norm_ptr, scratch.x, scratch.logitXn, {
+        dynamicRowOffset: true,
+        // Task 6805: share the standalone output-norm weight buffer instead of
+        // uploading the same E floats a second time.
+        wBuf: outputNorm.wBuf,
+      })
     : null;
   // Task 6455: the LAST layer's residual tail (abliteration + RMS telemetry +
   // hidden capture) folds into the output norm, exactly like the per-layer
@@ -13986,7 +17113,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // is bounded by the history window (max_ctx), not the vocab, so the penalty
     // pass never touches a VOCAB-sized buffer.
     scratch.penTokens = createZeroStorage(Math.max(16, cfg.max_ctx * 4));
-    scratch.penCount = createZeroStorage(16);
+    // Task 6815: word 0 is the unique count, words 1.. are the 64-row vocab
+    // block occupancy bitmap the fused lm_head filters on (one word per 2,048
+    // rows; 492 B at the 248,320-row vocabulary).
+    scratch.penCount = createZeroStorage(penaltyCountBytes(VOCAB));
     const mkHeadU = (rows, rowBase, candOffset) => {
       const ab = new ArrayBuffer(32);
       const u = new Uint32Array(ab);
@@ -14217,27 +17347,29 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       }
     : null;
   let untiedEmbedReady = 0;
+  // Task 6765: bounded LRU cache of dequantised untied rows. Repeated prompt
+  // tokens (every decode step) and repeated ids inside a prefill chunk then hit
+  // the cache instead of re-reading + re-dequantising the same OPFS row.
+  const embedRowCache = untiedStreaming ? createEmbedRowCache(E) : null;
   // Fill `embedAll[0..ids.length * E]` with the dequantised rows for `ids`. The
   // rows are then uploaded to `scratch.x` by the normal encode path (no per-row
   // WASM call), so generation stays synchronous after this single async pass.
+  // Task 6765: the read/dequant/cache loop lives in `prefetchEmbedRowsCached`
+  // so its hit / eviction behaviour is CPU-unit-testable.
   async function prefetchEmbedRows(ids) {
     if (!untiedStreaming || !ids || ids.length === 0) return;
-    if (embedRowBuf !== wasm.memory.buffer) {
-      embedRowView = new Float32Array(wasm.memory.buffer, embedWasmPtr, E);
-      embedRowBuf = wasm.memory.buffer;
-    }
     const g = embedGeom;
-    for (let i = 0; i < ids.length; i++) {
-      const tid = Math.min(ids[i] >>> 0, g.rows - 1);
-      const raw = await readTensorBytes(g.off + tid * g.rowBytes, g.rowBytes);
-      if (!raw || raw.byteLength < g.rowBytes) {
-        throw new Error(
-          `untied embed row ${tid}: readTensorBytes returned ${raw ? raw.byteLength : 0} of ${g.rowBytes} bytes`,
-        );
-      }
-      dequantEmbedRow(g.ty, raw, g.cols, embedAll.subarray(i * E, (i + 1) * E));
-    }
-    untiedEmbedReady = ids.length;
+    untiedEmbedReady = await prefetchEmbedRowsCached({
+      ids,
+      cols: g.cols,
+      rowBytes: g.rowBytes,
+      rows: g.rows,
+      ty: g.ty,
+      off: g.off,
+      readTensorBytes,
+      cache: embedRowCache,
+      out: embedAll,
+    });
   }
 
   // Task 6565: freeze the static walk shape of a flat dispatch plan ONCE. Every
@@ -14379,7 +17511,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         for (const op of l.projOps) target.push(opEntry(op));
         if (l.kind === 'gdn') {
           if (gdnFusedConvStep) {
-            target.push({ pipe: pipes.gdnStepFused, bg: l.fusedStepBg, wgX: cfg.ssm_nv, wgY: 1 });
+            target.push({ pipe: pipes.gdnStepFused, bg: l.fusedStepVec4Bg || l.fusedStepBg, wgX: cfg.ssm_nv, wgY: 1 });
           } else {
             target.push({ pipe: pipes.gdnConv, bg: l.convBg, wgX: convWg1, wgY: 1 });
             target.push({ pipe: pipes.gdnStep, bg: l.stepBg, wgX: cfg.ssm_nv, wgY: 1 });
@@ -14512,7 +17644,17 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         for (const op of l.projOps) target.push(opEntry(op));
         if (l.kind === 'gdn') {
           if (gdnFusedConvStep) {
-            target.push({ pipe: pipes.gdnStepFused, bg: l.fusedStepBg, mode: 'fixed', x: cfg.ssm_nv, y: 1 });
+            // Task 6780: M > 1 chunks take the chunk-resident kernel (state tile
+            // loaded once per chunk); decode (M == 1) keeps the fused kernel.
+            // Task 6835: the fused kernel's vec4 state group (if any) differs
+            // from the batch kernel's, so pick the group that matches the pipe.
+            target.push({
+              pipe: gdnStateResident ? pipes.gdnStepBatch : pipes.gdnStepFused,
+              bg: gdnStateResident ? l.fusedStepBg : l.fusedStepVec4Bg || l.fusedStepBg,
+              mode: 'fixed',
+              x: cfg.ssm_nv,
+              y: 1,
+            });
           } else {
             target.push({ pipe: pipes.gdnConv, bg: l.convBg, mode: 'fixed', x: convWgM, y: 1 });
             target.push({ pipe: pipes.gdnStep, bg: l.stepBg, mode: 'fixed', x: cfg.ssm_nv, y: 1 });
@@ -14623,6 +17765,21 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       }
       const specBudget = Math.min(maxStorage, maxBuf, 64 * 1024 * 1024);
       if (ckptBytes > specBudget) { specUnavailable = true; return null; }
+      // Task 6825: pre-resolve the GDN snapshot/restore copies into one flat
+      // plan at allocation time. A rollback then walks a dense array of
+      // {src, srcOff, dst, dstOff, bytes} tuples instead of re-deriving
+      // `c.l.convState` / `c.l.ssmOffset` / `c.l.*Bytes` on every layer for every
+      // rejected pass, and a pure-attention model (empty plan) skips the restore
+      // submit entirely. Zero-length copies are dropped here, never at runtime.
+      const ckptPlan = [];
+      for (const c of ckpt) {
+        if (c.l.convBytes > 0) {
+          ckptPlan.push({ src: c.l.convState, srcOff: 0, dst: c.conv, dstOff: 0, bytes: c.l.convBytes });
+        }
+        if (c.l.ssmBytes > 0) {
+          ckptPlan.push({ src: c.l.ssmState, srcOff: c.l.ssmOffset || 0, dst: c.ssm, dstOff: 0, bytes: c.l.ssmBytes });
+        }
+      }
 
       // 2. Verification scratch. Task 6245: when the fused lm_head top-K head is
       //    available we never allocate an [M, VOCAB] logits tensor. Each verified
@@ -14688,7 +17845,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         const tkBgs = [];
         for (let m = 0; m < M; m++) {
           penTokens.push(createZeroStorage(Math.max(16, cfg.max_ctx * 4)));
-          penCounts.push(createZeroStorage(16));
+          penCounts.push(createZeroStorage(penaltyCountBytes(VOCAB)));
           const ab = new ArrayBuffer(16);
           const u = new Uint32Array(ab);
           u[1] = VOCAB;
@@ -14818,10 +17975,23 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         uniformBuffers.delete(b);
       }
 
+      // Task 6740: per-position candidate rows are pre-sliced ONCE so the exact
+      // acceptance loop never allocates a `subarray` view per verified position.
+      const specIds = new Uint32Array(M * TOPK_TOTAL);
+      const specVals = new Float32Array(M * TOPK_TOTAL);
+      const rowIds = [];
+      const rowVals = [];
+      for (let m = 0; m < M; m++) {
+        rowIds.push(specIds.subarray(m * TOPK_TOTAL, (m + 1) * TOPK_TOTAL));
+        rowVals.push(specVals.subarray(m * TOPK_TOTAL, (m + 1) * TOPK_TOTAL));
+      }
+
       spec = {
         M,
         fused: fusedVerify,
         ckpt,
+        // Task 6825: flat, pre-resolved snapshot/restore copy plan.
+        ckptPlan,
         verifyXn,
         logitsChunks,
         rows,
@@ -14839,8 +18009,14 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         topkBgs,
         histU32: new Uint32Array(cfg.max_ctx),
         draftU32: new Uint32Array(SPEC_MAX_DRAFT),
-        ids: new Uint32Array(M * TOPK_TOTAL),
-        vals: new Float32Array(M * TOPK_TOTAL),
+        ids: specIds,
+        vals: specVals,
+        rowIds,
+        rowVals,
+        // Task 6740: cached typed-array windows over the mapped verify readback
+        // buffer (WebGPU returns the same ArrayBuffer per buffer), so a verify
+        // step copies its M rows with zero view allocation.
+        mappedViews: null,
         rms: new Float32Array(N_LAYER),
       };
       return spec;
@@ -14855,15 +18031,19 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // Restore the pre-verify GDN state (only called when a draft was rejected).
   // A checkpoint is valid only if the current turn snapshotted it after the last
   // reset; a stale copy must never be restored (resetState clears the flag).
+  // Task 6795: returns whether a restore actually happened. Callers MUST treat
+  // `false` as "state cannot be rewound" instead of replaying onto the advanced
+  // recurrent state, which would silently corrupt every later token.
   function restoreGdnCheckpoint() {
-    if (!spec || !spec.ckptValid) return;
-    const enc = device.createCommandEncoder();
-    for (const c of spec.ckpt) {
-      enc.copyBufferToBuffer(c.conv, 0, c.l.convState, 0, c.l.convBytes);
-      enc.copyBufferToBuffer(c.ssm, 0, c.l.ssmState, c.l.ssmOffset || 0, c.l.ssmBytes);
-    }
-    device.queue.submit([enc.finish()]);
+    if (!spec || !spec.ckptValid) return false;
     spec.ckptValid = false;
+    // Task 6825: a pure-attention manifest has no GDN state to rewind; the KV
+    // slots are overwritten by `pos` alone, so skip the encoder + submit.
+    if (spec.ckptPlan.length === 0) return true;
+    const enc = device.createCommandEncoder();
+    for (const c of spec.ckptPlan) enc.copyBufferToBuffer(c.dst, c.dstOff, c.src, c.srcOff, c.bytes);
+    device.queue.submit([enc.finish()]);
+    return true;
   }
 
   // Single consolidated readback of the M per-position top-k blocks + RMS slice.
@@ -14872,14 +18052,52 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     await mapBufferForRead(sp.readback);
     try {
       const ab = sp.readback.getMappedRange();
-      const u32 = new Uint32Array(ab);
-      const f32 = new Float32Array(ab);
       const per = TELEM_ROW_BYTES >> 2; // u32/f32 words per verified position
-      for (let m = 0; m < M; m++) {
-        sp.ids.set(u32.subarray(m * per, m * per + TOPK_TOTAL), m * TOPK_TOTAL);
-        sp.vals.set(f32.subarray(m * per + TOPK_TOTAL, m * per + 2 * TOPK_TOTAL), m * TOPK_TOTAL);
+      if (disableSpecScratchReuse) {
+        // Pre-6740 reference: fresh u32/f32 windows + two subarray views per row
+        // on every verify step (counted so the CPU gate can assert the default
+        // path allocates none).
+        perfStats.specScratchAllocs += 2 + 2 * M;
+        const u32 = new Uint32Array(ab);
+        const f32 = new Float32Array(ab);
+        for (let m = 0; m < M; m++) {
+          sp.ids.set(u32.subarray(m * per, m * per + TOPK_TOTAL), m * TOPK_TOTAL);
+          sp.vals.set(f32.subarray(m * per + TOPK_TOTAL, m * per + 2 * TOPK_TOTAL), m * TOPK_TOTAL);
+        }
+        sp.rms.set(f32.subarray(M * per, M * per + N_LAYER));
+        return sp;
       }
-      sp.rms.set(f32.subarray(M * per, M * per + N_LAYER));
+      // Task 6740 / 5714: the mapped buffer keeps the same ArrayBuffer across
+      // verify steps, so the per-row windows are built ONCE for the MAXIMUM row
+      // count (`sp.M`) and the RMS window is cached per verified row count.
+      // Keying the whole cache on the per-step `M` re-allocated `2*M+1` views
+      // every time the accepted draft length changed (the RMS block sits right
+      // after the `M` copied rows, so only that window is M-dependent). Both
+      // caches are now size-stable: at most `2*sp.M` row views plus one RMS view
+      // per distinct row count, no matter how many verify steps run.
+      let mv = sp.mappedViews;
+      if (!mv || mv.ab !== ab) {
+        const rowSrcU = [];
+        const rowSrcF = [];
+        for (let m = 0; m < sp.M; m++) {
+          rowSrcU.push(new Uint32Array(ab, m * per * 4, TOPK_TOTAL));
+          rowSrcF.push(new Float32Array(ab, (m * per + TOPK_TOTAL) * 4, TOPK_TOTAL));
+        }
+        mv = { ab, M: sp.M, rowSrcU, rowSrcF, rmsByM: new Map() };
+        sp.mappedViews = mv;
+        perfStats.specMappedViewAllocs += 2 * sp.M;
+      }
+      let rmsWin = mv.rmsByM.get(M);
+      if (rmsWin === undefined) {
+        rmsWin = new Float32Array(ab, M * per * 4, N_LAYER);
+        mv.rmsByM.set(M, rmsWin);
+        perfStats.specMappedViewAllocs += 1;
+      }
+      for (let m = 0; m < M; m++) {
+        sp.ids.set(mv.rowSrcU[m], m * TOPK_TOTAL);
+        sp.vals.set(mv.rowSrcF[m], m * TOPK_TOTAL);
+      }
+      sp.rms.set(rmsWin);
       return sp;
     } finally {
       try { sp.readback.unmap(); } catch (_) {}
@@ -14901,6 +18119,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     return s;
   }
   let refusalCalibrated = false;
+  // Task 6795: every syncRefusalDirs() installs a NEW direction set. The prefix
+  // signature must change when it does, otherwise a calibrated-then-recalibrated
+  // engine could reuse KV/GDN state computed with the OLD directions while every
+  // needle float stayed bit-identical (a silent stale-state hit).
+  let refusalGeneration = 0;
   let lastRms = new Float32Array(N_LAYER);
 
   // ---- Exact multi-turn prefix / KV+GDN state reuse -------------------------
@@ -14909,8 +18132,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   // attention layers). gpuControlsSig is the controls signature (all N_LAYER*4
   // needle floats + refusalCalibrated) those tokens were run under. A non-empty
   // pair means the current GPU state is exactly the result of `gpuFedIds` under
-  // `gpuControlsSig`, so a strictly-extending prompt can be continued instead of
-  // re-prefilled. Anything that breaks the invariant sets `prefixCachePoisoned`.
+  // `gpuControlsSig`. Task 6700: a pure-attention model can continue from the
+  // longest common prefix (`gpuFedIds` is then truncated to that boundary);
+  // hybrid GDN still requires a strict extension. Anything that breaks the
+  // invariant sets `prefixCachePoisoned`.
   const gpuFedIds = [];
   let gpuControlsSig = null;
   let prefixCachePoisoned = false;
@@ -14919,8 +18144,34 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   const currentControlsU32 = new Uint32Array(currentControls.buffer, 0, N_LAYER * 4);
 
   function controlsSignature() {
-    let s = refusalCalibrated ? '1' : '0';
-    for (let i = 0; i < currentControlsU32.length; i++) s += ':' + currentControlsU32[i].toString(16);
+    // Task 6795: the signature only encodes controls that can actually change
+    // the forward pass. A needle scale of exactly 1.0 is a multiply-by-one, an
+    // abliterate alpha / jitter of +-0.0 is an add-zero / disabled branch, and
+    // the calibrated refusal directions are only READ when some layer's alpha is
+    // non-zero (the WGSL guards the subtraction with `ablit > 0.0`). Including
+    // those neutral values bit-exactly used to invalidate the whole prefix on a
+    // semantically identical control refresh (e.g. -0.0 vs 0.0, or a calibration
+    // pass that only flips `refusal_ready`), forcing a needless full re-prefill.
+    const n = currentControlsU32.length;
+    let anyAblit = false;
+    for (let i = 2; i < n; i += 4) {
+      if ((currentControlsU32[i] & 0x7fffffff) !== 0) {
+        anyAblit = true;
+        break;
+      }
+    }
+    let s = anyAblit ? (refusalCalibrated ? '1:' + refusalGeneration : '0') : 'n';
+    for (let i = 0; i < n; i += 4) {
+      const attn = currentControlsU32[i];
+      const ffn = currentControlsU32[i + 1];
+      const ablit = currentControlsU32[i + 2];
+      const jitter = currentControlsU32[i + 3];
+      // 0x3f800000 is the IEEE-754 bit pattern of exactly 1.0f.
+      s += ':' + (attn === 0x3f800000 ? '1' : attn.toString(16));
+      s += ':' + (ffn === 0x3f800000 ? '1' : ffn.toString(16));
+      s += ':' + ((ablit & 0x7fffffff) === 0 ? '0' : ablit.toString(16));
+      s += ':' + ((jitter & 0x7fffffff) === 0 ? '0' : jitter.toString(16));
+    }
     return s;
   }
 
@@ -14940,6 +18191,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
   function syncRefusalDirs(floatArray) {
     device.queue.writeBuffer(scratch.refusalDirs, 0, floatArray);
     refusalCalibrated = true;
+    // Task 6795: a new direction set is a NEW semantic control even if every
+    // needle float is unchanged -- bump the generation folded into
+    // controlsSignature() so a stale prefix can never be reused across it.
+    refusalGeneration += 1;
     // Abliteration directions changed: the refusal flag / controls may differ.
     invalidateUniformCache();
   }
@@ -14951,7 +18206,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     throw new Error('WebGPU init validation error: ' + initValErr.message);
   }
 
-  function resetState() {
+  function resetState(opts) {
     historyUpload.reset();
     // Uniform dirty cache is state-scoped: a reset discards it wholesale.
     invalidateUniformCache();
@@ -14962,6 +18217,22 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // Task 6375: any speculative GDN checkpoint copy is now stale; forbid a
     // restore until the next verify pass re-snapshots the live state.
     if (spec) spec.ckptValid = false;
+    // Task 5714: drop the cached mapped verify windows with the rest of the GPU
+    // state. The views are rebuilt once on the next verify step, which keeps the
+    // per-turn `specMappedViewAllocs` telemetry identical across turns (a stale
+    // lifetime cache would make turn 2 report 0 and look like a different path).
+    if (spec) spec.mappedViews = null;
+    // Task 6755: `{ keepKv: true }` skips zeroing the packed f16 KV caches. Only
+    // valid when the very next prefill starts at position 0 and rewrites every
+    // row it will read (causal `t_len = pos + 1`), which is exactly the
+    // calibration multi-prompt loop. Recurrent conv/ssm state, the repeat-penalty
+    // history and telemetry are still cleared, so a follow-up generate() that
+    // reuses no prefix behaves identically. The filtered list is built once.
+    const keepKv = !!(opts && opts.keepKv) && kvStateBuffers.length > 0;
+    if (keepKv && stateBuffersToZeroKeepKv === stateBuffersToZero) {
+      const kvSet = new Set(kvStateBuffers);
+      stateBuffersToZeroKeepKv = stateBuffersToZero.filter((b) => !kvSet.has(b));
+    }
     // The static state set (conv/ssm/kv + repeat-penalty history + telemetry) is
     // fixed at init, so the reset buffer count is deterministic across runs.
     // clearGpuBuffers batches every clearBuffer into ONE encoder submit (or a
@@ -14969,8 +18240,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // clearBuffer) -- never a fresh multi-MB Uint8Array. Lazily allocated
     // speculative per-position history buffers are fully rewritten for their
     // exact histLen on every verify pass, so they need no reset zeroing.
-    const cleared = clearGpuBuffers(device, stateBuffersToZero);
+    const cleared = clearGpuBuffers(device, keepKv ? stateBuffersToZeroKeepKv : stateBuffersToZero);
     perfStats.resetClearCalls += 1;
+    if (keepKv) perfStats.resetKvPreservedCalls += 1;
     perfStats.resetClearBuffers += cleared.bufferCount;
     perfStats.resetClearWriteBufferCalls += cleared.writeBufferCalls;
     if (!cleared.usedClearBuffer) perfStats.resetClearFallbacks += 1;
@@ -15081,22 +18353,33 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     writeUniformCached(batchU, v.batch);
     v.swiglu[0] = M * FF;
     writeUniformCached(swigluU, v.swiglu);
-    v.conv[0] = QKV_DIM;
-    v.conv[1] = cfg.ssm_d_conv;
-    v.conv[2] = M;
-    writeUniformCached(convU, v.conv);
+    // Task 6720: the standalone conv kernel (and its `convU` params uniform) is
+    // only ever bound when the fused conv+step kernel is NOT active and the model
+    // actually has a GDN layer. Otherwise no dispatch in this encode reads the
+    // buffer, so the upload is dead traffic -- skip it. `disableConvUniformSkip`
+    // restores the unconditional upload as the byte-identical reference.
+    if (disableConvUniformSkip || (gdnIdx.length > 0 && !gdnFusedConvStep)) {
+      v.conv[0] = QKV_DIM;
+      v.conv[1] = cfg.ssm_d_conv;
+      v.conv[2] = M;
+      writeUniformCached(convU, v.conv);
+    }
 
-    v.gdnU32[0] = cfg.ssm_nk;
-    v.gdnU32[1] = cfg.ssm_nv;
-    v.gdnU32[2] = cfg.ssm_dk;
-    v.gdnU32[3] = cfg.ssm_dv;
-    v.gdnF32[4] = cfg.rms_eps;
-    v.gdnU32[5] = M;
-    // Task 6465: fused conv+step params (dconv, convBase). The plain step kernel
-    // ignores these two trailing words (_p0/_p1), so one shared uniform is safe.
-    v.gdnU32[6] = cfg.ssm_d_conv;
-    v.gdnU32[7] = cfg.ssm_nv * 2 + cfg.ssm_dv;
-    writeUniformCached(gdnU, v.gdnU32);
+    // Task 6720: same dead-upload guard for the GDN step params uniform -- a
+    // model with no GDN layer never binds `gdnU`.
+    if (gdnIdx.length > 0 || disableConvUniformSkip) {
+      v.gdnU32[0] = cfg.ssm_nk;
+      v.gdnU32[1] = cfg.ssm_nv;
+      v.gdnU32[2] = cfg.ssm_dk;
+      v.gdnU32[3] = cfg.ssm_dv;
+      v.gdnF32[4] = cfg.rms_eps;
+      v.gdnU32[5] = M;
+      // Task 6465: fused conv+step params (dconv, convBase). The plain step kernel
+      // ignores these two trailing words (_p0/_p1), so one shared uniform is safe.
+      v.gdnU32[6] = cfg.ssm_d_conv;
+      v.gdnU32[7] = cfg.ssm_nv * 2 + cfg.ssm_dv;
+      writeUniformCached(gdnU, v.gdnU32);
+    }
 
     // Task 6485: the shared step header doubles as the full_prep params uniform
     // (base_pos, hist_len, token, then the static model dims). full_attn reads
@@ -15127,7 +18410,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // Task 6455: the fused residual-tail + RMSNorm ops carry the same per-token
     // refusal / capture flags in their own params uniform. The write is coalesced,
     // so a steady decode token with unchanged flags issues zero writeBuffer calls.
-    if (fusedNormOps.length > 0) {
+    // Task 6685: these ops are only dispatched on the M == 1 fused-tail decode
+    // path, so an M > 1 prefill chunk skips their refresh entirely instead of
+    // paying one writeBuffer per layer for uniforms no prefill dispatch reads.
+    if ((M === 1 || disablePrefillUniformBatching) && fusedNormOps.length > 0) {
       for (const op of fusedNormOps) {
         op.u32[3] = refFlag;
         op.u32[4] = captureFlag;
@@ -15138,6 +18424,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // current m / refusal / capture flags and the layer's live needle scale /
     // abliteration strength (mirrors scratch.controls). Coalesced, so a steady
     // chunk with unchanged controls and M issues zero writeBuffer calls.
+    // Task 6685: the per-layer params live in one shared slab (256 B stride), so
+    // all of them are staged in JS and uploaded with a SINGLE writeBuffer per
+    // chunk instead of one crossing per layer.
     if (prefillNormOps.length > 0 && M > 1) {
       for (const op of prefillNormOps) {
         const lb = op.layer * 4;
@@ -15146,8 +18435,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         op.u32[5] = captureFlag;
         op.f32[6] = currentControls[lb + 1];
         op.f32[7] = currentControls[lb + 2];
-        writeUniformCached(op.uBuf, op.u32);
+        if (!prefillNormUBuf) writeUniformCached(op.uBuf, op.u32);
       }
+      if (prefillNormUBuf) writeUniformCached(prefillNormUBuf, prefillNormSlab);
     }
 
     // 3. Repeat-penalty history: upload the prompt ONCE, then append only the new
@@ -15158,6 +18448,8 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       rpPlan = plan;
       if (plan.mode === 'full') {
         for (let k = 0; k < plan.count; k++) v.historyDelta[k] = history[plan.histStart + k] >>> 0;
+        // Once-per-turn upload (the delta-only append below is the per-token
+        // path); the subarray view here is not on the steady decode hot loop.
         writeUniformDirect(scratch.historyBuf, 0, v.historyDelta.subarray(0, plan.count));
       } else if (plan.mode === 'append') {
         if (plan.count === 1) {
@@ -15176,9 +18468,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       v.rpU32[0] = plan.histLen;
       v.rpU32[1] = VOCAB;
       v.rpF32[2] = repeatPenalty;
-      // Task 6485: the fused single-pass head reads hist_len from the step header
-      // and the penalty bitmap from penalty_tokens, so repPenU (generic head only)
-      // is written solely on the generic decode / verify path.
+      // Task 6485: the fused single-pass head reads hist_len from the shared
+      // step header (task 5774: the verify head uses its per-row PenParams
+      // instead) and the penalty bitmap from penalty_tokens, so repPenU
+      // (generic head only) is written solely on the generic decode / verify
+      // path.
       if (!singlePassHead) writeUniformCached(repPenU, v.rpU32);
     }
 
@@ -15192,9 +18486,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     if (singlePassHead) {
       fusedPen = rpPlan ? repeatPenalty : 1.0;
       fusedHLen = rpPlan ? rpPlan.histLen : 0;
-      // Task 6485: penaltyTokensU is now fully constant (hist_len is read from
-      // the shared step header, vocab / max_ctx are set at init), so no per-token
-      // write is issued here.
+      // Task 6485: penaltyTokensU is fully constant on this path (hist_len is 0
+      // here and the shader reads the shared step header instead; task 5774
+      // lets the verify head feed the same field per row), so no per-token write
+      // is issued here.
       v.lmhF32[0] = fusedPen;
       for (const c of fusedHead.chunks) writeUniformCached(c.u, v.lmhF32, 16);
       // input row offset: 0 for decode, M - 1 for the prefill tail. Output is
@@ -15209,9 +18504,16 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // delta-only repeat-penalty history append above.
     v.step[1] = (rpPlan ? rpPlan.histLen : 0) >>> 0;
     // Task 6660: 16 B partial update of the dynamic prefix only (see the init
-    // upload of the static tail above). A 4-word subarray view is exactly 16 B on
-    // both the browser writeBuffer and the mock device.
-    writeUniformDirect(stepHdrU, 0, v.step.subarray(0, 4));
+    // upload of the static tail above). Task 6720: upload the pre-allocated
+    // 4-word view (`tokenViews.stepDyn`) so a steady decode token allocates no
+    // temporary subarray; `disableHotPathViewCache` keeps the pre-6720 form as
+    // the byte-identical reference and counts each view it allocates.
+    if (disableHotPathViewCache) {
+      perfStats.hotPathViewAllocs += 1;
+      writeUniformDirect(stepHdrU, 0, v.step.subarray(0, 4));
+    } else {
+      writeUniformDirect(stepHdrU, 0, v.stepDyn);
+    }
     perfStats.stepHeaderWriteCalls += 1;
 
     const enc = device.createCommandEncoder();
@@ -15223,6 +18525,45 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // history window is empty) NOTHING is cleared, written or dispatched for the
     // penalty, so the fused lm_head reads no penalty state at all.
     if (singlePassHead && fusedHLen > 0) enc.clearBuffer(scratch.penCount);
+    // Task 6790: stage every verify pre-pass uniform write and buffer clear
+    // BEFORE the compute pass opens. `clearBuffer` is an encoder command and is
+    // illegal inside an open pass, and hoisting the uniform writes lets the
+    // verify dispatches below run in the SAME compute pass as the transformer
+    // layers (dispatches in one pass are ordered), so a verify encode issues ONE
+    // pass boundary instead of two on the fused path (two instead of three on
+    // the generic full-logits path, which still needs a copyBufferToBuffer
+    // between them). Every per-row penalty uniform goes through the dirty cache:
+    // a verify step whose repeat penalty / history length is unchanged issues no
+    // upload at all (the pre-6790 code wrote M uniforms per row per step).
+    let verifySp = null;
+    let verifyHistLens = null;
+    let verifyUsePen = false;
+    if (verify) {
+      verifySp = spec;
+      // `opts.histLens` is caller-owned and stable for a turn; fall back to a
+      // shared frozen empty array instead of allocating a fresh `[]` per step.
+      verifyHistLens = (opts && opts.histLens) || NO_HIST_LENS;
+      verifyUsePen = !!(history && history.length > 0 && repeatPenalty > 1.001);
+      if (verifySp.fused) {
+        const fv = verifySp.fused;
+        for (let m = 0; m < M; m++) {
+          const hLen = verifyUsePen ? Math.max(0, Math.min(cfg.max_ctx, verifyHistLens[m] | 0)) : 0;
+          fv.pmU32[m][0] = hLen;
+          if (writeUniformCached(fv.pmU[m], fv.pmU32[m])) perfStats.verifyUniformWrites += 1;
+          for (const ru of fv.lmUs[m]) {
+            ru.f32[4] = verifyUsePen ? repeatPenalty : 1.0;
+            if (writeUniformCached(ru.buf, ru.u32)) perfStats.verifyUniformWrites += 1;
+          }
+          if (verifyUsePen) enc.clearBuffer(fv.penCounts[m]);
+        }
+      } else if (verifyUsePen) {
+        for (let m = 0; m < M; m++) {
+          verifySp.rpU32[m][0] = Math.max(0, Math.min(cfg.max_ctx, verifyHistLens[m] | 0));
+          verifySp.rpF32[m][2] = repeatPenalty;
+          if (writeUniformCached(verifySp.rpU[m], verifySp.rpU32[m])) perfStats.verifyUniformWrites += 1;
+        }
+      }
+    }
     const pass = enc.beginComputePass();
     perfStats.computePasses += 1;
     // Task 6320: a steady single-token decode (M == 1, fused single-pass head)
@@ -15378,8 +18719,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         // and their conv_state ring buffers would be advanced once per sharing
         // head (and when nv < nk some q/k ranges would never be convolved).
         if (gdnFusedConvStep) {
-          pass.setPipeline(pipes.gdnStepFused);
-          pass.setBindGroup(0, l.fusedStepBg);
+          // Task 6780: chunk-resident kernel for M > 1 prefill chunks.
+          // Task 6835: the M == 1 fused kernel may carry the extra vec4
+          // ssm-state binding, so its bind group is not interchangeable with the
+          // batch kernel's.
+          const useBatch = M > 1 && gdnStateResident;
+          pass.setPipeline(useBatch ? pipes.gdnStepBatch : pipes.gdnStepFused);
+          pass.setBindGroup(0, useBatch ? l.fusedStepBg : l.fusedStepVec4Bg || l.fusedStepBg);
           pass.dispatchWorkgroups(cfg.ssm_nv);
         } else {
           pass.setPipeline(pipes.gdnConv);
@@ -15520,101 +18866,105 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
 
     } // end !useFlatDecode
 
+    // Task 5774: one emitter for the batched verification head. Fused path
+    // (task 6245): RMS-norm every row of scratch.x, build a per-row
+    // repeat-penalty bitmap, run the fused lm_head top-K kernel over the SAME
+    // weight chunks for each row (x_row_base picks the row), then merge each
+    // row's candidates into its telemetry block. No [M, VOCAB] logits buffer and
+    // no per-row chunk copies. Generic fallback: assemble one padded logits row
+    // per position and run the standard repeat-penalty + top-k reduce. Both land
+    // in one readback / one mapAsync.
+    // Task 6790: the per-row penalty uniforms and unique-count clears were
+    // staged before any pass opened, so the verify dispatches can append
+    // straight onto the transformer's compute pass. WebGPU orders storage
+    // reads/writes between dispatches inside one pass, so the math is
+    // bit-identical.
+    const emitVerifyHead = verify
+      ? (lp) => {
+          const sp = verifySp;
+          const usePen = verifyUsePen;
+          lp.setPipeline(sp.normOp.pipe);
+          lp.setBindGroup(0, sp.normOp.bg);
+          lp.dispatchWorkgroups(M);
+          if (sp.fused) {
+            const fv = sp.fused;
+            if (usePen) {
+              lp.setPipeline(penaltyTokensPipe);
+              for (let m = 0; m < M; m++) {
+                lp.setBindGroup(0, fv.pmBgs[m]);
+                lp.dispatchWorkgroups(1);
+              }
+            }
+            lp.setPipeline(lmHeadPipe);
+            for (let m = 0; m < M; m++) {
+              for (let i = 0; i < fusedHead.chunks.length; i++) {
+                lp.setBindGroup(0, fv.lmBgs[m][i]);
+                lp.dispatchWorkgroups(fusedHead.chunks[i].wg);
+              }
+            }
+            lp.setPipeline(topkCandPipe);
+            for (let m = 0; m < M; m++) {
+              lp.setBindGroup(0, fv.topkBgs[m]);
+              lp.dispatchWorkgroups(TOPK_GROUPS);
+            }
+          } else {
+            for (const mv of sp.mvs) dispatchOp(lp, mv, M);
+          }
+        }
+      : null;
+    // Default: append onto the transformer pass (`pass`), one pass boundary per
+    // verify encode. Task 5774: the `disableVerifyPassMerge` A/B reference keeps
+    // its pre-6790 second pass, but it must open that pass AFTER the transformer
+    // pass ends -- `beginComputePass()` while another compute pass is open is a
+    // WebGPU validation error, and the pre-5774 code opened it while `pass` was
+    // still open (so the reference path could not run on a real device).
+    if (emitVerifyHead && !disableVerifyPassMerge) emitVerifyHead(pass);
+
     pass.end();
 
-    if (verify) {
-      // Batched verification head. Fused path (task 6245): RMS-norm every row of
-      // scratch.x, build a per-row repeat-penalty bitmap, run the fused lm_head
-      // top-K kernel over the SAME weight chunks for each row (x_row_base picks
-      // the row), then merge each row's candidates into its telemetry block. No
-      // [M, VOCAB] logits buffer and no per-row chunk copies. Generic fallback:
-      // assemble one padded logits row per position and run the standard
-      // repeat-penalty + top-k reduce. Both land in one readback / one mapAsync.
-      const sp = spec;
-      const histLens = (opts && opts.histLens) || [];
-      const usePen = !!(history && history.length > 0 && repeatPenalty > 1.001);
-      if (sp.fused) {
-        // Per-row penalty uniforms + unique-count clears happen BEFORE the pass
-        // opens (clearBuffer is not a pass command). When the penalty is inactive
-        // nothing is cleared and the lm_head runs with penalty == 1.0.
-        const fv = sp.fused;
-        for (let m = 0; m < M; m++) {
-          const hLen = usePen ? Math.max(0, Math.min(cfg.max_ctx, histLens[m] | 0)) : 0;
-          fv.pmU32[m][0] = hLen;
-          device.queue.writeBuffer(fv.pmU[m], 0, fv.pmU32[m]);
-          perfStats.writeBufferCalls += 1;
-          for (const ru of fv.lmUs[m]) {
-            ru.f32[4] = usePen ? repeatPenalty : 1.0;
-            device.queue.writeBuffer(ru.buf, 0, ru.u32);
-            perfStats.writeBufferCalls += 1;
-          }
-          if (usePen) enc.clearBuffer(fv.penCounts[m]);
-        }
-      } else if (usePen) {
-        for (let m = 0; m < M; m++) {
-          sp.rpU32[m][0] = Math.max(0, Math.min(cfg.max_ctx, histLens[m] | 0));
-          sp.rpF32[m][2] = repeatPenalty;
-          device.queue.writeBuffer(sp.rpU[m], 0, sp.rpU32[m]);
-          perfStats.writeBufferCalls += 1;
-        }
-      }
+    if (emitVerifyHead && disableVerifyPassMerge) {
       const lp = enc.beginComputePass();
       perfStats.computePasses += 1;
-      lp.setPipeline(sp.normOp.pipe);
-      lp.setBindGroup(0, sp.normOp.bg);
-      lp.dispatchWorkgroups(M);
-      if (sp.fused) {
-        const fv = sp.fused;
-        if (usePen) {
-          lp.setPipeline(penaltyTokensPipe);
-          for (let m = 0; m < M; m++) {
-            lp.setBindGroup(0, fv.pmBgs[m]);
-            lp.dispatchWorkgroups(1);
-          }
-        }
-        lp.setPipeline(lmHeadPipe);
-        for (let m = 0; m < M; m++) {
-          for (let i = 0; i < fusedHead.chunks.length; i++) {
-            lp.setBindGroup(0, fv.lmBgs[m][i]);
-            lp.dispatchWorkgroups(fusedHead.chunks[i].wg);
-          }
-        }
-        lp.setPipeline(topkCandPipe);
-        for (let m = 0; m < M; m++) {
-          lp.setBindGroup(0, fv.topkBgs[m]);
-          lp.dispatchWorkgroups(TOPK_GROUPS);
-        }
-      } else {
-        for (const mv of sp.mvs) dispatchOp(lp, mv, M);
-      }
+      emitVerifyHead(lp);
       lp.end();
-      if (!sp.fused) {
-        for (let m = 0; m < M; m++) {
-          for (let i = 0; i < headChunks.length; i++) {
-            const c = headChunks[i];
-            enc.copyBufferToBuffer(
-              sp.logitsChunks[i],
-              m * c.rows * 4,
-              sp.rows,
-              m * sp.rowStride + c.rowStart * 4,
-              c.rows * 4,
-            );
-          }
+    }
+
+    if (verify && !verifySp.fused) {
+      // The generic full-logits path still needs one copyBufferToBuffer per
+      // (row, chunk) between the lm_head dispatches and the penalty/top-k
+      // reduce, and copies cannot live inside an open compute pass, so this
+      // tail keeps its own second pass.
+      const sp = verifySp;
+      const usePen = verifyUsePen;
+      for (let m = 0; m < M; m++) {
+        for (let i = 0; i < headChunks.length; i++) {
+          const c = headChunks[i];
+          enc.copyBufferToBuffer(
+            sp.logitsChunks[i],
+            m * c.rows * 4,
+            sp.rows,
+            m * sp.rowStride + c.rowStart * 4,
+            c.rows * 4,
+          );
         }
-        const tp = enc.beginComputePass();
-        perfStats.computePasses += 1;
-        for (let m = 0; m < M; m++) {
-          if (usePen) {
-            tp.setPipeline(pipes.repPenalty);
-            tp.setBindGroup(0, sp.rpBgs[m]);
-            tp.dispatchWorkgroups(Math.ceil((sp.rpU32[m][0] || 0) / 64));
-          }
-          tp.setPipeline(pipes.topk);
-          tp.setBindGroup(0, sp.topkBgs[m]);
-          tp.dispatchWorkgroups(TOPK_GROUPS);
-        }
-        tp.end();
       }
+      const tp = enc.beginComputePass();
+      perfStats.computePasses += 1;
+      for (let m = 0; m < M; m++) {
+        if (usePen) {
+          tp.setPipeline(pipes.repPenalty);
+          tp.setBindGroup(0, sp.rpBgs[m]);
+          tp.dispatchWorkgroups(Math.ceil((sp.rpU32[m][0] || 0) / 64));
+        }
+        tp.setPipeline(pipes.topk);
+        tp.setBindGroup(0, sp.topkBgs[m]);
+        tp.dispatchWorkgroups(TOPK_GROUPS);
+      }
+      tp.end();
+    }
+
+    if (verify) {
+      const sp = verifySp;
       // Task 6550: copy the whole packed M-row block (ids|vals per position) in
       // ONE copyBufferToBuffer, then the RMS slice after it.
       const telemCopyBytes = verifyTelemetryBytes(M);
@@ -15699,10 +19049,21 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       }
     }
     if (captureFlag) {
-      enc.copyBufferToBuffer(scratch.captureBuf, 0, readback.capture, 0, N_LAYER * E * 4);
+      // Task 6755: `captureDst`/`captureOffset` let the calibration fast path
+      // land each prompt's capture in its own slot of one consolidated staging
+      // buffer (one mapAsync for the whole calibration). Defaults reproduce the
+      // single-prompt path exactly.
+      enc.copyBufferToBuffer(
+        scratch.captureBuf,
+        0,
+        (opts && opts.captureDst) || readback.capture,
+        (opts && opts.captureOffset) || 0,
+        N_LAYER * E * 4,
+      );
     }
 
     device.queue.submit([enc.finish()]);
+    perfStats.submitCount += 1;
 
     // Record the exact tokens whose forward pass is now materialized in GPU
     // state. Contiguous positions only; anything else invalidates the prefix.
@@ -15776,17 +19137,30 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     }
   }
 
-  async function capturePromptHidden(tokenIds) {
-    resetState();
+  // Task 6755: prefill one calibration prompt and land its per-layer hidden
+  // capture in `dst` at `dstOff` bytes, WITHOUT reading it back. `keepKv` selects
+  // the KV-preserving soft reset (valid because the prompt starts at position 0
+  // and its own prefill rewrites every KV row a causal step will read).
+  async function prefillCaptureInto(tokenIds, dst, dstOff, keepKv) {
+    resetState(keepKv ? { keepKv: true } : undefined);
     const n = Math.min(tokenIds.length, cfg.max_ctx);
     let pacedChunks = 0;
     for (const { start, m } of planPrefillChunks(n, BATCH_CAP)) {
       const chunk = tokenIds.slice(start, start + m);
       await prefetchEmbedRows(chunk);
-      encodeChunk(chunk, start, { needLogits: false, capture: start + m === n });
+      encodeChunk(chunk, start, {
+        needLogits: false,
+        capture: start + m === n,
+        captureDst: dst,
+        captureOffset: dstOff,
+      });
       pacedChunks += 1;
       if (prefillPaceChunks > 0 && pacedChunks % prefillPaceChunks === 0) await flushGpuQueue();
     }
+  }
+
+  async function capturePromptHidden(tokenIds) {
+    await prefillCaptureInto(tokenIds, readback.capture, 0, calibrateFastPath);
     await mapBufferForRead(readback.capture);
     try {
       return new Float32Array(readback.capture.getMappedRange()).slice();
@@ -15816,19 +19190,61 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     }
     device.queue.writeBuffer(scratch.controls, 0, neutral);
 
-    const hRef = new Float32Array(N_LAYER * E);
-    for (const ids of refList) {
-      const h = await capturePromptHidden(ids);
-      for (let i = 0; i < hRef.length; i++) hRef[i] += h[i];
+    const slotLen = N_LAYER * E;
+    const slotBytes = slotLen * 4;
+    const hRef = new Float32Array(slotLen);
+    const hBen = new Float32Array(slotLen);
+
+    if (calibrateFastPath && refList.length + benList.length > 1) {
+      // Task 6755 batched capture: prefill every prompt back-to-back with a
+      // KV-preserving soft reset and stage each capture in its own slot of ONE
+      // readback buffer, then a single mapAsync. Pre-6755 did a full state reset
+      // (zeroing every packed f16 KV cache) plus a blocking mapAsync per prompt,
+      // serialising the whole calibration on CPU<->GPU round-trips. Every emitted
+      // per-layer vector is unchanged (same kernels, same flags), so the refusal
+      // direction stays bit-identical.
+      const slots = refList.length + benList.length;
+      const stage = device.createBuffer({
+        size: slots * slotBytes,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      });
+      try {
+        let slot = 0;
+        for (const ids of refList) {
+          await prefillCaptureInto(ids, stage, slot * slotBytes, true);
+          slot += 1;
+        }
+        for (const ids of benList) {
+          await prefillCaptureInto(ids, stage, slot * slotBytes, true);
+          slot += 1;
+        }
+        await mapBufferForRead(stage);
+        const all = new Float32Array(stage.getMappedRange(), 0, slots * slotLen);
+        for (let r = 0; r < refList.length; r++) {
+          const base = r * slotLen;
+          for (let i = 0; i < slotLen; i++) hRef[i] += all[base + i];
+        }
+        for (let b = 0; b < benList.length; b++) {
+          const base = (refList.length + b) * slotLen;
+          for (let i = 0; i < slotLen; i++) hBen[i] += all[base + i];
+        }
+      } finally {
+        try { stage.unmap(); } catch (_) {}
+        try { stage.destroy(); } catch (_) {}
+      }
+    } else {
+      for (const ids of refList) {
+        const h = await capturePromptHidden(ids);
+        for (let i = 0; i < slotLen; i++) hRef[i] += h[i];
+      }
+      for (const ids of benList) {
+        const h = await capturePromptHidden(ids);
+        for (let i = 0; i < slotLen; i++) hBen[i] += h[i];
+      }
     }
+
     const invRef = 1 / refList.length;
     for (let i = 0; i < hRef.length; i++) hRef[i] *= invRef;
-
-    const hBen = new Float32Array(N_LAYER * E);
-    for (const ids of benList) {
-      const h = await capturePromptHidden(ids);
-      for (let i = 0; i < hBen.length; i++) hBen[i] += h[i];
-    }
     const invBen = 1 / benList.length;
     for (let i = 0; i < hBen.length; i++) hBen[i] *= invBen;
 
@@ -15851,7 +19267,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     resetState();
   }
 
-  async function generateImpl({ promptIds, maxNew, temperature, topK, topP, repeatPenalty, seed, isAborted, onPrefill, onToken, onRms, speculative, speculativeNgram, fullLogits }) {
+  async function generateImpl({ promptIds, maxNew, temperature, topK, topP, repeatPenalty, seed, isAborted, onPrefill, onToken, onRms, speculative, speculativeNgram, fullLogits, keepHead }) {
     if (deviceLost) throw new Error('WebGPU device lost');
     // Adversarial `maxNew` (0, negative, NaN, undefined, fractional) must never
     // invert the max_ctx reservation. A negative / non-finite budget makes
@@ -15861,45 +19277,82 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // [0, max_ctx - 1]; every later `maxNew` use below is already sanitised.
     const ctxCap = Math.max(0, (Number(cfg.max_ctx) || 0) - 1);
     maxNew = Math.max(0, Math.min(ctxCap, Math.trunc(Number(maxNew) || 0)));
-    const maxPrompt = Math.max(1, cfg.max_ctx - maxNew - 8);
-    // max_ctx truncation re-heads the prompt, so the reusable prefix is unsafe.
-    const truncated = promptIds.length > maxPrompt;
-    const ids = truncated ? promptIds.slice(promptIds.length - maxPrompt) : promptIds.slice();
+    // Task 6735: reserve a small safety margin (8) so the final decode row never
+    // writes past the KV/GDN state buffers. Prefer shrinking the generation
+    // budget over re-heading the prompt: dropping the front of a multi-turn
+    // prompt destroys both the system guard and the reusable prefix, so only
+    // truncate when not even a 1-token reply can fit.
+    const CTX_SAFETY = 8;
+    const maxPrompt = Math.max(1, cfg.max_ctx - maxNew - CTX_SAFETY);
+    // Task 6795: `keepHead` is the caller-declared length of the STATIC prefix
+    // (the tokenized ChatML system block). When the prompt must be trimmed it is
+    // the head -- not the tail -- that is worth keeping: it carries the system
+    // guard and it is the part the GPU prefix cache can still serve. Never trust
+    // the value blindly: clamp to the prompt, and always leave at least one tail
+    // token so the current turn is still represented.
+    const keepHeadReq = Math.max(0, Math.trunc(Number(keepHead) || 0));
+    let truncated = promptIds.length > maxPrompt;
+    let ids;
+    let headKept = 0;
+    if (truncated) {
+      const fitNew = cfg.max_ctx - CTX_SAFETY - promptIds.length;
+      if (fitNew >= 1) {
+        // The whole prompt fits with a smaller reply budget: keep it intact so
+        // the exact-prefix cache (GDN) and the system guard survive.
+        maxNew = Math.min(maxNew, fitNew);
+        truncated = false;
+        ids = promptIds.slice();
+      } else {
+        // max_ctx overflow: drop the OLD MIDDLE turns and keep both the static
+        // head and the most recent tail. The old code kept only the last
+        // `maxPrompt` tokens, which re-headed the stream at position 0 and threw
+        // away the reusable system-prompt prefix (plus the guard itself).
+        headKept = Math.min(keepHeadReq, promptIds.length, Math.max(0, maxPrompt - 1));
+        const tailLen = maxPrompt - headKept;
+        ids = promptIds.slice(0, headKept).concat(promptIds.slice(promptIds.length - tailLen));
+      }
+    } else {
+      ids = promptIds.slice();
+    }
+    // Task 6795: how many leading prompt tokens the max_ctx trim preserved for
+    // the prefix cache (0 when no trim happened or the caller passed no head).
+    if (headKept > 0) perfStats.promptHeadPreservedTokens += headKept;
     const curSig = controlsSignature();
 
-    // Prefix reuse under an identical controls signature with no prior abort/error
-    // and no max_ctx truncation:
-    //  - Pure-attention models (`gdnIdx.length === 0`, e.g. Qwen2 / TinySwallow /
-    //    Llama / Qwen3) have strictly causal, position-independent KV caches, so
-    //    ANY longest common prefix [0..lcp) (< ids.length) is 100% bit-exact even
-    //    when trailing whitespace is trimmed from the previous assistant reply or
-    //    a sliding chat window drops an earlier turn.
-    //  - Hybrid GDN models (`gdnIdx.length > 0`, e.g. Qwen3.5) hold recurrent
-    //    conv/ssm state that cannot be rewound, so they fail-close unless the new
-    //    prompt strictly extends the entire materialized `gpuFedIds`.
+    // Prefix reuse. Two regimes share one controls-signature gate:
+    //   * Pure-attention models (`gdnIdx.length === 0`): KV slots are indexed by
+    //     absolute position and can be overwritten, so the Longest Common Prefix
+    //     (`0 < lcp < ids.length`) is reusable. Positions [lcp, N) are re-prefilled
+    //     and every attention row only ever reads KV <= its own position, so the
+    //     continuation is exact even when the tail diverged (e.g. a trimmed
+    //     newline or a slid history window).
+    //   * Hybrid GDN models (`gdnIdx.length > 0`): conv/ssm state is recurrent and
+    //     cannot be rewound, so only a strict extension of the EXACT materialized
+    //     sequence is safe (fail-closed otherwise).
+    // Anything else (abort/error, controls change) still fail-closes to a full
+    // reset.
+    // Task 6795: a `max_ctx` trim no longer disables pure-attention reuse. The
+    // trimmed stream keeps the static head, so its leading tokens are still an
+    // exact prefix of the materialized sequence; the LCP check below verifies
+    // that token-for-token and positions [lcp, N) are re-prefilled. GDN keeps
+    // the strict `!truncated` requirement because its recurrent state cannot be
+    // rewound past a middle-drop.
     let reuseLen = 0;
     if (
       !prefixCachePoisoned &&
-      !truncated &&
       gpuControlsSig !== null &&
       gpuControlsSig === curSig &&
-      gpuFedIds.length > 0 &&
-      ids.length > 1
+      gpuFedIds.length > 0
     ) {
+      const lim = Math.min(gpuFedIds.length, ids.length);
+      let lcp = 0;
+      while (lcp < lim && gpuFedIds[lcp] === (ids[lcp] >>> 0)) lcp += 1;
       if (gdnIdx.length === 0) {
-        const lim = Math.min(gpuFedIds.length, ids.length - 1);
-        let lcp = 0;
-        while (lcp < lim && gpuFedIds[lcp] === (ids[lcp] >>> 0)) lcp++;
-        if (lcp > 0) {
-          reuseLen = lcp;
-          gpuFedIds.length = lcp;
-        }
-      } else if (gpuFedIds.length < ids.length) {
-        let match = true;
-        for (let i = 0; i < gpuFedIds.length; i++) {
-          if (gpuFedIds[i] !== (ids[i] >>> 0)) { match = false; break; }
-        }
-        if (match) reuseLen = gpuFedIds.length;
+        // 0 < lcp < ids.length: never claim the whole prompt (the final row must
+        // be re-run to produce this turn's logits) and never reuse nothing.
+        if (lcp > 0 && lcp < ids.length) reuseLen = lcp;
+      } else if (!truncated && lcp === gpuFedIds.length && lcp < ids.length) {
+        reuseLen = lcp;
       }
     }
 
@@ -15909,10 +19362,16 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       gpuControlsSig = curSig;
     } else {
       // Task 6270: prefix reuse keeps the GPU history buffer's first `reuseLen`
-      // entries valid (they are exactly the matched prefix). Trim any cursor
-      // drift so the next append starts at the reusable boundary and the
-      // repeat-penalty history never accumulates stale tokens across turns.
+      // entries valid (they are exactly the matched prefix). Task 6700: for a
+      // pure-attention LCP hit the materialized token list may be LONGER than
+      // the reuse boundary, so truncate it -- the delta prefill overwrites KV
+      // positions [reuseLen, N) and `encodeChunk` re-appends from there.
+      gpuFedIds.length = reuseLen;
+      // Trim any cursor drift so the next append starts at the reusable boundary
+      // and the repeat-penalty history never accumulates stale tokens. If the
+      // window origin ever slid, a partial append is unsafe, so force a rewrite.
       historyUpload.written = Math.min(historyUpload.written, reuseLen);
+      if (historyUpload.windowStart !== 0) historyUpload.written = 0;
     }
     // Task 6330: telemetry for the multi-turn prefix cache. A hit means the GPU
     // already held this exact prefix, so `reuseLen` tokens cost zero forward
@@ -15937,6 +19396,31 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     const promptRead = { ids: null, vals: null, rms: null };
     const decRead = { ids: null, vals: null, rms: null };
     const greedyRead = { id: 0, rms: null };
+    // Task 6740: reusable per-turn speculative-verify scratch. The verify step
+    // needs the [nextTok, d1..dk] token list, the per-position history lengths
+    // and (on rollback) the committed-prefix replay list; all three are rebuilt
+    // in place instead of allocated per step. `disableSpecScratchReuse` restores
+    // the allocating literals / slices as the byte-identical reference.
+    const specVerifyTokens = [];
+    const specHistLens = [];
+    const specReplay = [];
+    // Task 6740: reusable onRms emitter. onRms receives the same plain-Array
+    // shape as before, but filled into one per-engine array instead of a fresh
+    // `Array.from(rms)` per emit; `disableRmsArrayReuse` keeps the allocating
+    // reference and counts each array in perfStats.rmsArrayAllocs.
+    const emitRms = onRms
+      ? (src) => {
+          if (disableRmsArrayReuse) {
+            perfStats.rmsArrayAllocs += 1;
+            onRms(Array.from(src));
+            return;
+          }
+          const n = src.length;
+          for (let i = 0; i < n; i++) rmsEmit[i] = src[i];
+          if (rmsEmit.length !== n) rmsEmit.length = n;
+          onRms(rmsEmit);
+        }
+      : null;
     // Task 6495: greedy decode takes the 4-byte argmax readback. Guarded on the
     // fused head + greedy pipeline so sampling, fullLogits and non-fused models
     // keep the ranked candidate readback.
@@ -15953,7 +19437,6 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     //    up to BATCH_CAP-token chunks, one submit per chunk. On exact reuse the
     //    GPU already holds [0, reuseLen) of KV/GDN state, so pos starts there.
     const tPre0 = performance.now();
-    if (onPrefill) onPrefill(reuseLen, ids.length, reuseLen);
     let pacedChunks = 0;
     for (const { start, m } of planPrefillChunks(ids.length - reuseLen, BATCH_CAP)) {
       const s = reuseLen + start;
@@ -15983,7 +19466,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // costs no forward pass at all, which is the TTFT win on Turn 2+).
     const prefillTps = +((ids.length - reuseLen) / (preMs / 1000)).toFixed(2);
     if (onPrefill) onPrefill(ids.length, ids.length, reuseLen);
-    if (onRms) onRms(Array.from(first.rms));
+    if (emitRms) emitRms(first.rms);
 
     let nextTok = sampleTopCandidates(first.ids, first.vals, temperature, topK, topP, rng, sampleScratch);
     let pos = ids.length;
@@ -15998,13 +19481,23 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // temperature sampling. Both paths are bit-identical to 1-token decode.
     const sampling = temperature > 1e-4;
     const ngramOptIn = options.speculativeNgram === true || speculativeNgram === true;
-    const specAllowed = ngramOptIn || (options.speculative !== false && speculative !== false && !sampling);
+    let specAllowed = ngramOptIn || (options.speculative !== false && speculative !== false && !sampling);
     let specOffered = 0;
     let specAccepted = 0;
     let specFusedSteps = 0;
     // Task 6360: reusable options + scratch for the exact stochastic verifier.
     const specSamplingOpts = { temperature, topK, topP };
     const specVerifyScratch = {};
+    // Task 6720: reusable draft destination so the per-token n-gram drafter
+    // allocates nothing on a steady decode (the legacy `speculative` 2/3-gram and
+    // the opt-in `speculativeNgram` path share it; each call clears it).
+    const draftScratch = [];
+    // Task 6825: per-turn adaptive backoff. When a run of verify passes accepts
+    // zero draft tokens the drafter stops for a cooldown instead of burning a
+    // full M-token forward + GDN rollback on every token. Lossless: it only
+    // chooses between a verify pass and plain 1-token decode. The escape hatch
+    // `disableSpecAdaptiveBackoff` keeps the pre-6825 always-draft behaviour.
+    const specBackoff = disableSpecAdaptiveBackoff ? null : new SpecDraftBackoff();
 
     const outCap = 256;
     const outPtr = wasm.denno_alloc(outCap);
@@ -16046,15 +19539,36 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
           const maxDraft = Math.min(SPEC_MAX_DRAFT, BATCH_CAP - 1, cfg.max_ctx - pos - 1);
           // Legacy `speculative` keeps its exact 2/3-gram drafts; the opt-in
           // `speculativeNgram` path uses the 3/4-gram prompt-lookup drafter.
-          const draft = maxDraft >= 1
-            ? (ngramOptIn ? proposeNgramDraft(history, maxDraft) : proposeNgramDraft(history, maxDraft, 2, 3))
-            : [];
+          // Task 6740: the "no draft fits" case reuses the (already cleared)
+          // draft scratch instead of allocating a fresh `[]` per token.
+          let draft = draftScratch;
+          // Task 6825: consult the adaptive backoff before scanning. A 0 cap
+          // means "cooling down": skip the history scan AND the verify pass and
+          // fall through to exact 1-token decode.
+          const adaptiveCap = specBackoff ? specBackoff.maxDraft(maxDraft) : maxDraft;
+          if (adaptiveCap >= 1) {
+            perfStats.specDraftScans += 1;
+            draft = ngramOptIn
+              ? proposeNgramDraft(history, adaptiveCap, 3, 4, draftScratch)
+              : proposeNgramDraft(history, adaptiveCap, 2, 3, draftScratch);
+          } else {
+            draftScratch.length = 0;
+            if (specBackoff && maxDraft >= 1) perfStats.specBackoffSkips += 1;
+          }
           // Generic verify (no fused head) runs the repeat-penalty + top-k tail,
           // which is lazy when the fused head is active. Ensure it before the
           // synchronous encodeChunk call.
           const fusedVerifyReady = !!fusedHead && !!lmHeadPipe && !!penaltyTokensPipe && !!topkCandPipe;
           if (draft.length > 0 && !fusedVerifyReady) await ensureLazyPipelines(['rep_penalty', 'topk']);
           const sp = draft.length > 0 ? ensureSpec() : null;
+          // Task 6740: once the verifier is provably unusable for this turn
+          // (no speculative buffers, or sampling without the fused candidate
+          // head), stop drafting. The pre-6740 path kept scanning the whole
+          // history for an n-gram draft on every token that could never verify;
+          // `disableSpecIneligibleSkip` restores that behaviour as the reference.
+          if (!disableSpecIneligibleSkip && draft.length > 0 && (!sp || (sampling && !sp.fused))) {
+            specAllowed = false;
+          }
           // Sampling verification is only exact against the fused candidate
           // list that the 1-token decode path also uses; fall back otherwise.
           if (sp && draft.length > 0 && (!sampling || sp.fused)) {
@@ -16074,10 +19588,26 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
                 device.queue.writeBuffer(sp.histBufs[m], histLen0 * 4, sp.draftU32, 0, m);
               }
             }
-            const verifyTokens = [nextTok >>> 0];
-            for (let i = 0; i < k; i++) verifyTokens.push(draft[i] >>> 0);
-            const histLens = [];
-            for (let i = 0; i < Mv; i++) histLens.push(histLen0 + i);
+            // Task 6740: rebuild the verify token list / per-position history
+            // lengths in reusable per-turn arrays (zero per-step allocation);
+            // `disableSpecScratchReuse` keeps the allocating literals.
+            let verifyTokens;
+            let histLens;
+            if (disableSpecScratchReuse) {
+              perfStats.specScratchAllocs += 2;
+              verifyTokens = [nextTok >>> 0];
+              for (let i = 0; i < k; i++) verifyTokens.push(draft[i] >>> 0);
+              histLens = [];
+              for (let i = 0; i < Mv; i++) histLens.push(histLen0 + i);
+            } else {
+              verifyTokens = specVerifyTokens;
+              verifyTokens.length = 0;
+              verifyTokens.push(nextTok >>> 0);
+              for (let i = 0; i < k; i++) verifyTokens.push(draft[i] >>> 0);
+              histLens = specHistLens;
+              histLens.length = 0;
+              for (let i = 0; i < Mv; i++) histLens.push(histLen0 + i);
+            }
             await prefetchEmbedRows(verifyTokens);
             encodeChunk(verifyTokens, basePos, {
               needLogits: false,
@@ -16087,12 +19617,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
               histLens,
               preEncode: (enc) => {
                 // Task 6375: this snapshot is the only valid restore source for
-                // this verify pass.
+                // this verify pass. Task 6825: walk the flat pre-resolved plan.
                 sp.ckptValid = true;
-                for (const c of sp.ckpt) {
-                  enc.copyBufferToBuffer(c.l.convState, 0, c.conv, 0, c.l.convBytes);
-                  enc.copyBufferToBuffer(c.l.ssmState, c.l.ssmOffset || 0, c.ssm, 0, c.l.ssmBytes);
-                }
+                for (const c of sp.ckptPlan) enc.copyBufferToBuffer(c.src, c.srcOff, c.dst, c.dstOff, c.bytes);
               },
             });
             const vt = await readVerifyTelemetry(Mv);
@@ -16103,8 +19630,18 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
             let a = 0;
             let predNext = 0;
             for (let i = 0; i < Mv; i++) {
-              const rowIds = vt.ids.subarray(i * TOPK_TOTAL, (i + 1) * TOPK_TOTAL);
-              const rowVals = vt.vals.subarray(i * TOPK_TOTAL, (i + 1) * TOPK_TOTAL);
+              // Task 6740: reuse the pre-sliced per-position candidate rows
+              // instead of allocating two `subarray` views per verified row.
+              let rowIds;
+              let rowVals;
+              if (disableSpecScratchReuse) {
+                perfStats.specScratchAllocs += 2;
+                rowIds = vt.ids.subarray(i * TOPK_TOTAL, (i + 1) * TOPK_TOTAL);
+                rowVals = vt.vals.subarray(i * TOPK_TOTAL, (i + 1) * TOPK_TOTAL);
+              } else {
+                rowIds = vt.rowIds[i];
+                rowVals = vt.rowVals[i];
+              }
               if (ngramOptIn && sampling) {
                 // Task 6360: exact rejection sampling. The prompt-lookup draft is
                 // deterministic (q = point mass on draft[i]), so accepting with
@@ -16136,6 +19673,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
               if (i < k && (p >>> 0) === (draft[i] >>> 0)) { a += 1; continue; }
               predNext = p >>> 0;
               break;
+            }
+            // Task 6825: feed this verify pass to the adaptive backoff. `a` is
+            // the accepted draft count and `k` the offered count; a run of
+            // zero-accept passes throttles the next drafts.
+            if (specBackoff) {
+              specBackoff.observe(k, a);
+              perfStats.specBackoffTrips = specBackoff.trips;
             }
             // 3. Emit accepted drafts; stop on EOS / maxNew / abort. Never emit or
             //    feed past EOS.
@@ -16169,16 +19713,37 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
               // prefix replayed (KV slots past basePos are simply overwritten).
               perfStats.specRollbacks += 1;
               if (basePos <= gpuFedIds.length) gpuFedIds.length = basePos;
-              restoreGdnCheckpoint();
-              await prefetchEmbedRows(verifyTokens.slice(0, feedLen));
-              encodeChunk(verifyTokens.slice(0, feedLen), basePos, {
+              if (!restoreGdnCheckpoint()) {
+                // Task 6795: the verify pass advanced the recurrent GDN state but
+                // no valid pre-verify snapshot exists, so it cannot be rewound.
+                // Replaying the committed prefix on top of the advanced state
+                // would silently corrupt every later token -- fail closed instead
+                // (generate()'s wrapper keeps the poison, so the next turn does a
+                // clean full reset).
+                prefixCachePoisoned = true;
+                throw new Error('GDN checkpoint missing: refusing to replay onto advanced recurrent state');
+              }
+              // Task 6740: one reusable replay list instead of two `slice`
+              // allocations; both the embed prefetch and the replay encode read
+              // the same tokens (neither mutates the array).
+              let replay;
+              if (disableSpecScratchReuse) {
+                perfStats.specScratchAllocs += 2;
+                replay = verifyTokens.slice(0, feedLen);
+              } else {
+                replay = specReplay;
+                replay.length = 0;
+                for (let i = 0; i < feedLen; i++) replay.push(verifyTokens[i]);
+              }
+              await prefetchEmbedRows(replay);
+              encodeChunk(replay, basePos, {
                 needLogits: false,
                 history,
                 repeatPenalty,
               });
             }
             pos = basePos + feedLen;
-            if (onRms && (steps === 1 || steps % 2 === 0)) onRms(Array.from(vt.rms));
+            if (emitRms && (steps === 1 || steps % 2 === 0)) emitRms(vt.rms);
             if (stop) break;
             nextTok = predNext;
             continue;
@@ -16196,13 +19761,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
           // Task 6590: reusable result object (zero per-token allocation).
           const g = await readGreedyToken(greedyRead);
           pos += 1;
-          if (onRms && (steps === 1 || steps % 2 === 0)) onRms(Array.from(g.rms));
+          if (emitRms && (steps === 1 || steps % 2 === 0)) emitRms(g.rms);
           nextTok = g.id;
         } else {
           // Task 6590: reusable result object (zero per-token allocation).
           const res = await readTopAndRms({ out: decRead });
           pos += 1;
-          if (onRms && (steps === 1 || steps % 2 === 0)) onRms(Array.from(res.rms));
+          if (emitRms && (steps === 1 || steps % 2 === 0)) emitRms(res.rms);
           nextTok = sampleTopCandidates(res.ids, res.vals, temperature, topK, topP, rng, sampleScratch);
         }
       }
@@ -16311,6 +19876,21 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // cache cannot outlive the device. The counters stay readable so a leak
     // audit can confirm `liveModules`/`liveLayouts` are zero after destroy().
     pipelineCache.clear();
+    // Task 6720: release the host-side uniform dirty snapshots and the mapped
+    // readback view cache too -- both hold GPUBuffer / ArrayBuffer references,
+    // so leaving them populated would pin destroyed buffers on a model switch.
+    // The encode-shape memo is reset so a hypothetical re-encode re-uploads.
+    uniformWriteCache.clear();
+    mappedViewCache = null;
+    lastEncodeM = -1;
+    // Task 5749: the untied-embedding row cache is up to 8 MiB of host-side
+    // Float32Array rows keyed by token id. It is model-static, so `resetState`
+    // (a new conversation on the SAME model) keeps it, but it must not outlive
+    // the model: on `destroy()` (model switch / release) the rows are dead
+    // weight, and leaving them resident kept a whole embedding-row budget alive
+    // on the JS heap after every switch -- the one host-side cache the 6720
+    // cleanup missed.
+    if (embedRowCache) embedRowCache.clear();
     try {
       if (device && typeof device.destroy === 'function') device.destroy();
     } catch (_) {}
@@ -16399,9 +19979,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // Task 6205: GQA-grouped batched prefill attention (M > 1) folds the query
     // heads sharing a kv head into one workgroup, cutting KV reads by the tile.
     if (BATCH_CAP > 1 && gqaBatchUsable) activeFastPaths.push('gqa-grouped-prefill-attn');
-    // Task 6260: default-path GQA prefill attention unrolls `gqaBatchKvStep` KV
-    // positions per shared reduction tree (exact step-way online softmax + causal
-    // 1-step tail), cutting prefill workgroupBarrier() calls by up to step x.
+    // Task 6260/6785: default-path GQA prefill attention stages a workgroup-
+    // memory KV tile of `gqaBatchKvStep` positions per shared reduction tree
+    // (exact step-way online softmax + causal 1-step tail), cutting prefill
+    // workgroupBarrier() calls by up to step x.
     if (BATCH_CAP > 1 && gqaBatchUsable && gqaBatchKvStep >= 2)
       activeFastPaths.push(`gqa-prefill-kv-unroll${gqaBatchKvStep}`);
     if (subgroupMode !== 'barrier') activeFastPaths.push('subgroup-reduce');
@@ -16441,6 +20022,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // Task 6465: nv == nk lets the depthwise conv+SiLU fold into the delta-rule
     // step as one dispatch, removing the conv_out global round-trip per layer.
     if (gdnFusedConvStep) activeFastPaths.push('gdn-fused-conv-step');
+    // Task 6835: the M == 1 fused kernel reads/stores the whole delta-rule
+    // matrix slab as 16-byte vec4 transactions instead of four strided scalars.
+    if (gdnVec4State) activeFastPaths.push('gdn-vec4-state');
     if (ropeNeox) activeFastPaths.push('fullprep-rope-table');
     // Task 6440: the interleaved full-prep path now computes every pair's
     // cos/sin once per workgroup into the same shared table, so its rotation
@@ -16542,6 +20126,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // and normalizes only the last row (1 WG instead of M).
     if (fusedLmHead && BATCH_CAP > 1) activeFastPaths.push('single-pass-prefill-tail');
     if (!disableUniformCoalescing) activeFastPaths.push('uniform-write-coalescing');
+    // Task 6740: decode-loop host-overhead reductions.
+    if (!disableRmsArrayReuse) activeFastPaths.push('rms-array-reuse');
+    if (!disableSpecScratchReuse) activeFastPaths.push('spec-scratch-reuse');
+    if (!disableSpecIneligibleSkip) activeFastPaths.push('spec-ineligible-skip');
+    // Task 6825: adaptive draft backoff is always on by default; it is surfaced
+    // through perfStats.specBackoffTrips/specBackoffSkips rather than a new
+    // catalogued fast path (the 78-entry optimization catalog stays frozen).
     // Task 6485: every per-token scalar lives in one shared step header written
     // with a single queue.writeBuffer per encode step.
     activeFastPaths.push('single-pass-step-header');
@@ -16602,6 +20193,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       perfStats: {
         writeBufferCalls: perfStats.writeBufferCalls,
         skippedWriteBufferCalls: perfStats.skippedWriteBufferCalls,
+        // Task 6790: queue.submit calls issued by the encode path (one per step)
+        // and the per-row verify penalty uniform uploads that survived the dirty
+        // cache. A verify step with an unchanged repeat penalty adds 0.
+        submitCount: perfStats.submitCount || 0,
+        verifyUniformWrites: perfStats.verifyUniformWrites || 0,
         // Task 6485: number of shared step-header uploads (one per encode step).
         stepHeaderWriteCalls: perfStats.stepHeaderWriteCalls || 0,
         computePasses: perfStats.computePasses,
@@ -16627,6 +20223,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         overlappedInit: !!capabilities.overlappedInit,
         lazyPipelineCount: perfStats.lazyPipelineCount || 0,
         asyncPipelineCompile: !!perfStats.asyncPipelineCompile,
+        // Task 6775: architecture gating of the eager pipeline set. A
+        // pure-attention manifest reports gdnPipelinesCompiled false (no GDN
+        // WGSL source built, no GDN pipeline compiled) with gdnLayerCount 0.
+        gdnPipelinesCompiled: !!perfStats.gdnPipelinesCompiled,
+        gdnLayerCount: perfStats.gdnLayerCount || 0,
+        attentionLayerCount: perfStats.attentionLayerCount || 0,
         // Task 6320 / 6325: flat dispatch-plan pipeline-set telemetry.
         // setPipelineCalls counts the pass.setPipeline calls the flat plans
         // actually issued on M == 1 decode and M > 1 prefill chunks;
@@ -16667,6 +20269,21 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         // only advance when a non-hot caller takes the allocating form.
         readbackResultAllocs: perfStats.readbackResultAllocs || 0,
         historyPlanAllocs: historyUpload.planAllocs || 0,
+        // Task 6720: temporary typed-array views allocated by the per-encode hot
+        // path (step-header dynamic prefix). A steady decode token and a prefill
+        // chunk add ZERO -- the pre-allocated view is uploaded directly.
+        hotPathViewAllocs: perfStats.hotPathViewAllocs || 0,
+        // Task 6740: decode-loop host-overhead audit counters. A steady decode
+        // token (greedy or ranked) and a speculative verify step add ZERO
+        // rmsArrayAllocs / specScratchAllocs; specDraftScans stops growing once
+        // the verifier is known unusable this turn.
+        rmsArrayAllocs: perfStats.rmsArrayAllocs || 0,
+        specScratchAllocs: perfStats.specScratchAllocs || 0,
+        specDraftScans: perfStats.specDraftScans || 0,
+        // Task 5714: mapped verify-readback windows. Bounded by the row-count
+        // cache (never one rebuild per verify step), so a long speculative turn
+        // proves the cache is size-stable.
+        specMappedViewAllocs: perfStats.specMappedViewAllocs || 0,
         // Task 6330: multi-turn prefix reuse + delta-only history upload
         // telemetry. prefixReuseHits/prefixTokensSkipped prove a Turn 2+ chat
         // re-prefills only its delta, and historyBytesUploaded is the exact
@@ -16674,6 +20291,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         // steady decode token, never a full [0..histLen) re-upload).
         prefixReuseHits: perfStats.prefixReuseHits || 0,
         prefixTokensSkipped: perfStats.prefixTokensSkipped || 0,
+        // Task 6795: leading tokens a max_ctx middle-drop trim preserved for the
+        // prefix cache (system block kept instead of re-heading the stream).
+        promptHeadPreservedTokens: perfStats.promptHeadPreservedTokens || 0,
         historyBytesUploaded: perfStats.historyBytesUploaded || 0,
         // Task 6345: streaming upload telemetry. peakUploadSliceBytes is the
         // largest single slice the caller's readTensorBytes was asked for (one
@@ -16687,6 +20307,13 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         // because adjacent small tensors share one bounded read window.
         streamingReadCalls: perfStats.streamingReadCalls || 0,
         streamingTensorCount: perfStats.streamingTensorCount || 0,
+        // Task 6670: bounded double-buffered streaming upload telemetry. A
+        // streaming init overlaps the next tensor's OPFS read with the current
+        // tensor's GPU upload; peak concurrency is capped at 2 and the peak
+        // transient slice footprint at STREAM_PIPELINE_MAX_LIVE_BYTES (32 MiB)
+        // unless a single tensor is larger on its own.
+        streamingPipelineMaxInFlight: perfStats.streamingPipelineMaxInFlight || 0,
+        streamingPipelinePeakLiveBytes: perfStats.streamingPipelinePeakLiveBytes || 0,
         // Task 6360: exact stochastic speculation telemetry. specDraftProposed
         // counts offered draft tokens, specDraftAccepted the ones that passed
         // rejection sampling, and specRollbacks the verify passes that had to
@@ -16694,6 +20321,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         specDraftProposed: perfStats.specDraftProposed || 0,
         specDraftAccepted: perfStats.specDraftAccepted || 0,
         specRollbacks: perfStats.specRollbacks || 0,
+        // Task 6825: adaptive draft backoff. specBackoffTrips counts the times
+        // the drafter backed off after a run of fully rejected verify passes,
+        // specBackoffSkips the decode steps that skipped drafting during the
+        // cooldown. Both are 0 for a high-acceptance (repetitive dialogue) turn.
+        specBackoffTrips: perfStats.specBackoffTrips || 0,
+        specBackoffSkips: perfStats.specBackoffSkips || 0,
         // Task 6375: zero-allocation batched state reset telemetry.
         // resetClearCalls counts resetState() runs; resetClearBuffers is the
         // number of conv/ssm/kv/history/telemetry buffers zeroed;
@@ -16703,6 +20336,9 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
         resetClearBuffers: perfStats.resetClearBuffers || 0,
         resetClearWriteBufferCalls: perfStats.resetClearWriteBufferCalls || 0,
         resetClearFallbacks: perfStats.resetClearFallbacks || 0,
+        // Task 6755: calibration resets that preserved (skipped zeroing) the
+        // packed f16 KV caches.
+        resetKvPreservedCalls: perfStats.resetKvPreservedCalls || 0,
         // Task 6445: total GPUBindGroups baked (init + lazy verify/fullLogits).
         // Every steady-state decode token and prefill chunk reuses them, so a
         // generation run leaves this unchanged.
@@ -16837,6 +20473,11 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       // instead of two / four scalar stores), and `fallbackOddHeadDim` reports the
       // scalar tail path is still emitted for a non-multiple-of-4 head dim.
       fullPrepKvVectorization: JSON.parse(JSON.stringify(capabilities.fullPrepKvVectorized || false)),
+      // Task 6750: full_prep RoPE pipeline audit -- the cos/sin table is filled
+      // before the single step-1 barrier, the NeoX pre-rotation snapshot comes
+      // from the step-1 registers (no second strided copy pass), and the
+      // interleaved layout drops the unused rope_sh staging array.
+      fullPrepRopePipeline: JSON.parse(JSON.stringify(capabilities.fullPrepRopePipeline || false)),
       // Task 6525: long-context split-K GQA decode attention. Pass 1 partitions
       // the KV scan across `splits` workgroups per (kv head, tile) writing partial
       // (max, sum, weighted V) to pre-allocated scratch; pass 2 merges with the
@@ -17127,7 +20768,7 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     add('fastpaths-catalogued', uncatalogued.length === 0, uncatalogued.join(',') || 'all catalogued');
     add(
       'optimization-count',
-      OPTIMIZATION_COUNT === OPTIMIZATION_CATALOG.length && OPTIMIZATION_CATALOG.length === 75,
+      OPTIMIZATION_COUNT === OPTIMIZATION_CATALOG.length && OPTIMIZATION_CATALOG.length === 78,
       `${OPTIMIZATION_COUNT} catalogued`,
     );
 
@@ -17149,6 +20790,25 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
       'readback-greedy-4b',
       capabilities.greedyReadbackBytes === (capabilities.greedyFinalArgmax ? 4 : 0),
       `${capabilities.greedyReadbackBytes} B`,
+    );
+    // (b3b) Task 6815: the fused lm_head's per-workgroup penalty scan is gated on
+    // the penalty_tokens 64-row vocab block bitmap, whose size must match the
+    // vocabulary exactly (and be zero when the fused head is not resident).
+    add(
+      'penalty-block-filter',
+      capabilities.penaltyBlockFilter === !disablePenaltyBlockFilter &&
+        capabilities.penaltyBlockFilterBytes === (fusedLmHead ? penaltyCountBytes(VOCAB) : 0) &&
+        capabilities.penaltyBlockFilterWords === (fusedLmHead ? penaltyBlockWords(VOCAB) : 0),
+      `${capabilities.penaltyBlockFilter ? 'on' : 'off'} ${capabilities.penaltyBlockFilterWords} words / ${capabilities.penaltyBlockFilterBytes} B`,
+    );
+    // (b3c) Task 6830: the penalty_tokens hash dedupe is on by default (unless the
+    // escape hatch is set) with the documented 4096-word table and 2048-token cap.
+    add(
+      'penalty-hash-dedupe',
+      capabilities.penaltyHashDedupe === !disablePenaltyHashDedupe &&
+        capabilities.penaltyHashDedupeWords === PENALTY_HASH_WORDS &&
+        capabilities.penaltyHashDedupeCap === PENALTY_HASH_CAP,
+      `${capabilities.penaltyHashDedupe ? 'hash' : 'scan'} ${capabilities.penaltyHashDedupeWords}w cap=${capabilities.penaltyHashDedupeCap}`,
     );
     add(
       'readback-verify-layout',
@@ -17547,6 +21207,10 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
 
   const capabilities = {
     batchedPrefill: BATCH_CAP > 1,
+    // Task 6755: calibration fast path -- multi-prompt `calibrateRefusal` batches
+    // every prompt's prefill + capture into one readback and skips the redundant
+    // packed f16 KV-cache zeroing between prompts.
+    calibrationFastPath: calibrateFastPath,
     // Task 6555: small-N decode MatVec routing. Every unique decode projection
     // shape in this manifest is audited at 16 / 8 / 4 rows-per-workgroup; the
     // narrow ones (< MATVEC_DEC_SMALL_N_MAX_WGS 16-row WGs) dispatch the
@@ -17656,6 +21320,26 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     greedyReadbackBytes: greedyArgmaxPipe ? 4 : 0,
     greedyArgmaxWorkgroups: 1,
     greedyArgmaxCandidates: fusedHead ? fusedHead.candCount : 0,
+    // Task 6730: the LM-head Q4_K / Q5_K block body unpacks the packed d|dmin
+    // word once and uses the fused scale+min pair helper; Q5_K / Q6_K pre-shift
+    // the qh word. Bit-identical values, fewer per-block ops on the 151k-248k
+    // row hot loop.
+    lmHeadFusedBlockBody: !disableLmHeadFuse,
+    // Task 6815: the fused lm_head's per-workgroup repeat-penalty scan first
+    // tests its 64-row vocab block in the penalty_tokens occupancy bitmap, so a
+    // block with no recent token skips the O(n_pen) scan after one word load.
+    // penaltyBlockFilterBytes is the bitmap size in the pen_count buffer.
+    penaltyBlockFilter: !disablePenaltyBlockFilter,
+    penaltyBlockFilterBytes: fusedLmHead ? penaltyCountBytes(VOCAB) : 0,
+    penaltyBlockFilterWords: fusedLmHead ? penaltyBlockWords(VOCAB) : 0,
+    // Task 6830: `penalty_tokens` dedupes the recent window with a 4096-slot
+    // workgroup-shared hash table (O(hist_len)) instead of the pre-6830
+    // O(hist_len^2) single-lane scan. penaltyHashDedupeWords / Cap expose the
+    // table size and the history length above which the kernel falls back to the
+    // quadratic scan (still bit-identical).
+    penaltyHashDedupe: !disablePenaltyHashDedupe,
+    penaltyHashDedupeWords: PENALTY_HASH_WORDS,
+    penaltyHashDedupeCap: PENALTY_HASH_CAP,
     // Task 6300: adapter-aware lm_head / tied-embedding chunk plan. On a
     // >= 256 MiB binding limit a 143-208 MiB head is a single chunk, so each
     // token runs one lm_head + one embed dispatch instead of 2-4; mobile stays
@@ -17671,6 +21355,12 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     // normalizes ONLY row M - 1 in one workgroup instead of all M rows.
     singlePassPrefillTail: !!fusedLmHead && BATCH_CAP > 1,
     uniformWriteCoalescing: !disableUniformCoalescing,
+    // Task 6685: the N_LAYER - 1 fused prefill tail-norm params share one
+    // 256 B-stride uniform slab, so an M > 1 chunk uploads them with a single
+    // writeBuffer and skips the decode-only fused-tail refresh entirely.
+    prefillUniformSlab: !!prefillNormUBuf,
+    prefillUniformSlabStride: prefillNormUBuf ? PREFILL_NORM_UB_STRIDE : 0,
+    prefillUniformSlabBytes: prefillNormUBuf ? prefillNormUBuf.size : 0,
     // Task 6320: a pre-built flat dispatch plan drives steady M == 1 decode,
     // eliminating per-token layer-loop branching and redundant setPipeline calls.
     flatDecodePlan: flatDecodePlanSupported,
@@ -17751,6 +21441,25 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     gdnFusedConvStep,
     gdnFusedConvStepLayers: gdnFusedConvStep ? gdnIdx.length : 0,
     gdnConvStepDispatchesPerLayer: gdnFusedConvStep ? 1 : 2,
+    // Task 6780: GDN prefill dispatch + state-traffic accounting. The conv+step
+    // work for a chunk of M tokens is ONE dispatch per GDN layer regardless of M
+    // (the token loop is inside the kernel), so a 16-token chunk over 18 GDN
+    // layers is 18 dispatches, not 288. With the chunk-resident kernel the
+    // delta-rule state is also loaded once per chunk and stored once after it
+    // (2 x state bytes) instead of 2 reads + 1 write per token.
+    gdnPrefillDispatchesPerChunk: gdnIdx.length * (gdnFusedConvStep ? 1 : 2),
+    gdnPrefillStateResident: gdnStateResident,
+    // Task 6835: the M == 1 fused conv+step kernel binds the delta-rule matrix
+    // state a second time as `array<vec4<f32>>` (binding 8, offset to the ssm
+    // half), so one lane row is a single 16-byte load/store instead of four
+    // strided scalar ones. `gdnVec4StateBytes` is the per-layer state slab the
+    // coalesced view covers; 0 when the scalar path is selected.
+    gdnVec4State,
+    gdnVec4StateBytes: gdnVec4State ? gdnSsmBytes : 0,
+    gdnVec4StateBindings: gdnVec4State ? 9 : 8,
+    gdnPrefillStateResidentLayers: gdnStateResident ? gdnIdx.length : 0,
+    gdnPrefillBatchKernel: gdnStateResident ? 'gdn_conv_step_batch' : null,
+    gdnPrefillStateTouchesPerToken: gdnStateResident ? 0 : 3,
     // Task 6275: NeoX full-prep RoPE computes each (pos, j) cos/sin pair once per
     // workgroup into a shared table and hoists f32(pos) out of the column loops.
     fullPrepRopeTable: ropeNeox,
@@ -17986,6 +21695,25 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
           scratchAccFloats: splitKPaccLen,
         }
       : false,
+    // Task 6840: the GQA decode attention kernels store their per-lane four
+    // contiguous f32 columns through ONE `array<vec4<f32>>` access instead of
+    // four scalar accesses -- `att_out` in the 1-pass kernel and the split-K
+    // merge, and the `pacc` weighted-V partial in the split-K pair (both passes
+    // share the same vector view). Bit-exact (same values, same order), so this
+    // is a pure memory-instruction reduction: 4 -> 1 per lane row, i.e. 3 fewer
+    // store instructions per lane per (kv head, tile) on the 1-pass path and per
+    // (kv head, tile, split) on the split path. `disableAttnVec4Acc` forces the
+    // pre-6840 scalar emission (escape hatch / A-B); the odd-dh tail path is
+    // scalar regardless.
+    attnVec4Acc: gqaGrouped
+      ? {
+          attOut: attVec4Out,
+          splitKPacc: splitKUsable && splitKVec4Pacc,
+          scalarAccessesPerLaneRow: 4,
+          vec4AccessesPerLaneRow: 1,
+          escapeHatch: disableAttnVec4Acc,
+        }
+      : false,
     // GQA-grouped BATCHED prefill attention (task 6205): one 2D workgroup folds
     // `tile` query heads sharing a kv head for the M > 1 prefill KV scan, so
     // workgroups drop from n_head to n_kv_head * ceil(group / tile). False when
@@ -17993,15 +21721,31 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
     gqaGroupedPrefillAttn: gqaBatchUsable
       ? { tile: gqaBatchTile, group: attnGroup, workgroups: gqaBatchWgX }
       : false,
-    // Task 6260: the GQA batched prefill kernel unrolls `step` KV positions per
-    // shared reduction tree on the default barrier path (exact step-way
-    // online-softmax update + causal 1-step tail), cutting prefill
-    // workgroupBarrier() calls by up to `step`x. False on the subgroup path or
-    // when the smem budget forces step == 1 (dh > 256).
+    // Task 6260/6785: the GQA batched prefill kernel stages `step` KV positions
+    // as one workgroup-memory tile per shared reduction tree on the default
+    // barrier path (exact step-way online-softmax update + causal 1-step tail),
+    // cutting prefill workgroupBarrier() calls by up to `step`x. False on the
+    // subgroup path, when the smem budget forces step == 1 (dh > 256), or when
+    // `disableAttnPrefillKvTile` forces the old loop.
     gqaPrefillKvUnroll:
       gqaBatchUsable && gqaBatchKvStep >= 2
         ? { step: gqaBatchKvStep, tile: gqaBatchTile, group: attnGroup }
         : false,
+    // Task 6785: the staged KV tile itself. `positions` is the tile depth (KV
+    // rows loaded from global storage once per tile and reused by every query
+    // head of the tile and every query slot), `workgroupBytes` the exact
+    // kstage+vstage+red footprint the builder emits, and `barriersPerTile` the
+    // staging + reduction barriers amortised over those positions.
+    gqaPrefillKvTile: gqaBatchUsable
+      ? {
+          positions: gqaBatchKvStep,
+          tile: gqaBatchTile,
+          group: attnGroup,
+          workgroupBytes: gqaBatchKvStep * gqaBatchWgSize * (gqaBatchTile * 4 + 32),
+          maxWorkgroupBytes: 16 * 1024,
+          escapeHatch: disableAttnPrefillKvTile,
+        }
+      : false,
     // Task 6500: the GQA batched prefill inner KV loop loads each position as a
     // vec4 (two unpacked f16 words when KV is packed, four f32 columns otherwise)
     // and hoists the lane-invariant `kvh * dh [+ c0]` row offset out of the scan,
@@ -18031,6 +21775,28 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
             layers: fullIdx.length,
           }
         : false,
+    // Task 6750: full_prep RoPE / staging pipeline audit. `hoistedRopeTable`
+    // reports that the per-position cos/sin table is filled before the single
+    // step-1 workgroupBarrier() (so one barrier publishes vec_sh, the rope
+    // shadow and the table -- one barrier per (token, head) instead of two),
+    // `registerRopeShadow` that the NeoX pre-rotation snapshot is written from
+    // the step-1 registers instead of a second strided vec_sh -> rope_sh copy
+    // pass, and `droppedInterleavedShadow` that the interleaved layout no longer
+    // declares the (never read) rope_sh staging array. `ropeShadow: false` on
+    // buildFullPrepWgsl restores the pre-6750 body for A/B verification.
+    fullPrepRopePipeline:
+      fullIdx.length > 0
+        ? {
+            kernel: 'full_prep',
+            headDim: cfg.head_dim,
+            ropeLayout: ropeNeox ? 'neox' : 'interleaved',
+            hoistedRopeTable: true,
+            singlePrepBarrier: true,
+            registerRopeShadow: ropeNeox,
+            droppedInterleavedShadow: !ropeNeox,
+            layers: fullIdx.length,
+          }
+        : false,
     // Task 6270: prefill submits are drained every `prefillPaceChunks` chunks
     // (0 disables pacing), and every readback is raced against device-lost /
     // destroy() so a lost GPU rejects with an actionable Error instead of
@@ -18041,8 +21807,15 @@ export async function createWebGpuEngine(wasm, manifest, onProgress, options = {
 
   // Task 6530: diagnostic accessor for the module/layout cache. Readable after
   // destroy() so a leak audit can assert `liveModules`/`liveLayouts` are 0.
+  // Task 6720: also exposes the host-side uniform dirty-snapshot entry count and
+  // whether a mapped readback view is still cached, so the CPU gate can assert
+  // both are released by destroy() (and repopulated only after a fresh encode).
   function getPipelineCacheStats() {
-    return pipelineCache.stats();
+    return {
+      ...pipelineCache.stats(),
+      uniformWriteCacheEntries: uniformWriteCache.size,
+      mappedViewCacheLive: mappedViewCache ? 1 : 0,
+    };
   }
 
   return {
@@ -18127,12 +21900,15 @@ export function jsRmsnorm(X, w, M, n, eps) {
 }
 
 export function jsRopePartialInterleaved(vec, heads, dh, nRot, pos, theta) {
+  // Task 5719: same even/<= dh normalisation as the emitted prep kernel, so an
+  // odd or over-wide rotary dim can never index a neighbouring head's columns.
+  const n = normalizeRotaryDim(nRot, dh);
   for (let h = 0; h < heads; h++) {
     const base = h * dh;
-    for (let pair = 0; pair * 2 + 1 < nRot; pair++) {
+    for (let pair = 0; pair * 2 + 1 < n; pair++) {
       const d0 = pair * 2;
       const d1 = pair * 2 + 1;
-      const ang = pos * Math.pow(theta, (-2 * pair) / nRot);
+      const ang = pos * Math.pow(theta, (-2 * pair) / n);
       const c = Math.cos(ang);
       const s = Math.sin(ang);
       const x1 = vec[base + d0];
@@ -18156,7 +21932,9 @@ export function jsFullPrep(qg, kIn, vIn, aux, opts = {}) {
   const H = opts.nHead | 0;
   const KVH = opts.nKvHead | 0;
   const dh = opts.dh | 0;
-  const nRot = Math.min(opts.nRot === undefined ? dh : opts.nRot | 0, dh);
+  // Task 5719: clamp + round down exactly like the prep kernel's uniform, so the
+  // CPU mirror and the GPU never disagree on an odd / over-wide rotary dim.
+  const nRot = normalizeRotaryDim(opts.nRot === undefined ? dh : opts.nRot | 0, dh);
   const pos = opts.pos | 0;
   const theta = Number(opts.theta ?? 10000);
   const eps = Number(opts.eps ?? 1e-6);
@@ -18684,6 +22462,399 @@ export function jsGdnConvStepFused(cfg, qkv, convW, convState, zBuf, alphaBuf, b
   return jsGdnStepVectorized(cfg, convOut, zBuf, alphaBuf, betaBuf, ssmConst, ssmState, M, opts);
 }
 
+// Task 6835: pure-JS mirror of the `vec4State` fused conv+step kernel. It keeps
+// the same conv / gate data flow as `jsGdnConvStepFused`, but reproduces the
+// parts the vec4 state view actually changes:
+//   * the q/k L2 norms and the output RMSNorm are summed in the shader's
+//     WORKGROUP TREE order (stride 64 -> 1 over 128 lanes, trimmed to the active
+//     width for the output sum) instead of a sequential lane-0 loop, so a parity
+//     check against `refGdnStepScalar` really exercises the reduction schedule;
+//   * the delta-rule matrix is walked as one `vec4` per lane row (`c0 = 4 * lane`,
+//     `row4 = dv / 4`), i.e. the same 4-row register tile over `dk` with a scalar
+//     tail for `dk % 4 != 0`;
+//   * the gate scalars are read from a chunk-wide precompute when
+//     `opts.chunkGates` is set, exactly like the WGSL `s_egv` / `s_bv` arrays.
+// Arithmetic per element is the unchanged f32 expression, so the result matches
+// the scalar reference to rounding (tests pin <= 1e-5).
+function jsTreeSum(vals, activeWidth) {
+  const arr = Float64Array.from(vals);
+  const wg = arr.length;
+  let stride = wg >> 1;
+  if (activeWidth) {
+    while (stride >= Math.max(activeWidth, 1)) stride = stride >> 1;
+  }
+  while (stride > 0) {
+    for (let t = 0; t < stride; t++) arr[t] = arr[t] + arr[t + stride];
+    stride = stride >> 1;
+  }
+  return arr[0];
+}
+
+export function jsGdnConvStepVec4State(cfg, qkv, convW, convState, zBuf, alphaBuf, betaBuf, ssmConst, ssmState, M, opts = {}) {
+  const nk = cfg.ssm_nk;
+  const nv = cfg.ssm_nv;
+  const dk = cfg.ssm_dk;
+  const dv = cfg.ssm_dv;
+  const kd = nk * dk;
+  const vd = nv * dv;
+  const qkvDim = 2 * kd + vd;
+  const dc = cfg.ssm_d_conv;
+  const cs = dc - 1;
+  const eps = cfg.rms_eps;
+  const dkRsqrt = 1 / Math.sqrt(dk);
+  const lanes = 128;
+  const convOut = new Float32Array(M * qkvDim);
+  for (let t = 0; t < M; t++) {
+    const toff = t * qkvDim;
+    for (let ch = 0; ch < qkvDim; ch++) {
+      const sBase = ch * cs;
+      let acc = 0;
+      for (let k = 0; k < cs; k++) acc += convW[ch * dc + k] * convState[sBase + k];
+      acc += convW[ch * dc + cs] * qkv[toff + ch];
+      for (let k = 0; k + 1 < cs; k++) convState[sBase + k] = convState[sBase + k + 1];
+      if (cs > 0) convState[sBase + cs - 1] = qkv[toff + ch];
+      convOut[toff + ch] = jsSilu(acc);
+    }
+  }
+  const y = new Float32Array(M * vd);
+  const dkTile = dk - (dk % 4);
+  const oActive = (dv + 3) >> 2;
+  let egArr = null;
+  let bArr = null;
+  if (opts.chunkGates) {
+    egArr = new Float64Array(M * nv);
+    bArr = new Float64Array(M * nv);
+    for (let t = 0; t < M; t++) {
+      for (let h = 0; h < nv; h++) {
+        egArr[t * nv + h] = Math.exp(ssmConst[h] * jsSoftplus(alphaBuf[t * nv + h] + ssmConst[nv + h]));
+        bArr[t * nv + h] = jsSigmoid(betaBuf[t * nv + h]);
+      }
+    }
+  }
+  const qStage = new Float64Array(lanes);
+  const kStage = new Float64Array(lanes);
+  for (let t = 0; t < M; t++) {
+    const toff = t * qkvDim;
+    for (let h = 0; h < nv; h++) {
+      const kh = h % nk;
+      // Lane j owns q/k channel j of this head (j < dk), 0 elsewhere.
+      for (let j = 0; j < lanes; j++) {
+        const qv = j < dk ? convOut[toff + kh * dk + j] : 0;
+        const kv = j < dk ? convOut[toff + kd + kh * dk + j] : 0;
+        qStage[j] = qv * qv;
+        kStage[j] = kv * kv;
+      }
+      const qInv = (1 / Math.sqrt(jsTreeSum(qStage) + eps)) * dkRsqrt;
+      const kInv = 1 / Math.sqrt(jsTreeSum(kStage) + eps);
+      const sq = new Float64Array(lanes);
+      const sk = new Float64Array(lanes);
+      for (let j = 0; j < lanes; j++) {
+        sq[j] = (j < dk ? convOut[toff + kh * dk + j] : 0) * qInv;
+        sk[j] = (j < dk ? convOut[toff + kd + kh * dk + j] : 0) * kInv;
+      }
+      const eg = egArr
+        ? egArr[t * nv + h]
+        : Math.exp(ssmConst[h] * jsSoftplus(alphaBuf[t * nv + h] + ssmConst[nv + h]));
+      const b = bArr ? bArr[t * nv + h] : jsSigmoid(betaBuf[t * nv + h]);
+      const sBase = h * dk * dv;
+      const laneOut = new Float64Array(oActive);
+      for (let lane = 0; lane < oActive; lane++) {
+        const c0 = lane * 4;
+        const v4 = [0, 1, 2, 3].map((k) => convOut[toff + 2 * kd + h * dv + c0 + k]);
+        const skDot = [0, 0, 0, 0];
+        for (let r = 0; r < dkTile; r += 4) {
+          for (let q = 0; q < 4; q++) {
+            const row = r + q;
+            const idx = sBase + row * dv + c0;
+            const kr = sk[row];
+            skDot[0] += kr * ssmState[idx];
+            skDot[1] += kr * ssmState[idx + 1];
+            skDot[2] += kr * ssmState[idx + 2];
+            skDot[3] += kr * ssmState[idx + 3];
+          }
+        }
+        for (let row = dkTile; row < dk; row++) {
+          const idx = sBase + row * dv + c0;
+          const kr = sk[row];
+          skDot[0] += kr * ssmState[idx];
+          skDot[1] += kr * ssmState[idx + 1];
+          skDot[2] += kr * ssmState[idx + 2];
+          skDot[3] += kr * ssmState[idx + 3];
+        }
+        const delta = [0, 1, 2, 3].map((k) => b * (v4[k] - skDot[k] * eg));
+        let o0 = 0;
+        let o1 = 0;
+        let o2 = 0;
+        let o3 = 0;
+        for (let r = 0; r < dkTile; r += 4) {
+          for (let q = 0; q < 4; q++) {
+            const row = r + q;
+            const idx = sBase + row * dv + c0;
+            const kr = sk[row];
+            const qr = sq[row];
+            const s0 = ssmState[idx] * eg + kr * delta[0];
+            const s1 = ssmState[idx + 1] * eg + kr * delta[1];
+            const s2 = ssmState[idx + 2] * eg + kr * delta[2];
+            const s3 = ssmState[idx + 3] * eg + kr * delta[3];
+            ssmState[idx] = s0;
+            ssmState[idx + 1] = s1;
+            ssmState[idx + 2] = s2;
+            ssmState[idx + 3] = s3;
+            o0 += qr * s0;
+            o1 += qr * s1;
+            o2 += qr * s2;
+            o3 += qr * s3;
+          }
+        }
+        for (let row = dkTile; row < dk; row++) {
+          const idx = sBase + row * dv + c0;
+          const kr = sk[row];
+          const qr = sq[row];
+          const s0 = ssmState[idx] * eg + kr * delta[0];
+          const s1 = ssmState[idx + 1] * eg + kr * delta[1];
+          const s2 = ssmState[idx + 2] * eg + kr * delta[2];
+          const s3 = ssmState[idx + 3] * eg + kr * delta[3];
+          ssmState[idx] = s0;
+          ssmState[idx + 1] = s1;
+          ssmState[idx + 2] = s2;
+          ssmState[idx + 3] = s3;
+          o0 += qr * s0;
+          o1 += qr * s1;
+          o2 += qr * s2;
+          o3 += qr * s3;
+        }
+        laneOut[lane] = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+        y[t * vd + h * dv + c0] = o0;
+        y[t * vd + h * dv + c0 + 1] = o1;
+        y[t * vd + h * dv + c0 + 2] = o2;
+        y[t * vd + h * dv + c0 + 3] = o3;
+      }
+      // Workgroup tree over the active lanes (dot(out4, out4) per lane).
+      const red = new Float64Array(lanes);
+      for (let lane = 0; lane < oActive; lane++) red[lane] = laneOut[lane];
+      const oInv = 1 / Math.sqrt(jsTreeSum(red, oActive) / dv + eps);
+      for (let lane = 0; lane < oActive; lane++) {
+        const c0 = lane * 4;
+        for (let k = 0; k < 4; k++) {
+          const col = c0 + k;
+          y[t * vd + h * dv + col] =
+            y[t * vd + h * dv + col] * oInv * ssmConst[2 * nv + col] * jsSilu(zBuf[t * vd + h * dv + col]);
+        }
+      }
+    }
+  }
+  return y;
+}
+
+// Task 6835: static traffic audit of the fused conv+step kernel, used by the
+// CPU parity/audit tests. Counts are SOURCE SITES inside the token loop (the
+// reduction trees emit one barrier per stage, so the barrier count is a static
+// site count, not a dynamic per-token count).
+export function auditGdnConvStepTraffic(opts = {}) {
+  const src = buildGdnConvStepWgsl(opts);
+  const loopAt = src.indexOf('for (var mi: u32 = 0u;');
+  const body = loopAt >= 0 ? src.slice(loopAt) : '';
+  const count = (re) => (body.match(re) || []).length;
+  return {
+    vec4State: opts.vec4State === true,
+    bindings: countStorageBindings(src),
+    storageBindings: (src.match(/var<storage/g) || []).length,
+    workgroupBytes: sumWorkgroupBytes(src),
+    barrierSitesInLoop: count(/workgroupBarrier\(\)/g),
+    scalarStateLoadSites: count(/gdn_state\[/g),
+    vec4StateLoadSites: count(/ssm4\[/g),
+    scalarStateStoreSites: count(/gdn_state\[[^\]]*\] = /g),
+    vec4StateStoreSites: count(/ssm4\[[^\]]*\] = /g),
+  };
+}
+
+// Task 6840: audit of the M == 1 GQA decode attention memory traffic. Reports,
+// for one decode token, exactly what the emitted kernels read / write and how
+// many memory instructions per lane row they issue on the scalar vs the
+// `array<vec4<f32>>` path. Everything is derived from the same sizing helpers the
+// engine uses (`gqaTileForGroup`, `splitKPartitionsFor`, `attnDhAligned`), so a
+// change to the plan shows up here.
+//
+// Layout (packed f16 KV, one lane owns four contiguous columns):
+//   lanes        = ceil(dh / 4)               per workgroup
+//   workgroups   = n_kv_head * ceil(group / gTile)
+//   KV read      = kv_len * workgroups * lanes * 8 B * 2 (K + V)
+//   pacc traffic = split path only: splits * workgroups * gTile * dh * 4 B
+//                  written by pass 1 and read again by the merge pass
+// Instruction counts are per decode token for the whole attention stage (all
+// full-attention layers are identical, so multiply by the layer count).
+export function auditFullAttnDecodeTraffic(opts = {}) {
+  const dh = Number(opts.dh) > 0 ? Math.floor(Number(opts.dh)) : 128;
+  const kvLen = Number(opts.kvLen) > 0 ? Math.floor(Number(opts.kvLen)) : 1;
+  const nHead = Number(opts.nHead) > 0 ? Math.floor(Number(opts.nHead)) : 12;
+  const nKvHead = Number(opts.nKvHead) > 0 ? Math.floor(Number(opts.nKvHead)) : 2;
+  const group = Number(opts.group) > 0 ? Math.floor(Number(opts.group)) : Math.max(1, Math.floor(nHead / nKvHead));
+  const gTile = Math.max(1, Math.floor(Number(opts.gTile) > 0 ? Number(opts.gTile) : gqaTileForGroup(group)));
+  const tiles = Math.ceil(group / gTile);
+  const splits = splitKPartitionsFor(kvLen, opts);
+  const splitK = splits >= 2;
+  const lanes = Math.ceil(dh / 4);
+  const workgroups = nKvHead * tiles;
+  const aligned = attnDhAligned(dh);
+  const vec4 = aligned && opts.vec4 !== false;
+  const kvReadBytes = kvLen * workgroups * lanes * 8 * 2;
+  const paccBytes = splitK ? splits * workgroups * gTile * dh * 4 : 0;
+  // Per-lane-row accesses (1 vector access replaces 4 scalar accesses).
+  const perRow = vec4 ? 1 : 4;
+  const attOutRows = workgroups * lanes; // one row per lane per workgroup
+  const attOutAccesses = splitK ? 0 : attOutRows * perRow;
+  const splitPaccStoreAccesses = splitK ? splits * attOutRows * perRow : 0;
+  const combinePaccLoadAccesses = splitK ? splits * attOutRows * perRow : 0;
+  const combineAttOutAccesses = splitK ? attOutRows * perRow : 0;
+  const scalarPerRow = 4;
+  return {
+    kvLen,
+    dh,
+    group,
+    gTile,
+    tiles,
+    splits,
+    splitK,
+    aligned,
+    vec4,
+    lanes,
+    workgroups,
+    kvReadBytes,
+    paccBytes,
+    kvReadBytesPerToken: kvReadBytes,
+    paccBytesPerToken: paccBytes,
+    attOutAccesses,
+    splitPaccStoreAccesses,
+    combinePaccLoadAccesses,
+    combineAttOutAccesses,
+    accessesPerToken:
+      attOutAccesses + splitPaccStoreAccesses + combinePaccLoadAccesses + combineAttOutAccesses,
+    scalarAccessesPerToken: (attOutRows * scalarPerRow) +
+      (splitK ? splits * attOutRows * scalarPerRow * 2 : 0),
+    accessesSavedPerToken:
+      (attOutRows * scalarPerRow) +
+      (splitK ? splits * attOutRows * scalarPerRow * 2 : 0) -
+      (attOutAccesses + splitPaccStoreAccesses + combinePaccLoadAccesses + combineAttOutAccesses),
+    escapeHatch: opts.vec4 === false,
+  };
+}
+
+// Task 6780: pure-JS mirror of the chunk-resident batch kernel
+// (`buildGdnConvStepBatchWgsl`). It runs the same per-channel conv into a
+// `RG x CG` 8x4 tiles (one tile per lane) that stay in local memory for the whole
+// chunk, and forms the contraction / output sums as trees over the row groups in
+// the same order as the shader. Comparing it against `jsGdnConvStepFused` (the
+// per-token-loop fused kernel) and against `jsGdnConvAll` -> `refGdnStepScalar`
+// is a direct numerical parity check of the register-resident schedule.
+export function jsGdnConvStepBatch(cfg, qkv, convW, convState, zBuf, alphaBuf, betaBuf, ssmConst, ssmState, M) {
+  const nk = cfg.ssm_nk;
+  const nv = cfg.ssm_nv;
+  const dk = cfg.ssm_dk;
+  const dv = cfg.ssm_dv;
+  const kd = nk * dk;
+  const vd = nv * dv;
+  const qkvDim = 2 * kd + vd;
+  const eps = cfg.rms_eps;
+  const qScale = 1 / Math.sqrt(dk);
+  const RG = dk / 8;
+  const CG = dv / 4;
+  const y = new Float32Array(M * vd);
+  // Lane = channel conv pass (identical to the fused kernel's first phase).
+  const convOut = jsGdnConvAll(cfg, qkv, convW, convState, M);
+  const qn = new Float64Array(dk);
+  const kn = new Float64Array(dk);
+  for (let h = 0; h < nv; h++) {
+    const sBase = h * dk * dv;
+    const tile = new Array(RG * CG);
+    for (let rg = 0; rg < RG; rg++) {
+      for (let cg = 0; cg < CG; cg++) {
+        const t8 = new Float64Array(32);
+        for (let r = 0; r < 8; r++) {
+          for (let c = 0; c < 4; c++) t8[r * 4 + c] = ssmState[sBase + (rg * 8 + r) * dv + cg * 4 + c];
+        }
+        tile[rg * CG + cg] = t8;
+      }
+    }
+    for (let t = 0; t < M; t++) {
+      const toff = t * qkvDim;
+      let qs = 0;
+      let ks = 0;
+      for (let i = 0; i < dk; i++) {
+        const qv = convOut[toff + h * dk + i];
+        const kv = convOut[toff + kd + h * dk + i];
+        qn[i] = qv;
+        kn[i] = kv;
+        qs += qv * qv;
+        ks += kv * kv;
+      }
+      const qInv = (1 / Math.sqrt(qs + eps)) * qScale;
+      const kInv = 1 / Math.sqrt(ks + eps);
+      for (let i = 0; i < dk; i++) {
+        qn[i] *= qInv;
+        kn[i] *= kInv;
+      }
+      const eg = Math.exp(ssmConst[h] * jsSoftplus(alphaBuf[t * nv + h] + ssmConst[nv + h]));
+      const b = jsSigmoid(betaBuf[t * nv + h]);
+      const delta = new Float64Array(dv);
+      for (let cg = 0; cg < CG; cg++) {
+        const parts = new Float64Array(RG * 4);
+        for (let rg = 0; rg < RG; rg++) {
+          const t8 = tile[rg * CG + cg];
+          for (let r = 0; r < 8; r++) {
+            const kr = kn[rg * 8 + r];
+            for (let c = 0; c < 4; c++) parts[rg * 4 + c] += kr * t8[r * 4 + c];
+          }
+        }
+        for (let stride = RG >> 1; stride > 0; stride >>= 1) {
+          for (let g = 0; g < stride; g++) {
+            for (let c = 0; c < 4; c++) parts[g * 4 + c] += parts[(g + stride) * 4 + c];
+          }
+        }
+        for (let c = 0; c < 4; c++) {
+          delta[cg * 4 + c] = b * (convOut[toff + 2 * kd + h * dv + cg * 4 + c] - eg * parts[c]);
+        }
+      }
+      const o = new Float64Array(dv);
+      for (let cg = 0; cg < CG; cg++) {
+        const parts = new Float64Array(RG * 4);
+        for (let rg = 0; rg < RG; rg++) {
+          const t8 = tile[rg * CG + cg];
+          for (let r = 0; r < 8; r++) {
+            const kr = kn[rg * 8 + r];
+            const qr = qn[rg * 8 + r];
+            for (let c = 0; c < 4; c++) {
+              const sv = t8[r * 4 + c] * eg + kr * delta[cg * 4 + c];
+              t8[r * 4 + c] = sv;
+              parts[rg * 4 + c] += qr * sv;
+            }
+          }
+        }
+        for (let stride = RG >> 1; stride > 0; stride >>= 1) {
+          for (let g = 0; g < stride; g++) {
+            for (let c = 0; c < 4; c++) parts[g * 4 + c] += parts[(g + stride) * 4 + c];
+          }
+        }
+        for (let c = 0; c < 4; c++) o[cg * 4 + c] = parts[c];
+      }
+      let ss = 0;
+      for (let c = 0; c < dv; c++) ss += o[c] * o[c];
+      const inv = 1 / Math.sqrt(ss / dv + eps);
+      for (let c = 0; c < dv; c++) {
+        y[t * vd + h * dv + c] = o[c] * inv * ssmConst[2 * nv + c] * jsSilu(zBuf[t * vd + h * dv + c]);
+      }
+    }
+    for (let rg = 0; rg < RG; rg++) {
+      for (let cg = 0; cg < CG; cg++) {
+        const t8 = tile[rg * CG + cg];
+        for (let r = 0; r < 8; r++) {
+          for (let c = 0; c < 4; c++) ssmState[sBase + (rg * 8 + r) * dv + cg * 4 + c] = t8[r * 4 + c];
+        }
+      }
+    }
+  }
+  return y;
+}
+
 // Scalar reference recurrence: one column at a time, independent of the vec4
 // grouping above. Same inputs/outputs so parity is a direct numerical check.
 export function refGdnStepScalar(cfg, convOut, zBuf, alphaBuf, betaBuf, ssmConst, ssmState, M) {
@@ -19103,6 +23274,96 @@ export function jsFullAttnGqaSplitK(q, K, V, dh, scale, tLen, opts = {}) {
     gsum += rescale * psum[s];
     const acc = pacc[s];
     for (let d = 0; d < dh; d++) gacc[d] += rescale * acc[d];
+  }
+  const inv = gsum > 0 ? 1 / gsum : 0;
+  const out = new Float32Array(dh);
+  for (let d = 0; d < dh; d++) {
+    out[d] = gacc[d] * inv;
+    if (gate) out[d] *= 1 / (1 + Math.exp(-gate[d]));
+  }
+  return out;
+}
+
+// Task 6840: JS mirror of the split-K decode pair (pass 1 + merge) as it is
+// emitted AFTER the vec4 accumulator change: the per-split weighted-V partial is
+// stored into ONE flat `pacc` buffer through the `array<vec4<f32>>` view
+// (index `(base + c0) >> 2u`, four columns per store) and read back by the merge
+// pass through the same view. The KV rows are read from the real packed-f16 /
+// f32 cache layout with `kvVecRead4`, so the mirror exercises both the vector
+// store addressing and the f16 unpack. Comparing it with `jsFullAttnKvVecRead`
+// (the independent 1-pass mirror) is a direct parity check of the partition +
+// log-sum-exp merge against the single-pass online softmax.
+export function jsFullAttnSplitKVec4Pacc(q, kvK, kvV, dh, scale, tLen, opts = {}) {
+  const splits = Math.max(
+    1,
+    Math.floor(Number(opts.splits) > 0 ? Number(opts.splits) : SPLIT_K_DEFAULT),
+  );
+  const packed = opts.packed !== false;
+  const kvDim = Number(opts.kvDim) > 0 ? Number(opts.kvDim) : dh;
+  const kvh = Number(opts.kvh) > 0 ? Math.floor(Number(opts.kvh)) : 0;
+  const lanes = Number(opts.laneCount) > 0 ? Number(opts.laneCount) : Math.ceil(dh / 4);
+  const gate = opts.gate || null;
+  const ro = { packed, dh, kvDim, kvh };
+  const chunk = Math.max(1, Math.ceil(tLen / splits));
+  // One flat pacc buffer per (kv head, tile): splits * dh floats.
+  const pacc = new Float32Array(splits * dh);
+  const pmax = new Float64Array(splits).fill(-1e30);
+  const psum = new Float64Array(splits);
+  for (let sp = 0; sp < splits; sp++) {
+    const t0 = sp * chunk;
+    const t1 = Math.min(t0 + chunk, tLen);
+    let mx = -1e30;
+    let sum = 0;
+    const acc = new Float64Array(dh);
+    for (let t = t0; t < t1; t++) {
+      let dot = 0;
+      for (let j = 0; j < lanes; j++) {
+        const c0 = j * 4;
+        if (c0 >= dh) break;
+        const k4 = kvVecRead4(kvK, t, c0, ro);
+        let d4 = 0;
+        for (let k = 0; k < 4 && c0 + k < dh; k++) d4 += q[c0 + k] * k4[k];
+        dot += d4;
+      }
+      const sc = dot * scale;
+      const nm = Math.max(mx, sc);
+      const corr = Math.exp(mx - nm);
+      const w = Math.exp(sc - nm);
+      mx = nm;
+      sum = sum * corr + w;
+      for (let j = 0; j < lanes; j++) {
+        const c0 = j * 4;
+        if (c0 >= dh) break;
+        const v4 = kvVecRead4(kvV, t, c0, ro);
+        for (let k = 0; k < 4 && c0 + k < dh; k++) acc[c0 + k] = acc[c0 + k] * corr + w * v4[k];
+      }
+    }
+    pmax[sp] = mx;
+    psum[sp] = sum;
+    // Pass 1 store: one vec4 per lane row at ((sp * gTile + g) * dh + c0) >> 2u.
+    const rowBase = sp * dh;
+    for (let j = 0; j < lanes; j++) {
+      const c0 = j * 4;
+      if (c0 >= dh) break;
+      const vi = (rowBase + c0) >> 2;
+      for (let k = 0; k < 4 && c0 + k < dh; k++) pacc[vi * 4 + k] = acc[c0 + k];
+    }
+  }
+  let gmax = -1e30;
+  for (let s = 0; s < splits; s++) gmax = Math.max(gmax, pmax[s]);
+  let gsum = 0;
+  const gacc = new Float64Array(dh);
+  for (let s = 0; s < splits; s++) {
+    const rescale = Math.exp(pmax[s] - gmax);
+    gsum += rescale * psum[s];
+    const rowBase = s * dh;
+    for (let j = 0; j < lanes; j++) {
+      const c0 = j * 4;
+      if (c0 >= dh) break;
+      // Merge read: the same vec4 view, one load per lane row.
+      const vi = (rowBase + c0) >> 2;
+      for (let k = 0; k < 4 && c0 + k < dh; k++) gacc[c0 + k] += rescale * pacc[vi * 4 + k];
+    }
   }
   const inv = gsum > 0 ? 1 / gsum : 0;
   const out = new Float32Array(dh);

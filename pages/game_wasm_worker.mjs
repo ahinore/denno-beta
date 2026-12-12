@@ -5,7 +5,8 @@
 
 // Cache-busting version: bump whenever the engine's WGSL changes so a stale
 // service-worker/module cache can never serve an old shader.
-export const ENGINE_VERSION = '20261211p';
+export const ENGINE_VERSION = '20261212a';
+
 
 // task 6280: Mobile detection drives the WebGPU VRAM/prefill pacing defaults and
 // the Jetsam-safe GPU-error path. Prefer UA-CH (`navigator.userAgentData.mobile`)
@@ -273,7 +274,14 @@ export async function computeGgufHeaderPrefixBytes(fileSize, readSliceFn, opts =
   }
 }
 
-/** Read exactly `len` bytes at absolute file offset `off` from an OPFS/File handle. */
+/**
+ * Read exactly `len` bytes at absolute file offset `off` from an OPFS/File handle.
+ *
+ * Task 6670: every call takes its own `file.slice()` view, so overlapping calls
+ * are independent and safe. The WebGPU streaming init relies on this: it keeps
+ * up to 2 reads in flight (bounded double-buffered upload), each a disjoint
+ * byte range, and never shares a mutable buffer between them.
+ */
 export async function readOpfsSlice(file, off, len) {
   const start = Math.max(0, Math.trunc(Number(off) || 0));
   const length = Math.max(0, Math.trunc(Number(len) || 0));
@@ -308,6 +316,11 @@ export function gpuEngineOptions(isMobile, manifest) {
   return {
     disableSubgroups: true,
     disableShaderF16: true,
+    // Apple WebKit (iOS 18.7 / Safari) fails Metal compilation when WGSL emits
+    // atomicCompareExchangeWeak (task 6830 penalty_tokens hash dedupe). The
+    // bit-identical scan fallback keeps P6815's 64-row block bitmap active with
+    // zero atomicCompareExchangeWeak.
+    disablePenaltyHashDedupe: true,
     maxBatchCap,
     prefillPaceChunks: isMobile ? 1 : 2,
   };
@@ -519,6 +532,13 @@ export function buildWebgpuReport(engine, streamingWeightUpload, manifest) {
         streamingReadCalls: ps.streamingReadCalls || 0,
         streamingTensorCount: ps.streamingTensorCount || 0,
         streamingFallbackReads: ps.streamingFallbackReads || 0,
+        // Task 6670: bounded double-buffered upload telemetry. A streaming init
+        // overlaps the next tensor's OPFS read with the current tensor's GPU
+        // upload; MaxInFlight stays <= 2 and PeakLiveBytes <= 32 MiB (unless a
+        // single tensor is larger), which is what keeps iPhone Safari init
+        // inside its mobile RAM budget.
+        streamingPipelineMaxInFlight: ps.streamingPipelineMaxInFlight || 0,
+        streamingPipelinePeakLiveBytes: ps.streamingPipelinePeakLiveBytes || 0,
         peakUploadSliceBytes: ps.peakUploadSliceBytes || 0,
         initUploadMs: ps.initUploadMs || 0,
         initCompileWaitMs: ps.initCompileWaitMs || 0,
@@ -561,13 +581,18 @@ export async function tryStreamingGpuLoad(file, opts = {}) {
 
   const t0 = now();
   let engine = null;
+  let stage = 'probe';
   try {
     const gpu = await probeGpu();
-    if (!gpu || !gpu.available) return { applied: false, reason: 'webgpu-unavailable' };
+    if (!gpu || !gpu.available) {
+      return { applied: false, reason: 'webgpu-unavailable' };
+    }
 
+    stage = 'header';
     const header = await initSlimHeaderFromFile(file, wasmApi, progress, o.headerLimits);
     const manifest = readGpuManifestFrom(wasmApi);
     const readTensorBytes = (off, len) => readOpfsSlice(file, off, len);
+    stage = 'f32';
     // Stream any small f32 tensors the header-only init deferred (norms / biases
     // / conv1d / SSM constants that sat past the staged prefix) into WASM memory
     // BEFORE the GPU upload reads those pointers.
@@ -580,12 +605,14 @@ export async function tryStreamingGpuLoad(file, opts = {}) {
       return { applied: false, reason: 'untied-embeddings' };
     }
 
+    stage = 'gpu';
     progress('init', 1, 1, 0);
+    const engOpts = gpuEngineOptions(isMobile, manifest);
     engine = await createEngine(
       wasmApi,
       manifest,
       (phase, loaded, total) => progress(phase, loaded, total, 0),
-      { ...gpuEngineOptions(isMobile, manifest), readTensorBytes },
+      { ...engOpts, readTensorBytes },
     );
 
     const info = readModelInfoFrom(wasmApi);
@@ -627,9 +654,11 @@ export async function tryStreamingGpuLoad(file, opts = {}) {
     const message = err && err.message ? err.message : String(err);
     if (isMobile) {
       // task 6280 Jetsam guard: on mobile a failed header-only GPU init must NOT
-      // silently re-inflate the tab with a 1+ GB full-buffer reload.
+      // silently re-inflate the tab with a 1+ GB full-buffer reload (nor delete a
+      // healthy OPFS cache entry when the failure happened during GPU init).
       const e = new Error('WebGPU header-only model load failed on this mobile device: ' + message);
       e.streamingGpuFailed = true;
+      e.gpuStageFailed = stage === 'gpu';
       throw e;
     }
     return { applied: false, reason: 'gpu-init-failed', error: message };
@@ -773,15 +802,33 @@ async function checkOpfsCache(name = activeOpfsName) {
   }
 }
 
-async function clearOpfsCache(name = activeOpfsName) {
-  const root = await opfsRoot();
+/**
+ * Every OPFS entry a model download can leave behind: the committed GGUF and its
+ * in-progress `.part` sibling. `downloadAndStageUrl` writes `<name>.part` first
+ * and only renames it to `<name>` on a complete stream, so an interrupted
+ * download (tab killed mid-transfer, quota error) can orphan a `.part` file that
+ * is as large as the model. Callers that evict a model MUST remove both names or
+ * the orphan keeps consuming the origin's storage quota forever.
+ */
+export function opfsCacheNames(name) {
+  const n = String(name == null ? '' : name);
+  return n ? [n, n + '.part'] : [];
+}
+
+export async function clearOpfsCache(name = activeOpfsName, rootArg) {
+  const root = rootArg || (await opfsRoot());
   if (!root) return false;
-  try {
-    await root.removeEntry(name);
-    return true;
-  } catch (_) {
-    return false;
+  let removedAny = false;
+  for (const entry of opfsCacheNames(name)) {
+    try {
+      await root.removeEntry(entry);
+      removedAny = true;
+    } catch (_) {
+      // Missing entry / locked handle: keep going so a stale `.part` never
+      // survives just because the committed file was already gone (or vice versa).
+    }
   }
+  return removedAny;
 }
 
 function writeModelChunk(basePtr, offset, chunk) {
@@ -928,6 +975,17 @@ export async function finalizeOpfsDownload(opts) {
       await root.removeEntry(tmpName);
     } catch (_) {}
   };
+  // task 5619: `copyToFinal` writes the destination *in place*, so a throw part
+  // way through leaves a truncated/corrupt FINAL entry behind. Left alone, the
+  // next `checkOpfsCache` can see a size-plausible but corrupt file and fail
+  // model init on it. Remove the destination on a copy failure so the cache is
+  // a clean miss instead of poisoned.
+  const cleanupFinal = async () => {
+    if (!root) return;
+    try {
+      await root.removeEntry(finalName);
+    } catch (_) {}
+  };
   const closeHandles = async () => {
     if (syncHandle) {
       try {
@@ -989,7 +1047,14 @@ export async function finalizeOpfsDownload(opts) {
       if (moved) return { savedToOpfs: true, incomplete: false };
     }
     if (copyToFinal) {
-      await copyToFinal();
+      try {
+        await copyToFinal();
+      } catch (err) {
+        // The in-place copy may have created/truncated the final entry before it
+        // threw; remove BOTH so neither a partial final nor the `.part` survives.
+        await cleanupFinal();
+        throw err;
+      }
       await cleanupTmp();
       return { savedToOpfs: true, incomplete: false };
     }
@@ -999,6 +1064,128 @@ export async function finalizeOpfsDownload(opts) {
     await cleanupTmp();
     return { savedToOpfs: false, incomplete: false };
   }
+}
+
+// Direct HTTP -> OPFS streaming download with ZERO WASM linear memory staging.
+// Keeps fresh-download peak RAM on iPhone Safari (~1.1 GB) identical to cached OPFS
+// reloads instead of peaking at ~2.3 GB (1 GB WASM buffer + 1 GB GPU buffers).
+async function downloadToOpfsOnly(url, postProgress, opfsName = activeOpfsName, isCurrent = () => true) {
+  const root = await opfsRoot();
+  if (!root) return { savedToOpfs: false, fallbackReason: 'no-opfs' };
+
+  let opfsSync = null;
+  let opfsWritable = null;
+  const opfsTmpName = opfsName + '.part';
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      await navigator.storage.persist().catch(() => false);
+    }
+    const fh = await root.getFileHandle(opfsTmpName, { create: true });
+    if (typeof fh.createSyncAccessHandle === 'function') {
+      opfsSync = await fh.createSyncAccessHandle();
+      opfsSync.truncate(0);
+    } else if (typeof fh.createWritable === 'function') {
+      opfsWritable = await fh.createWritable();
+    } else {
+      return { savedToOpfs: false, fallbackReason: 'no-opfs-writer' };
+    }
+  } catch (err) {
+    return { savedToOpfs: false, fallbackReason: 'opfs-open-failed: ' + (err && err.message ? err.message : String(err)) };
+  }
+
+  let resp;
+  try {
+    resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
+  } catch (err) {
+    await finalizeOpfsDownload({ root, tmpName: opfsTmpName, finalName: opfsName, total: 1, offset: 0, syncHandle: opfsSync, writable: opfsWritable });
+    throw err;
+  }
+  if (!resp.ok) {
+    await finalizeOpfsDownload({ root, tmpName: opfsTmpName, finalName: opfsName, total: 1, offset: 0, syncHandle: opfsSync, writable: opfsWritable });
+    throw new Error(`Model download failed (HTTP ${resp.status})`);
+  }
+  const clHeader = resp.headers.get('content-length');
+  const total = clHeader ? Number(clHeader) : 0;
+  if (!Number.isFinite(total) || total < 1024 || !resp.body || typeof resp.body.getReader !== 'function') {
+    await finalizeOpfsDownload({ root, tmpName: opfsTmpName, finalName: opfsName, total: 1, offset: 0, syncHandle: opfsSync, writable: opfsWritable });
+    try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch (_) {}
+    return { savedToOpfs: false, fallbackReason: 'unknown-length-or-no-stream' };
+  }
+
+  const reader = resp.body.getReader();
+  let offset = 0;
+  const t0 = performance.now();
+  let lastEmit = 0;
+  let writeFailed = null;
+  let superseded = false;
+
+  try {
+    while (true) {
+      if (!isCurrent()) {
+        superseded = true;
+        break;
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      if (offset + value.byteLength > total) {
+        throw new Error('Model download exceeded content-length');
+      }
+      if (opfsSync) {
+        try {
+          opfsSync.write(value, { at: offset });
+        } catch (err) {
+          writeFailed = err;
+          break;
+        }
+      } else if (opfsWritable) {
+        try {
+          await opfsWritable.write(value);
+        } catch (err) {
+          writeFailed = err;
+          break;
+        }
+      }
+      offset += value.byteLength;
+      const now = performance.now();
+      if (now - lastEmit >= 120 || offset === total) {
+        lastEmit = now;
+        const elapsed = Math.max(0.001, (now - t0) / 1000);
+        postProgress('download', offset, total, offset / 1048576 / elapsed);
+      }
+    }
+  } catch (err) {
+    await finalizeOpfsDownload({ root, tmpName: opfsTmpName, finalName: opfsName, total, offset, syncHandle: opfsSync, writable: opfsWritable });
+    try { await reader.cancel(); } catch (_) {}
+    throw err;
+  }
+
+  if (superseded) {
+    try { await reader.cancel(); } catch (_) {}
+    await finalizeOpfsDownload({ root, tmpName: opfsTmpName, finalName: opfsName, total, offset: 0, syncHandle: opfsSync, writable: opfsWritable });
+    return { savedToOpfs: false, superseded: true };
+  }
+
+  if (writeFailed) {
+    try { await reader.cancel(); } catch (_) {}
+    await finalizeOpfsDownload({ root, tmpName: opfsTmpName, finalName: opfsName, total, offset: 0, syncHandle: opfsSync, writable: opfsWritable });
+    return { savedToOpfs: false, fallbackReason: 'opfs-write-failed: ' + (writeFailed && writeFailed.message ? writeFailed.message : String(writeFailed)) };
+  }
+
+  const fin = await finalizeOpfsDownload({
+    root,
+    tmpName: opfsTmpName,
+    finalName: opfsName,
+    total,
+    offset,
+    syncHandle: opfsSync,
+    writable: opfsWritable,
+  });
+
+  if (offset !== total) {
+    throw new Error(`Incomplete download: ${offset} / ${total} bytes`);
+  }
+  return { total, savedToOpfs: fin.savedToOpfs, fallbackReason: fin.savedToOpfs ? null : 'opfs-move-failed' };
 }
 
 async function downloadAndStageUrl(url, postProgress, opfsName = activeOpfsName) {
@@ -1362,6 +1549,20 @@ export function copyRmsOut(buffer, ptr, count) {
   return new Float32Array(buffer, ptr, count).slice();
 }
 
+// Task 6795: how many leading `promptIds` are covered by the tokenized static
+// system block. BPE merges can differ at the boundary, so this is the longest
+// common prefix of the two id lists -- never a raw `systemIds.length` guess. The
+// engine uses it as `keepHead` so a `max_ctx` overflow trim keeps the system
+// block (and its KV cache) instead of re-heading the stream at position 0.
+export function systemPrefixTokenCount(systemIds, promptIds) {
+  const a = Array.isArray(systemIds) ? systemIds : [];
+  const b = Array.isArray(promptIds) ? promptIds : [];
+  const lim = Math.min(a.length, b.length);
+  let n = 0;
+  while (n < lim && (a[n] >>> 0) === (b[n] >>> 0)) n += 1;
+  return n;
+}
+
 function ensureRmsScratch(nLayers) {
   if (!wasm || nLayers <= 0) return 0;
   if (rmsScratchPtr && rmsScratchCap >= nLayers) return rmsScratchPtr;
@@ -1387,6 +1588,46 @@ function readLayerRms() {
   const count = wasm.denno_read_layer_rms(ptr, nLayers);
   if (!(count > 0)) return null;
   return copyRmsOut(wasm.memory.buffer, ptr, count);
+}
+
+/**
+ * task 5644: decide whether a `generate` RPC may start given the generation
+ * currently in flight. The worker's message listener is `async`, so a WebGPU
+ * generate() awaiting GPU work can interleave with the next `postMessage`. Two
+ * concurrent generate() calls against one engine share KV/GDN state and corrupt
+ * each other; only one may run at a time. A *repeat* of the same reqId is not a
+ * conflict (it is a retry of the same logical request). Pure + exported so the
+ * invariant is unit-testable without WASM or a GPU.
+ */
+export function generationStartConflict(activeGenReqId, reqId) {
+  if (activeGenReqId == null) return null;
+  if (activeGenReqId === reqId) return null;
+  return 'a generation is already in flight; abort it before starting another';
+}
+
+/**
+ * task 5644: an `abort` can be delivered *before* the queued `generate` it targets
+ * (a caller posts both, or a pre-empt races the dispatch). `runGenerate` used to
+ * unconditionally clear `activeAbortReqId`, silently discarding that pending
+ * abort so the generation ran to completion. Preserve an abort that already
+ * matches this reqId; drop a stale abort for any other request. Pure + exported.
+ */
+export function resolveStartAbort(activeAbortReqId, reqId) {
+  return activeAbortReqId === reqId ? reqId : null;
+}
+
+/**
+ * task 5644: exclusive GPU RPCs (`calibrate`, `bench`) run forward passes on the
+ * same engine as `generate`. Interleaving them with a live generation corrupts
+ * the KV/GDN state, so reject them while a generation is in flight. Returns an
+ * error message or null. Pure + exported.
+ */
+export function exclusiveRpcConflict(type, activeGenReqId) {
+  if (activeGenReqId == null) return null;
+  if (type === 'calibrate' || type === 'bench') {
+    return `cannot run '${type}' while a generation is in flight; abort it first`;
+  }
+  return null;
 }
 
 function runGenerateCpu(msg) {
@@ -1489,6 +1730,11 @@ async function runGenerate(msg) {
     return;
   }
   const reqId = msg.reqId;
+  const conflict = generationStartConflict(activeGenReqId, reqId);
+  if (conflict) {
+    self.postMessage({ type: 'gen_error', reqId, error: conflict });
+    return;
+  }
   if (activeAbortReqId === reqId) {
     activeAbortReqId = null;
     self.postMessage({ type: 'gen_done', reqId, aborted: true, outputTokens: 0, backend: activeBackend });
@@ -1505,8 +1751,15 @@ async function runGenerate(msg) {
         const maxNew = Math.max(1, Math.min(256, Math.trunc(Number(msg.maxNew) || 96)));
         const temperature = Number.isFinite(Number(msg.temperature)) ? Number(msg.temperature) : 0.45;
         const seed = (Number(msg.seed) >>> 0) || ((Date.now() & 0xffffffff) >>> 0);
+        // Task 6795: the static system block is tokenized separately so the
+        // engine can preserve it when the multi-turn prompt overflows max_ctx.
+        const keepHead =
+          typeof msg.systemPrefix === 'string' && msg.systemPrefix
+            ? systemPrefixTokenCount(tokenizeInWasm(msg.systemPrefix), promptIds)
+            : 0;
         const res = await gpuEngine.generate({
           promptIds,
+          keepHead,
           maxNew,
           temperature,
           topK: 32,
@@ -1514,8 +1767,7 @@ async function runGenerate(msg) {
           repeatPenalty: 1.12,
           seed,
           isAborted: () => activeAbortReqId === reqId || epoch !== modelEpoch,
-          onPrefill: (done, total, reused = 0) =>
-            self.postMessage({ type: 'gen_prefill', reqId, done, total, reused }),
+          onPrefill: (done, total, reused) => self.postMessage({ type: 'gen_prefill', reqId, done, total, reused: reused || 0 }),
           onToken: (text, steps, decodeTps, prefillTps) =>
             self.postMessage({ type: 'gen_token', reqId, text, steps, decodeTps, prefillTps, backend: 'webgpu' }),
           onRms: (rms) => self.postMessage({ type: 'gen_rms', reqId, rms }),
@@ -1647,6 +1899,11 @@ export async function runLoadUrl(msg, deps) {
           savedToOpfs = true;
         }
       } catch (err) {
+        if (err && err.streamingGpuFailed && err.gpuStageFailed !== false) {
+          // WebGPU init failed on mobile, NOT a corrupt OPFS file: keep the valid
+          // OPFS cache intact and surface the real error without re-downloading 1+ GB.
+          throw err;
+        }
         // A size-valid but corrupt/truncated OPFS entry: delete it, flag
         // cacheError, and let the bridge retry once bypassing the cache.
         ready = null;
@@ -1656,6 +1913,31 @@ export async function runLoadUrl(msg, deps) {
         const e = new Error(err && err.message ? err.message : String(err));
         e.cacheError = true;
         throw e;
+      }
+    }
+  }
+  if (!ready && !m.preferCpu && typeof d.downloadToOpfsOnly === 'function') {
+    const dlOpfs = await d.downloadToOpfsOnly(url, postProgress, opfsName, isCurrent);
+    if (!isCurrent() || (dlOpfs && dlOpfs.superseded)) return { superseded: true };
+    if (dlOpfs && dlOpfs.savedToOpfs) {
+      savedToOpfs = true;
+      const root = await d.opfsRoot();
+      const fh = await root.getFileHandle(opfsName, { create: false });
+      const file = await fh.getFile();
+      const streamed = await d.tryStreaming(file, { postProgress });
+      if (!isCurrent()) return { superseded: true };
+      if (streamed.applied) {
+        d.applyStreaming(streamed);
+        ready = streamed.ready;
+        fromCache = false;
+      } else {
+        // Streaming not applicable (e.g. WebGPU unavailable): load from the OPFS
+        // file we just saved instead of downloading a second time!
+        await d.loadFromFile(file, 'cache', postProgress);
+        if (!isCurrent()) return { superseded: true };
+        postProgress('init', 1, 1, 0);
+        ready = await d.finalizeStaged(!!m.preferCpu, postProgress);
+        if (!isCurrent()) return { superseded: true };
       }
     }
   }
@@ -1774,6 +2056,8 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
             applyStreaming: applyStreamingGpuState,
             loadFromFile: loadFromFileObject,
             finalizeStaged: finalizeStagedModel,
+            downloadToOpfsOnly:
+              wasm && typeof wasm.denno_init_gpu_slim === 'function' ? downloadToOpfsOnly : null,
             downloadAndStage: downloadAndStageUrl,
           });
           if (!isCurrent() || res.superseded) {
@@ -1858,7 +2142,8 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
               if (rc !== 0) throw new Error(getLastError());
             }
             if (modelInfo) modelInfo.refusal_calibrated = true;
-            return { ok: true, backend: activeBackend, elapsedMs: Math.round(performance.now() - t0) };
+            const calOut = { ok: true, backend: activeBackend, elapsedMs: Math.round(performance.now() - t0) };
+            return calOut;
           });
           reply(calRes);
           break;
